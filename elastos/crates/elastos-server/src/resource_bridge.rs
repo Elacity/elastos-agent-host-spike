@@ -1142,6 +1142,7 @@ async fn authorize_and_dispatch_resource_invoke(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
+        let response = carry_expiry(&token, response);
         return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, outcome, response);
     }
 
@@ -1154,6 +1155,7 @@ async fn authorize_and_dispatch_resource_invoke(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
         };
+        let response = carry_expiry(&token, response);
         return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, outcome, response);
     }
 
@@ -1166,6 +1168,7 @@ async fn authorize_and_dispatch_resource_invoke(
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "error",
         };
+        let response = carry_expiry(&token, response);
         return finish_component_invoke(bridge_ctx, &audit_id, &dispatch, outcome, response);
     }
 
@@ -1210,12 +1213,16 @@ async fn authorize_and_dispatch_resource_invoke(
                     cache_model_offers(budget, &result);
                 }
             }
+            let response = carry_expiry(
+                &token,
+                serde_json::json!({"type": "resource_result", "result": result}),
+            );
             finish_component_invoke(
                 bridge_ctx,
                 &audit_id,
                 &dispatch,
                 invoke_outcome(&result),
-                serde_json::json!({"type": "resource_result", "result": result}),
+                response,
             )
         }
         Err(e) => {
@@ -2164,7 +2171,7 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                                 None,
                             );
                             let token = encode_bridge_capability_token(&token);
-                            serde_json::json!({"type": "capability_token", "token": token})
+                            capability_token_response(&token)
                         }
                         false => resource_error_response("not_found", NO_LAUNCH),
                     };
@@ -2281,10 +2288,7 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                             resource,
                             ctx.capsule_id,
                         );
-                        serde_json::json!({
-                            "type": "capability_token",
-                            "token": token_b64,
-                        })
+                        capability_token_response(&token_b64)
                     } else {
                         tracing::warn!(
                             "bridge: capability request timed out {} {} for capsule '{}'",
@@ -2348,6 +2352,42 @@ fn encode_bridge_capability_token(
     token: &elastos_runtime::capability::token::CapabilityToken,
 ) -> String {
     token.to_base64().unwrap_or_default()
+}
+
+fn bridge_expiry_ms(token: &elastos_runtime::capability::token::CapabilityToken) -> Option<u64> {
+    token
+        .expiry()
+        .and_then(|expiry| expiry.unix_secs.checked_mul(1000))
+}
+
+fn expiry_from_token_b64(token: &str) -> Option<u64> {
+    elastos_runtime::capability::token::CapabilityToken::from_base64(token)
+        .ok()
+        .and_then(|token| bridge_expiry_ms(&token))
+}
+
+/// Puts the token's unix expiry on a bridge answer. Absent means no time expiry.
+fn stamp_expiry(mut value: serde_json::Value, expires_at_ms: Option<u64>) -> serde_json::Value {
+    if let (Some(ms), Some(object)) = (expires_at_ms, value.as_object_mut()) {
+        object.insert("expires_at_ms".into(), serde_json::Value::from(ms));
+    }
+    value
+}
+
+fn carry_expiry(
+    token: &elastos_runtime::capability::token::CapabilityToken,
+    response: serde_json::Value,
+) -> serde_json::Value {
+    if response.get("type").and_then(|value| value.as_str()) == Some("resource_result") {
+        stamp_expiry(response, bridge_expiry_ms(token))
+    } else {
+        response
+    }
+}
+
+fn capability_token_response(token_b64: &str) -> serde_json::Value {
+    let body = serde_json::json!({ "type": "capability_token", "token": token_b64 });
+    stamp_expiry(body, expiry_from_token_b64(token_b64))
 }
 
 pub async fn handle_remote_request(
@@ -2589,11 +2629,14 @@ pub async fn handle_remote_request_with_audit_dir(
                     "error"
                 },
             )?;
-            serde_json::json!({
-                "type": "resource_result",
-                "result": body,
-                "audit": audit_id,
-            })
+            stamp_expiry(
+                serde_json::json!({
+                    "type": "resource_result",
+                    "result": body,
+                    "audit": audit_id,
+                }),
+                expiry_from_token_b64(cap_token),
+            )
         }
         "request_capability" => {
             let api_base = api_base?;
@@ -2679,10 +2722,7 @@ pub async fn handle_remote_request_with_audit_dir(
             let body: serde_json::Value = resp.json().await?;
 
             if let Some(token) = body.get("token").and_then(|t| t.as_str()) {
-                serde_json::json!({
-                    "type": "capability_token",
-                    "token": token,
-                })
+                capability_token_response(token)
             } else {
                 match body.get("status").and_then(|s| s.as_str()) {
                     Some("denied") | Some("auto_denied") | Some("expired") => {
@@ -2735,10 +2775,7 @@ pub async fn handle_remote_request_with_audit_dir(
 
                 let token = token
                     .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?;
-                serde_json::json!({
-                    "type": "capability_token",
-                    "token": token,
-                })
+                capability_token_response(&token)
             }
         }
         "ping" => serde_json::json!({"type": "pong"}),
@@ -5469,6 +5506,45 @@ pub(crate) mod tests {
         assert_eq!(token.id(), decoded.id());
         assert_eq!(token.capsule(), decoded.capsule());
         assert_eq!(token.action(), decoded.action());
+    }
+
+    #[test]
+    fn a_token_unix_expiry_is_stamped_on_the_bridge_answer() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let mut dated = CapabilityToken::new(
+            "test-capsule".to_string(),
+            verifying_key.to_bytes(),
+            ResourceId::new("localhost://Users/self/Pictures/a.png"),
+            Action::Read,
+            TokenConstraints::default(),
+            SecureTimestamp::at(1),
+            Some(SecureTimestamp::at(10)),
+        );
+        dated.sign(&signing_key);
+        let encoded = encode_bridge_capability_token(&dated);
+        assert_eq!(capability_token_response(&encoded)["expires_at_ms"], 10_000);
+        let read = carry_expiry(
+            &dated,
+            serde_json::json!({"type": "resource_result", "result": {"status": "ok"}}),
+        );
+        assert_eq!(read["expires_at_ms"], 10_000);
+        let mut open = CapabilityToken::new(
+            "test-capsule".to_string(),
+            verifying_key.to_bytes(),
+            ResourceId::new("localhost://Users/self/Pictures/a.png"),
+            Action::Read,
+            TokenConstraints::default(),
+            SecureTimestamp::at(1),
+            None,
+        );
+        open.sign(&signing_key);
+        assert!(bridge_expiry_ms(&open).is_none());
+        assert!(
+            capability_token_response(&encode_bridge_capability_token(&open))
+                .get("expires_at_ms")
+                .is_none()
+        );
     }
 
     #[tokio::test]

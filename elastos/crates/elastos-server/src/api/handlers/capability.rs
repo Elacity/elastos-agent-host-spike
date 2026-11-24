@@ -395,7 +395,7 @@ pub async fn grant_request(
         request.resource.clone(),
         request.action,
         constraints,
-        None, // No expiry for now (session-scoped)
+        None, // A shell grant has no unix expiry. It stays until revoke.
     );
 
     // Mark request as granted

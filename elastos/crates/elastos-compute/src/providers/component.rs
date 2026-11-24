@@ -1543,7 +1543,8 @@ impl ComponentState {
         let mut hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
         let resource = request.resource.clone();
-        let (bytes, audit) = self.bridge_window(&resource, &grant, 0, cap as u64 + 1)?;
+        let (bytes, audit, expires_at_ms) =
+            self.bridge_window(&resource, &grant, 0, cap as u64 + 1)?;
         if bytes.len() > cap {
             return Err(V2BusError::Invalid(format!(
                 "object is {} bytes, over the cap of {cap}",
@@ -1554,7 +1555,7 @@ impl ComponentState {
         hold.arm();
         {
             let mut book = self.grants.lock().expect("grant book");
-            book.hold(&grant, &resource, "read");
+            book.hold_until(&grant, &resource, "read", expires_at_ms);
             book.note_bytes(&grant, &bytes);
         }
         Ok(super::bus2_stream::PreparedRead { bytes, audit, hold })
@@ -1616,7 +1617,7 @@ impl ComponentState {
         grant: &str,
         offset: u64,
         length: u64,
-    ) -> V2Result<(Vec<u8>, Option<String>)> {
+    ) -> V2Result<(Vec<u8>, Option<String>, Option<u64>)> {
         let response = self
             .call_bridge(guest_bus::invoke_request(guest_bus::InvokeRequest {
                 resource: resource.to_string(),
@@ -1630,8 +1631,12 @@ impl ComponentState {
                 grant: Some(grant.to_string()),
             }))
             .map_err(v2_error)?;
-        let (result, audit) = match response {
-            RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+        let (result, audit, expires_at_ms) = match response {
+            RuntimeResponse::ResourceResult {
+                result,
+                audit,
+                expires_at_ms,
+            } => (result, audit, expires_at_ms),
             other => return Err(v2_error(response_error(&other))),
         };
         if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
@@ -1646,7 +1651,7 @@ impl ComponentState {
             return Err(v2_error(bus_error(code, message)));
         }
         let data = result.get("data").unwrap_or(&result);
-        Ok((window_bytes(data)?, audit))
+        Ok((window_bytes(data)?, audit, expires_at_ms))
     }
 }
 
@@ -1693,19 +1698,24 @@ impl elastos::bus::capabilities::Host for ComponentState {
             })
             .map_err(|err| bus_error("invalid", err))?,
         )?;
-        let token = match response {
-            RuntimeResponse::CapabilityToken { token } => token,
+        let (token, expires_at_ms) = match response {
+            RuntimeResponse::CapabilityToken {
+                token,
+                expires_at_ms,
+            } => (token, expires_at_ms),
             response => return Err(response_error(&response)),
         };
-        self.grants
-            .lock()
-            .expect("grant book")
-            .hold(&token, &resource, &action);
+        self.grants.lock().expect("grant book").hold_until(
+            &token,
+            &resource,
+            &action,
+            expires_at_ms,
+        );
         Ok(elastos::bus::types::CapabilityGrant {
             id: token,
             resource,
             actions: vec![action],
-            expires_at_ms: None,
+            expires_at_ms,
         })
     }
 }
@@ -1729,7 +1739,7 @@ impl elastos::bus::providers::Host for ComponentState {
             grant: Some(grant),
         }))?;
         let (result, audit) = match response {
-            RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+            RuntimeResponse::ResourceResult { result, audit, .. } => (result, audit),
             response => return Err(response_error(&response)),
         };
         let status = result
@@ -3024,6 +3034,104 @@ mod tests {
         .await
         .expect("the refused body writer must finish after the host closes its reader");
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    #[test]
+    fn a_production_read_keeps_the_bridge_expiry_until_the_picture_blanks() {
+        let png = b"\x89PNG\r\n\x1a\ncat".to_vec();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _capsule, _principal| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("bridge line");
+                let body = &value["request"]["body"];
+                let offset = body["offset"].as_u64().expect("offset") as usize;
+                let length = body["length"].as_u64().expect("length") as usize;
+                let start = offset.min(png.len());
+                let end = start.saturating_add(length).min(png.len());
+                let window = png[start..end].to_vec();
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": {
+                            "status": "ok",
+                            "data": { "content": window, "size": window.len() }
+                        },
+                        "audit": "read-1",
+                        "expires_at_ms": 10
+                    }
+                })
+                .to_string())
+            })),
+            "capsule-1".into(),
+            Some("person:local:test".into()),
+        );
+        let (events, mut guest) = mpsc::unbounded_channel();
+        *state.ui_events.lock().expect("events") = Some(events);
+        let read = state.windowed_read(&read_request(64), false).unwrap();
+        assert!(read.bytes.starts_with(b"\x89PNG"));
+        state.ui_now.store(1, Ordering::Release);
+        let image = crate::providers::bus2_ui::Block::Image {
+            grant: "grant-token".into(),
+            alt: "a cat".into(),
+            resource: String::new(),
+            empty: false,
+            expires_at_ms: None,
+        };
+        state.present_document(vec![image.clone()]).unwrap();
+        let stored = state
+            .frames
+            .lock()
+            .expect("frames")
+            .get("capsule-1")
+            .expect("frame")
+            .frame
+            .nodes[0]
+            .clone();
+        match stored {
+            crate::providers::bus2_ui::Block::Image {
+                empty,
+                expires_at_ms,
+                alt,
+                ..
+            } => {
+                assert!(!empty);
+                assert_eq!(expires_at_ms, Some(10));
+                assert_eq!(alt, "a cat");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            guest.try_recv(),
+            Ok(v2::elastos::bus::types::Event::Opened)
+        ));
+        state.ui_now.store(10, Ordering::Release);
+        let err = state.present_document(vec![image]).unwrap_err();
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("revoked") || text.contains("expired"),
+            "{text}"
+        );
+        let stored = state
+            .frames
+            .lock()
+            .expect("frames")
+            .get("capsule-1")
+            .expect("frame")
+            .frame
+            .nodes[0]
+            .clone();
+        match stored {
+            crate::providers::bus2_ui::Block::Image {
+                empty: true, alt, ..
+            } => {
+                assert_eq!(alt, "a cat");
+            }
+            other => panic!("the named place stays, got {other:?}"),
+        }
+        assert!(matches!(
+            guest.try_recv(),
+            Ok(v2::elastos::bus::types::Event::GrantRevoked(ref id)) if id == "grant-token"
+        ));
     }
 
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
