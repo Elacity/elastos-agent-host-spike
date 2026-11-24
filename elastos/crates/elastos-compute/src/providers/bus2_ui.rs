@@ -83,12 +83,17 @@ pub struct Frame {
     pub nodes: Vec<Block>,
 }
 
+/// A guest holds at most this many grants. The oldest leaves. Leaving is not a revoke.
+const MAX_HELD_GRANTS: usize = 32;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrantBook {
     grants: Vec<HeldGrant>,
     revoked: Vec<String>,
     /// Ids pushed out of `revoked`. An id that was never revoked is not here.
     dropped: Vec<String>,
+    /// Set by [`GrantBook::clear`]. A later read or present stays denied.
+    closed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +126,9 @@ impl GrantBook {
             grant.expires_at_ms = expires_at_ms;
             return;
         }
+        if self.grants.len() == MAX_HELD_GRANTS {
+            self.grants.remove(0);
+        }
         self.grants.push(HeldGrant {
             id: id.to_string(),
             resource: resource.to_string(),
@@ -138,10 +146,16 @@ impl GrantBook {
     }
 
     pub fn revoke(&mut self, id: &str) {
-        let Some(pos) = self.grants.iter().position(|grant| grant.id == id) else {
+        let held = self.grants.iter().position(|grant| grant.id == id);
+        if held.is_none()
+            && (self.revoked.iter().any(|kept| kept == id)
+                || self.dropped.iter().any(|kept| kept == id))
+        {
             return;
-        };
-        self.grants.remove(pos);
+        }
+        if let Some(pos) = held {
+            self.grants.remove(pos);
+        }
         elastos_frame_rules::push_revoke(&mut self.revoked, &mut self.dropped, id);
     }
 
@@ -157,6 +171,14 @@ impl GrantBook {
         self.grants.clear();
         self.revoked.clear();
         self.dropped.clear();
+        self.closed = true;
+    }
+
+    /// A revoked, forgotten, or closed grant cannot back a read.
+    pub fn blocks_read(&self, id: &str) -> bool {
+        self.closed
+            || self.revoked.iter().any(|kept| kept == id)
+            || self.dropped.iter().any(|kept| kept == id)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -188,6 +210,9 @@ pub fn present_blocks(
     book: &GrantBook,
     now_ms: u64,
 ) -> Result<Frame, PresentError> {
+    if book.closed {
+        return Err(PresentError::Denied("the grant book is closed".into()));
+    }
     if blocks.is_empty() || blocks.len() > MAX_BLOCKS {
         return Err(PresentError::Invalid(format!(
             "a document has 1 to {MAX_BLOCKS} blocks"
