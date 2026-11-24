@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { paintFrame } from "./home-frame.js";
+import { paintFrame, startHomeFrame } from "./home-frame.js";
 
 function element(tag) {
   return {
@@ -126,4 +126,26 @@ test("a script-shaped string is text and an empty image is only its name", () =>
   assert.equal(source.includes("href"), false);
   assert.equal(source.includes("fetch("), false);
   assert.equal(source.includes("http://"), false);
+});
+
+test("a slow read does not overlap the next poll", async () => {
+  const panel = root();
+  let open = 0;
+  let peak = 0;
+  const timer = startHomeFrame(
+    panel,
+    () =>
+      new Promise((resolve) => {
+        open += 1;
+        peak = Math.max(peak, open);
+        setTimeout(() => {
+          open -= 1;
+          resolve({ nodes: [] });
+        }, 60);
+      }),
+    20,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  clearInterval(timer);
+  assert.equal(peak, 1);
 });
