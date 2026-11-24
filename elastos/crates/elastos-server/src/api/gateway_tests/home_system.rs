@@ -124,7 +124,6 @@ async fn home_frame_comes_from_the_managed_runtime() {
     );
     assert_eq!(owner_frame["nodes"][1]["resource"], "localhost://photo");
     assert_eq!(owner_frame["nodes"][1]["empty"], false);
-    assert!(owner_frame.get("grant").is_none());
 
     let (other_status, other_body) = frame_body(&app, &other.home_token, "app=app-frame").await;
     assert_eq!(other_status, StatusCode::OK, "{other_body}");

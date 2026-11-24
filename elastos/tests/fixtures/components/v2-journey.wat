@@ -141,7 +141,7 @@
     (memory (export "memory") 1)
     ;; 128 resource (57), 192 "read", 208 reason, 224 params, 400 one action.
     ;; 1536 request result. 8192 holds the grant id. 10240 is the document.
-    ;; 2300 is the document prefix, 2340 the suffix, 2500 the media type.
+    ;; The typed document is built by the guest, not from these bytes.
     (data (i32.const 128) "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt")
     (data (i32.const 192) "read")
     (data (i32.const 208) "to read")
@@ -149,9 +149,6 @@
     (data (i32.const 400) "\c0\00\00\00\04\00\00\00")
     (data (i32.const 720) "s1s2s3s4s5s6s7s8s9sa")
     (data (i32.const 856) "ok")
-    (data (i32.const 2300) "{\"frame\":[{\"image\":{\"grant\":\"")
-    (data (i32.const 2340) "\"}}]}")
-    (data (i32.const 2500) "application/vnd.elastos.ui+json;v=0")
     (global $heap (mut i32) (i32.const 24576))
     (global $set (mut i32) (i32.const 0))
     (global $kind (mut i32) (i32.const 0))

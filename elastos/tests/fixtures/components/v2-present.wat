@@ -122,7 +122,7 @@
     (import "host" "present" (func $present (param i32 i32 i32) (result i32)))
     (import "host" "eread" (func $eread (param i32 i32 i32) (result i32)))
     (memory (export "memory") 1)
-    ;; 128 resource, 176 "read", 184 grant, 200 max_bytes, 880 media type.
+    ;; 128 resource, 176 "read", 184 grant, 200 max_bytes.
     (data (i32.const 128) "localhost://Users/self/Documents/note.bin")
     (data (i32.const 176) "read")
     (data (i32.const 184) "grant-token")
@@ -130,7 +130,6 @@
     (data (i32.const 720) "s1s2s3s4s5s6s7s8s9sa")
     (data (i32.const 856) "ok")
     (data (i32.const 860) "read-1")
-    (data (i32.const 880) "application/vnd.elastos.ui+json;v=0")
     (global $heap (mut i32) (i32.const 1024))
     (global $set (mut i32) (i32.const 0))
     (global $kind (mut i32) (i32.const 0))
