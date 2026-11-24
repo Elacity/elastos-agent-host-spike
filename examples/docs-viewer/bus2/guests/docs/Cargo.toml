@@ -12,4 +12,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 docs-model = { path = "../../../model" }
+elastos-frame-rules = { path = "../../../../../elastos/crates/elastos-frame-rules" }
 wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }

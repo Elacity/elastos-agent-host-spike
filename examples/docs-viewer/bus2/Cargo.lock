@@ -75,6 +75,7 @@ name = "bus2-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "elastos-frame-rules",
  "serde",
  "serde_json",
  "sha2",
@@ -363,6 +364,7 @@ name = "docs-bus2-guest"
 version = "0.1.0"
 dependencies = [
  "docs-model",
+ "elastos-frame-rules",
  "wit-bindgen",
 ]
 
@@ -416,6 +418,10 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "elastos-frame-rules"
+version = "2.0.1"
 
 [[package]]
 name = "embedded-io"

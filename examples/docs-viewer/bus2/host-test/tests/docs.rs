@@ -313,6 +313,30 @@ fn a_refused_grant_ends_the_run_with_its_reason() {
 }
 
 #[test]
+fn the_model_maximum_document_is_cut_and_the_reader_continues() {
+    let mut text = String::new();
+    text.push_str(&"- a\n".repeat(256));
+    text.push('\n');
+    text.push_str(&"`a` ".repeat(128));
+    text.push_str("\n\n```\n");
+    text.push_str(&"b".repeat(2000));
+    text.push_str("\n```\n\n");
+    text.push_str(&"x\n\n".repeat(509));
+    assert!(text.len() <= GUEST_CAP, "{}", text.len());
+    let (outcome, _) = read(
+        reader_state(&[(NOTES, text.into_bytes())]),
+        vec![NOTES],
+        Duration::from_millis(200),
+    );
+    assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
+    let flat = frames(&outcome)[0].join("\n");
+    assert!(flat.contains("more items are not shown"), "{flat}");
+    assert!(flat.contains("more spans are not shown"), "{flat}");
+    assert!(flat.contains("\n… more"), "{flat}");
+    assert!(flat.contains("more blocks are not shown"), "{flat}");
+}
+
+#[test]
 fn a_long_document_is_cut_to_one_frame_and_the_frame_says_so() {
     let long: String = (0..40).map(|n| format!("paragraph {n}\n\n")).collect();
     let (outcome, _) = read(
