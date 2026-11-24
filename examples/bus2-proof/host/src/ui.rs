@@ -1,9 +1,8 @@
 //! `ui.present`: one typed document draws one frame.
 //!
-//! A string is text. An image is a grant this guest holds, with `read`, on
-//! an object that is a PNG, JPEG, or WebP. There is no media type, no URI
-//! in the document, no script, and no HTML. A new `present` replaces the
-//! frame on screen.
+//! A string is text. An image is a grant this guest holds, with `read`,
+//! after a read of an image. Refusal words match the Runtime. There is no
+//! media type and no document JSON. A new `present` replaces the frame.
 //!
 //! Bounds match the Runtime: 32 blocks, 64 spans, 32 list items, depth 2,
 //! 1000 text bytes in one string, 16 KiB of text in one document.
@@ -71,9 +70,15 @@ struct Counts {
 }
 
 pub fn is_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xFF\xD8\xFF")
-        || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
+    elastos_frame_rules::is_image(bytes)
+}
+
+pub fn note_read(state: &mut HostState, id: &str, bytes: &[u8]) {
+    state.seen_image.insert(id.to_string(), is_image(bytes));
+}
+
+pub fn revoke(state: &mut HostState, id: &str) {
+    elastos_frame_rules::push_revoke(&mut state.revoked, &mut state.dropped, id);
 }
 
 /// Checks a document and returns the frame it draws.
@@ -167,6 +172,7 @@ fn check_block(
         Block::Image(image) => {
             count_text(&image.alt, counts)?;
             let resource = image_grant(state, &image.grant)?;
+            count_text(&resource, counts)?;
             Ok(Node::Image {
                 grant: image.grant.clone(),
                 resource,
@@ -228,6 +234,7 @@ fn check_nested(state: &HostState, block: &Nested, counts: &mut Counts) -> Resul
         Nested::Image(image) => {
             count_text(&image.alt, counts)?;
             let resource = image_grant(state, &image.grant)?;
+            count_text(&resource, counts)?;
             Ok(Node::Image {
                 grant: image.grant.clone(),
                 resource,
@@ -262,6 +269,9 @@ fn pieces(spans: &[Span], counts: &mut Counts) -> Result<Vec<Piece>, BusError> {
 }
 
 fn count_text(text: &str, counts: &mut Counts) -> Result<(), BusError> {
+    if let Some(why) = elastos_frame_rules::control_refusal(text) {
+        return Err(BusError::Invalid(why.into()));
+    }
     if text.len() > MAX_TEXT_BYTES {
         return Err(BusError::Invalid(format!(
             "a text has at most {MAX_TEXT_BYTES} bytes"
@@ -275,29 +285,20 @@ fn count_text(text: &str, counts: &mut Counts) -> Result<(), BusError> {
 }
 
 fn image_grant(state: &HostState, id: &str) -> Result<String, BusError> {
-    if id.is_empty() {
-        return Err(BusError::Invalid("an image names a grant".into()));
+    let found = state.grants.iter().find(|grant| grant.id == id);
+    let held = found.map(|grant| elastos_frame_rules::ImageGrant {
+        resource: grant.resource.as_str(),
+        read: grant.actions.iter().any(|action| action == "read"),
+        image: state.seen_image.get(id).copied().unwrap_or(false),
+        expires_at_ms: grant.expires_at_ms,
+    });
+    if let Some(refusal) =
+        elastos_frame_rules::image_refusal(id, &state.revoked, &state.dropped, held, state.now_ms)
+    {
+        return Err(match refusal {
+            elastos_frame_rules::Refusal::Invalid(text) => BusError::Invalid(text.into()),
+            elastos_frame_rules::Refusal::Denied(text) => BusError::Denied(text),
+        });
     }
-    if state.revoked.iter().any(|kept| kept == id) {
-        return Err(BusError::Denied(format!("{id} was revoked")));
-    }
-    let grant = state
-        .grants
-        .iter()
-        .find(|grant| grant.id == id)
-        .ok_or_else(|| BusError::Denied(format!("{id} is not a grant this guest holds")))?;
-    if !grant.actions.iter().any(|action| action == "read") {
-        return Err(BusError::Denied(format!("{id} does not allow read")));
-    }
-    let object = state
-        .objects
-        .get(&grant.resource)
-        .ok_or_else(|| BusError::NotFound(format!("no object {}", grant.resource)))?;
-    if !is_image(&object.bytes) {
-        return Err(BusError::Denied(format!(
-            "{} is not a PNG, JPEG or WebP image",
-            grant.resource
-        )));
-    }
-    Ok(grant.resource.clone())
+    Ok(found.expect("a grant that passed").resource.clone())
 }

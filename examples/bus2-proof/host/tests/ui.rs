@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bus2_host::elastos::bus::ui::{Block, Image, Item, Nested, Span};
 use bus2_host::objects::request_grant;
-use bus2_host::ui::check_document;
+use bus2_host::ui::{check_document, note_read, revoke};
 use bus2_host::{
     run_resident, BusError, Event, Frame, HostState, Limits, Node, Outcome, Piece, StubObject,
     Ticker,
@@ -134,6 +134,13 @@ fn an_image_needs_a_held_unrevoked_read_grant_on_an_image() {
     let photo = request_grant(&mut state, PHOTO.into(), vec!["read".into()]).unwrap();
     let other = request_grant(&mut state, OTHER.into(), vec!["read".into()]).unwrap();
     let notes = request_grant(&mut state, NOTES.into(), vec!["read".into()]).unwrap();
+    match refused(&state, &image(&photo.id)) {
+        BusError::Denied(why) => assert!(why.contains("is not an image"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    note_read(&mut state, &photo.id, PNG);
+    note_read(&mut state, &other.id, PNG);
+    note_read(&mut state, &notes.id, b"just text");
     assert!(check_document(&state, &image(&photo.id)).is_ok());
     assert!(check_document(&state, &image(&other.id)).is_ok());
     assert_eq!(
@@ -141,14 +148,38 @@ fn an_image_needs_a_held_unrevoked_read_grant_on_an_image() {
         BusError::Denied("grant:99 is not a grant this guest holds".into())
     );
     match refused(&state, &image(&notes.id)) {
-        BusError::Denied(why) => assert!(why.contains("is not a PNG, JPEG or WebP image"), "{why}"),
+        BusError::Denied(why) => assert!(why.contains("is not an image"), "{why}"),
         other => panic!("{other:?}"),
     }
+    state.grants[0].expires_at_ms = Some(5);
+    state.now_ms = 5;
+    match refused(&state, &image(&photo.id)) {
+        BusError::Denied(why) => assert!(why.contains("expired"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    state.now_ms = 0;
+    state.grants[0].expires_at_ms = None;
     state.revoked.push(photo.id.clone());
     assert_eq!(
         refused(&state, &image(&photo.id)),
         BusError::Denied(format!("{} was revoked", photo.id))
     );
+    for n in 0..40 {
+        revoke(&mut state, &format!("old-{n}"));
+    }
+    match refused(&state, &image("old-0")) {
+        BusError::Denied(why) => assert!(why.contains("not among the 32"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    match refused(&state, &image("never")) {
+        BusError::Denied(why) => {
+            assert!(
+                why.contains("not a grant") && !why.contains("not among the 32"),
+                "{why}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

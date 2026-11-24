@@ -154,6 +154,7 @@ pub fn start_read(
             object.bytes.len()
         )));
     }
+    crate::ui::note_read(state, &grant_id, &object.bytes);
     state.next_id += 1;
     Ok(Read {
         resource: request.resource,

@@ -41,6 +41,12 @@ pub struct HostState {
     pub grants: Vec<Grant>,
     /// Grant ids the host has revoked.
     pub revoked: Vec<String>,
+    /// Ids pushed out of `revoked`. An id that was never revoked is not here.
+    pub dropped: Vec<String>,
+    /// Grant id to whether the read that started was an image.
+    pub seen_image: BTreeMap<String, bool>,
+    /// Test clock in milliseconds. `0` is the start of the clock.
+    pub now_ms: u64,
     /// Object URI to object, standing in for the Library.
     pub objects: BTreeMap<String, StubObject>,
     /// The host's own cap on one read.
@@ -63,6 +69,9 @@ impl Default for HostState {
             policy: Vec::new(),
             grants: Vec::new(),
             revoked: Vec::new(),
+            dropped: Vec::new(),
+            seen_image: BTreeMap::new(),
+            now_ms: 0,
             objects: BTreeMap::new(),
             max_read_bytes: HOST_MAX_READ_BYTES,
             ignore_guest_cap: false,
