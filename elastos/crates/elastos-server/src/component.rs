@@ -147,7 +147,7 @@ pub fn read_v2_frame_for_home(
 }
 
 /// A legal stored frame fits under this. A larger answer is refused.
-pub const V2_FRAME_ANSWER_MAX: usize = 48 * 1024;
+pub const V2_FRAME_ANSWER_MAX: usize = elastos_compute::providers::bus2_ui::MAX_ANSWER_BYTES;
 
 /// JSON nodes for one principal's resident. No grant id and no image bytes.
 pub fn v2_frame_answer(

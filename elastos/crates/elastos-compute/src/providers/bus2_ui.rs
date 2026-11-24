@@ -5,17 +5,17 @@
 //! and raw bytes are not values of this type.
 //!
 //! Bounds: 32 blocks, 64 spans, 32 list items, depth 2, 1000 text bytes in
-//! one string, 16 KiB of text in one document. Depth 1 is the document. A
-//! list item's blocks are depth 2. A list at depth 2 holds spans only.
+//! one string, 16 KiB of text and resource names in one document. Depth 1 is
+//! the document. A list item's blocks are depth 2. A list at depth 2 holds
+//! spans only. A text may contain newline and tab. Any other C0 control is
+//! refused by name. A document that passes here fits the 48 KiB answer.
 
 use serde_json::{json, Value};
 
-pub const MAX_BLOCKS: usize = 32;
-pub const MAX_SPANS: usize = 64;
-pub const MAX_ITEMS: usize = 32;
-pub const MAX_DEPTH: usize = 2;
-pub const MAX_TEXT_BYTES: usize = 1000;
-pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
+pub use elastos_frame_rules::{
+    is_image, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS,
+    MAX_TEXT_BYTES,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Span {
@@ -83,8 +83,6 @@ pub struct Frame {
     pub nodes: Vec<Block>,
 }
 
-const MAX_REVOKED_GRANTS: usize = 32;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrantBook {
     grants: Vec<HeldGrant>,
@@ -107,6 +105,10 @@ impl GrantBook {
         self.hold_until(id, resource, action, None);
     }
 
+    /// `expires_at_ms` is the token's unix expiry in milliseconds, when the
+    /// token has one. A shell grant has none, so it stays until revoke. The
+    /// monotonic half of a token expiry does not cross the bridge, so the
+    /// picture can blank at the start of the expiry second.
     pub fn hold_until(
         &mut self,
         id: &str,
@@ -114,8 +116,7 @@ impl GrantBook {
         action: &str,
         expires_at_ms: Option<u64>,
     ) {
-        self.revoked.retain(|kept| kept != id);
-        self.dropped.retain(|kept| kept != id);
+        elastos_frame_rules::forget(&mut self.revoked, &mut self.dropped, id);
         if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == id) {
             grant.expires_at_ms = expires_at_ms;
             return;
@@ -141,17 +142,7 @@ impl GrantBook {
             return;
         };
         self.grants.remove(pos);
-        if self.revoked.iter().any(|kept| kept == id) {
-            return;
-        }
-        if self.revoked.len() == MAX_REVOKED_GRANTS {
-            let old = self.revoked.remove(0);
-            if self.dropped.len() == MAX_REVOKED_GRANTS {
-                self.dropped.remove(0);
-            }
-            self.dropped.push(old);
-        }
-        self.revoked.push(id.to_string());
+        elastos_frame_rules::push_revoke(&mut self.revoked, &mut self.dropped, id);
     }
 
     pub fn due(&self, now_ms: u64) -> Vec<String> {
@@ -176,12 +167,6 @@ impl GrantBook {
     fn grant_slots(&self) -> usize {
         self.grants.len() + self.revoked.len()
     }
-}
-
-pub fn is_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xFF\xD8\xFF")
-        || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
 }
 
 #[derive(Debug)]
@@ -217,6 +202,10 @@ pub fn present_blocks(
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
         out.push(check_block(block, 1, book, now_ms, &mut counts)?);
+    }
+    let encoded = encode_frame(&out);
+    if encoded.is_empty() || encoded.len() > MAX_ANSWER_BYTES {
+        return Err(PresentError::Invalid("the answer does not fit".into()));
     }
     Ok(Frame { nodes: out })
 }
@@ -293,6 +282,7 @@ fn check_block(
         Block::Image { grant, alt, .. } => {
             count_text(&alt, counts)?;
             let (resource, expires_at_ms) = image_grant(&grant, book, now_ms)?;
+            count_text(&resource, counts)?;
             Ok(Block::Image {
                 grant,
                 alt,
@@ -324,6 +314,9 @@ fn span_text(span: &Span) -> &str {
 }
 
 fn count_text(text: &str, counts: &mut Counts) -> Result<(), PresentError> {
+    if let Some(why) = elastos_frame_rules::control_refusal(text) {
+        return Err(PresentError::Invalid(why.into()));
+    }
     if text.len() > MAX_TEXT_BYTES {
         return Err(PresentError::Invalid(format!(
             "a text has at most {MAX_TEXT_BYTES} bytes"
@@ -343,35 +336,23 @@ fn image_grant(
     book: &GrantBook,
     now_ms: u64,
 ) -> Result<(String, Option<u64>), PresentError> {
-    if grant.is_empty() {
-        return Err(PresentError::Invalid("an image names a grant".into()));
+    let found = book.grants.iter().find(|item| item.id == grant);
+    let held = found.map(|item| elastos_frame_rules::ImageGrant {
+        resource: item.resource.as_str(),
+        read: item.actions.iter().any(|action| action == "read"),
+        image: item.image,
+        expires_at_ms: item.expires_at_ms,
+    });
+    if let Some(refusal) =
+        elastos_frame_rules::image_refusal(grant, &book.revoked, &book.dropped, held, now_ms)
+    {
+        return Err(match refusal {
+            elastos_frame_rules::Refusal::Invalid(text) => PresentError::Invalid(text.into()),
+            elastos_frame_rules::Refusal::Denied(text) => PresentError::Denied(text),
+        });
     }
-    if book.revoked.iter().any(|id| id == grant) {
-        return Err(PresentError::Denied(format!("{grant} was revoked")));
-    }
-    let Some(held) = book.grants.iter().find(|item| item.id == grant) else {
-        if book.dropped.iter().any(|id| id == grant) {
-            return Err(PresentError::Denied(format!(
-                "{grant} is not among the {MAX_REVOKED_GRANTS}"
-            )));
-        }
-        return Err(PresentError::Denied(format!(
-            "{grant} is not a grant this guest holds"
-        )));
-    };
-    if !held.actions.iter().any(|action| action == "read") {
-        return Err(PresentError::Denied(format!("{grant} does not allow read")));
-    }
-    if held.expires_at_ms.is_some_and(|at| now_ms >= at) {
-        return Err(PresentError::Denied(format!("{grant} expired")));
-    }
-    if !held.image {
-        return Err(PresentError::Denied(format!(
-            "{} is not an image",
-            held.resource
-        )));
-    }
-    Ok((held.resource.clone(), held.expires_at_ms))
+    let found = found.expect("a grant that passed");
+    Ok((found.resource.clone(), found.expires_at_ms))
 }
 
 /// The named place stays. The picture is gone.
@@ -458,7 +439,7 @@ pub fn image_grant_ids(frame: &Frame) -> Vec<String> {
 /// Home's frame. No grant id and no image bytes.
 pub fn encode_frame(nodes: &[Block]) -> Vec<u8> {
     serde_json::to_vec(&json!({ "nodes": nodes.iter().map(encode_block).collect::<Vec<_>>() }))
-        .unwrap_or_else(|_| b"{\"nodes\":[]}".to_vec())
+        .unwrap_or_default()
 }
 
 fn encode_block(block: &Block) -> Value {
@@ -518,7 +499,29 @@ fn encode_item(item: &Item) -> Value {
     }
 }
 
-/// A Home answer. One bad node refuses the whole answer. Grant ids are not a field.
+struct Caps {
+    blocks: usize,
+    spans: usize,
+    items: usize,
+    text: usize,
+}
+
+fn take(used: &mut usize, add: usize, max: usize) -> bool {
+    match used.checked_add(add) {
+        Some(next) if next <= max => {
+            *used = next;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn take_text(text: &str, caps: &mut Caps) -> bool {
+    text.len() <= MAX_TEXT_BYTES && take(&mut caps.text, text.len(), MAX_DOCUMENT_BYTES)
+}
+
+/// A Home answer. One bad node, or a count past the document caps, refuses the
+/// whole answer. Grant ids are not a field.
 pub fn accept_frame(bytes: &[u8], max: usize) -> Vec<Value> {
     if bytes.len() > max {
         return Vec::new();
@@ -535,9 +538,15 @@ pub fn accept_frame(bytes: &[u8], max: usize) -> Vec<Value> {
     let Some(nodes) = object.get("nodes").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let mut caps = Caps {
+        blocks: 0,
+        spans: 0,
+        items: 0,
+        text: 0,
+    };
     let mut out = Vec::new();
     for node in nodes {
-        let Some(clean) = clean_block(node, 1) else {
+        let Some(clean) = clean_block(node, 1, &mut caps) else {
             return Vec::new();
         };
         out.push(clean);
@@ -545,8 +554,8 @@ pub fn accept_frame(bytes: &[u8], max: usize) -> Vec<Value> {
     out
 }
 
-fn clean_block(value: &Value, depth: usize) -> Option<Value> {
-    if depth > MAX_DEPTH {
+fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
+    if depth > MAX_DEPTH || !take(&mut caps.blocks, 1, MAX_BLOCKS) {
         return None;
     }
     let object = value.as_object()?;
@@ -560,22 +569,22 @@ fn clean_block(value: &Value, depth: usize) -> Option<Value> {
             Some(json!({
                 "kind": "heading",
                 "level": level,
-                "spans": clean_spans(object.get("spans")?)?,
+                "spans": clean_spans(object.get("spans")?, caps)?,
             }))
         }
         "paragraph" if object.len() == 2 => Some(json!({
             "kind": "paragraph",
-            "spans": clean_spans(object.get("spans")?)?,
+            "spans": clean_spans(object.get("spans")?, caps)?,
         })),
-        "code" if object.len() == 2 => Some(json!({
-            "kind": "code",
-            "text": object.get("text")?.as_str()?,
-        })),
+        "code" if object.len() == 2 => {
+            let text = object.get("text")?.as_str()?;
+            take_text(text, caps).then_some(json!({ "kind": "code", "text": text }))
+        }
         "quote" if object.len() == 2 => {
             let paragraphs = object.get("paragraphs")?.as_array()?;
             let mut clean = Vec::new();
             for paragraph in paragraphs {
-                clean.push(clean_spans(paragraph)?);
+                clean.push(clean_spans(paragraph, caps)?);
             }
             Some(json!({ "kind": "quote", "paragraphs": clean }))
         }
@@ -586,7 +595,7 @@ fn clean_block(value: &Value, depth: usize) -> Option<Value> {
             let items = object.get("items")?.as_array()?;
             let mut clean = Vec::new();
             for item in items {
-                clean.push(clean_item(item, depth)?);
+                clean.push(clean_item(item, depth, caps)?);
             }
             Some(json!({
                 "kind": "list",
@@ -599,10 +608,15 @@ fn clean_block(value: &Value, depth: usize) -> Option<Value> {
             if !object.get("empty")?.is_boolean() {
                 return None;
             }
+            let resource = object.get("resource")?.as_str()?;
+            let alt = object.get("alt")?.as_str()?;
+            if !take_text(resource, caps) || !take_text(alt, caps) {
+                return None;
+            }
             Some(json!({
                 "kind": "image",
-                "resource": object.get("resource")?.as_str()?,
-                "alt": object.get("alt")?.as_str()?,
+                "resource": resource,
+                "alt": alt,
                 "empty": object.get("empty")?.as_bool()?,
             }))
         }
@@ -610,38 +624,42 @@ fn clean_block(value: &Value, depth: usize) -> Option<Value> {
     }
 }
 
-fn clean_spans(value: &Value) -> Option<Vec<Value>> {
+fn clean_spans(value: &Value, caps: &mut Caps) -> Option<Vec<Value>> {
     let spans = value.as_array()?;
     let mut out = Vec::new();
     for span in spans {
         let object = span.as_object()?;
-        if object.len() != 2 {
+        if object.len() != 2 || !take(&mut caps.spans, 1, MAX_SPANS) {
             return None;
         }
         let style = object.get("style")?.as_str()?;
         if !matches!(style, "plain" | "strong" | "emphasis" | "code") {
             return None;
         }
-        out.push(json!({
-            "style": style,
-            "text": object.get("text")?.as_str()?,
-        }));
+        let text = object.get("text")?.as_str()?;
+        if !take_text(text, caps) {
+            return None;
+        }
+        out.push(json!({ "style": style, "text": text }));
     }
     Some(out)
 }
 
-fn clean_item(value: &Value, depth: usize) -> Option<Value> {
+fn clean_item(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
+    if !take(&mut caps.items, 1, MAX_ITEMS) {
+        return None;
+    }
     let object = value.as_object()?;
     if object.len() != 1 {
         return None;
     }
     if let Some(spans) = object.get("spans") {
-        return Some(json!({ "spans": clean_spans(spans)? }));
+        return Some(json!({ "spans": clean_spans(spans, caps)? }));
     }
     let blocks = object.get("blocks")?.as_array()?;
     let mut nested = Vec::new();
     for block in blocks {
-        nested.push(clean_block(block, depth + 1)?);
+        nested.push(clean_block(block, depth + 1, caps)?);
     }
     Some(json!({ "blocks": nested }))
 }
@@ -809,5 +827,181 @@ mod tests {
             matches!(never, PresentError::Denied(ref message) if message.contains("not a grant") && !message.contains("not among the 32")),
             "an id that was never revoked must not claim the revoke list, got {never:?}"
         );
+    }
+
+    #[test]
+    fn a_control_other_than_newline_or_tab_is_refused_by_name() {
+        let (book, _) = book_with_photo();
+        let err = present_blocks(vec![Block::text("a\u{0000}b")], &book, 0).unwrap_err();
+        assert!(
+            matches!(err, PresentError::Invalid(ref message) if message == "a text has a control character other than newline or tab"),
+            "{err:?}"
+        );
+        let frame = present_blocks(vec![Block::text("a\nb\tc\"\\")], &book, 0).unwrap();
+        let encoded = encode_frame(&frame.nodes);
+        let accepted = accept_frame(&encoded, MAX_ANSWER_BYTES);
+        assert_eq!(accepted[0]["spans"][0]["text"], "a\nb\tc\"\\");
+    }
+
+    #[test]
+    fn the_worst_legal_document_fits_the_answer_and_round_trips() {
+        let (book, photo) = book_with_photo();
+        let slash = "\\".repeat(MAX_TEXT_BYTES);
+        let mut spans = Vec::new();
+        let mut left = MAX_DOCUMENT_BYTES - photo.len();
+        while left > 0 {
+            let n = left.min(MAX_TEXT_BYTES);
+            spans.push(Span::Plain("\\".repeat(n)));
+            left -= n;
+        }
+        assert_eq!(slash.len(), MAX_TEXT_BYTES);
+        let frame = present_blocks(
+            vec![Block::Paragraph { spans }, Block::image("g1", photo)],
+            &book,
+            0,
+        )
+        .unwrap();
+        let encoded = encode_frame(&frame.nodes);
+        assert!(encoded.len() <= MAX_ANSWER_BYTES, "{}", encoded.len());
+        let accepted = accept_frame(&encoded, MAX_ANSWER_BYTES);
+        assert_eq!(accepted.len(), 2);
+        let text: String = accepted[0]["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|span| span["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(text.len(), MAX_DOCUMENT_BYTES - photo.len());
+        assert!(text.chars().all(|ch| ch == '\\'));
+        assert_eq!(accepted[1]["resource"], photo);
+        let mut wide = Vec::new();
+        for _ in 0..MAX_BLOCKS + 1 {
+            wide.push(json!({ "kind": "rule" }));
+        }
+        assert!(accept_frame(
+            &serde_json::to_vec(&json!({ "nodes": wide })).unwrap(),
+            MAX_ANSWER_BYTES
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn trip_frame_json_is_encode_frame() {
+        let (mut book, _) = book_with_photo();
+        let photo = "localhost://Users/self/Pictures/cat.png";
+        book.hold("cat", photo, "read");
+        book.note_bytes("cat", b"\x89PNG\r\n\x1a\n");
+        let frame = present_blocks(
+            vec![
+                Block::Heading {
+                    level: 1,
+                    spans: vec![Span::Plain("Trip notes".into())],
+                },
+                Block::Paragraph {
+                    spans: vec![
+                        Span::Plain("Pack ".into()),
+                        Span::Strong("boots".into()),
+                        Span::Plain(", ".into()),
+                        Span::Emphasis("socks".into()),
+                        Span::Plain(" and a ".into()),
+                        Span::Code("map".into()),
+                        Span::Plain(".".into()),
+                    ],
+                },
+                Block::List {
+                    ordered: false,
+                    items: vec![
+                        Item::Spans(vec![Span::Plain("tent".into())]),
+                        Item::Spans(vec![Span::Plain("stove".into())]),
+                    ],
+                },
+                Block::List {
+                    ordered: true,
+                    items: vec![
+                        Item::Spans(vec![Span::Plain("drive".into())]),
+                        Item::Spans(vec![Span::Plain("walk".into())]),
+                    ],
+                },
+                Block::Quote {
+                    paragraphs: vec![vec![Span::Plain("Leave early.".into())]],
+                },
+                Block::Rule,
+                Block::Code {
+                    text: "fn go() {}".into(),
+                },
+                Block::Image {
+                    grant: "cat".into(),
+                    alt: "a cat".into(),
+                    resource: String::new(),
+                    empty: false,
+                    expires_at_ms: None,
+                },
+            ],
+            &book,
+            0,
+        )
+        .unwrap();
+        let encoded = encode_frame(&frame.nodes);
+        let fixture =
+            include_bytes!("../../../../../examples/docs-viewer/bus2/fixtures/trip-frame.json");
+        assert_eq!(encoded, fixture);
+    }
+
+    #[test]
+    fn hostile_json_does_not_kill_the_process() {
+        if std::env::var_os("RA3_HOSTILE_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "providers::bus2_ui::tests::hostile_json_does_not_kill_the_process",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("RA3_HOSTILE_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}{stderr}");
+            assert!(stdout.contains("deep document: Invalid"), "{stdout}");
+            return;
+        }
+        let mut deep = String::new();
+        for _ in 0..200 {
+            deep.push_str("{\"a\":");
+        }
+        deep.push('0');
+        for _ in 0..200 {
+            deep.push('}');
+        }
+        let err = serde_json::from_str::<Value>(&deep).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("recursion"),
+            "{err}"
+        );
+        assert!(accept_frame(deep.as_bytes(), usize::MAX).is_empty());
+        let many = "[".repeat(16 * 1024);
+        assert!(accept_frame(many.as_bytes(), usize::MAX).is_empty());
+        let read_err = crate::providers::bus2_stream::read_cap(many.as_bytes()).unwrap_err();
+        assert!(read_err.contains("not JSON"), "{read_err}");
+        let deep_read = crate::providers::bus2_stream::read_cap(deep.as_bytes()).unwrap_err();
+        assert!(deep_read.contains("not JSON"), "{deep_read}");
+        let wide: Vec<_> = (0..1000).map(|_| json!({ "kind": "rule" })).collect();
+        assert!(accept_frame(
+            &serde_json::to_vec(&json!({ "nodes": wide })).unwrap(),
+            usize::MAX
+        )
+        .is_empty());
+        let mut keys = serde_json::Map::new();
+        keys.insert("nodes".into(), json!([]));
+        for n in 0..1000 {
+            keys.insert(format!("k{n}"), json!(1));
+        }
+        assert!(accept_frame(
+            &serde_json::to_vec(&Value::Object(keys)).unwrap(),
+            usize::MAX
+        )
+        .is_empty());
+        println!("deep document: Invalid");
     }
 }

@@ -68,6 +68,16 @@ test("each kind is an element and its text is text", () => {
   assert.equal(panel.children[7].textContent, "a cat");
 });
 
+test("the worst legal text round-trips to the page", () => {
+  const panel = root();
+  const slash = "\\".repeat(1000);
+  const spans = [];
+  for (let i = 0; i < 16; i += 1) spans.push({ style: "plain", text: slash });
+  spans.push({ style: "plain", text: "\"\n\t" });
+  paintFrame(panel, { nodes: [{ kind: "paragraph", spans }] });
+  assert.equal(texts(panel).join(""), `${slash.repeat(16)}"\n\t`);
+});
+
 test("a long token wraps at phone width and a right-to-left line stays text", () => {
   const panel = root();
   const long = "x".repeat(4000);
