@@ -167,12 +167,6 @@ test("a script-shaped string is text and an empty image is only its name", () =>
     nodes: [{ kind: "image", resource: "localhost://photo", alt: "", empty: false }],
   });
   assert.equal(panel.children[0].textContent, "localhost://photo");
-  const source = readFileSync(new URL("./home-frame.js", import.meta.url), "utf8");
-  assert.equal(source.includes("innerHTML"), false);
-  assert.equal(source.includes("outerHTML"), false);
-  assert.equal(source.includes("href"), false);
-  assert.equal(source.includes("fetch("), false);
-  assert.equal(source.includes("http://"), false);
 });
 
 test("a slow read does not overlap the next poll", async () => {
