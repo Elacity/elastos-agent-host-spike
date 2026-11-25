@@ -134,9 +134,9 @@ test("the panel heading is the app name and a later paint keeps that heading", (
 
 test("a script-shaped string is text and an empty image is only its name", () => {
   const panel = root();
-  let reads = 0;
-  const readImage = () => {
-    reads += 1;
+  let reads = [];
+  const readImage = (app, resource) => {
+    reads.push([app, resource]);
     return "blob:owner";
   };
   paintFrame(
@@ -151,10 +151,9 @@ test("a script-shaped string is text and an empty image is only its name", () =>
   );
   assert.equal(panel.children[0].children[0].textContent, "<script>alert(1)</script>");
   assert.equal(panel.children[0].children[0].tag, "span");
-  assert.equal(panel.children[1].tag, "img");
-  assert.equal(panel.children[1].src, "blob:owner");
-  assert.equal(panel.children[1].alt, "localhost://photo");
-  assert.equal(reads, 1);
+  assert.equal(panel.children[1].tag, "p");
+  assert.equal(panel.children[1].textContent, "localhost://photo");
+  assert.deepEqual(reads, []);
   paintFrame(
     panel,
     { nodes: [{ kind: "image", resource: "localhost://photo", alt: "a cat", empty: true }] },
@@ -162,11 +161,39 @@ test("a script-shaped string is text and an empty image is only its name", () =>
   );
   assert.equal(panel.children[0].tag, "p");
   assert.equal(panel.children[0].textContent, "a cat");
-  assert.equal(reads, 1);
+  assert.deepEqual(reads, []);
   paintFrame(panel, {
     nodes: [{ kind: "image", resource: "localhost://photo", alt: "", empty: false }],
   });
   assert.equal(panel.children[0].textContent, "localhost://photo");
+});
+
+test("a picture read names the app that presented the frame", () => {
+  const panel = root();
+  panel.dataset.app = "Docs";
+  panel.id = "home-v2-frame";
+  const reads = [];
+  const readImage = (app, resource) => {
+    reads.push([app, resource]);
+    return "blob:owner";
+  };
+  paintFrame(
+    panel,
+    { nodes: [{ kind: "image", resource: "localhost://photo", alt: "", empty: false }] },
+    readImage,
+  );
+  assert.deepEqual(reads, [["Docs", "localhost://photo"]]);
+  const image = panel.children[1].children[0];
+  assert.equal(image.tag, "img");
+  assert.equal(image.alt, "localhost://photo");
+  assert.equal(image.src, "blob:owner");
+  paintFrame(
+    panel,
+    { nodes: [{ kind: "image", resource: "localhost://photo", alt: "a cat", empty: true }] },
+    readImage,
+  );
+  assert.deepEqual(reads, [["Docs", "localhost://photo"]]);
+  assert.equal(panel.children[1].children[0].textContent, "a cat");
 });
 
 test("a slow read does not overlap the next poll", async () => {

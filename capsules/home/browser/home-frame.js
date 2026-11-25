@@ -12,7 +12,7 @@ export function paintFrame(root, frame, readImage) {
   if (target !== root) box(root);
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
   for (const block of nodes) {
-    target.appendChild(paintBlock(doc, block, readImage));
+    target.appendChild(paintBlock(doc, block, readImage, app));
   }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
@@ -44,7 +44,7 @@ function openRegion(root, doc, app) {
   return body;
 }
 
-function paintBlock(doc, block, readImage) {
+function paintBlock(doc, block, readImage, app) {
   const kind = block && typeof block.kind === "string" ? block.kind : "";
   if (kind === "heading") {
     const level = Number(block.level);
@@ -73,7 +73,7 @@ function paintBlock(doc, block, readImage) {
     for (const item of items) {
       const line = box(doc.createElement("li"));
       if (item && Array.isArray(item.blocks)) {
-        for (const nested of item.blocks) line.appendChild(paintBlock(doc, nested, readImage));
+        for (const nested of item.blocks) line.appendChild(paintBlock(doc, nested, readImage, app));
       } else {
         spans(line, item && item.spans, doc);
       }
@@ -82,20 +82,21 @@ function paintBlock(doc, block, readImage) {
     return list;
   }
   if (kind === "rule") return box(doc.createElement("hr"));
-  if (kind === "image") return paintImage(doc, block, readImage);
+  if (kind === "image") return paintImage(doc, block, readImage, app);
   return spans(doc.createElement("p"), [], doc);
 }
 
-function paintImage(doc, block, readImage) {
+function paintImage(doc, block, readImage, app) {
   const resource = String(block.resource == null ? "" : block.resource);
   const alt = String(block.alt == null ? "" : block.alt);
   const name = alt !== "" ? alt : resource;
-  if (block.empty === true || typeof readImage !== "function") {
+  // No app means the read cannot be bound to that app's grant book.
+  if (block.empty === true || app === "" || typeof readImage !== "function") {
     const place = box(doc.createElement("p"));
     place.textContent = name;
     return place;
   }
-  const shown = readImage(resource);
+  const shown = readImage(String(app), resource);
   if (!shown) {
     const place = box(doc.createElement("p"));
     place.textContent = name;
