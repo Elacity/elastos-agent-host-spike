@@ -140,6 +140,10 @@ impl ui::HostWithStore<HostState> for HasSelf<HostState> {
     ) -> Result<(), BusError> {
         accessor.with(|mut access| {
             let state = access.get();
+            if state.refuse_next_present {
+                state.refuse_next_present = false;
+                return Err(BusError::Invalid("the answer does not fit".into()));
+            }
             let frame = crate::ui::check_document(state, &document)?;
             state.frames.push(frame);
             Ok(())

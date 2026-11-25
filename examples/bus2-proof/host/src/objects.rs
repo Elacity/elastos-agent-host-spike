@@ -100,6 +100,7 @@ fn guest_cap(params: &[u8]) -> Result<usize, BusError> {
 /// A read that passed every check, ready to stream.
 pub struct Read {
     pub resource: String,
+    pub grant_id: String,
     pub object: StubObject,
     pub cap: usize,
     pub audit: String,
@@ -154,10 +155,10 @@ pub fn start_read(
             object.bytes.len()
         )));
     }
-    crate::ui::note_read(state, &grant_id, &object.bytes);
     state.next_id += 1;
     Ok(Read {
         resource: request.resource,
+        grant_id,
         object,
         cap,
         audit: format!("read:{}", state.next_id),
@@ -183,6 +184,9 @@ impl ObjectStream {
     }
 
     fn finish(&mut self, state: &mut HostState, result: Result<(), BusError>) {
+        if result.is_ok() {
+            crate::ui::note_read(state, &self.read.grant_id, &self.read.object.bytes);
+        }
         state.reads.push(ReadRecord {
             resource: self.read.resource.clone(),
             chunks: self.chunks,
@@ -249,5 +253,66 @@ impl Drop for ObjectStream {
                 "the read was not completed".into(),
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HostState;
+
+    #[test]
+    fn image_ness_is_marked_when_the_read_completes() {
+        let mut state = HostState::default();
+        let uri = "localhost://Users/self/Pictures/a.png";
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0xA5; 8]);
+        state
+            .objects
+            .insert(uri.to_string(), StubObject::new(bytes));
+        let grant = request_grant(&mut state, uri.to_string(), vec!["read".to_string()]).unwrap();
+        let request = || InvokeRequest {
+            resource: uri.to_string(),
+            operation: "read".to_string(),
+            grant: Some(grant.id.clone()),
+            params: br#"{"max_bytes":64}"#.to_vec(),
+        };
+        let started = start_read(&mut state, request(), false).unwrap();
+        assert!(
+            !state.seen_image.contains_key(&grant.id),
+            "a read that has not finished is not an image yet"
+        );
+        let (done, _waiting) = oneshot::channel();
+        drop(ObjectStream::new(started, done));
+        assert!(
+            !state.seen_image.contains_key(&grant.id),
+            "dropping the stream is not a completed read"
+        );
+        let started = start_read(&mut state, request(), false).unwrap();
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(started, done);
+        stream.finish(&mut state, Err(BusError::Invalid("stopped".into())));
+        assert!(
+            !state.seen_image.contains_key(&grant.id),
+            "a read that ends in an error is not marked"
+        );
+        let started = start_read(
+            &mut state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant.id.clone()),
+                params: br#"{"max_bytes":64}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(started, done);
+        stream.finish(&mut state, Ok(()));
+        assert_eq!(state.seen_image.get(&grant.id), Some(&true));
     }
 }

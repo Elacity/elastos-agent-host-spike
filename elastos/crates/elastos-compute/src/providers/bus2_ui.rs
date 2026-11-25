@@ -549,7 +549,9 @@ fn take(used: &mut usize, add: usize, max: usize) -> bool {
 }
 
 fn take_text(text: &str, caps: &mut Caps) -> bool {
-    text.len() <= MAX_TEXT_BYTES && take(&mut caps.text, text.len(), MAX_DOCUMENT_BYTES)
+    elastos_frame_rules::control_refusal(text).is_none()
+        && text.len() <= MAX_TEXT_BYTES
+        && take(&mut caps.text, text.len(), MAX_DOCUMENT_BYTES)
 }
 
 /// A Home answer. One bad node, or a count past the document caps, refuses the
@@ -873,6 +875,16 @@ mod tests {
         let encoded = encode_frame(&frame.nodes);
         let accepted = accept_frame(&encoded, MAX_ANSWER_BYTES);
         assert_eq!(accepted[0]["spans"][0]["text"], "a\nb\tc\"\\");
+        let control = serde_json::json!({
+            "nodes": [{
+                "kind": "paragraph",
+                "spans": [{ "style": "plain", "text": "a\u{0001}b" }]
+            }]
+        });
+        assert!(
+            accept_frame(&serde_json::to_vec(&control).unwrap(), MAX_ANSWER_BYTES).is_empty(),
+            "page input checks the control rule again"
+        );
     }
 
     #[test]

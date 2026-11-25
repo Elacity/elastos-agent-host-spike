@@ -10,12 +10,9 @@
 use crate::elastos::bus::ui::{Block, Item, Nested, Span};
 use crate::{BusError, HostState};
 
-pub const MAX_BLOCKS: usize = 32;
-pub const MAX_SPANS: usize = 64;
-pub const MAX_ITEMS: usize = 32;
-pub const MAX_DEPTH: usize = 2;
-pub const MAX_TEXT_BYTES: usize = 1000;
-pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
+pub use elastos_frame_rules::{
+    is_image, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS, MAX_TEXT_BYTES,
+};
 
 /// A drawn frame. Images name a grant and a resource, never the bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,10 +64,6 @@ struct Counts {
     spans: usize,
     items: usize,
     text: usize,
-}
-
-pub fn is_image(bytes: &[u8]) -> bool {
-    elastos_frame_rules::is_image(bytes)
 }
 
 pub fn note_read(state: &mut HostState, id: &str, bytes: &[u8]) {

@@ -43,8 +43,10 @@ pub struct HostState {
     pub revoked: Vec<String>,
     /// Ids pushed out of `revoked`. An id that was never revoked is not here.
     pub dropped: Vec<String>,
-    /// Grant id to whether the read that started was an image.
+    /// Grant id to whether the completed read was an image.
     pub seen_image: BTreeMap<String, bool>,
+    /// Test only: the next `ui.present` returns Invalid and draws nothing.
+    pub refuse_next_present: bool,
     /// Test clock in milliseconds. `0` is the start of the clock.
     pub now_ms: u64,
     /// Object URI to object, standing in for the Library.
@@ -78,6 +80,7 @@ impl Default for HostState {
             reads: Vec::new(),
             credentials: Vec::new(),
             frames: Vec::new(),
+            refuse_next_present: false,
             next_id: 0,
         }
     }
