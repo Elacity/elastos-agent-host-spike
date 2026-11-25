@@ -147,6 +147,9 @@ guest that must make its test fail.
   - a revoked grant, a dropped revoke, and a time expiry use the Runtime's words;
   - no URI, no bytes, no script, and no HTML in the type.
 - **A new `present` replaces the frame.** There is never more than one.
+- A picture goes when the grant is revoked or the app stops. A token's own
+  expiry is honoured when it has one, and today's read grants have none.
+  An old bridge answer without `expires_at_ms` is a grant with no time limit.
 - **Tests:**
   - a good document draws one frame that holds the grant id, not the bytes;
   - each of these is refused with its reason: an image by a grant not held, a revoked grant,
