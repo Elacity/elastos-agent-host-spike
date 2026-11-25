@@ -5547,6 +5547,57 @@ pub(crate) mod tests {
         );
     }
 
+    /// A real token that carries an expiry, through `handle_request`. The
+    /// production read grant passes no expiry; this one does, and the dispatch
+    /// stamps it. A grant with none leaves the field off.
+    #[tokio::test]
+    async fn a_dispatch_read_stamps_a_token_that_has_an_expiry() {
+        let base = bridge_context();
+        let ctx = launched(&base, "test-capsule", &[("images/01.png", b"png-bytes")]);
+        let name = "elastos://launch/content/images/01.png";
+        let expiry = SecureTimestamp::after_secs(3600);
+        let dated = ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new(name),
+            Action::Read,
+            TokenConstraints::default(),
+            Some(expiry),
+        );
+        let line = launch_read(
+            name,
+            &encode_bridge_capability_token(&dated),
+            serde_json::json!({}),
+        );
+        let answer = handle_request(&line, &Some(ctx.clone())).await.unwrap();
+        let response = &answer["response"];
+        assert_eq!(response["type"], "resource_result", "{response}");
+        assert_eq!(response["result"]["status"], "ok", "{response}");
+        assert_eq!(
+            response["expires_at_ms"],
+            expiry.unix_secs * 1000,
+            "{response}"
+        );
+
+        let open = ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new(name),
+            Action::Read,
+            TokenConstraints::default(),
+            None,
+        );
+        let line = launch_read(
+            name,
+            &encode_bridge_capability_token(&open),
+            serde_json::json!({}),
+        );
+        let answer = handle_request(&line, &Some(ctx)).await.unwrap();
+        assert!(
+            answer["response"].get("expires_at_ms").is_none(),
+            "today's read grant has no expiry, got {}",
+            answer["response"]
+        );
+    }
+
     #[tokio::test]
     async fn handle_remote_request_rejects_non_loopback_api_url() {
         let err = handle_remote_request(

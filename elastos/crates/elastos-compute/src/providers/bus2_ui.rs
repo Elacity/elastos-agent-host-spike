@@ -9,6 +9,10 @@
 //! the document. A list item's blocks are depth 2. A list at depth 2 holds
 //! spans only. A text may contain newline and tab. Any other C0 control is
 //! refused by name. A document that passes here fits the 48 KiB answer.
+//!
+//! A picture goes when the grant is revoked or the app stops. A token's own
+//! expiry is honoured when it has one, and today's read grants have none.
+//! An old bridge answer without `expires_at_ms` is a grant with no time limit.
 
 use serde_json::{json, Value};
 
@@ -111,9 +115,12 @@ impl GrantBook {
     }
 
     /// `expires_at_ms` is the token's unix expiry in milliseconds, when the
-    /// token has one. A shell grant has none, so it stays until revoke. The
-    /// monotonic half of a token expiry does not cross the bridge, so the
-    /// picture can blank at the start of the expiry second.
+    /// token has one. A picture goes when the grant is revoked or the app
+    /// stops. A token's own expiry is honoured when it has one, and today's
+    /// read grants have none. An old bridge answer without `expires_at_ms`
+    /// is a grant with no time limit. The monotonic half of a token expiry
+    /// does not cross the bridge, so the picture can blank at the start of
+    /// the expiry second.
     pub fn hold_until(
         &mut self,
         id: &str,
