@@ -5,16 +5,43 @@
 
 export function paintFrame(root, frame, readImage) {
   const doc = root.ownerDocument;
-  root.replaceChildren();
-  root.dir = "auto";
-  root.style.maxWidth = "100%";
-  root.style.overflowWrap = "anywhere";
+  const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+  const target = app === "" ? root : openRegion(root, doc, app);
+  target.replaceChildren();
+  box(target);
+  if (target !== root) box(root);
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
   for (const block of nodes) {
-    root.appendChild(paintBlock(doc, block, readImage));
+    target.appendChild(paintBlock(doc, block, readImage));
   }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
+}
+
+// The region stays. A poll replaces the document, not the heading, and
+// aria-live stays off so the panel is not read again every tick.
+function openRegion(root, doc, app) {
+  root.setAttribute("role", "region");
+  root.setAttribute("aria-live", "off");
+  let heading = null;
+  let body = null;
+  for (const child of root.children) {
+    if (child.dataset && child.dataset.framePart === "heading") heading = child;
+    if (child.dataset && child.dataset.framePart === "body") body = child;
+  }
+  if (!heading || !body) {
+    root.replaceChildren();
+    heading = box(doc.createElement("h2"));
+    heading.dataset.framePart = "heading";
+    body = box(doc.createElement("div"));
+    body.dataset.framePart = "body";
+    root.appendChild(heading);
+    root.appendChild(body);
+  }
+  if (heading.textContent !== app) heading.textContent = app;
+  if (!heading.id) heading.id = (root.id || "home-v2-frame") + "-name";
+  root.setAttribute("aria-labelledby", heading.id);
+  return body;
 }
 
 function paintBlock(doc, block, readImage) {

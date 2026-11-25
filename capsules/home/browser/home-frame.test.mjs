@@ -12,9 +12,20 @@ function element(tag) {
     dir: "",
     alt: "",
     src: "",
+    id: "",
+    dataset: {},
     appendChild(child) {
       this.children.push(child);
       return child;
+    },
+    replaceChildren() {
+      this.children.length = 0;
+    },
+    setAttribute(name, value) {
+      this[name] = value;
+    },
+    removeAttribute(name) {
+      delete this[name];
     },
   };
 }
@@ -94,6 +105,31 @@ test("a long token wraps at phone width and a right-to-left line stays text", ()
   assert.equal(panel.style.maxWidth, "100%");
   assert.equal(panel.style.overflowWrap, "anywhere");
   assert.equal(panel.children[0].style.overflowWrap, "anywhere");
+});
+
+test("the panel heading is the app name and a later paint keeps that heading", () => {
+  const panel = root();
+  panel.dataset.app = "Docs";
+  panel.id = "home-v2-frame";
+  paintFrame(panel, trip);
+  assert.equal(panel.role, "region");
+  assert.equal(panel["aria-live"], "off");
+  assert.equal(panel["aria-labelledby"], "home-v2-frame-name");
+  assert.equal(panel.children[0].tag, "h2");
+  assert.equal(panel.children[0].textContent, "Docs");
+  assert.equal(panel.children[1].tag, "div");
+  assert.equal(panel.children[1].children[0].tag, "h1");
+  assert.equal(texts(panel.children[1].children[0]).join(""), "Trip notes");
+  const heading = panel.children[0];
+  const body = panel.children[1];
+  paintFrame(panel, {
+    nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "next" }] }],
+  });
+  assert.equal(panel.children[0], heading);
+  assert.equal(panel.children[1], body);
+  assert.equal(heading.textContent, "Docs");
+  assert.equal(panel["aria-live"], "off");
+  assert.equal(body.children[0].children[0].textContent, "next");
 });
 
 test("a script-shaped string is text and an empty image is only its name", () => {
@@ -201,7 +237,7 @@ test("two failed polls clear the panel and the first failure keeps it", async ()
     }
   };
   try {
-    await until(() => calls >= 1 && panel.children[0] && panel.children[0].textContent === "live");
+    await until(() => calls >= 1 && texts(panel).join("") === "live");
     await until(() => calls >= 2);
     assert.equal(panel.children[0].children[0].textContent, "live");
     await until(() => panel.children.length === 0);
