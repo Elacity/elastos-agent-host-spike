@@ -153,6 +153,7 @@ test("a script-shaped string is text and an empty image is only its name", () =>
   assert.equal(panel.children[0].children[0].tag, "span");
   assert.equal(panel.children[1].tag, "img");
   assert.equal(panel.children[1].src, "blob:owner");
+  assert.equal(panel.children[1].alt, "localhost://photo");
   assert.equal(reads, 1);
   paintFrame(
     panel,

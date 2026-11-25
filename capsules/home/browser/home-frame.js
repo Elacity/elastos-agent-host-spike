@@ -102,7 +102,7 @@ function paintImage(doc, block, readImage) {
     return place;
   }
   const image = box(doc.createElement("img"));
-  image.alt = alt;
+  image.alt = name;
   image.src = String(shown);
   return image;
 }
