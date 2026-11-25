@@ -28,8 +28,11 @@ use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::StreamResult;
 
 pub use elastos_frame_rules::{
-    is_image, MAX_BLOCKS, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS, MAX_TEXT_BYTES,
+    control_refusal, is_image, MAX_BLOCKS, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS, MAX_TEXT_BYTES,
 };
+
+/// A name that cannot be shown. The name itself stays out of the line.
+const PLAIN_NOT_SHOWN: &str = "Not shown: the name has a control character";
 
 /// Bytes the guest asks for per read of the stream.
 const READ_BUFFER: usize = 16 * 1024;
@@ -481,6 +484,9 @@ fn parse_chunk(kind: Kind, text: &str) -> Result<Vec<UiBlock>, ModelError> {
 
 /// What to show for one message.
 async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
+    if control_refusal(uri).is_some() {
+        return Ok(vec![paragraph(PLAIN_NOT_SHOWN)]);
+    }
     let Some(kind) = Kind::from_name(uri) else {
         return Ok(not_shown(uri, "is not a .md, .markdown or .txt document"));
     };
@@ -501,16 +507,22 @@ async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
                     return Ok(not_shown(uri, "has too many blocks or spans"));
                 }
             },
-            Segment::Image { alt, uri: image } => match read_document(&image).await? {
-                Ok((grant, bytes)) if is_image(&bytes) => {
-                    blocks.push(UiBlock::Image(Image {
-                        grant,
-                        alt: format!("{alt}\u{1e}{image}"),
-                    }));
+            Segment::Image { alt, uri: image } => {
+                if control_refusal(&image).is_some() || control_refusal(&alt).is_some() {
+                    blocks.extend([paragraph(PLAIN_NOT_SHOWN)]);
+                    continue;
                 }
-                Ok(_) => blocks.extend(not_shown(&image, "is not an image")),
-                Err(why) => blocks.extend(not_shown(&image, &why)),
-            },
+                match read_document(&image).await? {
+                    Ok((grant, bytes)) if is_image(&bytes) => {
+                        blocks.push(UiBlock::Image(Image {
+                            grant,
+                            alt: format!("{alt}\u{1e}{image}"),
+                        }));
+                    }
+                    Ok(_) => blocks.extend(not_shown(&image, "is not an image")),
+                    Err(why) => blocks.extend(not_shown(&image, &why)),
+                }
+            }
         }
     }
     Ok(fit(blocks))
@@ -529,7 +541,15 @@ impl exports::elastos::bus::lifecycle::Guest for Reader {
                     if matches!(error, BusError::Denied(_)) {
                         return Err(error);
                     }
-                    ui::present(vec![paragraph("… more is not shown")]).await?;
+                    // A limit stays a "more" line. Any other Invalid, including
+                    // a control character, is a plain not-shown line.
+                    let line = match &error {
+                        BusError::Invalid(why) if why.contains("control character") => {
+                            PLAIN_NOT_SHOWN
+                        }
+                        _ => "… more is not shown",
+                    };
+                    ui::present(vec![paragraph(line)]).await?;
                 }
             }
         }

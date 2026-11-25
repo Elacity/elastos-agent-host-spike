@@ -15,6 +15,7 @@ use bus2_host::{
 use wasmtime::component::Component;
 
 const NOTES: &str = "localhost://Users/self/Documents/notes.md";
+const BAD_NAME: &str = "localhost://Users/self/Documents/a\u{0001}.md";
 const TODO: &str = "localhost://Users/self/Documents/todo.txt";
 const TRIP: &str = "localhost://Users/self/Documents/trip.md";
 const CAT: &str = "localhost://Users/self/Pictures/cat.png";
@@ -447,6 +448,30 @@ fn a_present_the_host_refuses_is_shown_as_more_and_the_reader_continues() {
     assert!(flat.contains("more is not shown"), "{flat}");
     assert!(flat.contains("second"), "{flat}");
     assert!(!flat.contains("kept"), "{flat}");
+}
+
+/// A control character in the document name is not a limit. The line does not
+/// say "more", and it does not repeat the name.
+#[test]
+fn a_control_character_in_the_document_name_is_a_plain_line() {
+    let (outcome, _) = read(
+        reader_state(&[(NOTES, b"# kept\n".to_vec())]),
+        vec![BAD_NAME, NOTES],
+        Duration::from_millis(200),
+    );
+    assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
+    let flat = frames(&outcome)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        flat.contains("Not shown: the name has a control character"),
+        "{flat}"
+    );
+    assert!(!flat.contains("more is not shown"), "{flat}");
+    assert!(!flat.chars().any(|ch| ch == '\u{0001}'), "{flat}");
+    assert!(flat.contains("kept"), "{flat}");
 }
 
 /// `n` spans, with `n` even and at least 2. Each pair is a code span `a` and
