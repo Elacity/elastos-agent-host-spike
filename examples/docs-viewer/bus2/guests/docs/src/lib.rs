@@ -9,7 +9,8 @@
 //! - uses the bytes only once the read's trailing future says `ok`;
 //! - checks they are text and parses them into blocks (`docs-model`, the same
 //!   model as the Bus v1 core);
-//! - draws one frame with `ui.present`, cut to the host caps, with a "more" line.
+//! - draws one frame with `ui.present`, cut to the host caps. Each limit it
+//!   passes gets its own "more" line, and a list is never drawn empty.
 //!
 //! A refused grant or a denied read ends the run with its reason (pattern 1:
 //! authority stops). A document that is not shown (the wrong kind, not text,
@@ -22,19 +23,18 @@ wit_bindgen::generate!({ path: "../../../../bus2-proof/wit", world: "product-cap
 use docs_model::text;
 use docs_model::{Block, Kind, ModelError, Span, Style};
 use elastos::bus::types::{BusError, Event, InvokeRequest};
-use elastos::bus::ui::{Block as UiBlock, Image, Item, Span as UiSpan};
+use elastos::bus::ui::{Block as UiBlock, Image, Item, Nested, Span as UiSpan};
 use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::StreamResult;
 
-/// The same cap as the Bus v1 core (`examples/docs-viewer/src/lib.rs`).
-pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
+pub use elastos_frame_rules::{
+    is_image, MAX_BLOCKS, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS, MAX_TEXT_BYTES,
+};
+
 /// Bytes the guest asks for per read of the stream.
 const READ_BUFFER: usize = 16 * 1024;
-/// The same caps as `elastos_frame_rules`, which the Runtime and the proof host use.
-const MAX_NODES: usize = elastos_frame_rules::MAX_BLOCKS;
-const MAX_SPANS: usize = elastos_frame_rules::MAX_SPANS;
-const MAX_ITEMS: usize = elastos_frame_rules::MAX_ITEMS;
-const MAX_TEXT_BYTES: usize = elastos_frame_rules::MAX_TEXT_BYTES;
+/// The same block cap as `elastos_frame_rules`, which the Runtime and the proof host use.
+const MAX_NODES: usize = MAX_BLOCKS;
 const TEXT_RESERVE: usize = 80;
 
 struct Reader;
@@ -167,12 +167,6 @@ fn localhost_image(line: &str) -> Option<(String, String)> {
     Some((alt.to_string(), uri.to_string()))
 }
 
-fn is_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xFF\xD8\xFF")
-        || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
-}
-
 fn span_len(span: &UiSpan) -> usize {
     match span {
         UiSpan::Plain(t) | UiSpan::Strong(t) | UiSpan::Emphasis(t) | UiSpan::Code(t) => t.len(),
@@ -185,9 +179,18 @@ struct Room {
     t: usize,
     sc: usize,
     tc: usize,
+    /// A limit whose note did not fit inside the block that passed it.
+    pending: Vec<(&'static str, usize)>,
 }
 
 impl Room {
+    fn remember(&mut self, kind: &'static str, left: usize) {
+        if left == 0 || self.pending.iter().any(|(kept, _)| *kept == kind) {
+            return;
+        }
+        self.pending.push((kind, left));
+    }
+
     fn mark(&mut self, left: usize, kind: &str) -> Option<UiSpan> {
         let note = format!("… {left} more {kind} are not shown");
         if self.s >= self.sc || self.t + note.len() > self.tc {
@@ -222,11 +225,28 @@ impl Room {
         (!out.is_empty()).then_some(out)
     }
 
+    /// Spans that fit, or a pending spans note when none of them fit.
+    fn kept_spans(&mut self, spans: Vec<UiSpan>) -> Option<Vec<UiSpan>> {
+        let left = spans.len().max(1);
+        match self.cut(spans) {
+            Some(spans) => Some(spans),
+            None => {
+                self.remember("spans", left);
+                None
+            }
+        }
+    }
+
     fn list(&mut self, ordered: bool, items: Vec<Item>) -> Option<UiBlock> {
         let total = items.len();
+        if total == 0 || self.i >= MAX_ITEMS {
+            self.remember("items", total);
+            return None;
+        }
         let mut out = Vec::new();
         for (at, item) in items.into_iter().enumerate() {
             if self.i >= MAX_ITEMS {
+                self.remember("items", total - at);
                 break;
             }
             let left = total - at;
@@ -234,14 +254,36 @@ impl Room {
                 if let Some(note) = self.mark(left, "items") {
                     self.i += 1;
                     out.push(Item::Spans(vec![note]));
+                } else {
+                    self.remember("items", left);
                 }
                 break;
             }
-            let Item::Spans(spans) = item else { break };
-            out.push(Item::Spans(self.cut(spans)?));
-            self.i += 1;
+            let Item::Spans(spans) = item else {
+                self.remember("items", left);
+                break;
+            };
+            match self.cut(spans) {
+                Some(spans) => {
+                    out.push(Item::Spans(spans));
+                    self.i += 1;
+                }
+                None => {
+                    // The span budget is already full. The list still names
+                    // its own limit, and it is not drawn empty.
+                    self.remember("items", left);
+                    break;
+                }
+            }
         }
-        Some(UiBlock::List((ordered, out)))
+        if out.is_empty() {
+            if self.pending.is_empty() {
+                self.remember("items", total);
+            }
+            None
+        } else {
+            Some(UiBlock::List((ordered, out)))
+        }
     }
 
     fn take_text(&mut self, len: usize) -> bool {
@@ -253,19 +295,37 @@ impl Room {
     }
 
     fn block(&mut self, block: UiBlock) -> Option<UiBlock> {
-        Some(match block {
-            UiBlock::Heading((level, spans)) => UiBlock::Heading((level, self.cut(spans)?)),
-            UiBlock::Paragraph(spans) => UiBlock::Paragraph(self.cut(spans)?),
-            UiBlock::Quote(parts) => UiBlock::Quote(
-                parts
-                    .into_iter()
-                    .map(|part| self.cut(part))
-                    .collect::<Option<_>>()?,
-            ),
-            UiBlock::List((ordered, items)) => self.list(ordered, items)?,
-            UiBlock::CodeBlock(text) if self.take_text(text.len()) => UiBlock::CodeBlock(text),
-            UiBlock::CodeBlock(_) => return None,
-            UiBlock::Rule => UiBlock::Rule,
+        match block {
+            UiBlock::Heading((level, spans)) => self
+                .kept_spans(spans)
+                .map(|spans| UiBlock::Heading((level, spans))),
+            UiBlock::Paragraph(spans) => self.kept_spans(spans).map(UiBlock::Paragraph),
+            UiBlock::Quote(parts) => {
+                let mut out = Vec::new();
+                for part in parts {
+                    match self.kept_spans(part) {
+                        Some(part) => out.push(part),
+                        None => {
+                            return if out.is_empty() {
+                                None
+                            } else {
+                                Some(UiBlock::Quote(out))
+                            };
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    None
+                } else {
+                    Some(UiBlock::Quote(out))
+                }
+            }
+            UiBlock::List((ordered, items)) => self.list(ordered, items),
+            UiBlock::CodeBlock(text) if self.take_text(text.len()) => {
+                Some(UiBlock::CodeBlock(text))
+            }
+            UiBlock::CodeBlock(_) => None,
+            UiBlock::Rule => Some(UiBlock::Rule),
             UiBlock::Image(image) => {
                 let Image { grant, alt } = image;
                 let (alt, uri) = alt.split_once('\u{1e}').unwrap_or((&alt, ""));
@@ -273,9 +333,9 @@ impl Room {
                 if uri.len() > MAX_TEXT_BYTES || !self.take_text(alt.len() + uri.len()) {
                     return None;
                 }
-                UiBlock::Image(Image { grant, alt })
+                Some(UiBlock::Image(Image { grant, alt }))
             }
-        })
+        }
     }
 }
 
@@ -285,17 +345,68 @@ fn more(left: usize) -> UiBlock {
     ))
 }
 
+fn block_spans(block: &UiBlock) -> usize {
+    match block {
+        UiBlock::Heading((_, spans)) | UiBlock::Paragraph(spans) => spans.len(),
+        UiBlock::Quote(parts) => parts.iter().map(Vec::len).sum(),
+        UiBlock::List((_, items)) => items
+            .iter()
+            .map(|item| match item {
+                Item::Spans(spans) => spans.len(),
+                Item::Blocks(blocks) => blocks.iter().map(nested_spans).sum(),
+            })
+            .sum(),
+        UiBlock::CodeBlock(_) | UiBlock::Rule | UiBlock::Image(_) => 0,
+    }
+}
+
+fn nested_spans(block: &Nested) -> usize {
+    match block {
+        Nested::Heading((_, spans)) | Nested::Paragraph(spans) => spans.len(),
+        Nested::Quote(parts) => parts.iter().map(Vec::len).sum(),
+        Nested::List((_, items)) => items.iter().map(Vec::len).sum(),
+        Nested::CodeBlock(_) | Nested::Rule | Nested::Image(_) => 0,
+    }
+}
+
+fn block_items(block: &UiBlock) -> usize {
+    match block {
+        UiBlock::List((_, items)) => items.len(),
+        _ => 0,
+    }
+}
+
+/// A note that did not fit inside its block. It uses a span reserved up front,
+/// so the frame stays inside the span cap, and it is never an empty list.
+fn push_pending(out: &mut Vec<UiBlock>, room: &mut Room) {
+    for (kind, left) in room.pending.drain(..) {
+        if out.len() >= MAX_NODES {
+            break;
+        }
+        out.push(paragraph(&format!("… {left} more {kind} are not shown")));
+    }
+}
+
 fn fit(blocks: Vec<UiBlock>) -> Vec<UiBlock> {
     if blocks.is_empty() {
         return vec![paragraph("(this document is empty)")];
     }
     let many = blocks.len() > MAX_NODES;
+    let span_total: usize = blocks.iter().map(block_spans).sum();
+    let item_total: usize = blocks.iter().map(block_items).sum();
+    let mut reserve = usize::from(many)
+        + usize::from(span_total > MAX_SPANS)
+        + usize::from(item_total > MAX_ITEMS);
+    if reserve >= MAX_SPANS {
+        reserve = MAX_SPANS - 1;
+    }
     let mut room = Room {
         s: 0,
         i: 0,
         t: 0,
-        sc: MAX_SPANS - usize::from(many),
-        tc: MAX_DOCUMENT_BYTES - usize::from(many) * TEXT_RESERVE,
+        sc: MAX_SPANS - reserve,
+        tc: MAX_DOCUMENT_BYTES.saturating_sub(reserve * TEXT_RESERVE),
+        pending: Vec::new(),
     };
     let total = blocks.len();
     let mut out = Vec::new();
@@ -305,11 +416,26 @@ fn fit(blocks: Vec<UiBlock>) -> Vec<UiBlock> {
             out.push(more(left));
             break;
         }
-        let Some(node) = room.block(block) else {
-            out.push(more(left));
-            break;
-        };
-        out.push(node);
+        match room.block(block) {
+            Some(node) => {
+                out.push(node);
+                push_pending(&mut out, &mut room);
+            }
+            None => {
+                if room.pending.is_empty() {
+                    out.push(more(left));
+                    break;
+                }
+                push_pending(&mut out, &mut room);
+                if room.s >= room.sc || out.len() >= MAX_NODES {
+                    let rest = left.saturating_sub(1);
+                    if rest > 0 && out.len() < MAX_NODES {
+                        out.push(more(rest));
+                    }
+                    break;
+                }
+            }
+        }
     }
     if out.is_empty() {
         vec![paragraph("… more is not shown")]
@@ -398,6 +524,8 @@ impl exports::elastos::bus::lifecycle::Guest for Reader {
                     .map_err(|_| BusError::Invalid("a document URI is UTF-8".to_string()))?;
                 let nodes = nodes_for(&uri).await?;
                 if let Err(error) = ui::present(nodes).await {
+                    // Denied ends the run. Any other refusal, including
+                    // Invalid, is one visible line and the reader continues.
                     if matches!(error, BusError::Denied(_)) {
                         return Err(error);
                     }

@@ -317,7 +317,8 @@ fn the_model_maximum_document_is_cut_and_the_reader_continues() {
     let mut text = String::new();
     text.push_str(&"- a\n".repeat(256));
     text.push('\n');
-    text.push_str(&"`a` ".repeat(128));
+    // 256 spans, the model's span cap. See `spans_256`.
+    text.push_str(&spans_256());
     text.push_str("\n\n```\n");
     text.push_str(&"b".repeat(2000));
     text.push_str("\n```\n\n");
@@ -334,6 +335,111 @@ fn the_model_maximum_document_is_cut_and_the_reader_continues() {
     assert!(flat.contains("more spans are not shown"), "{flat}");
     assert!(flat.contains("\n… more"), "{flat}");
     assert!(flat.contains("more blocks are not shown"), "{flat}");
+    assert_no_empty(frames(&outcome));
+}
+
+/// Two lists the model accepts (32 items each). The frame's item cap is 32,
+/// so the second list is a "more items" line and is not empty.
+#[test]
+fn two_legal_lists_keep_a_more_line_for_the_second() {
+    let mut text = String::new();
+    text.push_str(&"- a\n".repeat(32));
+    text.push_str(&"1. b\n".repeat(32));
+    let (outcome, _) = read(
+        reader_state(&[(NOTES, text.into_bytes())]),
+        vec![NOTES],
+        Duration::from_millis(200),
+    );
+    assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
+    let shown = frames(&outcome);
+    let flat = shown[0].join("\n");
+    assert!(flat.contains("• a"), "{flat}");
+    assert!(flat.contains("more items are not shown"), "{flat}");
+    assert!(!flat.contains("1. b") && !flat.contains("• b"), "{flat}");
+    assert_no_empty(shown);
+}
+
+/// One list item of 256 spans, the number the model allows. The frame keeps
+/// 62 of them and says 194 are not shown: 62 + 194 = 256.
+#[test]
+fn a_list_item_of_256_spans_keeps_a_more_line() {
+    let text = format!("- {}\n", spans_256());
+    let (outcome, _) = read(
+        reader_state(&[(NOTES, text.into_bytes())]),
+        vec![NOTES],
+        Duration::from_millis(200),
+    );
+    assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
+    let shown = frames(&outcome);
+    let flat = shown[0].join("\n");
+    assert!(flat.contains("194 more spans are not shown"), "{flat}");
+    assert_no_empty(shown);
+}
+
+/// A paragraph that fills the span budget, then a list. The list is a
+/// "more items" line, not an empty list.
+#[test]
+fn a_full_span_budget_still_names_the_list_that_follows() {
+    let mut text = String::new();
+    text.push_str(&spans_n(64));
+    text.push_str("\n\n");
+    text.push_str(&"- item\n".repeat(4));
+    let (outcome, _) = read(
+        reader_state(&[(NOTES, text.into_bytes())]),
+        vec![NOTES],
+        Duration::from_millis(200),
+    );
+    assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
+    let shown = frames(&outcome);
+    let flat = shown[0].join("\n");
+    assert!(flat.contains("more spans are not shown"), "{flat}");
+    assert!(flat.contains("more items are not shown"), "{flat}");
+    assert_no_empty(shown);
+}
+
+/// `ui.present` returning Invalid draws the fallback line. The document that
+/// did not fit is not stored, and the next document still is.
+#[test]
+fn a_present_the_host_refuses_is_shown_as_more_and_the_reader_continues() {
+    let mut state = reader_state(&[(NOTES, b"# kept\n".to_vec()), (TODO, b"second\n".to_vec())]);
+    state.refuse_next_present = true;
+    let (outcome, _) = read(state, vec![NOTES, TODO], Duration::from_millis(300));
+    assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
+    let flat = frames(&outcome)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(flat.contains("more is not shown"), "{flat}");
+    assert!(flat.contains("second"), "{flat}");
+    assert!(!flat.contains("kept"), "{flat}");
+}
+
+/// `n` spans, with `n` even and at least 2. Each pair is a code span `a` and
+/// a plain space, and the last pair is a code span `a` plus a plain `x` so
+/// the line does not end in a space the parser would trim off.
+fn spans_n(n: usize) -> String {
+    assert!(
+        n >= 2 && n.is_multiple_of(2),
+        "span count must be a positive even number"
+    );
+    let pairs = n / 2;
+    let mut text = "`a` ".repeat(pairs - 1);
+    text.push_str("`a`x");
+    text
+}
+
+/// Exactly 256 spans: the most one block may hold.
+fn spans_256() -> String {
+    spans_n(256)
+}
+
+fn assert_no_empty(shown: Vec<Vec<String>>) {
+    for frame in shown {
+        for line in frame {
+            assert!(!line.is_empty(), "an empty list is not drawn");
+        }
+    }
 }
 
 #[test]
