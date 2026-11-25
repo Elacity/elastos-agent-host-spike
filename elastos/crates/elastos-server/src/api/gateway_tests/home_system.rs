@@ -124,6 +124,36 @@ async fn home_frame_comes_from_the_managed_runtime() {
     );
     assert_eq!(owner_frame["nodes"][1]["resource"], "localhost://photo");
     assert_eq!(owner_frame["nodes"][1]["empty"], false);
+    fn no_grant(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    no_grant(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                assert!(
+                    !map.contains_key("grant"),
+                    "a grant id does not reach the page, got {value}"
+                );
+                for item in map.values() {
+                    no_grant(item);
+                }
+            }
+            serde_json::Value::String(text) => {
+                assert!(
+                    !text.contains("grant-frame"),
+                    "a grant id does not reach the page, got {text}"
+                );
+            }
+            _ => {}
+        }
+    }
+    no_grant(&owner_frame);
+    assert!(
+        !body.contains("grant-frame"),
+        "a grant id does not reach the page, got {body}"
+    );
 
     let (other_status, other_body) = frame_body(&app, &other.home_token, "app=app-frame").await;
     assert_eq!(other_status, StatusCode::OK, "{other_body}");
@@ -223,6 +253,16 @@ async fn home_frame_comes_from_the_managed_runtime() {
     assert!(refusal.contains("guest session"), "{refusal}");
     assert!(refusal.contains("Home app session"), "{refusal}");
 
+    // The naming check above stored another person's frame. Put the owner's
+    // picture back so the revoke is the owner's document.
+    provider.testing_store_v2_frame(
+        "app-frame",
+        Some(owner.principal_id.as_str()),
+        vec![
+            elastos_compute::providers::bus2_ui::Block::text("<script>alert(1)</script>"),
+            elastos_compute::providers::bus2_ui::Block::image("grant-frame", "localhost://photo"),
+        ],
+    );
     let _ = provider
         .deliver_grant_revoked(&elastos_common::CapsuleId::new("app-frame"), "grant-frame")
         .await;
@@ -234,6 +274,11 @@ async fn home_frame_comes_from_the_managed_runtime() {
     );
     assert_eq!(revoked_nodes["nodes"][1]["empty"], true, "{revoked}");
     assert_eq!(revoked_nodes["nodes"][1]["resource"], "localhost://photo");
+    no_grant(&revoked_nodes);
+    assert!(
+        !revoked.contains("grant-frame"),
+        "a grant id does not reach the page, got {revoked}"
+    );
 
     provider.testing_store_v2_frame(
         "app-frame",
