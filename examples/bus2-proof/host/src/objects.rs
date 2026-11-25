@@ -138,6 +138,16 @@ pub fn start_read(
     if !grant.actions.iter().any(|action| action == "read") {
         return Err(BusError::Denied(format!("{grant_id} does not allow read")));
     }
+    let expires_at_ms = grant.expires_at_ms;
+    if let Some(why) = elastos_frame_rules::read_refusal(
+        &grant_id,
+        &state.revoked,
+        &state.dropped,
+        expires_at_ms,
+        state.now_ms,
+    ) {
+        return Err(BusError::Denied(why));
+    }
     let guest_cap = guest_cap(&request.params)?;
     let cap = if state.ignore_guest_cap {
         state.max_read_bytes
@@ -314,5 +324,46 @@ mod tests {
         let mut stream = ObjectStream::new(started, done);
         stream.finish(&mut state, Ok(()));
         assert_eq!(state.seen_image.get(&grant.id), Some(&true));
+    }
+
+    /// A revoked, dropped, or expired grant is refused before any byte is streamed.
+    /// A grant with no expiry still reads.
+    #[test]
+    fn a_closed_grant_is_not_streamed() {
+        let mut state = HostState::default();
+        let uri = "localhost://Users/self/Documents/note.txt";
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+        state
+            .objects
+            .insert(uri.to_string(), StubObject::new(b"hello".to_vec()));
+        let grant = request_grant(&mut state, uri.to_string(), vec!["read".to_string()]).unwrap();
+        let request = || InvokeRequest {
+            resource: uri.to_string(),
+            operation: "read".to_string(),
+            grant: Some(grant.id.clone()),
+            params: br#"{"max_bytes":64}"#.to_vec(),
+        };
+        state.now_ms = 10;
+        let open = start_read(&mut state, request(), false).unwrap();
+        assert_eq!(open.resource, uri);
+        state.grants[0].expires_at_ms = Some(10);
+        let Err(BusError::Denied(why)) = start_read(&mut state, request(), false) else {
+            panic!("an expired grant was streamed");
+        };
+        assert!(why.contains("expired"), "{why}");
+        state.grants[0].expires_at_ms = None;
+        state.revoked.push(grant.id.clone());
+        let Err(BusError::Denied(why)) = start_read(&mut state, request(), false) else {
+            panic!("a revoked grant was streamed");
+        };
+        assert!(why.contains("revoked"), "{why}");
+        state.revoked.clear();
+        state.dropped.push(grant.id.clone());
+        let Err(BusError::Denied(why)) = start_read(&mut state, request(), false) else {
+            panic!("a dropped grant was streamed");
+        };
+        assert!(why.contains("not among"), "{why}");
     }
 }
