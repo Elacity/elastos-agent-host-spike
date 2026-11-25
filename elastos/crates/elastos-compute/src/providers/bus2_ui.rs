@@ -204,6 +204,22 @@ impl GrantBook {
         elastos_frame_rules::read_refusal(id, &self.revoked, &self.dropped, expires_at_ms, now_ms)
     }
 
+    /// A read grant for `resource` that a finished read marked as an image,
+    /// still held, and not past its own expiry. A closed book has none.
+    /// Today's grants carry no expiry, so they stay until revoke.
+    pub fn live_picture(&self, resource: &str, now_ms: u64) -> Option<String> {
+        if self.closed || resource.is_empty() {
+            return None;
+        }
+        self.grants.iter().find_map(|grant| {
+            let live = grant.resource == resource
+                && grant.image
+                && grant.actions.iter().any(|action| action == "read")
+                && grant.expires_at_ms.is_none_or(|at| now_ms < at);
+            live.then(|| grant.id.clone())
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.grants.is_empty()
     }
@@ -459,6 +475,22 @@ fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
             _ => {}
         }
     }
+}
+
+/// The frame still shows `resource` as a picture.
+pub fn shows_picture(nodes: &[Block], resource: &str) -> bool {
+    !resource.is_empty()
+        && nodes.iter().any(|node| match node {
+            Block::Image {
+                resource: named,
+                empty,
+                ..
+            } => !empty && named == resource,
+            Block::List { items, .. } => items.iter().any(
+                |item| matches!(item, Item::Blocks(nested) if shows_picture(nested, resource)),
+            ),
+            _ => false,
+        })
 }
 
 pub fn image_grant_ids(frame: &Frame) -> Vec<String> {

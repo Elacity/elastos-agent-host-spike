@@ -372,6 +372,38 @@ impl ComponentProvider {
         );
     }
 
+    /// The grant for a picture `app` is showing, taken from that app's live
+    /// book. A stopped app has no book. Another app's book is not consulted.
+    /// This returns the grant id only. It does not return the bytes.
+    pub fn presented_picture_grant(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        resource: &str,
+    ) -> Option<String> {
+        let grants = {
+            let pipes = self.ui_pipes.lock().expect("ui");
+            pipes.get(app).map(|pipe| pipe.grants.clone())
+        }?;
+        let now = crate::providers::bus2_ui::host_now(self.ui_now.load(Ordering::Acquire));
+        let shown = {
+            let frames = self.frames.lock().expect("frames");
+            let stored = frames.get(app)?;
+            if stored.principal.as_deref() != caller {
+                return None;
+            }
+            crate::providers::bus2_ui::shows_picture(&stored.frame.nodes, resource)
+        };
+        if !shown {
+            return None;
+        }
+        let found = grants
+            .lock()
+            .expect("grant book")
+            .live_picture(resource, now);
+        found
+    }
+
     /// A test clock. `0` returns this provider to wall time.
     pub fn testing_set_now_ms(&self, now_ms: u64) {
         self.ui_now.store(now_ms, Ordering::Release);
@@ -3996,6 +4028,96 @@ mod tests {
             b"hello"
         );
         assert_eq!(open_calls.lock().expect("calls").len(), 2);
+    }
+
+    /// The picture read is the presenting app's live book. Another app's
+    /// grant, a stopped app, a past expiry, and a revoke do not satisfy it.
+    #[test]
+    fn a_picture_read_uses_the_presenting_apps_live_book() {
+        use crate::providers::bus2_ui::{Block, GrantBook, Item};
+        let provider = ComponentProvider::new();
+        provider.testing_set_now_ms(10);
+        let photo = "localhost://Users/self/Pictures/a.png";
+        let png = b"\x89PNG\r\n\x1a\n";
+        let image = |grant: &str| Block::Image {
+            grant: grant.into(),
+            alt: "a cat".into(),
+            resource: photo.into(),
+            empty: false,
+            expires_at_ms: Some(50),
+        };
+        let book = Arc::new(Mutex::new(GrantBook::default()));
+        book.lock()
+            .unwrap()
+            .hold_until("g1", photo, "read", Some(50));
+        book.lock().unwrap().note_bytes("g1", png);
+        let events = Arc::new(Mutex::new(None));
+        provider.ui_pipes.lock().expect("ui").insert(
+            "docs".into(),
+            UiPipe {
+                events: events.clone(),
+                grants: book.clone(),
+            },
+        );
+        provider.testing_store_v2_frame("docs", Some("person"), vec![image("g1")]);
+        let other = Arc::new(Mutex::new(GrantBook::default()));
+        other.lock().unwrap().hold("g9", photo, "read");
+        other.lock().unwrap().note_bytes("g9", png);
+        provider.ui_pipes.lock().expect("ui").insert(
+            "other".into(),
+            UiPipe {
+                events,
+                grants: other,
+            },
+        );
+        provider.testing_store_v2_frame("other", Some("person"), vec![image("g9")]);
+        provider.testing_store_v2_frame("stopped", Some("person"), vec![image("g1")]);
+        assert_eq!(
+            provider.presented_picture_grant(Some("person"), "docs", photo),
+            Some("g1".into())
+        );
+        assert_eq!(
+            provider.presented_picture_grant(Some("person"), "other", photo),
+            Some("g9".into())
+        );
+        provider.testing_store_v2_frame(
+            "docs",
+            Some("person"),
+            vec![Block::List {
+                ordered: false,
+                items: vec![Item::Blocks(vec![image("g1")])],
+            }],
+        );
+        assert_eq!(
+            provider.presented_picture_grant(Some("person"), "docs", photo),
+            Some("g1".into()),
+            "a picture nested in a list still uses this app's book"
+        );
+        assert!(provider
+            .presented_picture_grant(Some("person"), "docs", "localhost://other")
+            .is_none());
+        assert!(provider
+            .presented_picture_grant(Some("nope"), "docs", photo)
+            .is_none());
+        assert!(provider
+            .presented_picture_grant(Some("person"), "stopped", photo)
+            .is_none());
+        provider.testing_set_now_ms(50);
+        assert!(provider
+            .presented_picture_grant(Some("person"), "docs", photo)
+            .is_none());
+        provider.testing_set_now_ms(10);
+        book.lock().unwrap().revoke("g1");
+        assert!(
+            provider
+                .presented_picture_grant(Some("person"), "docs", photo)
+                .is_none(),
+            "the other app still holds a picture of the same resource"
+        );
+        provider.ui_pipes.lock().expect("ui").remove("other");
+        assert!(provider
+            .presented_picture_grant(Some("person"), "other", photo)
+            .is_none());
     }
 
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
