@@ -69,6 +69,61 @@ fn read(state: HostState, uris: Vec<&'static str>, hold: Duration) -> (Outcome, 
     })
 }
 
+fn pieces_value(spans: &[bus2_host::Piece]) -> Vec<serde_json::Value> {
+    spans
+        .iter()
+        .map(|span| serde_json::json!({ "style": span.style, "text": span.text }))
+        .collect()
+}
+
+/// The Home answer for these nodes: the same fields as `encode_frame`, and
+/// no grant id. Compared with `fixtures/trip-frame.json`.
+fn frame_value(nodes: &[Node]) -> serde_json::Value {
+    serde_json::json!({
+        "nodes": nodes.iter().map(node_value).collect::<Vec<_>>()
+    })
+}
+
+fn node_value(node: &Node) -> serde_json::Value {
+    match node {
+        Node::Heading { level, spans } => serde_json::json!({
+            "kind": "heading",
+            "level": level,
+            "spans": pieces_value(spans),
+        }),
+        Node::Paragraph { spans } => serde_json::json!({
+            "kind": "paragraph",
+            "spans": pieces_value(spans),
+        }),
+        Node::Code { text } => serde_json::json!({ "kind": "code", "text": text }),
+        Node::Quote { paragraphs } => serde_json::json!({
+            "kind": "quote",
+            "paragraphs": paragraphs.iter().map(|spans| pieces_value(spans)).collect::<Vec<_>>(),
+        }),
+        Node::List { ordered, items } => serde_json::json!({
+            "kind": "list",
+            "ordered": ordered,
+            "items": items.iter().map(item_value).collect::<Vec<_>>(),
+        }),
+        Node::Rule => serde_json::json!({ "kind": "rule" }),
+        Node::Image { resource, alt, .. } => serde_json::json!({
+            "kind": "image",
+            "resource": resource,
+            "alt": alt,
+            "empty": false,
+        }),
+    }
+}
+
+fn item_value(item: &ListItem) -> serde_json::Value {
+    match item {
+        ListItem::Spans(spans) => serde_json::json!({ "spans": pieces_value(spans) }),
+        ListItem::Blocks(blocks) => {
+            serde_json::json!({ "blocks": blocks.iter().map(node_value).collect::<Vec<_>>() })
+        }
+    }
+}
+
 fn piece_text(spans: &[bus2_host::Piece]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
 }
@@ -151,31 +206,10 @@ fn the_trip_notes_are_the_surface_document_and_home_can_paint_them() {
         Duration::from_millis(100),
     );
     assert_eq!(outcome.ending, Ending::Stopped);
-    let nodes = &outcome.state.frames[0].nodes;
-    assert!(matches!(nodes[0], Node::Heading { level: 1, .. }));
-    assert!(matches!(nodes[1], Node::Paragraph { .. }));
-    assert!(matches!(nodes[2], Node::List { ordered: false, .. }));
-    assert!(matches!(nodes[3], Node::List { ordered: true, .. }));
-    assert!(matches!(nodes[4], Node::Quote { .. }));
-    assert!(matches!(nodes[5], Node::Rule));
-    assert!(matches!(nodes[6], Node::Code { .. }));
-    assert!(matches!(
-        &nodes[7],
-        Node::Image { alt, resource, .. } if alt == "a cat" && resource == CAT
-    ));
-    assert_eq!(
-        frames(&outcome)[0],
-        [
-            "Trip notes",
-            "Pack boots, socks and a map.",
-            "• tent\n• stove",
-            "1. drive\n2. walk",
-            "> Leave early.",
-            "—",
-            "fn go() {}",
-            "a cat",
-        ]
-    );
+    let painted = frame_value(&outcome.state.frames[0].nodes);
+    let fixture: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../fixtures/trip-frame.json")).unwrap();
+    assert_eq!(painted, fixture);
 }
 
 #[test]
