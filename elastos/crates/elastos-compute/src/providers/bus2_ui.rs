@@ -94,7 +94,7 @@ const MAX_HELD_GRANTS: usize = 32;
 pub struct GrantBook {
     grants: Vec<HeldGrant>,
     revoked: Vec<String>,
-    /// Ids pushed out of `revoked`. An id that was never revoked is not here.
+    /// Ids no longer held: pushed out of `revoked`, or evicted from `grants`.
     dropped: Vec<String>,
     /// Set by [`GrantBook::clear`]. A later read or present stays denied.
     closed: bool,
@@ -134,7 +134,11 @@ impl GrantBook {
             return;
         }
         if self.grants.len() == MAX_HELD_GRANTS {
-            self.grants.remove(0);
+            let old = self.grants.remove(0);
+            if self.dropped.len() == MAX_REVOKED_GRANTS {
+                self.dropped.remove(0);
+            }
+            self.dropped.push(old.id);
         }
         self.grants.push(HeldGrant {
             id: id.to_string(),
@@ -864,6 +868,28 @@ mod tests {
     }
 
     #[test]
+    fn an_evicted_grant_blocks_a_read() {
+        let mut book = GrantBook::default();
+        book.hold("old", "localhost://Users/self/Pictures/a.png", "read");
+        for n in 0..MAX_HELD_GRANTS {
+            book.hold(
+                &format!("g{n}"),
+                "localhost://Users/self/Pictures/a.png",
+                "read",
+            );
+        }
+        assert!(
+            book.blocks_read("old"),
+            "evicting a grant must block a later read"
+        );
+        let err = present_blocks(vec![Block::image("old", "")], &book, 0).unwrap_err();
+        assert!(
+            matches!(err, PresentError::Denied(ref message) if message.contains("old")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn a_control_other_than_newline_or_tab_is_refused_by_name() {
         let (book, _) = book_with_photo();
         let err = present_blocks(vec![Block::text("a\u{0000}b")], &book, 0).unwrap_err();
@@ -991,6 +1017,9 @@ mod tests {
         assert_eq!(encoded, fixture);
     }
 
+    /// 16,384 `[`, the same many `{"a":`, and a 16 KiB string. Each ends
+    /// Invalid. The check runs in a child: a stack overflow there fails this
+    /// row, and the suite process stays up.
     #[test]
     fn hostile_json_does_not_kill_the_process() {
         if std::env::var_os("RA3_HOSTILE_CHILD").is_none() {
