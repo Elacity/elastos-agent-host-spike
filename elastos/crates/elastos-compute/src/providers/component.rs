@@ -1902,8 +1902,15 @@ impl ComponentState {
             .ok_or_else(|| {
                 V2BusError::Denied("resource invoke requires a capability grant".into())
             })?;
-        if self.grants.lock().expect("grant book").blocks_read(&grant) {
-            return Err(V2BusError::Denied("the grant is closed".into()));
+        let now = crate::providers::bus2_ui::host_now(self.ui_now.load(Ordering::Acquire));
+        {
+            let book = self.grants.lock().expect("grant book");
+            if book.blocks_read(&grant) {
+                return Err(V2BusError::Denied("the grant is closed".into()));
+            }
+            if let Some(why) = book.read_refusal(&grant, now) {
+                return Err(V2BusError::Denied(why));
+            }
         }
         let mut hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
@@ -3926,6 +3933,69 @@ mod tests {
             guest.try_recv(),
             Ok(v2::elastos::bus::types::Event::GrantRevoked(ref id)) if id == "grant-token"
         ));
+    }
+
+    /// The bridge stamps an expiry. A later read at that time does not reach
+    /// the bridge. A grant the bridge leaves without an expiry still reads.
+    #[test]
+    fn a_held_grant_past_its_expiry_is_not_read() {
+        let png = b"\x89PNG\r\n\x1a\ncat".to_vec();
+        let calls = Arc::new(Mutex::new(0u32));
+        let seen = calls.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_line, _capsule, _principal| {
+                *seen.lock().expect("calls") += 1;
+                let window = png.clone();
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": {
+                            "status": "ok",
+                            "data": { "content": window, "size": window.len() }
+                        },
+                        "audit": "read-1",
+                        "expires_at_ms": 10
+                    }
+                })
+                .to_string())
+            })),
+            "capsule-1".into(),
+            Some("person:local:test".into()),
+        );
+        state.ui_now.store(1, Ordering::Release);
+        let read = state.windowed_read(&read_request(64), false).unwrap();
+        assert!(read.bytes.starts_with(b"\x89PNG"));
+        assert_eq!(*calls.lock().expect("calls"), 1);
+        state.ui_now.store(9, Ordering::Release);
+        assert!(state
+            .windowed_read(&read_request(64), false)
+            .unwrap()
+            .bytes
+            .starts_with(b"\x89PNG"));
+        assert_eq!(*calls.lock().expect("calls"), 2);
+        state.ui_now.store(10, Ordering::Release);
+        let err = state.windowed_read(&read_request(64), false).unwrap_err();
+        let text = format!("{err:?}");
+        assert!(text.contains("expired"), "{text}");
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            2,
+            "a grant past its expiry does not reach the bridge"
+        );
+
+        let open_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut open = state_for(b"hello".to_vec(), open_calls.clone());
+        open.ui_now.store(10, Ordering::Release);
+        assert_eq!(
+            open.windowed_read(&read_request(64), false).unwrap().bytes,
+            b"hello"
+        );
+        assert_eq!(
+            open.windowed_read(&read_request(64), false).unwrap().bytes,
+            b"hello"
+        );
+        assert_eq!(open_calls.lock().expect("calls").len(), 2);
     }
 
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {

@@ -135,7 +135,7 @@ impl GrantBook {
         }
         if self.grants.len() == MAX_HELD_GRANTS {
             let old = self.grants.remove(0);
-            if self.dropped.len() == MAX_REVOKED_GRANTS {
+            if self.dropped.len() == elastos_frame_rules::MAX_REVOKED {
                 self.dropped.remove(0);
             }
             self.dropped.push(old.id);
@@ -190,6 +190,18 @@ impl GrantBook {
         self.closed
             || self.revoked.iter().any(|kept| kept == id)
             || self.dropped.iter().any(|kept| kept == id)
+    }
+
+    /// The same refusal as a revoked, dropped, or expired grant on a read.
+    /// A grant this book does not hold yet has no expiry here, so the first
+    /// read still reaches the bridge. Today's read grants carry no expiry.
+    pub fn read_refusal(&self, id: &str, now_ms: u64) -> Option<String> {
+        let expires_at_ms = self
+            .grants
+            .iter()
+            .find(|grant| grant.id == id)
+            .and_then(|grant| grant.expires_at_ms);
+        elastos_frame_rules::read_refusal(id, &self.revoked, &self.dropped, expires_at_ms, now_ms)
     }
 
     pub fn is_empty(&self) -> bool {

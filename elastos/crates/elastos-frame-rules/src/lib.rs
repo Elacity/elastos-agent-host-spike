@@ -91,3 +91,24 @@ pub fn image_refusal(
     }
     None
 }
+
+/// A read of a grant that was revoked, dropped, or has passed its own expiry.
+/// A grant with no expiry is not refused here.
+pub fn read_refusal(
+    id: &str,
+    revoked: &[String],
+    dropped: &[String],
+    expires_at_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<String> {
+    if revoked.iter().any(|kept| kept == id) {
+        return Some(format!("{id} was revoked"));
+    }
+    if dropped.iter().any(|kept| kept == id) {
+        return Some(format!("{id} is not among the {MAX_REVOKED}"));
+    }
+    if expires_at_ms.is_some_and(|at| now_ms >= at) {
+        return Some(format!("{id} expired"));
+    }
+    None
+}
