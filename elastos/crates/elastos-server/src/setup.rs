@@ -2870,7 +2870,7 @@ pub(crate) async fn ensure_local_model_engine(
             "model engine parent is not protected"
         );
     }
-    extract_from_tarball(&bytes, &bundle, &row)?;
+    extract_from_tarball(data_dir, &bytes, &bundle, &row)?;
     write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle)?;
     verified_local_model_engine(data_dir, &manifest)
 }
@@ -4513,7 +4513,7 @@ pub(crate) async fn stage_update_support(
             let bytes = fetch_admitted_row(fetch, &row, &mut *owner).await?;
             let dest = stage.path().join(&relative);
             if asset.extract_path.is_some() {
-                extract_from_tarball(&bytes, &dest, &row)?;
+                extract_from_tarball(data_dir, &bytes, &dest, &row)?;
             } else {
                 atomic_write_file(&dest, &bytes)?;
                 fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -4886,7 +4886,7 @@ pub(crate) async fn install_first_party_component_via_carrier(
 
     require_component_space(dest, &bytes, is_tarball)?;
     if is_tarball {
-        extract_from_tarball(&bytes, dest, row)?;
+        extract_from_tarball(data_dir, &bytes, dest, row)?;
     } else {
         atomic_write_file(dest, &bytes)?;
     }
@@ -5062,10 +5062,57 @@ fn component_space_fits(
     Ok(elastos_common::require_free_space(dest.1, unpacked)?)
 }
 
-/// Extract the bytes of one admitted row; component archives are extracted only
-/// for admitted rows.
+#[cfg(unix)]
+pub(crate) fn release_trust(
+    data_dir: &Path,
+) -> anyhow::Result<elastos_runtime::signature::SignatureVerifier> {
+    let mut trust = elastos_runtime::signature::SignatureVerifier::new();
+    let Some(source) = installed_release_source(data_dir)? else {
+        return Ok(trust);
+    };
+    let binary = std::fs::canonicalize(&source.install_path)?;
+    let (release, _) =
+        crate::installed_release::read_signed_release(data_dir, &binary, &source, false, false)?;
+    let release: serde_json::Value = serde_json::from_slice(&release)?;
+    let Some(signer) = release["signer_did"].as_str() else {
+        anyhow::bail!("installed release has no signer");
+    };
+    trust.add_trusted_key(crate::crypto::decode_did_key(signer)?)?;
+    Ok(trust)
+}
+
+/// Publish `folder` only after its pinned closure passes. A folder with no
+/// manifest is copied as bytes and keeps no install CID.
+#[cfg(unix)]
+fn publish_checked_dir(
+    data_dir: &Path,
+    folder: &Path,
+    dest: &Path,
+    budget: elastos_bundle_identity::Budget,
+) -> anyhow::Result<()> {
+    match fs::symlink_metadata(folder.join("capsule.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            atomic_copy_dir(folder, dest)?;
+            if let Ok(record) = install_cid_record(dest) {
+                let _ = fs::remove_file(record);
+            }
+            Ok(())
+        }
+        Err(error) => anyhow::bail!("capsule.json is unreadable: {error}"),
+        Ok(_) => {
+            let trust = release_trust(data_dir)?;
+            crate::bundle_admission::verify_bundle_closure(folder, &trust, budget, Some(data_dir))
+                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+            atomic_copy_dir(folder, dest)
+        }
+    }
+}
+
+/// Extract the bytes of one admitted row and publish a capsule directory only
+/// after its closure passes.
 #[cfg(unix)]
 fn extract_from_tarball(
+    data_dir: &Path,
     data: &[u8],
     dest: &Path,
     row: &crate::capsule_record::AdmittedRow,
@@ -5107,7 +5154,12 @@ fn extract_from_tarball(
 
     let extracted = tmp_dir.path().join(extract_path);
     if extracted.is_dir() {
-        atomic_copy_dir(&extracted, dest)?;
+        publish_checked_dir(
+            data_dir,
+            &extracted,
+            dest,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        )?;
         return Ok(());
     }
 
@@ -5793,6 +5845,7 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let installed = temp.path().join("capsules/home-cli");
         extract_from_tarball(
+            temp.path(),
             &bytes,
             &installed,
             &crate::capsule_record::AdmittedRow::for_test("fixture", &info),
@@ -5882,6 +5935,7 @@ pub(crate) mod tests {
         .unwrap();
         let dest = temp.path().join("libexec/llama.cpp/b10516/darwin-arm64");
         extract_from_tarball(
+            temp.path(),
             &bytes,
             &dest,
             &crate::capsule_record::AdmittedRow::for_test("fixture", &info),
@@ -6179,6 +6233,7 @@ pub(crate) mod tests {
         verify_checksum("media-tools", &archive_bytes, info).unwrap();
         let dest = data.join("tools/media-tools");
         extract_from_tarball(
+            &data,
             &archive_bytes,
             &dest,
             &crate::capsule_record::AdmittedRow::for_test("fixture", info),
@@ -8622,6 +8677,7 @@ pub(crate) mod tests {
         let binary = data_dir.join("bin/kubo");
         let capsule = data_dir.join("capsules/kubo");
         extract_from_tarball(
+            &data_dir,
             &bytes,
             &binary,
             &crate::capsule_record::AdmittedRow::for_test("fixture", info),
@@ -8629,6 +8685,7 @@ pub(crate) mod tests {
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         extract_from_tarball(
+            &data_dir,
             &bytes,
             &capsule,
             &crate::capsule_record::AdmittedRow::for_test("fixture", metadata_info),
@@ -8666,6 +8723,7 @@ pub(crate) mod tests {
         ));
         // A fresh install binds the record from the same verified archive.
         extract_from_tarball(
+            &data_dir,
             &bytes,
             &capsule,
             &crate::capsule_record::AdmittedRow::for_test("fixture", metadata_info),
@@ -11014,5 +11072,343 @@ pub(crate) mod tests {
             install_signed_model_catalog(&data_dir, &manifest, &source_dir.join("components.json"))
                 .unwrap_err();
         assert!(err.to_string().contains("does not match the pinned"));
+    }
+
+    use std::str::FromStr;
+
+    pub(super) fn tree_snapshot(root: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    found.push(format!("{rel}/"));
+                    walk(root, &path, found);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    let hash = hex::encode(sha2::Sha256::digest(&bytes));
+                    found.push(format!("{rel}:{hash}"));
+                }
+            }
+        }
+        if root.exists() {
+            walk(root, root, &mut found);
+        }
+        found
+    }
+
+    fn home_manifest() -> serde_json::Value {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/home/capsule.json");
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+    }
+
+    fn write_home_tree(dir: &Path, manifest: &serde_json::Value) {
+        fs::create_dir_all(dir.join("browser")).unwrap();
+        fs::write(
+            dir.join("capsule.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("browser/index.html"), b"<p>home</p>").unwrap();
+    }
+
+    pub(super) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        fn add(
+            archive: &mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
+            dir: &Path,
+            prefix: &str,
+        ) {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+                if path.is_dir() {
+                    add(archive, &path, &name);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(bytes.len() as u64);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    archive
+                        .append_data(&mut header, &name, bytes.as_slice())
+                        .unwrap();
+                }
+            }
+        }
+        add(&mut archive, dir, prefix);
+        archive.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn extract_row(bytes: &[u8]) -> crate::capsule_record::AdmittedRow {
+        let info: PlatformInfo = serde_json::from_value(serde_json::json!({
+            "release_path": "bundle.tar.gz",
+            "install_path": "capsules/home",
+            "extract_path": "pkg",
+            "checksum": format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+        }))
+        .unwrap();
+        crate::capsule_record::AdmittedRow::for_test("home", &info)
+    }
+
+    fn install_tree(
+        data: &Path,
+        manifest: &serde_json::Value,
+    ) -> (Vec<u8>, PathBuf, crate::capsule_record::AdmittedRow) {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("pkg");
+        write_home_tree(&folder, manifest);
+        let bytes = pack_tree(&folder, "pkg");
+        let row = extract_row(&bytes);
+        let dest = data.join("capsules/home");
+        (bytes, dest, row)
+    }
+
+    /// Stages a content bundle under `data` and returns its CID. The signature
+    /// is the release key when `key_byte` is 71.
+    fn stage_dependency(data: &Path, payload: &[u8], key_byte: u8) -> String {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("pinned-dep");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("payload.bin"), payload).unwrap();
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "pinned-dep",
+                "version": "0.1.0",
+                "role": "content",
+                "type": "data",
+                "projections": ["content"],
+                "entrypoint": "payload.bin"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let trust = elastos_runtime::signature::SignatureVerifier::new();
+        let walked = crate::bundle_admission::verify_bundle_closure(
+            &folder,
+            &trust,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            None,
+        )
+        .unwrap();
+        let cid = walked.bundle.cid().to_string();
+        let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
+        copy_dir_recursive(
+            &folder,
+            &crate::bundle_admission::bundle_slot(data, &parsed),
+        )
+        .unwrap();
+        let key = crate::bundle_admission::tests::key(key_byte);
+        fs::write(
+            crate::bundle_admission::bundle_signature_path(data, &parsed),
+            crate::bundle_admission::tests::signed(&cid, &key),
+        )
+        .unwrap();
+        cid
+    }
+
+    fn stranger_config() -> String {
+        let key = crate::bundle_admission::tests::key(9);
+        format!(
+            "trusted_keys = [\"{}\"]\n",
+            hex::encode(key.verifying_key().to_bytes())
+        )
+    }
+
+    /// A real Home manifest, which a start refuses, installs with a pin.
+    #[test]
+    fn a_real_release_tarball_with_a_pinned_dependency_installs() {
+        let home = crate::installed_release::tests::Fixture::new();
+        let cid = stage_dependency(&home.data, b"pinned", 71);
+        let mut manifest = home_manifest();
+        manifest["requires"] = serde_json::json!([{
+            "name": "pinned-dep",
+            "kind": "capsule",
+            "cid": cid
+        }]);
+        let config = stranger_config();
+        fs::write(home.data.join("config.toml"), &config).unwrap();
+        let (bytes, dest, row) = install_tree(&home.data, &manifest);
+        extract_from_tarball(&home.data, &bytes, &dest, &row).unwrap();
+        let installed = fs::read_to_string(dest.join("capsule.json")).unwrap();
+        assert!(installed.contains("web-projection"), "{installed}");
+        assert!(installed.contains(&cid), "{installed}");
+        assert_eq!(
+            fs::read(home.data.join("config.toml")).unwrap(),
+            config.as_bytes()
+        );
+        assert!(dest.join("browser/index.html").is_file());
+    }
+
+    /// The pin names `pinned-dep`. Changing that bundle after the pin is a
+    /// refusal by that name, and the Home is left as it was.
+    #[test]
+    fn a_dependency_changed_after_its_pin_is_refused_by_name_and_writes_nothing() {
+        let home = crate::installed_release::tests::Fixture::new();
+        let cid = stage_dependency(&home.data, b"original", 71);
+        let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
+        let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+        fs::write(slot.join("payload.bin"), b"changed").unwrap();
+        let mut manifest = home_manifest();
+        manifest["requires"] = serde_json::json!([{
+            "name": "pinned-dep",
+            "kind": "capsule",
+            "cid": cid
+        }]);
+        let before = tree_snapshot(&home.data);
+        let (bytes, dest, row) = install_tree(&home.data, &manifest);
+        let error = extract_from_tarball(&home.data, &bytes, &dest, &row).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("pinned-dep"), "{text}");
+        assert!(text.contains("bundle_cid_mismatch"), "{text}");
+        assert!(!dest.exists(), "{}", dest.display());
+        assert!(!home.data.join("config.toml").exists());
+        assert_eq!(tree_snapshot(&home.data), before);
+    }
+
+    #[test]
+    fn an_unpinned_requirement_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        let mut manifest = home_manifest();
+        manifest["requires"] = serde_json::json!([{"name": "loose", "kind": "capsule"}]);
+        let before = tree_snapshot(data.path());
+        let (bytes, dest, row) = install_tree(data.path(), &manifest);
+        let error = extract_from_tarball(data.path(), &bytes, &dest, &row).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("bundle_requirement_unpinned"), "{text}");
+        assert!(text.contains("loose"), "{text}");
+        assert!(!dest.exists());
+        assert!(!data.path().join("config.toml").exists());
+        assert_eq!(tree_snapshot(data.path()), before);
+    }
+
+    #[test]
+    fn a_bundle_with_no_requires_installs() {
+        let data = tempfile::tempdir().unwrap();
+        let manifest = home_manifest();
+        assert_eq!(manifest["requires"].as_array().unwrap().len(), 0);
+        let (bytes, dest, row) = install_tree(data.path(), &manifest);
+        extract_from_tarball(data.path(), &bytes, &dest, &row).unwrap();
+        assert_eq!(
+            fs::read(dest.join("browser/index.html")).unwrap(),
+            b"<p>home</p>"
+        );
+        assert!(!data.path().join("config.toml").exists());
+    }
+
+    #[test]
+    fn a_closure_over_the_budget_is_refused() {
+        let home = crate::installed_release::tests::Fixture::new();
+        let cid = stage_dependency(&home.data, &vec![b'x'; 8_000], 71);
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("root");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("payload.bin"), b"root").unwrap();
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "root",
+                "version": "0.1.0",
+                "role": "content",
+                "type": "data",
+                "projections": ["content"],
+                "entrypoint": "payload.bin",
+                "requires": [{"name": "pinned-dep", "kind": "capsule", "cid": cid}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let trust = release_trust(&home.data).unwrap();
+        let measured = crate::bundle_admission::verify_bundle_closure(
+            &folder,
+            &trust,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            None,
+        )
+        .unwrap();
+        let budget = elastos_bundle_identity::Budget {
+            max_entries: crate::bundle_admission::BUNDLE_WALK_BUDGET.max_entries,
+            max_total_bytes: measured.report.bytes + 64,
+            max_depth: crate::bundle_admission::BUNDLE_WALK_BUDGET.max_depth,
+            max_path_bytes: crate::bundle_admission::BUNDLE_WALK_BUDGET.max_path_bytes,
+        };
+        let refused = crate::bundle_admission::verify_bundle_closure(
+            &folder,
+            &trust,
+            budget,
+            Some(&home.data),
+        )
+        .unwrap_err();
+        let text = refused.to_string();
+        assert!(text.contains("bundle_walk_over_budget"), "{text}");
+        assert!(text.contains("pinned-dep"), "{text}");
+        let dest = home.data.join("out");
+        let before = tree_snapshot(&home.data);
+        let error = publish_checked_dir(&home.data, &folder, &dest, budget).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("bundle_walk_over_budget"), "{text}");
+        assert!(!dest.exists());
+        assert_eq!(tree_snapshot(&home.data), before);
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let folder = data.path().join("bundle");
+        fs::create_dir(&folder).unwrap();
+        let manifest = folder.join("capsule.json");
+        fs::write(
+            &manifest,
+            br#"{"schema":"elastos.capsule/v1","name":"plain","version":"0.1.0","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"}"#,
+        )
+        .unwrap();
+        fs::write(folder.join("payload.bin"), b"bytes").unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+        let trust = elastos_runtime::signature::SignatureVerifier::new();
+        let refused = crate::bundle_admission::verify_bundle_closure(
+            &folder,
+            &trust,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            Some(data.path()),
+        )
+        .unwrap_err();
+        let text = refused.to_string();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(text.contains("bundle_walk_unreadable"), "{text}");
+        let dest = data.path().join("out");
+        let before = tree_snapshot(data.path());
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = publish_checked_dir(
+            data.path(),
+            &folder,
+            &dest,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        )
+        .unwrap_err();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!dest.exists(), "{error:#}");
+        assert_eq!(tree_snapshot(data.path()), before);
+        assert!(!data.path().join("config.toml").exists());
     }
 }

@@ -4279,7 +4279,7 @@ impl Runtime {
         // The one walk of the slot, shared with install. The manifest and
         // the component below come from this value; the slot is not read
         // again. A start walks this folder only and admits each pin itself.
-        let walked = bundle_admission::verify_bundle_closure(&slot, *left)?;
+        let walked = bundle_admission::verify_bundle_closure(&slot, trust, *left, None)?;
         let bundle = walked.bundle;
         let report = walked.report;
         after_walk(asked);

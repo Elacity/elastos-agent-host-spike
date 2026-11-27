@@ -562,12 +562,36 @@ async fn judge_closure_async<
     Ok(())
 }
 
-/// Walks `folder` once.
+/// Walks `folder` once. With `store`, [`judge_closure`] follows each pin
+/// that names a CID already in that store.
 pub(crate) fn verify_bundle_closure(
     folder: &Path,
+    trust: &SignatureVerifier,
     budget: Budget,
+    store: Option<&Path>,
 ) -> Result<WalkedBundle, BundleRefusal> {
-    walk_folder(folder, budget)
+    let walked = walk_folder(folder, budget)?;
+    if let Some(store) = store {
+        let root_pin = walked.bundle.cid().to_string();
+        close_pinned(
+            &root_pin,
+            walked.bundle.manifest_name(),
+            walked
+                .bundle
+                .entry(MANIFEST_FILE)
+                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
+            trust,
+            budget_after(budget, &walked.report),
+            store,
+        )?;
+    }
+    Ok(walked)
+}
+
+pub(crate) fn budget_after(mut budget: Budget, report: &WalkReport) -> Budget {
+    budget.max_entries = budget.max_entries.saturating_sub(report.entries);
+    budget.max_total_bytes = budget.max_total_bytes.saturating_sub(report.bytes);
+    budget
 }
 
 pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle, BundleRefusal> {
@@ -575,6 +599,95 @@ pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle,
     let bundle =
         checked_bundle_within_reported(folder, budget, &mut report).map_err(walk_refusal)?;
     Ok(WalkedBundle { bundle, report })
+}
+
+/// The pinned closure of a folder already walked. `budget` is what that walk left.
+fn close_pinned(
+    root_pin: &str,
+    root_name: &str,
+    manifest: &[u8],
+    trust: &SignatureVerifier,
+    mut budget: Budget,
+    store: &Path,
+) -> Result<(), BundleRefusal> {
+    let pins = requirement_pins(manifest)?
+        .into_iter()
+        .map(|(name, pin)| (name, pin, ()))
+        .collect();
+    judge_closure(root_pin, root_name, pins, (), |_, name, pin, _| {
+        let cid = pin
+            .parse::<LabCid>()
+            .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
+        let slot = bundle_slot(store, &cid);
+        if !slot.exists() {
+            return Err(BundleRefusal::Missing(cid.to_string()));
+        }
+        let walked = walk_folder(&slot, budget)?;
+        if walked.bundle.cid().to_string() != pin {
+            return Err(BundleRefusal::CidMismatch {
+                asked: pin.to_string(),
+                computed: walked.bundle.cid().to_string(),
+            });
+        }
+        check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+        budget = budget_after(budget, &walked.report);
+        if walked.bundle.manifest_name() != name {
+            return Err(BundleRefusal::RequirementMismatch(
+                walked.bundle.manifest_name().to_string(),
+            ));
+        }
+        Ok(requirement_pins(
+            walked
+                .bundle
+                .entry(MANIFEST_FILE)
+                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
+        )?
+        .into_iter()
+        .map(|(child_name, child_pin)| (child_name, child_pin, ()))
+        .collect())
+    })
+}
+
+fn plain_requirement(name: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+    !matches!(name, "" | "." | "..") && name.bytes().all(plain)
+}
+
+fn requirement_pins(bytes: &[u8]) -> Result<Vec<(String, String)>, BundleRefusal> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| walk_refusal(Refusal::ManifestUnparsed(error.to_string())))?;
+    let Some(requires) = value.get("requires").and_then(|list| list.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut pins = Vec::new();
+    for requirement in requires {
+        let name = requirement
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("");
+        if !plain_requirement(name) {
+            return Err(BundleRefusal::RequirementNameInvalid(name.to_string()));
+        }
+        let Some(cid) = requirement.get("cid") else {
+            return Err(BundleRefusal::RequirementUnpinned(name.to_owned()));
+        };
+        let Some(pin) = cid.as_str() else {
+            return Err(release_walk(
+                name,
+                "bundle_pin_form_invalid",
+                "cid is not text",
+            ));
+        };
+        pins.push((name.to_owned(), pin.to_owned()));
+    }
+    Ok(pins)
+}
+
+fn release_walk(name: &str, code: &'static str, detail: &str) -> BundleRefusal {
+    BundleRefusal::Walk {
+        code,
+        detail: format!("{name}: {detail}"),
+    }
 }
 
 /// The keys of `capsule.json` that a start by CID takes. It is a closed
