@@ -230,6 +230,9 @@ pub(crate) fn component_folder_requires_refusal(
 /// with no configured Home store.
 struct FolderStart {
     manifest: CapsuleManifest,
+    manifest_bytes: Vec<u8>,
+    #[cfg(unix)]
+    left: Budget,
     cid: LabCid,
     entrypoint: Vec<u8>,
     data_dir: Option<PathBuf>,
@@ -3722,6 +3725,12 @@ impl Runtime {
             Some(start) => (Some(start.cid), start.data_dir.clone()),
             None => (None, None),
         };
+        let folder_manifest = folder_start
+            .as_ref()
+            .map(|start| start.manifest_bytes.clone())
+            .unwrap_or_default();
+        #[cfg(unix)]
+        let folder_left = folder_start.as_ref().map(|start| start.left);
         // `dev_unsigned` marks the one case with no walk: a dev mode folder
         // start. Its load is the dev-only one, not the checked one.
         let (admitted_bytes, dev_unsigned) = if manifest.is_component_capsule() {
@@ -3746,10 +3755,38 @@ impl Runtime {
         let signer = self
             .verify_capsule_signature(&manifest, path, admitted_bytes.as_deref())
             .await?;
-        // A folder manifest has no dependency CID field. Only the by-CID
-        // entry can verify a signed dependency closure; refuse loose members
-        // before the component provider receives any bytes.
-        if let Some(text) = component_folder_requires_refusal(admitted_launch, &manifest) {
+        // A release folder resolves its dependencies against the installed release.
+        // Other folder starts keep the pinned-bundle admission rule.
+        #[cfg(unix)]
+        let closed_release = if let (Some(data), Some(cid), Some(left)) =
+            (folder_data_dir.as_deref(), folder_cid, folder_left)
+        {
+            let pins = crate::setup::installed_release_pins(data)
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+            if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+                bundle_admission::judge_release_closure(
+                    &cid.to_string(),
+                    &manifest.name,
+                    &folder_manifest,
+                    &crate::setup::release_trust(data)
+                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+                    left,
+                    data,
+                    Some(&pins),
+                )
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let closed_release = false;
+        if let Some(text) =
+            component_folder_requires_refusal(admitted_launch || closed_release, &manifest)
+        {
             return Err(ElastosError::InvalidManifest(text));
         }
         if let Some(bytes) = &admitted_bytes {
@@ -3872,6 +3909,9 @@ impl Runtime {
                     refusal
                 ))
             })?;
+        #[cfg(unix)]
+        let left =
+            bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
         let bundle = walked.bundle;
         after_walk(&bundle);
         let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
@@ -3895,6 +3935,9 @@ impl Runtime {
         })?;
         Ok(Some(FolderStart {
             manifest,
+            manifest_bytes: manifest_bytes.to_vec(),
+            #[cfg(unix)]
+            left,
             cid: bundle.cid(),
             entrypoint: entrypoint.to_vec(),
             data_dir,

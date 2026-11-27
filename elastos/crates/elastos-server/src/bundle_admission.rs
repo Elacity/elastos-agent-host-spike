@@ -609,17 +609,26 @@ pub(crate) async fn verify_bundle_closure_async(
     Ok(walked)
 }
 
-pub(crate) fn budget_after(mut budget: Budget, report: &WalkReport) -> Budget {
-    budget.max_entries = budget.max_entries.saturating_sub(report.entries);
-    budget.max_total_bytes = budget.max_total_bytes.saturating_sub(report.bytes);
-    budget
-}
-
-pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle, BundleRefusal> {
-    let mut report = WalkReport::default();
-    let bundle =
-        checked_bundle_within_reported(folder, budget, &mut report).map_err(walk_refusal)?;
-    Ok(WalkedBundle { bundle, report })
+/// Requirements of a root already walked. `budget` is what the root walk left.
+#[cfg(unix)]
+pub(crate) fn judge_release_closure(
+    root_pin: &str,
+    root_name: &str,
+    manifest: &[u8],
+    trust: &SignatureVerifier,
+    budget: Budget,
+    store: &Path,
+    release: Option<&crate::capsule_record::ReleasePins>,
+) -> Result<(), BundleRefusal> {
+    futures_lite::future::block_on(close_release(
+        (root_pin, root_name, manifest),
+        trust,
+        budget,
+        store,
+        release,
+        None,
+        store,
+    ))
 }
 
 async fn close_release(
@@ -702,6 +711,19 @@ async fn close_release(
         .1
         .publish()
         .map_err(|error| release_refusal(root_name, &error))
+}
+
+pub(crate) fn budget_after(mut budget: Budget, report: &WalkReport) -> Budget {
+    budget.max_entries = budget.max_entries.saturating_sub(report.entries);
+    budget.max_total_bytes = budget.max_total_bytes.saturating_sub(report.bytes);
+    budget
+}
+
+pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle, BundleRefusal> {
+    let mut report = WalkReport::default();
+    let bundle =
+        checked_bundle_within_reported(folder, budget, &mut report).map_err(walk_refusal)?;
+    Ok(WalkedBundle { bundle, report })
 }
 
 fn plain_requirement(name: &str) -> bool {

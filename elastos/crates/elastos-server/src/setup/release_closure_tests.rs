@@ -618,6 +618,65 @@ async fn an_update_closes_over_the_next_release_in_private_staging() {
     assert_eq!(tree_snapshot(&home.data), before);
 }
 
+#[tokio::test]
+async fn an_installed_release_component_starts_with_its_closed_dependencies() {
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("root")).unwrap();
+    manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+    let wasm = crate::runtime::tests::quiet_component();
+    let root = pack_manifest(
+        &manifest,
+        &[(manifest["entrypoint"].as_str().unwrap(), &wasm)],
+    );
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, served) = signed_closure_fixture(
+        &[("root".into(), root.clone()), ("dep".into(), dep)],
+        &[],
+        &[],
+    );
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve("root", false).unwrap();
+    let row = admission.row("root", resolved.info()).unwrap();
+    let dest = home.data.join("capsules/root");
+    extract_release_tarball(
+        &home.data,
+        &home.data,
+        &root,
+        &dest,
+        &row,
+        Some(&fixture_fetch(served)),
+    )
+    .await
+    .unwrap();
+    write_platform_cache_metadata(row.info(), &dest).unwrap();
+    record_install_cid(&home.data, &dest, &dest);
+    let runtime = crate::runtime::Runtime::with_providers_and_component(
+        std::sync::Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.data.clone())
+                .await
+                .unwrap(),
+        ),
+        Vec::new(),
+        Some(std::sync::Arc::new(
+            elastos_compute::providers::ComponentProvider::new(),
+        )),
+    );
+    runtime
+        .configure_capsule_admission(&home.data, &[], false)
+        .await
+        .unwrap();
+    runtime.run_local(&dest, Vec::new()).await.unwrap();
+    fs::write(home.data.join("capsules/dep/payload.bin"), b"changed").unwrap();
+    let error = runtime
+        .run_local(&dest, Vec::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("bundle_release_bytes") && error.contains("dep"),
+        "{error}"
+    );
+}
 async fn install_row(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,

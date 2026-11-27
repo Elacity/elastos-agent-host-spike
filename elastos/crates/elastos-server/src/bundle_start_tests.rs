@@ -1570,7 +1570,11 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     // gate's two walks name the same constant. What is left starts as that
     // budget and is changed at two places, each of which only takes away
     // from it.
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 3);
+    // Folder admission also subtracts its reported root walk from that budget.
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 4);
+    assert!(
+        production.contains("budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report)")
+    );
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
     assert_eq!(production.matches(handed_over).count(), 1);
