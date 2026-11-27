@@ -17,13 +17,17 @@ use std::sync::LazyLock;
 
 use ed25519_dalek::{Signature, VerifyingKey};
 
-use elastos_bundle_identity::{Budget, CheckedBundle, LabCid, Refusal, MANIFEST_FILE};
+use elastos_bundle_identity::{
+    checked_bundle_within_reported, Budget, CheckedBundle, LabCid, Refusal, WalkReport,
+    MANIFEST_FILE,
+};
 use elastos_common::{
     CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, PinnedManifest,
     PinnedManifestError, ELASTOS_BUS_V1_CONTRACT,
 };
 use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
+use serde::de::Error as _;
 use serde::Deserialize;
 
 // The lab's own refusals (its test signatures, records and platform variants)
@@ -453,6 +457,126 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct WalkedBundle {
+    pub bundle: CheckedBundle,
+    pub report: WalkReport,
+}
+
+struct SeenPin {
+    name: String,
+    depth: usize,
+    pins: Vec<(String, String)>,
+}
+
+/// Depth, cycles and the member cap for a start and an install. `open` runs
+/// the first time a pin is reached. A later reach at a greater depth measures
+/// that pin's own pins again and does not open it again.
+pub(crate) fn judge_closure<T: Clone>(
+    root_pin: &str,
+    root_name: &str,
+    root_pins: Vec<(String, String, T)>,
+    deeper: T,
+    mut open: impl FnMut(usize, &str, &str, T) -> Result<Vec<(String, String, T)>, BundleRefusal>,
+) -> Result<(), BundleRefusal> {
+    futures_lite::future::block_on(judge_closure_async(
+        root_pin,
+        root_name,
+        root_pins,
+        deeper,
+        |depth, name, pin, token| std::future::ready(open(depth, &name, &pin, token)),
+    ))
+}
+
+async fn judge_closure_async<
+    T: Clone,
+    F: std::future::Future<Output = Result<Vec<(String, String, T)>, BundleRefusal>>,
+>(
+    root_pin: &str,
+    root_name: &str,
+    root_pins: Vec<(String, String, T)>,
+    deeper: T,
+    mut open: impl FnMut(usize, String, String, T) -> F,
+) -> Result<(), BundleRefusal> {
+    let stored = |pins: &[(String, String, T)]| {
+        pins.iter()
+            .map(|(name, pin, _)| (name.clone(), pin.clone()))
+            .collect()
+    };
+    let mut seen: BTreeMap<String, SeenPin> = BTreeMap::new();
+    seen.insert(
+        root_pin.to_string(),
+        SeenPin {
+            name: root_name.to_string(),
+            depth: 1,
+            pins: stored(&root_pins),
+        },
+    );
+    let mut pending = Vec::new();
+    for (name, pin, token) in root_pins.into_iter().rev() {
+        pending.push((2, name, pin, token));
+    }
+    let mut members = 1usize;
+    while let Some((depth, name, pin, token)) = pending.pop() {
+        let refused = |refusal| BundleRefusal::Requirement {
+            name: name.clone(),
+            refusal: Box::new(refusal),
+        };
+        if depth > CLOSURE_MAX_DEPTH {
+            return Err(refused(BundleRefusal::ClosureTooDeep));
+        }
+        if let Some(seen_pin) = seen.get_mut(&pin) {
+            if seen_pin.name != name {
+                return Err(refused(BundleRefusal::RequirementMismatch(
+                    seen_pin.name.clone(),
+                )));
+            }
+            if depth > seen_pin.depth {
+                seen_pin.depth = depth;
+                let again = seen_pin.pins.clone();
+                for (child_name, child_pin) in again.into_iter().rev() {
+                    pending.push((depth + 1, child_name, child_pin, deeper.clone()));
+                }
+            }
+            continue;
+        }
+        members += 1;
+        if members > CLOSURE_MAX_MEMBERS {
+            return Err(refused(BundleRefusal::ClosureTooMany));
+        }
+        let children = open(depth, name.clone(), pin.clone(), token)
+            .await
+            .map_err(refused)?;
+        seen.insert(
+            pin,
+            SeenPin {
+                name,
+                depth,
+                pins: stored(&children),
+            },
+        );
+        for (child_name, child_pin, child_token) in children.into_iter().rev() {
+            pending.push((depth + 1, child_name, child_pin, child_token));
+        }
+    }
+    Ok(())
+}
+
+/// Walks `folder` once.
+pub(crate) fn verify_bundle_closure(
+    folder: &Path,
+    budget: Budget,
+) -> Result<WalkedBundle, BundleRefusal> {
+    walk_folder(folder, budget)
+}
+
+pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle, BundleRefusal> {
+    let mut report = WalkReport::default();
+    let bundle =
+        checked_bundle_within_reported(folder, budget, &mut report).map_err(walk_refusal)?;
+    Ok(WalkedBundle { bundle, report })
+}
+
 /// The keys of `capsule.json` that a start by CID takes. It is a closed
 /// list: a key that is not on it is refused by name, whatever its value, so
 /// a key the manifest format gains later is refused until this list names it.
@@ -554,11 +678,34 @@ pub struct AdmittedBundle {
     pub pins: Vec<(String, String)>,
 }
 
+pub(crate) fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_json::Error> {
+    if let Err(error) = PinnedManifest::parse(bytes) {
+        let text = match error {
+            PinnedManifestError::Unparsed(text) | PinnedManifestError::Invalid(text) => text,
+            PinnedManifestError::Pin { code, requirement } => format!("{code}: {requirement}"),
+        };
+        return Err(serde_json::Error::custom(text));
+    }
+    if let Ok(manifest) = serde_json::from_slice(bytes) {
+        return Ok(manifest);
+    }
+    let mut unpinned: serde_json::Value = serde_json::from_slice(bytes)?;
+    let requires = unpinned
+        .get_mut("requires")
+        .and_then(|it| it.as_array_mut());
+    for requirement in requires.into_iter().flatten() {
+        if let Some(requirement) = requirement.as_object_mut() {
+            requirement.remove("cid");
+        }
+    }
+    serde_json::from_value(unpinned)
+}
+
 /// Decide, from the walked bytes alone, whether a start by CID takes this
 /// bundle's manifest. The order: every key as written is on
 /// [`BUNDLE_MANIFEST_KEYS`], before the manifest is parsed as a type; the
 /// Runtime's reader of a manifest that may pin checks the pins and gives
-/// them; here, and nowhere else in the server, the pins are then taken off
+/// them; [`ordinary_manifest`] is the one place the pins are then taken off
 /// and the ordinary manifest type parses and validates what is left, so the
 /// manifest that can start exists only beside its pins, in the value this
 /// returns; it is one of the three kinds (passive content, a page that asks
@@ -595,24 +742,8 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         .to_vec();
     // The manifest that can start is read here, from the same bytes, by the
     // ordinary type, which refuses a pin: so the pins, which that reader
-    // has checked and `pins` now holds, are taken off first. Without a pin
-    // the bytes are read as they are.
-    let manifest: CapsuleManifest = if pins.is_empty() {
-        serde_json::from_slice(bytes)
-    } else {
-        let mut unpinned: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-        let requires = unpinned
-            .get_mut("requires")
-            .and_then(|it| it.as_array_mut());
-        for requirement in requires.into_iter().flatten() {
-            if let Some(requirement) = requirement.as_object_mut() {
-                requirement.remove("cid");
-            }
-        }
-        serde_json::from_value(unpinned)
-    }
-    .map_err(|error| invalid(error.to_string()))?;
+    // has checked and `pins` now holds, are taken off first.
+    let manifest = ordinary_manifest(bytes).map_err(|error| invalid(error.to_string()))?;
     manifest.validate().map_err(invalid)?;
     // An ask names something under its scheme. One that, read as the bridge
     // reads a pattern, covers two different names directly under the scheme
@@ -710,6 +841,76 @@ pub(crate) mod tests {
 
     pub(crate) fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
+    }
+
+    #[test]
+    fn a_cycle_and_a_depth_six_diamond_are_the_same_refusal() {
+        let cycle = judge_closure(
+            "X",
+            "X",
+            vec![("A".to_string(), "A".to_string(), ())],
+            (),
+            |_, _, pin, _| match pin {
+                "A" => Ok(vec![("X".to_string(), "X".to_string(), ())]),
+                "X" => Ok(vec![("A".to_string(), "A".to_string(), ())]),
+                _ => Ok(Vec::new()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            cycle.to_string(),
+            "bundle_closure_too_deep: a pin sits below depth 4 (requirement X)"
+        );
+        // R -> X -> Y -> Z, and R -> A -> B -> X. X is met again at depth 4,
+        // so Y is measured at depth 5. Z would sit at depth 6.
+        let pins = [
+            ("X", vec![("Y", "Y")]),
+            ("Y", vec![("Z", "Z")]),
+            ("A", vec![("B", "B")]),
+            ("B", vec![("X", "X")]),
+        ];
+        let diamond = judge_closure(
+            "R",
+            "R",
+            vec![
+                ("X".to_string(), "X".to_string(), ()),
+                ("A".to_string(), "A".to_string(), ()),
+            ],
+            (),
+            |_, _, pin, _| {
+                let children = pins
+                    .iter()
+                    .find(|(name, _)| *name == pin)
+                    .map(|(_, children)| children.as_slice())
+                    .unwrap_or(&[]);
+                Ok(children
+                    .iter()
+                    .map(|(name, child)| (name.to_string(), child.to_string(), ()))
+                    .collect())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            diamond.to_string(),
+            "bundle_closure_too_deep: a pin sits below depth 4 (requirement Y)"
+        );
+        assert_eq!(cycle.code(), diamond.code());
+        let runtime = include_str!("runtime.rs");
+        assert!(runtime.contains("judge_closure("));
+        assert!(!runtime.contains("seen.get_mut"));
+        let old_walker = ["fn follow", "_pin("].concat();
+        assert!(!include_str!("bundle_admission.rs").contains(&old_walker));
+    }
+
+    #[test]
+    fn ordinary_manifest_refuses_a_bad_pin_before_it_strips_one() {
+        let numeric = br#"{"requires":[{"name":"dep","kind":"capsule","cid":123}]}"#;
+        let error = ordinary_manifest(numeric).unwrap_err().to_string();
+        assert!(error.contains("dep"), "{error}");
+        let repeated = format!(
+            r#"{{"name":"n","name":"n","schema":"elastos.capsule/v1","version":"0.1.0","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin","requires":[{{"name":"dep","kind":"capsule","cid":"{CID_A}"}}]}}"#
+        );
+        assert!(ordinary_manifest(repeated.as_bytes()).is_err());
     }
 
     pub(crate) fn did(key: &VerifyingKey) -> String {

@@ -728,8 +728,9 @@ mod tests {
                 // is left of one budget. That this budget is the server's,
                 // and that it only shrinks, is held by the start's own pin
                 // (`the_start_by_cid_reads_each_slot_once_and_fetches_nothing`).
-                let what_is_left = file.ends_with("runtime.rs")
-                    && (line.contains("(&slot, *left)") || line.contains("(&slot, *left,"));
+                let closure_walk = ["checked_bundle", "_within_reported(folder, budget,"].concat();
+                let what_is_left =
+                    file.ends_with("bundle_admission.rs") && line.contains(&closure_walk);
                 // The reported walk takes the report after the budget, so the
                 // budget is followed by a comma there and by `)` on the others.
                 let server_budget =
@@ -745,13 +746,12 @@ mod tests {
             }
         }
         // Staging makes four (the name, the source, a slot that is there,
-        // the slot it wrote); the start by CID makes one, of each slot; agent
-        // admission makes two (the installed Agent Host at creation, and the
-        // launch folder, walked once and loaded from that walk); an install
-        // makes one, of the folder it wrote, for its record; and the folder
-        // gate makes two (the folder a start loads, and the by-CID slot it
-        // accepts).
-        assert_eq!(walks, 10, "the walks the server makes");
+        // the slot it wrote). The closure verifier makes the one walk under
+        // what is left: a start calls it for each slot, and the folder gate
+        // calls it for the loaded folder. Agent admission makes two. An
+        // install makes one, of the folder it wrote. The folder gate still
+        // walks the by-CID slot it accepts.
+        assert_eq!(walks, 9, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
     }
 }

@@ -1476,13 +1476,12 @@ fn binds() -> Vec<Bind> {
     }
     // Joined at run time, so this file never holds the text that
     // `the_server_walks_a_bundle_only_under_its_budget` scans the server for.
-    let within = ["checked_bundle", "_within("].concat();
     let within_reported = ["checked_bundle", "_within_reported("].concat();
     binds.push(Bind {
         file: "elastos-server/src/runtime.rs",
         function: "walk_folder_start",
         call: String::new(),
-        needle: within,
+        needle: within_reported.clone(),
     });
     for needle in [
         within_reported,

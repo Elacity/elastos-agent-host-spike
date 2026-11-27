@@ -1492,7 +1492,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         &body[..body.find("\n    }\n").unwrap()]
     };
     let start = body_of("pub(crate) async fn start_by_bundle(");
-    let member = body_of("async fn admit_closure_member(");
+    let member = body_of("fn admit_closure_member(");
     // The first `pub(crate) fn check(` in the file is not the maker. The
     // impl that owns the type is the anchor, and the close matches that
     // function's own indent.
@@ -1500,9 +1500,15 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let maker = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
     let walk = ["checked_bundle", "_within_reported("].concat();
     assert_eq!(start.matches(&walk).count(), 0);
-    // The walk, then the moment after it, then the one maker. The CID, the
-    // signature, the manifest and the imports are that maker, in that order.
-    let walked = [walk.as_str(), "after_walk(asked)", "VerifiedBundle::check("];
+    assert_eq!(member.matches(&walk).count(), 0);
+    // The one walk lives in the closure verifier. The member calls it, then
+    // the moment after it, then the one maker. The CID, the signature, the
+    // manifest and the imports are that maker, in that order.
+    let walked = [
+        "verify_bundle_closure(",
+        "after_walk(asked)",
+        "VerifiedBundle::check(",
+    ];
     let walked_at: Vec<usize> = walked
         .iter()
         .map(|text| {

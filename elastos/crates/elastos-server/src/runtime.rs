@@ -9,10 +9,7 @@ use tokio::sync::RwLock;
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
-use elastos_bundle_identity::{
-    checked_bundle_within, checked_bundle_within_reported, Budget, CheckedBundle, LabCid,
-    WalkReport,
-};
+use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
@@ -207,6 +204,23 @@ enum UnsignedCapsules {
     /// Unsigned capsules are refused. The Home's data dir is known once
     /// admission is configured; a Runtime that was never configured has none.
     Refused(Option<PathBuf>),
+}
+
+/// A folder start of a component refuses a requirement: that closure is the
+/// by-CID start's and the install's. An admitted launch already walked its
+/// closure, so the loader does not refuse the requirement again.
+pub(crate) fn component_folder_requires_refusal(
+    admitted_launch: bool,
+    manifest: &CapsuleManifest,
+) -> Option<String> {
+    if admitted_launch {
+        return None;
+    }
+    manifest
+        .requires
+        .first()
+        .filter(|_| manifest.is_component_capsule())
+        .map(|requirement| format!("bundle_requirement_unpinned: {}", requirement.name))
 }
 
 /// A component folder start outside dev mode, as the folder gate's one walk
@@ -3735,15 +3749,8 @@ impl Runtime {
         // A folder manifest has no dependency CID field. Only the by-CID
         // entry can verify a signed dependency closure; refuse loose members
         // before the component provider receives any bytes.
-        if let Some(requirement) = manifest
-            .requires
-            .first()
-            .filter(|_| manifest.is_component_capsule())
-        {
-            return Err(ElastosError::InvalidManifest(format!(
-                "bundle_requirement_unpinned: {}",
-                requirement.name
-            )));
+        if let Some(text) = component_folder_requires_refusal(admitted_launch, &manifest) {
+            return Err(ElastosError::InvalidManifest(text));
         }
         if let Some(bytes) = &admitted_bytes {
             crate::component::validate_component_imports_for_manifest(bytes, &manifest)
@@ -3857,15 +3864,15 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let bundle = checked_bundle_within(path, bundle_admission::BUNDLE_WALK_BUDGET).map_err(
-            |refusal| {
+        let walked = bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
+            .map_err(|refusal| {
                 ElastosError::InvalidManifest(format!(
                     "Folder {} is not a bundle a folder start accepts: {}",
                     path.display(),
-                    bundle_admission::walk_refusal(refusal)
+                    refusal
                 ))
-            },
-        )?;
+            })?;
+        let bundle = walked.bundle;
         after_walk(&bundle);
         let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
             ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
@@ -4043,9 +4050,8 @@ impl Runtime {
         // until the last of them is judged: trust cannot change between two
         // bundles of one start. It is let go before anything is loaded.
         let trust = self.signature_verifier.read().await;
-        let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) = self
-            .admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)
-            .await?;
+        let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
+            self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
         // program pins programs. Content pins exactly one bundle, its
         // viewer, which must be a page. A page is reached through the
@@ -4057,14 +4063,6 @@ impl Runtime {
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
-        };
-        // The bundles it pins, and the ones those pin, in the manifests'
-        // order and depth first: each is held to the checks just made, then
-        // to its requirement's name and to the kind its place allows. The
-        // flag marks the one program a content's page pins: its core.
-        let below = |depth: usize, kind: BundleKind, core: bool, pins: Vec<(String, String)>| {
-            let pins = pins.into_iter().rev();
-            pins.map(move |(name, pin)| (depth + 1, kind, core, name, pin))
         };
         // For content, what its program may read while it runs: the files
         // this walk has just read, held for the launch. A content whose
@@ -4080,78 +4078,42 @@ impl Runtime {
             BundleKind::Program | BundleKind::Page => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
+        let root_pin = admitted.cid().to_string();
+        let root_name = admitted.manifest().name.clone();
         let pins = admitted.take_pins();
-        // Every bundle admitted so far, by its CID: the name it carries, the
-        // deepest place a pin has reached it at, and its own pins. The
-        // bundle asked for is kept with its pins like any other: a cycle of
-        // pins back to it cannot be built, and if one were, the measuring
-        // would go round until the depth limit refused it.
-        let root = (admitted.manifest().name.clone(), 1, pins.clone());
-        let mut seen = HashMap::from([(admitted.cid().to_string(), root)]);
-        let mut pending: Vec<_> = below(1, below_root, false, pins).collect();
-        let mut members = 1;
+        let child = (below_root, false);
+        let root_pins = pins
+            .into_iter()
+            .map(|(name, pin)| (name, pin, child))
+            .collect();
         // The page a content pins, by its name: the one the launch is for.
         let mut kept_page = None;
         // What starts: the program asked for or, under content, the core.
         let mut starts = (admitted.kind() == BundleKind::Program).then_some(admitted);
-        while let Some((depth, expected, core, name, pin)) = pending.pop() {
-            let refused = |refusal| BundleRefusal::Requirement {
-                name: name.clone(),
-                refusal: Box::new(refusal),
+        // Depth, cycles and the member cap are the install's judge. This
+        // start only admits each pin and holds it to the kind its place allows.
+        let mut admit_pin = |_, name: &str, pin: &str, (expected, core): (BundleKind, bool)| {
+            let pinned = pin
+                .parse::<LabCid>()
+                .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
+            let (mut member, _) = {
+                self.admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)?
             };
-            // No pin sits below the depth limit, whatever it pins: also a
-            // pin on a bundle this start has already admitted higher up.
-            if depth > bundle_admission::CLOSURE_MAX_DEPTH {
-                return Err(refused(BundleRefusal::ClosureTooDeep));
-            }
-            let Ok(pinned) = pin.parse::<LabCid>() else {
-                return Err(refused(BundleRefusal::CidFormInvalid(pin)));
-            };
-            // A bundle reached a second time, through another pin, was
-            // admitted on its first reach. Its name must be this
-            // requirement's too. It is not walked or counted again. Reached
-            // deeper than before, its own pins sit deeper too: they are
-            // measured again from here, out of memory, so that the depth
-            // limit does not turn on which pin the walk met first. Its kind
-            // needs no second look: content and its page could be reached
-            // again only by a cycle of pins, which then starts nothing, so
-            // what is reached twice is a program under a program, and what
-            // it pins are programs.
-            if let Some((carried, deepest, pins)) = seen.get_mut(&pinned.to_string()) {
-                if *carried != name {
-                    return Err(refused(BundleRefusal::RequirementMismatch(carried.clone())));
-                }
-                if depth > *deepest {
-                    *deepest = depth;
-                    pending.extend(below(depth, BundleKind::Program, false, pins.clone()));
-                }
-                continue;
-            }
-            members += 1;
-            if members > bundle_admission::CLOSURE_MAX_MEMBERS {
-                return Err(refused(BundleRefusal::ClosureTooMany));
-            }
-            let (mut member, _) = self
-                .admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)
-                .await
-                .map_err(refused)?;
             if member.manifest().name != name {
-                return Err(refused(BundleRefusal::RequirementMismatch(
+                return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
-                )));
+                ));
             }
             if member.kind() != expected {
                 let found = member.kind();
-                return Err(refused(match core {
+                return Err(match core {
                     true => BundleRefusal::ViewerCoreInvalid(format!(
                         "the viewer pins {}, not a program",
                         bundle_admission::kind_word(found)
                     )),
                     false => bundle_admission::misplaced(found, Some(expected)),
-                }));
+                });
             }
-            // A page pins exactly one bundle, its program. Whatever a
-            // program pins is a program.
             let pins = member.take_pins();
             let page = member.kind() == BundleKind::Page;
             if page {
@@ -4162,18 +4124,27 @@ impl Runtime {
                 });
             }
             if page && pins.len() != 1 {
-                return Err(refused(BundleRefusal::ViewerCoreInvalid(format!(
+                return Err(BundleRefusal::ViewerCoreInvalid(format!(
                     "the viewer pins {} bundles, not its one program",
                     pins.len()
-                ))));
+                )));
             }
-            let known = (member.manifest().name.clone(), depth, pins.clone());
-            seen.insert(pinned.to_string(), known);
-            pending.extend(below(depth, BundleKind::Program, page, pins));
+            let next = (BundleKind::Program, page);
             if core {
                 starts = Some(member);
             }
-        }
+            Ok(pins
+                .into_iter()
+                .map(|(name, pin)| (name, pin, next))
+                .collect())
+        };
+        bundle_admission::judge_closure(
+            &root_pin,
+            &root_name,
+            root_pins,
+            (BundleKind::Program, false),
+            &mut admit_pin,
+        )?;
         drop(trust);
 
         let failed = |error: ElastosError| BundleRefusal::StartFailed(error.to_string());
@@ -4245,7 +4216,7 @@ impl Runtime {
     /// reader refuses. It keeps the name, the role and the type from it and
     /// decides nothing else by it. The manifest that can start, and the
     /// pins that are followed, come from the judgement after the signature.
-    async fn admit_closure_member(
+    fn admit_closure_member(
         &self,
         data_dir: &Path,
         asked: &LabCid,
@@ -4305,11 +4276,12 @@ impl Runtime {
                 )));
             }
         }
-        // The one walk of the slot. The manifest and the component below
-        // come from this value; the slot is not read again.
-        let mut report = WalkReport::default();
-        let bundle = checked_bundle_within_reported(&slot, *left, &mut report)
-            .map_err(bundle_admission::walk_refusal)?;
+        // The one walk of the slot, shared with install. The manifest and
+        // the component below come from this value; the slot is not read
+        // again. A start walks this folder only and admits each pin itself.
+        let walked = bundle_admission::verify_bundle_closure(&slot, *left)?;
+        let bundle = walked.bundle;
+        let report = walked.report;
         after_walk(asked);
         let bytes = report.bytes;
         left.max_entries = left.max_entries.saturating_sub(report.entries);
