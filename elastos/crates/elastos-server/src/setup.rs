@@ -1956,6 +1956,19 @@ pub(crate) fn verify_installed_release_capsule(
     name: &str,
     dir: &Path,
 ) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some(pins) = installed_release_pins(data_dir)? {
+        let row = pins.resolve(name, false)?;
+        anyhow::ensure!(
+            data_dir.join(row.info().install_path.as_ref().unwrap()) == dir,
+            "capsule is outside its signed destination"
+        );
+        futures_lite::future::block_on(
+            crate::release_closure::Session::new(data_dir)
+                .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
+        )?;
+        return Ok(());
+    }
     let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
     let binary = fs::canonicalize(&source.install_path)?;
     let components =
