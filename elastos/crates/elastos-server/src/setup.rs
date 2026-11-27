@@ -1964,7 +1964,7 @@ pub(crate) fn verify_installed_release_capsule(
             "capsule is outside its signed destination"
         );
         futures_lite::future::block_on(
-            crate::release_closure::Session::new(data_dir)
+            crate::release_closure::Session::new(data_dir, None)
                 .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
         )?;
         return Ok(());
@@ -3199,7 +3199,10 @@ pub(crate) fn write_install_cid(
     Err(windows_unsupported("installed capsule identity ledger"))
 }
 
-fn write_platform_cache_metadata(platform_info: &PlatformInfo, dest: &Path) -> anyhow::Result<()> {
+pub(crate) fn write_platform_cache_metadata(
+    platform_info: &PlatformInfo,
+    dest: &Path,
+) -> anyhow::Result<()> {
     if !dest.is_dir() || platform_info.extract_path.is_none() {
         return Ok(());
     }
@@ -5055,7 +5058,11 @@ fn verify_checksum(name: &str, data: &[u8], platform_info: &PlatformInfo) -> any
 /// Component installs keep the shared free-space reserve. A tarball is written
 /// and unpacked under the system temp directory, then copied to `dest`.
 #[cfg(unix)]
-fn require_component_space(dest: &Path, bytes: &[u8], is_tarball: bool) -> anyhow::Result<()> {
+pub(crate) fn require_component_space(
+    dest: &Path,
+    bytes: &[u8],
+    is_tarball: bool,
+) -> anyhow::Result<()> {
     let temp = is_tarball
         .then(|| crate::install_transaction::volume_space(&std::env::temp_dir()))
         .transpose()?;
@@ -5161,13 +5168,19 @@ fn publish_checked_dir(
         }
         Err(error) => anyhow::bail!("capsule.json is unreadable: {error}"),
         Ok(_) => {
-            let pins = installed_release_pins(data_dir)?;
-            let trust = match pins.as_ref().filter(|pins| pins.member(data_dir, dest)) {
+            let pins = installed_release_pins(data_dir)?.filter(|pins| pins.member(data_dir, dest));
+            let trust = match pins.as_ref() {
                 Some(pins) => pins.trust()?,
                 None => release_trust(data_dir)?,
             };
-            crate::bundle_admission::verify_bundle_closure(folder, &trust, budget, Some(data_dir))
-                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+            crate::bundle_admission::verify_bundle_closure(
+                folder,
+                &trust,
+                budget,
+                Some(data_dir),
+                pins.as_deref(),
+            )
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             atomic_copy_dir(folder, dest)
         }
     }
@@ -5354,7 +5367,7 @@ fn sync_tree(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn atomic_write_file(dest: &Path, data: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn atomic_write_file(dest: &Path, data: &[u8]) -> anyhow::Result<()> {
     let (parent, tmp) = sibling_scratch(dest)?;
     {
         let mut file = fs::File::create(&tmp)?;
@@ -5428,7 +5441,7 @@ fn remove_replacement_leftover(path: &Path, owner: u32) -> anyhow::Result<bool> 
 /// Publishes a complete copy of `src` at `dest`. The previous tree stays in place
 /// until one atomic exchange, so an interruption leaves either tree, never neither.
 #[cfg(unix)]
-fn atomic_copy_dir(src: &Path, dest: &Path) -> anyhow::Result<()> {
+pub(crate) fn atomic_copy_dir(src: &Path, dest: &Path) -> anyhow::Result<()> {
     let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
         anyhow::bail!("Destination has no parent: {}", dest.display());
     };
@@ -11280,6 +11293,7 @@ pub(crate) mod tests {
             &trust,
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             None,
+            None,
         )
         .unwrap();
         let cid = walked.bundle.cid().to_string();
@@ -11416,6 +11430,7 @@ pub(crate) mod tests {
             &trust,
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             None,
+            None,
         )
         .unwrap();
         let budget = elastos_bundle_identity::Budget {
@@ -11429,6 +11444,7 @@ pub(crate) mod tests {
             &trust,
             budget,
             Some(&home.data),
+            None,
         )
         .unwrap_err();
         let text = refused.to_string();
@@ -11463,6 +11479,7 @@ pub(crate) mod tests {
             &trust,
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             Some(data.path()),
+            None,
         )
         .unwrap_err();
         let text = refused.to_string();

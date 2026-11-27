@@ -509,6 +509,16 @@ impl ReleasePins {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) enum ReleasePins {}
+
+#[cfg(not(unix))]
+impl ReleasePins {
+    pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
+        match *self {}
+    }
+}
+
 /// Records of the installed release and the admission of the release an
 /// update installs.
 pub(crate) struct UpdateRecords {

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::LazyLock;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -562,28 +563,48 @@ async fn judge_closure_async<
     Ok(())
 }
 
-/// Walks `folder` once. With `store`, [`judge_closure`] follows each pin
-/// that names a CID already in that store.
+/// Walks `folder` once. With `store`, [`judge_closure`] follows each pin.
+/// `release` resolves an unpinned name only when this bundle is one of its capsules.
 pub(crate) fn verify_bundle_closure(
     folder: &Path,
     trust: &SignatureVerifier,
     budget: Budget,
     store: Option<&Path>,
+    release: Option<&crate::capsule_record::ReleasePins>,
+) -> Result<WalkedBundle, BundleRefusal> {
+    futures_lite::future::block_on(verify_bundle_closure_async(
+        folder, trust, budget, store, release, None, None,
+    ))
+}
+
+pub(crate) async fn verify_bundle_closure_async(
+    folder: &Path,
+    trust: &SignatureVerifier,
+    budget: Budget,
+    store: Option<&Path>,
+    release: Option<&crate::capsule_record::ReleasePins>,
+    fetch: Option<&crate::update::FetchFn>,
+    destination: Option<&Path>,
 ) -> Result<WalkedBundle, BundleRefusal> {
     let walked = walk_folder(folder, budget)?;
     if let Some(store) = store {
-        let root_pin = walked.bundle.cid().to_string();
-        close_pinned(
-            &root_pin,
-            walked.bundle.manifest_name(),
-            walked
-                .bundle
-                .entry(MANIFEST_FILE)
-                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
+        close_release(
+            (
+                &walked.bundle.cid().to_string(),
+                walked.bundle.manifest_name(),
+                walked
+                    .bundle
+                    .entry(MANIFEST_FILE)
+                    .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
+            ),
             trust,
             budget_after(budget, &walked.report),
             store,
-        )?;
+            release,
+            fetch,
+            destination.unwrap_or(store),
+        )
+        .await?;
     }
     Ok(walked)
 }
@@ -601,51 +622,86 @@ pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle,
     Ok(WalkedBundle { bundle, report })
 }
 
-/// The pinned closure of a folder already walked. `budget` is what that walk left.
-fn close_pinned(
-    root_pin: &str,
-    root_name: &str,
-    manifest: &[u8],
+async fn close_release(
+    root: (&str, &str, &[u8]),
     trust: &SignatureVerifier,
-    mut budget: Budget,
+    budget: Budget,
     store: &Path,
+    release: Option<&crate::capsule_record::ReleasePins>,
+    fetch: Option<&crate::update::FetchFn>,
+    destination: &Path,
 ) -> Result<(), BundleRefusal> {
-    let pins = requirement_pins(manifest)?
-        .into_iter()
-        .map(|(name, pin)| (name, pin, ()))
-        .collect();
-    judge_closure(root_pin, root_name, pins, (), |_, name, pin, _| {
-        let cid = pin
-            .parse::<LabCid>()
-            .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
-        let slot = bundle_slot(store, &cid);
-        if !slot.exists() {
-            return Err(BundleRefusal::Missing(cid.to_string()));
-        }
-        let walked = walk_folder(&slot, budget)?;
-        if walked.bundle.cid().to_string() != pin {
-            return Err(BundleRefusal::CidMismatch {
-                asked: pin.to_string(),
-                computed: walked.bundle.cid().to_string(),
-            });
-        }
-        check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
-        budget = budget_after(budget, &walked.report);
-        if walked.bundle.manifest_name() != name {
-            return Err(BundleRefusal::RequirementMismatch(
-                walked.bundle.manifest_name().to_string(),
-            ));
-        }
-        Ok(requirement_pins(
-            walked
-                .bundle
-                .entry(MANIFEST_FILE)
-                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
-        )?
-        .into_iter()
-        .map(|(child_name, child_pin)| (child_name, child_pin, ()))
-        .collect())
-    })
+    let (root_pin, root_name, manifest) = root;
+    // A release back-edge names the same archive pin as its root; it must
+    // revisit the stored edges, not fetch and walk the root a second time.
+    let release_root = release
+        .map(|pins| pins.resolve(root_name, false))
+        .transpose()
+        .map_err(|error| release_refusal(root_name, &error))?;
+    let root_pin = release_root
+        .as_ref()
+        .and_then(|row| row.info().checksum.as_deref())
+        .unwrap_or(root_pin);
+    let pins = requirement_pins(manifest, release)?;
+    let state = tokio::sync::Mutex::new((
+        budget,
+        crate::release_closure::Session::new(destination, fetch),
+    ));
+    let state_ref = &state;
+    judge_closure_async(
+        root_pin,
+        root_name,
+        pins,
+        None,
+        move |_, name, pin, row| async move {
+            let mut state = state_ref.lock().await;
+            let (budget, session) = &mut *state;
+            let (walked, member_release) = if let Some(row) = row {
+                (
+                    session
+                        .open(&row, *budget)
+                        .await
+                        .map_err(|error| release_refusal(&name, &error))?,
+                    release,
+                )
+            } else {
+                let cid = LabCid::from_str(&pin)
+                    .map_err(|_| BundleRefusal::CidFormInvalid(pin.clone()))?;
+                let slot = bundle_slot(store, &cid);
+                if !slot.exists() {
+                    return Err(BundleRefusal::Missing(cid.to_string()));
+                }
+                let walked = walk_folder(&slot, *budget)?;
+                if walked.bundle.cid().to_string() != pin {
+                    return Err(BundleRefusal::CidMismatch {
+                        asked: pin,
+                        computed: walked.bundle.cid().to_string(),
+                    });
+                }
+                check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+                (walked, None)
+            };
+            *budget = budget_after(*budget, &walked.report);
+            if walked.bundle.manifest_name() != name {
+                return Err(BundleRefusal::RequirementMismatch(
+                    walked.bundle.manifest_name().to_string(),
+                ));
+            }
+            requirement_pins(
+                walked
+                    .bundle
+                    .entry(MANIFEST_FILE)
+                    .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
+                member_release,
+            )
+        },
+    )
+    .await?;
+    state
+        .into_inner()
+        .1
+        .publish()
+        .map_err(|error| release_refusal(root_name, &error))
 }
 
 fn plain_requirement(name: &str) -> bool {
@@ -653,7 +709,10 @@ fn plain_requirement(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && name.bytes().all(plain)
 }
 
-fn requirement_pins(bytes: &[u8]) -> Result<Vec<(String, String)>, BundleRefusal> {
+fn requirement_pins(
+    bytes: &[u8],
+    release: Option<&crate::capsule_record::ReleasePins>,
+) -> Result<Vec<(String, String, Option<crate::capsule_record::AdmittedRow>)>, BundleRefusal> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| walk_refusal(Refusal::ManifestUnparsed(error.to_string())))?;
     let Some(requires) = value.get("requires").and_then(|list| list.as_array()) else {
@@ -668,22 +727,51 @@ fn requirement_pins(bytes: &[u8]) -> Result<Vec<(String, String)>, BundleRefusal
         if !plain_requirement(name) {
             return Err(BundleRefusal::RequirementNameInvalid(name.to_string()));
         }
-        let Some(cid) = requirement.get("cid") else {
+        if let Some(cid) = requirement.get("cid") {
+            let Some(pin) = cid.as_str() else {
+                return Err(release_walk(
+                    name,
+                    "bundle_pin_form_invalid",
+                    "cid is not text",
+                ));
+            };
+            pins.push((name.to_owned(), pin.to_owned(), None));
+            continue;
+        }
+        let Some(release) = release else {
             return Err(BundleRefusal::RequirementUnpinned(name.to_owned()));
         };
-        let Some(pin) = cid.as_str() else {
-            return Err(release_walk(
-                name,
-                "bundle_pin_form_invalid",
-                "cid is not text",
+        let external = requirement.get("kind").and_then(|kind| kind.as_str()) == Some("external");
+        let row = release
+            .resolve(name, external)
+            .map_err(|error| release_refusal(name, &error))?;
+        // External host tools have no capsule manifest. Their own signed binary
+        // installation/start gates own them; they are outside the capsule closure.
+        if !external {
+            pins.push((
+                name.to_owned(),
+                row.info().checksum.clone().unwrap_or_default(),
+                Some(row),
             ));
-        };
-        pins.push((name.to_owned(), pin.to_owned()));
+        }
     }
     Ok(pins)
 }
 
 fn release_walk(name: &str, code: &'static str, detail: &str) -> BundleRefusal {
+    BundleRefusal::Walk {
+        code,
+        detail: format!("{name}: {detail}"),
+    }
+}
+
+fn release_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
+    let detail = format!("{error:#}");
+    let code = if detail.contains("not in the signed release") {
+        "bundle_release_member"
+    } else {
+        "bundle_release_bytes"
+    };
     BundleRefusal::Walk {
         code,
         detail: format!("{name}: {detail}"),
