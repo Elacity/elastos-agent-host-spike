@@ -14,7 +14,7 @@ use std::io::Read as _;
 #[cfg(unix)]
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::process::Command;
 
 mod browser_config;
@@ -57,6 +57,12 @@ pub(crate) use browser_vm_image::verified_seed_identity as verified_browser_vm_s
 #[cfg(unix)]
 mod local_model_engine_receipt;
 mod progress;
+#[cfg(all(test, unix))]
+mod release_closure_tests;
+#[cfg(not(all(test, unix)))]
+use crate::carrier as setup_transport;
+#[cfg(all(test, unix))]
+use release_closure_tests::transport as setup_transport;
 
 const DEFAULT_SETUP_PROFILE: &str = "home";
 const CACHED_CID_FILE: &str = ".elastos-cid";
@@ -844,7 +850,7 @@ async fn admit_installed_setup_metadata(
         .ok_or_else(|| anyhow::anyhow!("signed components CID is missing"))?;
     println!("Connecting to the release source...");
     // The live source names only its newest release; a signed CID names this one.
-    let client = crate::carrier::CarrierClient::connect_trusted_source(source, 15).await?;
+    let client = setup_transport::CarrierClient::connect_trusted_source(source, 15).await?;
     let result = async {
         let components = client.fetch_content_bounded(cid, size as usize).await?;
         // The release verifies, binds these components, and each capsule record
@@ -1774,6 +1780,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     }
     // The row comes from the admitted bytes; the writer keeps them installed
     // until this capsule is written.
+
     anyhow::ensure!(
         admitted
             .as_ref()
@@ -4306,7 +4313,8 @@ fn plan_update_support<'a>(
                 || metadata_info(component).is_some_and(|info| {
                     records.changed(name, old_component.and_then(metadata_info), info)
                 })
-                || archive_executable_receipt_missing(data_dir, name, component, platform));
+                || archive_executable_receipt_missing(data_dir, name, component, platform)
+                || missing);
         if artifact || metadata {
             plan.push(SupportUpdate {
                 name,
@@ -4544,7 +4552,8 @@ pub(crate) async fn stage_update_support(
             let bytes = fetch_admitted_row(fetch, &row, &mut *owner).await?;
             let dest = stage.path().join(&relative);
             if asset.extract_path.is_some() {
-                extract_from_tarball(data_dir, &bytes, &dest, &row)?;
+                extract_release_tarball(stage.path(), data_dir, &bytes, &dest, &row, Some(fetch))
+                    .await?;
             } else {
                 atomic_write_file(&dest, &bytes)?;
                 fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -4643,6 +4652,20 @@ pub(crate) async fn stage_update_support(
         stage_model_catalog(data_dir, &new, stage.path(), fetch).await?
     {
         paths.insert(relative, source);
+    }
+    // The closure may stage dependencies outside the selected update rows.
+    if let Ok(capsules) = fs::read_dir(stage.path().join("capsules")) {
+        for entry in capsules {
+            let path = entry?.path();
+            if path.file_name().is_some_and(|name| name == ".archives") {
+                for archive in fs::read_dir(&path)? {
+                    let archive = archive?.path();
+                    paths.insert(archive.strip_prefix(stage.path())?.to_owned(), archive);
+                }
+            } else if path.is_dir() {
+                paths.insert(path.strip_prefix(stage.path())?.to_owned(), path);
+            }
+        }
     }
     // Journal the first absent parent as one tree. Recovery then removes a new
     // bundle's directories as well as its files, preserving the old support set.
@@ -4821,7 +4844,7 @@ pub(crate) async fn fetch_first_party_component_via_carrier(
         .ok_or_else(missing_trusted_source_error)?;
     let bind_addr = first_party_carrier_bind_addr(data_dir, context)?;
     let fetch = || {
-        crate::carrier::fetch_file_from_trusted_source_bound(
+        setup_transport::fetch_file_from_trusted_source_bound(
             &source,
             info.cid.as_deref().filter(|cid| !cid.is_empty()),
             release_path,
@@ -4917,7 +4940,19 @@ pub(crate) async fn install_first_party_component_via_carrier(
 
     require_component_space(dest, &bytes, is_tarball)?;
     if is_tarball {
-        extract_from_tarball(data_dir, &bytes, dest, row)?;
+        let data = data_dir.to_owned();
+        let pins = row.pins.clone();
+        let fetch: crate::update::FetchFn = Box::new(move |cid| {
+            let data = data.clone();
+            let pins = pins.clone();
+            Box::pin(async move {
+                let row = pins
+                    .ok_or_else(|| anyhow::anyhow!("no signed release pins"))?
+                    .by_cid(&cid)?;
+                fetch_first_party_component_via_carrier(&data, &row, context).await
+            })
+        });
+        extract_release_tarball(data_dir, data_dir, &bytes, dest, row, Some(&fetch)).await?;
     } else {
         atomic_write_file(dest, &bytes)?;
     }
@@ -4939,6 +4974,16 @@ pub(crate) async fn install_first_party_component_via_carrier(
     _context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
     Err(windows_unsupported("component installation custody"))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) async fn install_first_party_component_via_carrier(
+    _data_dir: &Path,
+    _row: &crate::capsule_record::AdmittedRow,
+    _dest: &Path,
+    _context: FirstPartyCarrierContext,
+) -> anyhow::Result<()> {
+    anyhow::bail!("component installation custody is unsupported on this operating system")
 }
 
 async fn download_component(
@@ -5149,8 +5194,6 @@ pub(crate) fn release_trust(
     Ok(trust)
 }
 
-/// Publish `folder` only after its pinned closure passes. A folder with no
-/// manifest is copied as bytes and keeps no install CID.
 #[cfg(unix)]
 fn publish_checked_dir(
     data_dir: &Path,
@@ -5158,8 +5201,32 @@ fn publish_checked_dir(
     dest: &Path,
     budget: elastos_bundle_identity::Budget,
 ) -> anyhow::Result<()> {
+    let pins = installed_release_pins(data_dir)?;
+    futures_lite::future::block_on(publish_release_dir(
+        data_dir,
+        data_dir,
+        folder,
+        dest,
+        budget,
+        pins.as_deref(),
+        None,
+    ))
+}
+
+#[cfg(unix)]
+async fn publish_release_dir(
+    data_dir: &Path,
+    store: &Path,
+    folder: &Path,
+    dest: &Path,
+    budget: elastos_bundle_identity::Budget,
+    pins: Option<&crate::capsule_record::ReleasePins>,
+    fetch: Option<&crate::update::FetchFn>,
+) -> anyhow::Result<()> {
+    let pins = pins.filter(|pins| pins.member(data_dir, dest));
     match fs::symlink_metadata(folder.join("capsule.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(pins.is_none(), "capsule.json is missing");
             atomic_copy_dir(folder, dest)?;
             if let Ok(record) = install_cid_record(dest) {
                 let _ = fs::remove_file(record);
@@ -5168,26 +5235,37 @@ fn publish_checked_dir(
         }
         Err(error) => anyhow::bail!("capsule.json is unreadable: {error}"),
         Ok(_) => {
-            let pins = installed_release_pins(data_dir)?.filter(|pins| pins.member(data_dir, dest));
-            let trust = match pins.as_ref() {
+            let trust = match pins {
                 Some(pins) => pins.trust()?,
-                None => release_trust(data_dir)?,
+                None => release_trust(store)?,
             };
-            crate::bundle_admission::verify_bundle_closure(
-                folder,
-                &trust,
-                budget,
-                Some(data_dir),
-                pins.as_deref(),
-            )
+            if fetch.is_some() {
+                crate::bundle_admission::verify_bundle_closure_async(
+                    folder,
+                    &trust,
+                    budget,
+                    Some(store),
+                    pins,
+                    fetch,
+                    Some(data_dir),
+                )
+                .await
+            } else {
+                crate::bundle_admission::verify_bundle_closure(
+                    folder,
+                    &trust,
+                    budget,
+                    Some(store),
+                    pins,
+                )
+            }
             .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             atomic_copy_dir(folder, dest)
         }
     }
 }
 
-/// Extract the bytes of one admitted row and publish a capsule directory only
-/// after its closure passes.
+/// Extract one admitted archive and publish only after its closure passes.
 #[cfg(unix)]
 fn extract_from_tarball(
     data_dir: &Path,
@@ -5195,49 +5273,42 @@ fn extract_from_tarball(
     dest: &Path,
     row: &crate::capsule_record::AdmittedRow,
 ) -> anyhow::Result<()> {
-    let platform_info = row.info();
-    let extract_path = platform_info
-        .extract_path
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Tarball component missing extract_path"))?;
+    futures_lite::future::block_on(extract_release_tarball(
+        data_dir, data_dir, data, dest, row, None,
+    ))
+}
 
-    // Reject extract paths that could escape the temp directory
-    if extract_path.contains("..") || std::path::Path::new(extract_path).is_absolute() {
-        anyhow::bail!(
-            "extract_path must be relative and not contain '..': {}",
-            extract_path
-        );
-    }
-
-    let tmp_dir = tempfile::tempdir()?;
-    let tar_path = tmp_dir.path().join("archive.tar.gz");
-    fs::write(&tar_path, data)?;
-
-    let output = Command::new("tar")
-        .args([
-            "xzf",
-            &tar_path.to_string_lossy(),
-            "-C",
-            &tmp_dir.path().to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| anyhow::anyhow!("Failed to run tar: {}", e))?;
-
-    if !output.status.success() {
-        anyhow::bail!(
-            "tar extraction failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let extracted = tmp_dir.path().join(extract_path);
+#[cfg(unix)]
+async fn extract_release_tarball(
+    data_dir: &Path,
+    store: &Path,
+    data: &[u8],
+    dest: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    fetch: Option<&crate::update::FetchFn>,
+) -> anyhow::Result<()> {
+    verify_release_bytes(row.name(), data, row.info())?;
+    let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
     if extracted.is_dir() {
-        publish_checked_dir(
-            data_dir,
-            &extracted,
-            dest,
-            crate::bundle_admission::BUNDLE_WALK_BUDGET,
-        )?;
+        if row.pins.is_none() && fetch.is_none() {
+            publish_checked_dir(
+                data_dir,
+                &extracted,
+                dest,
+                crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            )?;
+        } else {
+            publish_release_dir(
+                data_dir,
+                store,
+                &extracted,
+                dest,
+                crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                row.pins.as_deref(),
+                fetch,
+            )
+            .await?;
+        }
         if row
             .pins
             .as_ref()
@@ -5247,17 +5318,8 @@ fn extract_from_tarball(
         }
         return Ok(());
     }
-
-    if extracted.is_file() {
-        atomic_copy_file(&extracted, dest)?;
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "{} not found in tarball (expected at {})",
-        extract_path,
-        extracted.display()
-    )
+    anyhow::ensure!(extracted.is_file(), "extract_path not found in tarball");
+    atomic_copy_file(&extracted, dest)
 }
 
 fn ensure_bundle_executable_link(
@@ -5618,7 +5680,7 @@ fn replace_directory(staged: &Path, dest: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn copy_dir_recursive(src: &Path, dest: &Path) -> anyhow::Result<()> {
+pub(crate) fn copy_dir_recursive(src: &Path, dest: &Path) -> anyhow::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -11499,5 +11561,24 @@ pub(crate) mod tests {
         assert!(!dest.exists(), "{error:#}");
         assert_eq!(tree_snapshot(data.path()), before);
         assert!(!data.path().join("config.toml").exists());
+    }
+
+    pub(super) fn pack_manifest(manifest: &serde_json::Value, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("pkg");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+        for (path, bytes) in files {
+            let path = folder.join(path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, bytes).unwrap();
+        }
+        pack_tree(&folder, "pkg")
     }
 }

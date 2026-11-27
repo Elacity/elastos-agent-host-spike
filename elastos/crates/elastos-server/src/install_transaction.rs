@@ -2116,7 +2116,7 @@ pub(crate) mod tests {
     }
 
     // Each injection belongs to one test thread and is cleared even on panic.
-    struct LowDiskGuard;
+    pub(crate) struct LowDiskGuard;
 
     impl Drop for LowDiskGuard {
         fn drop(&mut self) {
@@ -2138,6 +2138,20 @@ pub(crate) mod tests {
             failure.observed_prefix = fs::metadata(&failure.partial).ok().map(|file| file.len());
             Some((1 << 40, failure.available))
         })
+    }
+
+    /// Report `available` bytes for exactly `path` until the guard drops.
+    pub(crate) fn hold_available_bytes(path: &Path, available: u128) -> LowDiskGuard {
+        LOW_DISK.with(|state| {
+            *state.borrow_mut() = Some(LowDisk {
+                parent: path.to_owned(),
+                allowed_checks: 0,
+                available,
+                partial: path.to_owned(),
+                observed_prefix: None,
+            });
+        });
+        LowDiskGuard
     }
 
     #[test]

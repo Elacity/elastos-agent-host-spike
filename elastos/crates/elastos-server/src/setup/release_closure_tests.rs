@@ -1,0 +1,799 @@
+use super::tests::{pack_manifest, pack_tree, tree_snapshot};
+use super::*;
+use ed25519_dalek::Signer as _;
+use rand::RngCore as _;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+
+fn signed_closure_fixture(
+    archives: &[(String, Vec<u8>)],
+    provider_names: &[&str],
+    selected: &[&str],
+) -> (
+    crate::installed_release::tests::Fixture,
+    crate::capsule_record::Admission,
+    HashMap<String, Vec<u8>>,
+) {
+    let mut home = crate::installed_release::tests::Fixture::new();
+    let repo_components: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../../../../components.json")).unwrap();
+    let mut external = serde_json::Map::new();
+    let mut served = HashMap::new();
+    for (name, archive) in archives {
+        let row = serde_json::json!({
+            "release_path":format!("{name}-capsule.tar.gz"),
+            "install_path":format!("capsules/{name}"), "extract_path":"pkg",
+            "checksum":format!("sha256:{:x}",sha2::Sha256::digest(archive)),
+            "size":archive.len(), "cid":catalog_head_cid(archive).unwrap()
+        });
+        served.insert(catalog_head_cid(archive).unwrap(), archive.clone());
+        let mut component = if provider_names.contains(&name.as_str()) {
+            let binary = format!("fixture native provider {name}").into_bytes();
+            let cid = catalog_head_cid(&binary).unwrap();
+            served.insert(cid.clone(), binary.clone());
+            serde_json::json!({"provider_runtime":repo_components["external"][name]["provider_runtime"],"platforms":{(detect_platform()):{
+                "release_path":name, "install_path":format!("bin/{name}"),
+                "cid":cid, "checksum":format!("sha256:{:x}",sha2::Sha256::digest(&binary)), "size":binary.len()
+            }},"capsule_metadata":{"platforms":{"*":row}}})
+        } else {
+            serde_json::json!({"platforms":{(detect_platform()):row}})
+        };
+        if let Some(version) = repo_components["external"][name]["version"].as_str() {
+            component["version"] = version.into();
+        }
+        external.insert(name.clone(), component);
+    }
+    let kubo = b"fixture external kubo tool";
+    external.insert(
+        "kubo".into(),
+        serde_json::json!({"platforms":{(detect_platform()):{
+            "release_path":"kubo", "install_path":"bin/kubo", "cid":catalog_head_cid(kubo).unwrap(),
+            "checksum":format!("sha256:{:x}",sha2::Sha256::digest(kubo)), "size":kubo.len()
+        }}}),
+    );
+    served.insert(catalog_head_cid(kubo).unwrap(), kubo.to_vec());
+    let components = serde_json::to_vec(&serde_json::json!({"schema":"elastos.components/v1",
+        "external":external,"capsules":{},"profiles":{"fixture":{"components":selected}}
+    }))
+    .unwrap();
+    fs::write(home.data.join("components.json"), &components).unwrap();
+    home.bind_components();
+    let release_path = elastos_common::localhost::publisher_release_manifest_path(&home.data);
+    fs::write(
+        home.data.join("release-input.json"),
+        fs::read(release_path).unwrap(),
+    )
+    .unwrap();
+    sign_fixture_digests(&home.data);
+    let release = fs::read(home.data.join("signed-fixture-release.json")).unwrap();
+    let head = fs::read(home.data.join("signed-fixture-head.json")).unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&release).unwrap();
+    let did = envelope["signer_did"].as_str().unwrap().to_owned();
+    assert_eq!(
+        did,
+        crate::crypto::encode_signing_key_did(&fixture_key(&home.data))
+    );
+    home.trust_fixture_publisher(did.clone());
+    let (manifest, admission) = crate::capsule_record::admit_release(
+        &release,
+        &[did],
+        &components,
+        crate::update::detect_release_platform(),
+    )
+    .unwrap();
+    assert!(manifest.capsules.is_empty());
+    assert!(admission.records().is_some());
+    home.publish_exact("0.7.0", head, release);
+    home.publish_consumed();
+    served.insert(catalog_head_cid(&components).unwrap(), components);
+    (home, admission, served)
+}
+
+fn closure_manifest(name: &str, names: &[&str]) -> serde_json::Value {
+    serde_json::json!({"schema":"elastos.capsule/v1","name":name,"version":"0.1.0",
+        "role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin",
+        "requires":names.iter().map(|name| serde_json::json!({"name":name,"kind":"capsule"})).collect::<Vec<_>>()})
+}
+
+fn fixture_key(data: &Path) -> ed25519_dalek::SigningKey {
+    let bytes = fs::read(data.join("fixture-key.bin")).unwrap();
+    let seed: [u8; 32] = bytes.try_into().unwrap();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
+/// The production signer shapes the release. Each digest it writes is signed
+/// here, with the workspace Ed25519 key, and the 64-byte signature is written
+/// back. The child never receives the seed.
+fn sign_fixture_digests(data: &Path) {
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let key_path = data.join("fixture-key.bin");
+    fs::write(&key_path, seed).unwrap();
+    let mut permissions = fs::metadata(&key_path).unwrap().permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&key_path, permissions).unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut child = Command::new("python3")
+        .arg(repo.join("elastos/crates/elastos-server/tests/fixtures/release-closure-signer.py"))
+        .arg(repo.join("scripts/release-signer.py"))
+        .arg(data)
+        .arg(hex::encode(key.verifying_key().to_bytes()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut signer_in = child.stdin.take().unwrap();
+    let mut signer_out = child.stdout.take().unwrap();
+    let mut signer_err = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        signer_err.read_to_end(&mut buffer).unwrap();
+        buffer
+    });
+    let mut signatures = 0usize;
+    while let Some(digest) = read_fixture_digest(&mut signer_out) {
+        let signature = key.sign(&digest);
+        signer_in.write_all(&signature.to_bytes()).unwrap();
+        signer_in.flush().unwrap();
+        signatures += 1;
+    }
+    drop(signer_in);
+    let status = child.wait().unwrap();
+    let errors = errors.join().unwrap();
+    assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+    assert!(signatures > 0, "fixture signer produced no signature");
+}
+
+fn read_fixture_digest(source: &mut impl Read) -> Option<[u8; 32]> {
+    let mut digest = [0u8; 32];
+    let mut filled = 0usize;
+    while filled < digest.len() {
+        match source.read(&mut digest[filled..]) {
+            Ok(0) if filled == 0 => return None,
+            Ok(0) => panic!("fixture signer closed during a digest"),
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("fixture signer read failed: {error}"),
+        }
+    }
+    Some(digest)
+}
+
+fn fixture_fetch(files: HashMap<String, Vec<u8>>) -> crate::update::FetchFn {
+    Box::new(move |cid| {
+        let bytes = files.get(&cid).cloned();
+        Box::pin(async move { bytes.ok_or_else(|| anyhow::anyhow!("fixture CID missing: {cid}")) })
+    })
+}
+
+#[tokio::test]
+async fn a_release_installs_the_six_carrier_capsules() {
+    let six = [
+        "browser",
+        "library",
+        "archive-manager",
+        "gba-emulator",
+        "elacity-player",
+        "ipfs-provider",
+    ];
+    let providers = [
+        "object-provider",
+        "browser-engine-adapter",
+        "exit-provider",
+        "net-provider",
+        "wallet-provider",
+        "ipfs-provider",
+    ];
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules");
+    let mut archives = Vec::new();
+    for name in six
+        .iter()
+        .chain(providers.iter())
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let bytes = fs::read(repo.join(name).join("capsule.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("pkg");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("capsule.json"), &bytes).unwrap();
+        for directory in ["browser", "icons"] {
+            let source = repo.join(name).join(directory);
+            if source.is_dir() {
+                copy_dir_recursive(&source, &folder.join(directory)).unwrap();
+            }
+        }
+        if !providers.contains(&name) {
+            assert!(folder
+                .join(manifest["entrypoint"].as_str().unwrap())
+                .is_file());
+        }
+        archives.push((name.to_owned(), pack_tree(&folder, "pkg")));
+    }
+    let (home, _, served) = signed_closure_fixture(&archives, &providers, &six);
+    transport::FILES
+        .scope(
+            served,
+            run_with_data_dir(
+                home.data.clone(),
+                Some("fixture".into()),
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    for name in six {
+        let dest = home.data.join("capsules").join(name);
+        assert!(dest.join("capsule.json").is_file(), "{name}");
+        verify_installed_release_capsule(&home.data, name, &dest).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_signed_dependency_archive_mismatch_is_named_and_writes_nothing() {
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, mut served) = signed_closure_fixture(
+        &[("root".into(), root.clone()), ("dep".into(), dep.clone())],
+        &[],
+        &[],
+    );
+    // A gzip timestamp changes archive bytes without changing length or files.
+    // Extraction and the bundle walk still pass if the archive hash check is removed.
+    let mut altered = dep.clone();
+    altered[4] ^= 1;
+    served.insert(catalog_head_cid(&dep).unwrap(), altered);
+    let row = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let row = admission.row("root", row.info()).unwrap();
+    let before = tree_snapshot(&home.data);
+    let error = extract_release_tarball(
+        &home.data,
+        &home.data,
+        &root,
+        &home.data.join("capsules/root"),
+        &row,
+        Some(&fixture_fetch(served)),
+    )
+    .await
+    .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("dep") && text.contains("bundle_release_bytes"),
+        "{text}"
+    );
+    assert_eq!(tree_snapshot(&home.data), before);
+}
+
+async fn install_and_start_depth(graph: &[(&str, &[&str])]) {
+    let archives: Vec<_> = graph
+        .iter()
+        .map(|(name, deps)| {
+            (
+                (*name).to_owned(),
+                pack_manifest(
+                    &closure_manifest(name, deps),
+                    &[("payload.bin", name.as_bytes())],
+                ),
+            )
+        })
+        .collect();
+    let (home, admission, mut served) = signed_closure_fixture(&archives, &[], &[]);
+    // The supplied root archive is already walked; a back-edge may not fetch it.
+    served.remove(&catalog_head_cid(&archives[0].1).unwrap());
+    let pins = admission.pins.as_ref().unwrap();
+    let row = pins.resolve(graph[0].0, false).unwrap();
+    let row = admission.row(row.name(), row.info()).unwrap();
+    let dest = home.data.join(row.info().install_path.as_ref().unwrap());
+    let before = tree_snapshot(&home.data);
+    let install = extract_release_tarball(
+        &home.data,
+        &home.data,
+        &archives[0].1,
+        &dest,
+        &row,
+        Some(&fixture_fetch(served)),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(install.contains("bundle_closure_too_deep"), "{install}");
+    assert_eq!(tree_snapshot(&home.data), before);
+    for (name, bytes) in &archives {
+        let row = pins.resolve(name, false).unwrap();
+        let (_temp, folder) = crate::release_closure::unpack(bytes, &row).unwrap();
+        copy_dir_recursive(
+            &folder,
+            &home.data.join(row.info().install_path.as_ref().unwrap()),
+        )
+        .unwrap();
+        atomic_write_file(
+            &crate::release_closure::archive_path(&home.data, &row).unwrap(),
+            bytes,
+        )
+        .unwrap();
+    }
+    let start = crate::bundle_admission::verify_bundle_closure(
+        &dest,
+        &release_trust(&home.data).unwrap(),
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        Some(&home.data),
+        Some(pins),
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(install, start);
+}
+
+#[tokio::test]
+async fn an_install_cycle_is_the_start_refusal() {
+    install_and_start_depth(&[("root", &["x"]), ("x", &["a"]), ("a", &["x"])]).await;
+}
+
+#[tokio::test]
+async fn an_install_cycle_including_its_root_is_the_start_refusal() {
+    install_and_start_depth(&[("root", &["x"]), ("x", &["root"])]).await;
+}
+
+#[tokio::test]
+async fn an_install_depth_six_diamond_is_the_start_refusal() {
+    install_and_start_depth(&[
+        ("root", &["x", "a"]),
+        ("x", &["y"]),
+        ("y", &["z"]),
+        ("z", &[]),
+        ("a", &["b"]),
+        ("b", &["x"]),
+    ])
+    .await;
+}
+
+#[test]
+fn a_listed_capsule_without_a_manifest_is_refused_before_it_is_written() {
+    let archive = pack_manifest(&closure_manifest("root", &[]), &[("payload.bin", b"root")]);
+    let (home, _, _) = signed_closure_fixture(&[("root".into(), archive)], &[], &[]);
+    let bare = tempfile::tempdir().unwrap();
+    fs::write(bare.path().join("payload.bin"), b"bare").unwrap();
+    let before = tree_snapshot(&home.data);
+    let error = publish_checked_dir(
+        &home.data,
+        bare.path(),
+        &home.data.join("capsules/root"),
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("capsule.json is missing"),
+        "{error:#}"
+    );
+    assert_eq!(tree_snapshot(&home.data), before);
+}
+
+#[tokio::test]
+async fn a_by_cid_member_keeps_its_own_unpinned_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let dep = closure_manifest("dep", &["loose"]);
+    fs::write(
+        temp.path().join("capsule.json"),
+        serde_json::to_vec(&dep).unwrap(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("payload.bin"), b"dep").unwrap();
+    let cid = crate::stage_cmd::bundle_cid(temp.path()).unwrap();
+    let mut root = closure_manifest("root", &[]);
+    root["requires"] = serde_json::json!([{"name":"dep","kind":"capsule","cid":cid}]);
+    let bytes = pack_manifest(&root, &[("payload.bin", b"root")]);
+    let loose = pack_manifest(
+        &closure_manifest("loose", &[]),
+        &[("payload.bin", b"loose")],
+    );
+    let (home, admission, served) = signed_closure_fixture(
+        &[("root".into(), bytes.clone()), ("loose".into(), loose)],
+        &[],
+        &[],
+    );
+    let parsed = cid.parse().unwrap();
+    copy_dir_recursive(
+        temp.path(),
+        &crate::bundle_admission::bundle_slot(&home.data, &parsed),
+    )
+    .unwrap();
+    fs::write(
+        crate::bundle_admission::bundle_signature_path(&home.data, &parsed),
+        crate::bundle_admission::tests::signed(&cid, &fixture_key(&home.data)),
+    )
+    .unwrap();
+    let resolved = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let row = admission.row("root", resolved.info()).unwrap();
+    let before = tree_snapshot(&home.data);
+    let error = extract_release_tarball(
+        &home.data,
+        &home.data,
+        &bytes,
+        &home.data.join("capsules/root"),
+        &row,
+        Some(&fixture_fetch(served)),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("bundle_requirement_unpinned: loose"),
+        "{error}"
+    );
+    assert_eq!(tree_snapshot(&home.data), before);
+}
+
+#[test]
+fn a_failed_tool_copy_preserves_the_install_cid() {
+    let data = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let dest = data.path().join("tool");
+    fs::create_dir(&dest).unwrap();
+    let record = install_cid_record(&dest).unwrap();
+    fs::write(&record, b"keep").unwrap();
+    // A FIFO is refused by the existing copy gate after manifest absence.
+    let fifo = source.path().join("fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(publish_checked_dir(
+        data.path(),
+        source.path(),
+        &dest,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET
+    )
+    .is_err());
+    assert_eq!(fs::read(record).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn a_release_on_demand_install_materializes_its_dependency() {
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, _, served) =
+        signed_closure_fixture(&[("root".into(), root), ("dep".into(), dep)], &[], &[]);
+    let result = transport::FILES
+        .scope(
+            served,
+            ensure_capsule_component_for_home_launch(&home.data, "root"),
+        )
+        .await;
+    assert_eq!(result.unwrap().status, "materialized");
+    for name in ["root", "dep"] {
+        verify_installed_release_capsule(&home.data, name, &home.data.join("capsules").join(name))
+            .unwrap();
+    }
+    fs::write(
+        home.data.join("capsules/dep/payload.bin"),
+        b"tampered with receipt intact",
+    )
+    .unwrap();
+    let pins = installed_release_pins(&home.data).unwrap().unwrap();
+    let error = crate::bundle_admission::verify_bundle_closure(
+        &home.data.join("capsules/root"),
+        &release_trust(&home.data).unwrap(),
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        Some(&home.data),
+        Some(&pins),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("bundle_release_bytes") && error.contains("dep"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn an_update_closes_over_the_next_release_in_private_staging() {
+    struct Owner;
+    impl crate::update::RestartOwner for Owner {
+        fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn plan(
+            &self,
+            _: String,
+            _: &str,
+            _: &str,
+        ) -> anyhow::Result<crate::install_transaction::RestartPlan> {
+            unreachable!()
+        }
+        fn start<'a>(
+            &'a mut self,
+            _: &'a crate::install_transaction::InstallTransaction,
+            _: crate::install_transaction::RestartRecord,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        {
+            unreachable!()
+        }
+        fn stop<'a>(
+            &'a mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        {
+            unreachable!()
+        }
+    }
+    let pinned = tempfile::tempdir().unwrap();
+    fs::write(
+        pinned.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("pinned", &[])).unwrap(),
+    )
+    .unwrap();
+    fs::write(pinned.path().join("payload.bin"), b"pinned").unwrap();
+    let walked = crate::bundle_admission::walk_folder(
+        pinned.path(),
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .unwrap();
+    let pinned_cid = walked.bundle.cid();
+    let mut root_manifest = closure_manifest("root", &["dep"]);
+    root_manifest["requires"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name":"pinned", "kind":"capsule", "cid":pinned_cid.to_string()}));
+    let root = pack_manifest(&root_manifest, &[("payload.bin", b"next root")]);
+    let dep = pack_manifest(
+        &closure_manifest("dep", &[]),
+        &[("payload.bin", b"next dep")],
+    );
+    let (home, admission, served) =
+        signed_closure_fixture(&[("root".into(), root), ("dep".into(), dep)], &[], &[]);
+    atomic_copy_dir(
+        pinned.path(),
+        &crate::bundle_admission::bundle_slot(&home.data, &pinned_cid),
+    )
+    .unwrap();
+    fs::write(
+        crate::bundle_admission::bundle_signature_path(&home.data, &pinned_cid),
+        crate::bundle_admission::tests::signed(&pinned_cid.to_string(), &fixture_key(&home.data)),
+    )
+    .unwrap();
+    let next = fs::read(home.data.join("components.json")).unwrap();
+    let root = home.data.join("capsules/root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("previous"), b"old").unwrap();
+    fs::write(
+        home.data.join("components.json"),
+        b"older installed release",
+    )
+    .unwrap();
+    let before = tree_snapshot(&home.data);
+    let records = crate::capsule_record::UpdateRecords {
+        installed: None,
+        next: admission,
+    };
+    let (stage, paths) = stage_update_support(
+        &home.data,
+        &next,
+        &next,
+        &detect_platform(),
+        &records,
+        &fixture_fetch(served),
+        &mut Owner,
+    )
+    .await
+    .unwrap();
+    for name in ["root", "dep"] {
+        assert!(stage
+            .path()
+            .join("capsules")
+            .join(name)
+            .join("capsule.json")
+            .is_file());
+        assert!(paths
+            .iter()
+            .any(|(relative, _)| relative == Path::new(&format!("capsules/{name}"))));
+    }
+    assert!(paths
+        .iter()
+        .all(|(relative, _)| relative != Path::new("capsules/install-cids.json")));
+    drop(stage);
+    assert_eq!(tree_snapshot(&home.data), before);
+}
+
+async fn install_row(
+    home: &crate::installed_release::tests::Fixture,
+    admission: &crate::capsule_record::Admission,
+    name: &str,
+    bytes: &[u8],
+    receipts: bool,
+) -> crate::capsule_record::AdmittedRow {
+    let resolved = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve(name, false)
+        .unwrap();
+    let row = admission.row(name, resolved.info()).unwrap();
+    let dest = home.data.join(row.info().install_path.as_ref().unwrap());
+    extract_release_tarball(&home.data, &home.data, bytes, &dest, &row, None)
+        .await
+        .unwrap();
+    if receipts {
+        write_platform_cache_metadata(row.info(), &dest).unwrap();
+    }
+    row
+}
+
+#[tokio::test]
+async fn an_unchanged_component_keeps_its_archive_and_starts_offline() {
+    let stay = pack_manifest(&closure_manifest("stay", &[]), &[("payload.bin", b"stay")]);
+    let kept = pack_manifest(&closure_manifest("kept", &[]), &[("payload.bin", b"kept")]);
+    let (home, admission, served) = signed_closure_fixture(
+        &[("stay".into(), stay.clone()), ("kept".into(), kept.clone())],
+        &[],
+        &[],
+    );
+    let stay_row = install_row(&home, &admission, "stay", &stay, true).await;
+    let kept_row = install_row(&home, &admission, "kept", &kept, true).await;
+    let stay_archive = crate::release_closure::archive_path(&home.data, &stay_row).unwrap();
+    let kept_archive = crate::release_closure::archive_path(&home.data, &kept_row).unwrap();
+    let kept_bytes = fs::read(&kept_archive).unwrap();
+    fs::remove_file(&stay_archive).unwrap();
+    let components = fs::read(home.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission,
+    };
+    transport::FILES
+        .scope(
+            served,
+            refresh_installed_components_for_update(
+                &home.data,
+                Some(&components),
+                &components,
+                &detect_platform(),
+                &records,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(stay_archive.is_file());
+    assert_eq!(fs::read(&kept_archive).unwrap(), kept_bytes);
+    verify_installed_release_capsule(&home.data, "stay", &home.data.join("capsules/stay")).unwrap();
+}
+
+#[tokio::test]
+async fn a_start_charges_each_dependency_once() {
+    let dep = pack_manifest(
+        &closure_manifest("dep", &[]),
+        &[("payload.bin", &vec![b'x'; 4096])],
+    );
+    let (home, admission, _) = signed_closure_fixture(&[("dep".into(), dep.clone())], &[], &[]);
+    let row = install_row(&home, &admission, "dep", &dep, false).await;
+    let dest = home.data.join(row.info().install_path.as_ref().unwrap());
+    let wide = crate::bundle_admission::BUNDLE_WALK_BUDGET;
+    let (_temp, folder) = crate::release_closure::unpack(&dep, &row).unwrap();
+    let archived = crate::bundle_admission::walk_folder(&folder, wide).unwrap();
+    let installed = crate::bundle_admission::walk_folder(&dest, wide).unwrap();
+    let budget = elastos_bundle_identity::Budget {
+        max_total_bytes: archived.report.bytes.max(installed.report.bytes),
+        max_entries: archived.report.entries.max(installed.report.entries),
+        ..wide
+    };
+    let opened = crate::release_closure::Session::new(&home.data, None)
+        .open(&row, budget)
+        .await
+        .unwrap();
+    assert_eq!(opened.report.bytes, archived.report.bytes);
+    assert_eq!(opened.report.entries, archived.report.entries);
+    assert!(opened.report.bytes.saturating_mul(2) > budget.max_total_bytes);
+}
+
+#[tokio::test]
+async fn a_start_does_not_keep_the_install_reserve() {
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_fixture(&[("dep".into(), dep.clone())], &[], &[]);
+    let row = install_row(&home, &admission, "dep", &dep, false).await;
+    let dest = home.data.join(row.info().install_path.as_ref().unwrap());
+    let _low = crate::install_transaction::tests::hold_available_bytes(&dest, 0);
+    crate::release_closure::Session::new(&home.data, None)
+        .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+        .await
+        .unwrap();
+    let fetch = fixture_fetch(HashMap::new());
+    let error = crate::release_closure::Session::new(&home.data, Some(&fetch))
+        .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not enough free space"), "{error}");
+}
+
+// Only transport is replaced. All setup metadata, row, archive and closure
+// admission remains on the production path, including its byte bounds.
+pub(super) mod transport {
+    use crate::sources::TrustedSource;
+    use std::{collections::HashMap, net::SocketAddr};
+    tokio::task_local! {
+        pub(super) static FILES: HashMap<String, Vec<u8>>;
+    }
+    fn bytes(cid: &str, maximum: usize) -> anyhow::Result<Vec<u8>> {
+        let bytes = FILES
+            .with(|files| files.get(cid).cloned())
+            .ok_or_else(|| anyhow::anyhow!("fixture CID missing: {cid}"))?;
+        anyhow::ensure!(
+            bytes.len() <= maximum,
+            "fixture exceeds the transport bound"
+        );
+        Ok(bytes)
+    }
+    pub(crate) enum CarrierClient {
+        Fixture,
+        Real(crate::carrier::CarrierClient),
+    }
+    impl CarrierClient {
+        pub(crate) async fn connect_trusted_source(
+            source: &TrustedSource,
+            timeout: u64,
+        ) -> anyhow::Result<Self> {
+            if FILES.try_with(|_| ()).is_ok() {
+                return Ok(Self::Fixture);
+            }
+            Ok(Self::Real(
+                crate::carrier::CarrierClient::connect_trusted_source(source, timeout).await?,
+            ))
+        }
+        pub(crate) async fn fetch_content_bounded(
+            &self,
+            cid: &str,
+            maximum: usize,
+        ) -> anyhow::Result<Vec<u8>> {
+            match self {
+                Self::Fixture => bytes(cid, maximum),
+                Self::Real(client) => client.fetch_content_bounded(cid, maximum).await,
+            }
+        }
+        pub(crate) async fn close(&self) {
+            if let Self::Real(client) = self {
+                client.close().await;
+            }
+        }
+    }
+    pub(crate) async fn fetch_file_from_trusted_source_bound(
+        source: &TrustedSource,
+        cid: Option<&str>,
+        path: &str,
+        timeout: u64,
+        bind: Option<SocketAddr>,
+        maximum: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        if FILES.try_with(|_| ()).is_ok() {
+            return bytes(
+                cid.ok_or_else(|| anyhow::anyhow!("fixture requires a CID"))?,
+                maximum,
+            );
+        }
+        crate::carrier::fetch_file_from_trusted_source_bound(
+            source, cid, path, timeout, bind, maximum,
+        )
+        .await
+    }
+}

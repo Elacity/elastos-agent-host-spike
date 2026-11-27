@@ -501,6 +501,15 @@ impl ReleasePins {
         })
     }
 
+    pub(crate) fn by_cid(&self, cid: &str) -> Result<AdmittedRow> {
+        self.manifest
+            .external
+            .keys()
+            .filter_map(|name| self.resolve(name, false).ok())
+            .find(|row| row.info.cid.as_deref() == Some(cid))
+            .context("dependency CID is not in the signed release")
+    }
+
     pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
         self.manifest.external.keys().any(|name| {
             self.resolve(name, false)

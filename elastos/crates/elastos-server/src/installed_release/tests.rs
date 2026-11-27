@@ -874,6 +874,11 @@ impl Fixture {
         self.publish();
     }
 
+    pub(crate) fn trust_fixture_publisher(&mut self, did: String) {
+        self.source.publisher_dids = vec![did];
+        self.save_source();
+    }
+
     fn save_source(&self) {
         fs::write(
             self.data.join("sources.json"),
@@ -1640,4 +1645,61 @@ fn source_home_dev_mode_does_not_admit_a_native_provider() {
     let checked = crate::binaries::checked_native_provider_with_data_dir(&data, &path);
     let error = checked.verify_at_spawn().unwrap_err();
     assert!(error.contains("no signed release digest"), "{error}");
+}
+
+#[test]
+fn a_pinned_home_document_waits_for_dependency_admission() {
+    let mut fixture = Fixture::new();
+    let platform = crate::setup::detect_platform();
+    let mut manifest: Value = serde_json::from_slice(
+        &fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../capsules/home/capsule.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    manifest["requires"] = json!([{
+        "name": "pinned-dep",
+        "kind": "capsule",
+        "cid": "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
+    }]);
+    let dir = fixture.data.join("capsules/home");
+    fs::create_dir_all(dir.join("browser")).unwrap();
+    fs::write(
+        dir.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.join("browser/index.html"), b"<p>home</p>").unwrap();
+    let digest = "ab".repeat(32);
+    fs::write(
+        fixture.data.join("components.json"),
+        serde_json::to_vec(&json!({
+            "schema": "elastos.components/v1",
+            "external": {"home": {"platforms": {platform: {
+                "install_path": "capsules/home",
+                "extract_path": "pkg",
+                "checksum": format!("sha256:{digest}")
+            }}}},
+            "capsules": {"home": {"cid": "cid-home", "sha256": digest, "size": 1}},
+            "profiles": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fixture.bind_components();
+    let document = crate::api::browser_capsules::installed_home_document(&fixture.data);
+    assert!(document.is_none(), "an unresolved pinned home stays hidden");
+    // The ordinary-manifest control still reaches the installed document.
+    manifest["requires"] = json!([{"name": "pinned-dep", "kind": "capsule"}]);
+    fs::write(
+        dir.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(crate::api::browser_capsules::installed_home_document(&fixture.data).is_some());
+    fixture
+        .load()
+        .expect("the installed release remains admitted");
 }

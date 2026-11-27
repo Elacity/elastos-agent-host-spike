@@ -773,15 +773,6 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/setup.rs",
-            "extract_from_tarball",
-            "command",
-            "host process",
-            "none",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/setup.rs",
             "prepare_selected_component_prerequisites",
             "component install",
             "release component",
@@ -1382,6 +1373,12 @@ fn choose<'a>(
         Some(same[0].1.as_str())
     } else if defs.len() == 1 {
         Some(defs[0].1.as_str())
+    } else if same.len() > 1 {
+        // Windows and other hosts each have a copy. The installing copy is
+        // the one that extracts an archive.
+        same.iter()
+            .find(|(_, body)| body.contains("extract_release_tarball("))
+            .map(|(_, body)| body.as_str())
     } else {
         None
     }
@@ -1413,6 +1410,12 @@ fn reachable(
                 Some(file.clone())
             } else if defs.len() == 1 {
                 Some(defs[0].0.clone())
+            } else if same > 1
+                && defs.iter().any(|(def_file, body)| {
+                    def_file == &file && body.contains("extract_release_tarball(")
+                })
+            {
+                Some(file.clone())
             } else {
                 None
             }
