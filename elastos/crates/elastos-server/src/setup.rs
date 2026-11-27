@@ -503,11 +503,20 @@ async fn run_with_data_dir(
     for (index, name) in components.iter().enumerate() {
         let comp = &manifest.external[name];
         let platform_info = resolve_platform_info(comp, &platform);
+        let needs_archive = release_archive_missing(admission, &data_dir, name);
 
-        let binary_install_state =
+        let mut binary_install_state =
             component_install_state_for_name(&manifest, &data_dir, name, comp, platform_info);
-        let metadata_install_state =
+        let mut metadata_install_state =
             capsule_metadata_install_state_for_name(&data_dir, name, comp, &platform);
+        if needs_archive {
+            let state = InstallState::Stale("signed archive verification data is missing".into());
+            if comp.capsule_metadata.is_some() {
+                metadata_install_state = Some(state);
+            } else {
+                binary_install_state = state;
+            }
+        }
         let line = progress::ComponentProgress::new(
             mode,
             index + 1,
@@ -530,7 +539,7 @@ async fn run_with_data_dir(
             platform_info,
             &platform,
         ) {
-            InstallState::Installed => {
+            InstallState::Installed if !needs_archive => {
                 if let Some(platform_info) = platform_info {
                     if let Err(error) =
                         ensure_bundle_executable_link(&data_dir, name, platform_info)
@@ -546,7 +555,7 @@ async fn run_with_data_dir(
             InstallState::Stale(reason) => {
                 line.refreshing(&reason);
             }
-            InstallState::Missing => {}
+            InstallState::Missing | InstallState::Installed => {}
         }
 
         let mut changed = false;
@@ -1730,9 +1739,14 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         .ok_or_else(|| anyhow::anyhow!("capsule component '{name}' is missing install_path"))?;
     validate_capsule_component_install_path(name, install_path)?;
 
+    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)?;
     let install_state =
         component_install_state_for_name(&manifest, data_dir, name, component, Some(platform_info));
-    if matches!(install_state, InstallState::Installed) {
+    let needs_archive = admitted
+        .as_ref()
+        .is_some_and(|release| release_archive_missing(&release.admission, data_dir, name));
+    if matches!(install_state, InstallState::Installed) && !needs_archive {
+        drop(admitted);
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -1760,7 +1774,6 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     }
     // The row comes from the admitted bytes; the writer keeps them installed
     // until this capsule is written.
-    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)?;
     anyhow::ensure!(
         admitted
             .as_ref()
@@ -1780,8 +1793,8 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         elastos_common::capsule_manifest_file::read(&installed_manifest).map_err(|err| {
             anyhow::anyhow!("materialized capsule '{name}' is missing capsule.json: {err}")
         })?;
-    let capsule_manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|err| {
+    let capsule_manifest =
+        crate::bundle_admission::ordinary_manifest(&manifest_bytes).map_err(|err| {
             anyhow::anyhow!("materialized capsule '{name}' has invalid capsule.json: {err}")
         })?;
     capsule_manifest.validate().map_err(|err| {
@@ -2222,7 +2235,7 @@ fn installed_capsule_bundle_stale_reason(name: &str, install_root: &Path) -> Opt
             Ok(bytes) => bytes,
             Err(err) => return Some(format!("capsule metadata is unreadable: {err}")),
         };
-    let manifest: elastos_common::CapsuleManifest = match serde_json::from_slice(&manifest_bytes) {
+    let manifest = match crate::bundle_admission::ordinary_manifest(&manifest_bytes) {
         Ok(manifest) => manifest,
         Err(err) => return Some(format!("capsule metadata is invalid: {err}")),
     };
@@ -2260,7 +2273,7 @@ fn installed_component_capsule_metadata_stale_reason(
             Ok(bytes) => bytes,
             Err(err) => return Some(format!("capsule metadata is unreadable: {err}")),
         };
-    let manifest: elastos_common::CapsuleManifest = match serde_json::from_slice(&manifest_bytes) {
+    let manifest = match crate::bundle_admission::ordinary_manifest(&manifest_bytes) {
         Ok(manifest) => manifest,
         Err(err) => return Some(format!("capsule metadata is invalid: {err}")),
     };
@@ -4260,10 +4273,12 @@ fn plan_update_support<'a>(
         }
         // An interrupted Undo can leave another release's bytes under an unchanged
         // description; those are replaced like a changed component.
+        let missing = release_archive_missing(&records.next, data_dir, name);
         let artifact = !matches!(state, InstallState::Installed)
             || component_signature(old_component, platform)
                 != component_signature(Some(component), platform)
-            || records.changed(name, old_info, info);
+            || records.changed(name, old_info, info)
+            || missing && component.capsule_metadata.is_none();
         let metadata_info = |component: &'a Component| {
             component.capsule_metadata.as_ref().and_then(|metadata| {
                 resolve_component_capsule_metadata_platform_info(metadata, platform)
@@ -5062,6 +5077,39 @@ fn component_space_fits(
     Ok(elastos_common::require_free_space(dest.1, unpacked)?)
 }
 
+fn release_archive_missing(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        admission
+            .pins
+            .as_ref()
+            .and_then(|pins| pins.resolve(name, false).ok())
+            .is_some_and(|row| {
+                crate::release_closure::archive_path(data, &row).is_ok_and(|path| !path.is_file())
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (admission, data, name);
+        false
+    }
+}
+
+/// Pins are admitted from the installed release's signed capsule records.
+#[cfg(unix)]
+pub(crate) fn installed_release_pins(
+    data: &Path,
+) -> anyhow::Result<Option<std::sync::Arc<crate::capsule_record::ReleasePins>>> {
+    Ok(
+        admit_installed_components(data, FirstPartyCarrierContext::Setup)?
+            .and_then(|release| release.admission.pins),
+    )
+}
+
 #[cfg(unix)]
 pub(crate) fn release_trust(
     data_dir: &Path,
@@ -5100,7 +5148,11 @@ fn publish_checked_dir(
         }
         Err(error) => anyhow::bail!("capsule.json is unreadable: {error}"),
         Ok(_) => {
-            let trust = release_trust(data_dir)?;
+            let pins = installed_release_pins(data_dir)?;
+            let trust = match pins.as_ref().filter(|pins| pins.member(data_dir, dest)) {
+                Some(pins) => pins.trust()?,
+                None => release_trust(data_dir)?,
+            };
             crate::bundle_admission::verify_bundle_closure(folder, &trust, budget, Some(data_dir))
                 .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             atomic_copy_dir(folder, dest)
@@ -5160,6 +5212,13 @@ fn extract_from_tarball(
             dest,
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
         )?;
+        if row
+            .pins
+            .as_ref()
+            .is_some_and(|pins| pins.member(data_dir, dest))
+        {
+            atomic_write_file(&crate::release_closure::archive_path(data_dir, row)?, data)?;
+        }
         return Ok(());
     }
 

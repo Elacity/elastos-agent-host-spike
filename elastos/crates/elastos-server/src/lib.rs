@@ -52,6 +52,7 @@ pub(crate) mod component;
 mod confine_helper_tests;
 #[cfg(test)]
 mod loader_census_tests;
+mod release_closure;
 #[cfg(test)]
 mod start_census_tests;
 // The Runtime's component admission check and its import table, for callers
