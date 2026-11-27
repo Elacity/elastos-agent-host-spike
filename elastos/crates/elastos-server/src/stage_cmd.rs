@@ -746,12 +746,13 @@ mod tests {
             }
         }
         // Staging makes four (the name, the source, a slot that is there,
-        // the slot it wrote). The closure verifier makes the one walk under
-        // what is left: a start calls it for each slot, and the folder gate
-        // calls it for the loaded folder. Agent admission makes two. An
-        // install makes one, of the folder it wrote. The folder gate still
+        // the slot it wrote). The closure verifier makes one: a start calls
+        // it with what is left of the budget, and an install calls it with
+        // the server budget. Agent admission makes one (the launch folder).
+        // An install makes one, of the folder it wrote, for its record. The
+        // folder gate reuses the closure walk for the loaded folder and
         // walks the by-CID slot it accepts.
-        assert_eq!(walks, 9, "the walks the server makes");
+        assert_eq!(walks, 8, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
     }
 }

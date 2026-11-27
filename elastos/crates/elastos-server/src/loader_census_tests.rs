@@ -169,7 +169,7 @@ fn rows() -> Vec<Row> {
             "verify_agent_host",
             "release capsule",
             "release capsule",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -178,7 +178,7 @@ fn rows() -> Vec<Row> {
             "ensure_home_target_package",
             "Home install",
             "Home app",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -758,7 +758,7 @@ fn rows() -> Vec<Row> {
             "ensure_capsule_component_for_home_launch",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -767,7 +767,7 @@ fn rows() -> Vec<Row> {
             "ensure_component_capsule_metadata",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -776,7 +776,7 @@ fn rows() -> Vec<Row> {
             "prepare_selected_component_prerequisites",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -803,7 +803,7 @@ fn rows() -> Vec<Row> {
             "refresh_support",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -812,7 +812,7 @@ fn rows() -> Vec<Row> {
             "run_with_data_dir",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -1453,14 +1453,34 @@ fn binds() -> Vec<Bind> {
     let mut binds = Vec::new();
     for row in rows() {
         if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+            let install = [
+                "verify_agent_host",
+                "ensure_home_target_package",
+                "ensure_capsule_component_for_home_launch",
+                "ensure_component_capsule_metadata",
+                "prepare_selected_component_prerequisites",
+                "refresh_support",
+                "run_with_data_dir",
+            ];
+            let needle = if install.contains(&row.function) {
+                "verify_bundle_closure("
+            } else {
+                ".admit_closure_member(data_dir, &pinned"
+            };
             binds.push(Bind {
                 file: row.file,
                 function: row.function,
                 call: row.call.clone(),
-                needle: ".admit_closure_member(data_dir, &pinned".to_string(),
+                needle: needle.to_string(),
             });
         }
     }
+    binds.push(Bind {
+        file: "elastos-server/src/api/routes.rs",
+        function: "launch_capsule",
+        call: String::new(),
+        needle: "close_walked_launch(".to_owned(),
+    });
     // Folder walk, the unpinned-requirement name, the publisher DID check,
     // and the slot-accept check. The refusal text is a string, so code-only
     // blanks it; `requirement.name` is the value that refusal formats.
@@ -1479,12 +1499,13 @@ fn binds() -> Vec<Bind> {
     }
     // Joined at run time, so this file never holds the text that
     // `the_server_walks_a_bundle_only_under_its_budget` scans the server for.
+    let within = ["checked_bundle", "_within_reported("].concat();
     let within_reported = ["checked_bundle", "_within_reported("].concat();
     binds.push(Bind {
         file: "elastos-server/src/runtime.rs",
         function: "walk_folder_start",
         call: String::new(),
-        needle: within_reported.clone(),
+        needle: within,
     });
     for needle in [
         within_reported,
@@ -1558,18 +1579,22 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 
 /// One check of every bound row against its needles. A miss panics.
 fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
-    let pinned = ".admit_closure_member(data_dir, &pinned";
+    let start_pin = ".admit_closure_member(data_dir, &pinned";
+    let install_pin = "verify_bundle_closure(";
     let binds = binds();
-    let closure = binds.iter().filter(|bind| bind.needle == pinned).count();
-    assert_eq!(closure, 7, "a closure row was added or dropped");
+    let closure = binds
+        .iter()
+        .filter(|bind| bind.needle == start_pin || bind.needle == install_pin)
+        .count();
+    assert_eq!(closure, 14, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
-        .filter(|bind| bind.needle == pinned)
+        .filter(|bind| bind.needle == start_pin || bind.needle == install_pin)
         .map(|bind| (bind.file, bind.function, bind.call.as_str()))
         .collect();
     assert_eq!(
         closure_calls.len(),
-        7,
+        14,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1585,6 +1610,17 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID")
             .count(),
         1
+    );
+    assert_eq!(
+        rows()
+            .iter()
+            .filter(|row| {
+                row.function == "ensure_browser_vm_image_in_context_for_platform"
+                    && row.checks == "CID+DID"
+            })
+            .count(),
+        1,
+        "the browser VM image is not on this slice's closure path"
     );
     let index = function_index(sources);
     for bind in &binds {
@@ -1618,7 +1654,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        16,
+        24,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

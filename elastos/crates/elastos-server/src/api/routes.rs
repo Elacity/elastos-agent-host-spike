@@ -243,6 +243,11 @@ pub async fn launch_capsule(
             // and the loader; nothing reads the folder between them.
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+            #[cfg(unix)]
+            if !walked.manifest.requires.is_empty() {
+                crate::agent_admission::close_walked_launch(data_dir, &walked)
+                    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+            }
             let host_cid = walked.bundle_cid.clone();
             let (launcher, launch_id, expires_at) =
                 agent_launch_grant(data_dir, &walked.manifest.name, agent_id, req.launch_grant)?;
@@ -9128,6 +9133,65 @@ pub(crate) mod tests {
                 "a build without agents ran the stop handler: {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn http_agent_launch_refuses_a_missing_pinned_dependency() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+        let (runtime, temp) = crate::runtime::tests::test_runtime().await;
+        let folder = temp.path().join("host");
+        std::fs::create_dir(&folder).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(
+            &crate::runtime::tests::component_manifest_json("http-closure"),
+        )
+        .unwrap();
+        manifest["requires"] = serde_json::json!([{"name":"missing-dep","kind":"capsule","cid":crate::bundle_admission::tests::CID_A}]);
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join(manifest["entrypoint"].as_str().unwrap()),
+            crate::runtime::tests::quiet_component(),
+        )
+        .unwrap();
+        let runtime = Arc::new(runtime);
+        let app = axum::Router::new()
+            .route("/api/capsules", post(launch_capsule))
+            .layer(Extension(Some(temp.path().to_owned())))
+            .layer(Extension(Arc::new(AuditLog::new())))
+            .layer(Extension(runtime.clone()));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/capsules")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "path": folder,
+                    "agent_id": "agent:v2:0123456789abcdef0123456789abcdef"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("bundle_missing") && text.contains("missing-dep"),
+            "{text}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
     }
 
     #[tokio::test]

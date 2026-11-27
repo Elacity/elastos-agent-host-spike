@@ -223,6 +223,14 @@ pub(crate) fn component_folder_requires_refusal(
         .map(|requirement| format!("bundle_requirement_unpinned: {}", requirement.name))
 }
 
+type AdmittedStart = (
+    CapsuleManifest,
+    Vec<u8>,
+    Vec<u8>,
+    AgentModelCeiling,
+    Option<AgentLiveRun>,
+);
+
 /// A component folder start outside dev mode, as the folder gate's one walk
 /// read it: the manifest that walk read from `capsule.json`, the CID that
 /// names the bytes, the entrypoint bytes from that same walk, and the data dir
@@ -3579,12 +3587,18 @@ impl Runtime {
                     ))
                 })?;
         }
-        let (manifest, entrypoint) = admission.into_parts();
+        let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
         self.run_signer(
             path,
             args,
             (Some(actor), None),
-            Some((manifest, entrypoint, model_admission, live_run)),
+            Some((
+                manifest,
+                entrypoint,
+                manifest_bytes,
+                model_admission,
+                live_run,
+            )),
             mode,
             (|_| {}, |_| {}),
         )
@@ -3600,12 +3614,7 @@ impl Runtime {
         path: &Path,
         args: Vec<String>,
         launch: (Option<BridgePrincipal>, Option<&str>),
-        admitted: Option<(
-            CapsuleManifest,
-            Vec<u8>,
-            AgentModelCeiling,
-            Option<AgentLiveRun>,
-        )>,
+        admitted: Option<AdmittedStart>,
         mode: LaunchMode,
         walk_hooks: (
             impl FnOnce(&Path) + Send,
@@ -3623,14 +3632,15 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
-        let (manifest, walked, admitted_model, live_run) = match admitted {
-            Some((manifest, entrypoint, model_admission, live_run)) => (
+        let (manifest, walked, mut manifest_bytes, admitted_model, live_run) = match admitted {
+            Some((manifest, entrypoint, manifest_bytes, model_admission, live_run)) => (
                 Some(manifest),
                 Some(entrypoint),
+                manifest_bytes,
                 Some(model_admission),
                 live_run,
             ),
-            None => (None, None, None, None),
+            None => (None, None, Vec::new(), None, None),
         };
         let mut manifest: CapsuleManifest = match manifest {
             Some(manifest) => {
@@ -3662,6 +3672,7 @@ impl Runtime {
                         ))
                     })?;
                 manifest.validate().map_err(ElastosError::InvalidManifest)?;
+                manifest_bytes = manifest_data;
                 manifest
             }
         };
@@ -3678,6 +3689,7 @@ impl Runtime {
         };
         if let Some(start) = &folder_start {
             manifest = start.manifest.clone();
+            manifest_bytes = start.manifest_bytes.clone();
         }
         if grant_name.is_some_and(|name| manifest.name != name) {
             return Err(ElastosError::InvalidManifest(
@@ -3721,16 +3733,12 @@ impl Runtime {
         // import check and the compiler below all use these same bytes: the
         // walked ones for an admitted launch, and the ones the folder gate's
         // one walk read otherwise outside dev mode.
+        #[cfg(unix)]
+        let folder_left = folder_start.as_ref().map(|start| start.left);
         let (folder_cid, folder_data_dir) = match &folder_start {
             Some(start) => (Some(start.cid), start.data_dir.clone()),
             None => (None, None),
         };
-        let folder_manifest = folder_start
-            .as_ref()
-            .map(|start| start.manifest_bytes.clone())
-            .unwrap_or_default();
-        #[cfg(unix)]
-        let folder_left = folder_start.as_ref().map(|start| start.left);
         // `dev_unsigned` marks the one case with no walk: a dev mode folder
         // start. Its load is the dev-only one, not the checked one.
         let (admitted_bytes, dev_unsigned) = if manifest.is_component_capsule() {
@@ -3753,7 +3761,12 @@ impl Runtime {
 
         // Verify signature if verifier is configured
         let signer = self
-            .verify_capsule_signature(&manifest, path, admitted_bytes.as_deref())
+            .verify_capsule_signature(
+                &manifest,
+                path,
+                admitted_bytes.as_deref(),
+                Some(&manifest_bytes),
+            )
             .await?;
         // A release folder resolves its dependencies against the installed release.
         // Other folder starts keep the pinned-bundle admission rule.
@@ -3767,7 +3780,7 @@ impl Runtime {
                 bundle_admission::judge_release_closure(
                     &cid.to_string(),
                     &manifest.name,
-                    &folder_manifest,
+                    &manifest_bytes,
                     &crate::setup::release_trust(data)
                         .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
                     left,
@@ -4905,12 +4918,45 @@ impl Runtime {
         Ok(())
     }
 
+    async fn publisher_keys(&self) -> Vec<ed25519_dalek::VerifyingKey> {
+        let data_dir = {
+            let unsigned = self.unsigned_capsules.read().await;
+            match &*unsigned {
+                UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
+                _ => None,
+            }
+        };
+        let Some(data_dir) = data_dir else {
+            return Vec::new();
+        };
+        let Ok(Some(source)) = crate::setup::installed_release_source(&data_dir) else {
+            return Vec::new();
+        };
+        let Ok(binary) = std::fs::canonicalize(&source.install_path) else {
+            return Vec::new();
+        };
+        let Ok((release, _)) = crate::installed_release::read_signed_release(
+            &data_dir, &binary, &source, false, false,
+        ) else {
+            return Vec::new();
+        };
+        let Ok(release) = serde_json::from_slice::<serde_json::Value>(&release) else {
+            return Vec::new();
+        };
+        release["signer_did"]
+            .as_str()
+            .and_then(|did| crate::crypto::decode_did_key(did).ok())
+            .into_iter()
+            .collect()
+    }
+
     /// Verify capsule signature if verification is enabled
     async fn verify_capsule_signature(
         &self,
         manifest: &CapsuleManifest,
         path: &Path,
         admitted: Option<&[u8]>,
+        manifest_bytes: Option<&[u8]>,
     ) -> Result<Signer> {
         if manifest.signature.is_none() {
             return match &*self.unsigned_capsules.read().await {
@@ -4949,6 +4995,7 @@ impl Runtime {
 
         #[cfg(test)]
         self.live_run_await("signature").await;
+        let pinned_keys = self.publisher_keys().await;
         let verifier = self.signature_verifier.read().await;
 
         if verifier.trusted_key_count() == 0 {
@@ -4971,12 +5018,57 @@ impl Runtime {
             }
         };
 
+        // A pin is part of the signed bytes. Verify that text before the
+        // ordinary manifest, which has the pin taken off, is what we check.
+        let manifest_path = path.join("capsule.json");
+        let read;
+        let bytes = match manifest_bytes {
+            Some(bytes) => bytes,
+            None => {
+                read = tokio::fs::read(&manifest_path).await.map_err(|error| {
+                    ElastosError::InvalidManifest(format!("Failed to read capsule.json: {error}"))
+                })?;
+                &read
+            }
+        };
+        let parsed = crate::bundle_admission::ordinary_manifest(bytes)
+            .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+        if serde_json::to_value(&parsed).ok() != serde_json::to_value(manifest).ok() {
+            return Err(ElastosError::InvalidManifest(
+                "Capsule manifest differs from the admitted bytes".into(),
+            ));
+        }
+        if crate::agent_admission::manifest_has_pins(bytes) {
+            let Some(key) = crate::agent_admission::manifest_signed_by_release(
+                &verifier,
+                bytes,
+                &content_hash,
+                &pinned_keys,
+            ) else {
+                return Err(ElastosError::InvalidManifest(
+                    "Capsule signature verification failed".into(),
+                ));
+            };
+            let did = crate::crypto::encode_did_key(&key)
+                .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
+            return Ok(Signer::Key { did });
+        }
+
         // Verify signature; the matched trusted key names the signer.
         let Some(key) = verifier.verify_capsule(manifest, &content_hash)? else {
             return Err(ElastosError::InvalidManifest(
                 "Capsule signature verification failed".into(),
             ));
         };
+        if matches!(
+            &*self.unsigned_capsules.read().await,
+            UnsignedCapsules::InstalledRelease(_)
+        ) && !pinned_keys.contains(&key)
+        {
+            return Err(ElastosError::InvalidManifest(
+                "Capsule signature verification failed for the installed publisher".into(),
+            ));
+        }
         let did = crate::crypto::encode_did_key(&key)
             .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
 
@@ -6730,7 +6822,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let result = runtime
-                .verify_capsule_signature(&unsigned_manifest(), temp_dir.path(), None)
+                .verify_capsule_signature(&unsigned_manifest(), temp_dir.path(), None, None)
                 .await;
             assert_eq!(result.is_ok(), dev_mode, "{result:?}");
         }
@@ -6829,13 +6921,23 @@ pub(crate) mod tests {
         // The installed signed release is named as such, not as a key or dev.
         assert_eq!(
             runtime
-                .verify_capsule_signature(&manifest, &release_dir, None)
+                .verify_capsule_signature(
+                    &manifest,
+                    &release_dir,
+                    None,
+                    Some(&serde_json::to_vec(&manifest).unwrap())
+                )
                 .await
                 .unwrap(),
             Signer::InstalledRelease
         );
         let error = runtime
-            .verify_capsule_signature(&manifest, &local_dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -6850,7 +6952,12 @@ pub(crate) mod tests {
             kind: elastos_common::AgentKind::Agent,
         });
         let error = runtime
-            .verify_capsule_signature(&declared, &release_dir, None)
+            .verify_capsule_signature(
+                &declared,
+                &release_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         let expected = format!(
@@ -6871,11 +6978,21 @@ pub(crate) mod tests {
         };
         // The fixture release is signed by key 71.
         runtime
-            .verify_capsule_signature(&signed_by(71), &local_dir, None)
+            .verify_capsule_signature(
+                &signed_by(71),
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&signed_by(71)).unwrap()),
+            )
             .await
             .unwrap();
         let error = runtime
-            .verify_capsule_signature(&signed_by(9), &local_dir, None)
+            .verify_capsule_signature(
+                &signed_by(9),
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&signed_by(9)).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("verification failed"), "{error}");
@@ -6883,9 +7000,72 @@ pub(crate) mod tests {
         // A release capsule whose CID receipt no longer matches is refused too.
         std::fs::write(release_dir.join(".elastos-cid"), "bafkreiother").unwrap();
         assert!(runtime
-            .verify_capsule_signature(&manifest, &release_dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &release_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap())
+            )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_signature_manifest_fails_closed() {
+        let (runtime, temp) = test_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let mut manifest = unsigned_manifest();
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(b"entry"))
+            .unwrap();
+        let error = runtime
+            .verify_capsule_signature(&manifest, temp.path(), Some(b"entry"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to read capsule.json"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retired_source_publisher_cannot_sign_a_launch() {
+        let home = crate::installed_release::tests::Fixture::new();
+        let path = home.data.join("sources.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let retired = elastos_runtime::signature::SigningKey::from_bytes(&[9; 32]);
+        config["sources"][0]["publisher_dids"]
+            .as_array_mut()
+            .unwrap()
+            .push(crate::crypto::encode_signing_key_did(&retired).into());
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let (runtime, _temp) = test_runtime().await;
+        runtime
+            .configure_capsule_admission(&home.data, &[], false)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.publisher_keys().await,
+            vec![elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]).verifying_key()]
+        );
+        let mut manifest = unsigned_manifest();
+        elastos_runtime::signature::sign_capsule(&retired, &mut manifest, &hash_content(b"entry"))
+            .unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let error = runtime
+            .verify_capsule_signature(&manifest, &home.data, Some(b"entry"), Some(&bytes))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("installed publisher"), "{error}");
     }
 
     /// A signed capsule names its signer by the matched key's DID; dev_mode's
@@ -6916,7 +7096,12 @@ pub(crate) mod tests {
 
         let expected_did = elastos_identity::encode_did_key(&key.verifying_key()).unwrap();
         let signer = runtime
-            .verify_capsule_signature(&manifest, &dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap();
         assert_eq!(signer, Signer::Key { did: expected_did });
@@ -6931,7 +7116,12 @@ pub(crate) mod tests {
         for capsule in [unsigned_manifest(), manifest] {
             assert_eq!(
                 runtime
-                    .verify_capsule_signature(&capsule, &dir, None)
+                    .verify_capsule_signature(
+                        &capsule,
+                        &dir,
+                        None,
+                        Some(&serde_json::to_vec(&capsule).unwrap())
+                    )
                     .await
                     .unwrap(),
                 Signer::UnsignedDev
@@ -6961,16 +7151,27 @@ pub(crate) mod tests {
         elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(signed))
             .unwrap();
 
-        // The file was replaced after the read: the signed bytes in hand still pass.
+        // Both files changed after admission; the signed bytes in hand still pass.
         std::fs::write(dir.join("main.wasm"), other).unwrap();
+        std::fs::write(dir.join("capsule.json"), b"replaced after admission").unwrap();
         runtime
-            .verify_capsule_signature(&manifest, &dir, Some(signed))
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                Some(signed),
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .expect("the signed bytes that were read pass");
         // The file still holds the signed bytes, but other bytes were read: refused.
         std::fs::write(dir.join("main.wasm"), signed).unwrap();
         let error = runtime
-            .verify_capsule_signature(&manifest, &dir, Some(other))
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                Some(other),
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(

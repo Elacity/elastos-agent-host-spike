@@ -677,6 +677,7 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
         "{error}"
     );
 }
+
 async fn install_row(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,
