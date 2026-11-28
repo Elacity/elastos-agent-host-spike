@@ -1004,6 +1004,91 @@ async fn a_missing_dependency_outside_the_home_profile_is_repaired() {
     );
 }
 
+/// A root and its dependency, installed with receipts and cached archives.
+async fn installed_root_and_dep() -> (
+    crate::installed_release::tests::Fixture,
+    crate::capsule_record::Admission,
+    HashMap<String, Vec<u8>>,
+) {
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, served) = signed_closure_fixture(
+        &[("root".into(), root.clone()), ("dep".into(), dep.clone())],
+        &[],
+        &["root", "dep"],
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "root", &root, true).await;
+    assert!(!installed_bytes_differ(&admission, &home.data, "dep"));
+    (home, admission, served)
+}
+
+/// Repair keeps an installed dependency only when its bytes are the signed
+/// archive's. Its manifest, receipts and cached archive stay; its payload
+/// changes. Repair puts the archive's bytes back, and the root then opens.
+#[tokio::test]
+async fn a_repair_replaces_a_dependency_whose_installed_bytes_changed() {
+    let (home, admission, served) = installed_root_and_dep().await;
+    fs::write(home.data.join("capsules/dep/payload.bin"), b"changed").unwrap();
+    assert!(installed_bytes_differ(&admission, &home.data, "dep"));
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    transport::FILES
+        .scope(
+            served,
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(home.data.join("capsules/dep/payload.bin")).unwrap(),
+        b"dep"
+    );
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+}
+
+/// Setup does not call a capsule installed when its bytes differ from the
+/// signed archive. It installs that capsule again.
+#[tokio::test]
+async fn setup_replaces_a_capsule_whose_installed_bytes_changed() {
+    let (home, admission, served) = installed_root_and_dep().await;
+    fs::write(home.data.join("capsules/dep/payload.bin"), b"changed").unwrap();
+    assert!(installed_bytes_differ(&admission, &home.data, "dep"));
+    transport::FILES
+        .scope(
+            served,
+            run_with_data_dir(
+                home.data.clone(),
+                Some("fixture".into()),
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(home.data.join("capsules/dep/payload.bin")).unwrap(),
+        b"dep"
+    );
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+}
+
 /// A signed release that has capsule records still has to refuse by name when
 /// `resolve` fails. `stranger` is installed from its recorded platform row.
 /// Its metadata names a platform this host does not use, so resolve fails.

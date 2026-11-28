@@ -510,13 +510,18 @@ async fn run_with_data_dir(
         let comp = &manifest.external[name];
         let platform_info = resolve_platform_info(comp, &platform);
         let needs_archive = release_archive_missing(admission, &data_dir, name);
+        let differs = !needs_archive && installed_bytes_differ(admission, &data_dir, name);
 
         let mut binary_install_state =
             component_install_state_for_name(&manifest, &data_dir, name, comp, platform_info);
         let mut metadata_install_state =
             capsule_metadata_install_state_for_name(&data_dir, name, comp, &platform);
-        if needs_archive {
-            let state = InstallState::Stale("signed archive verification data is missing".into());
+        if needs_archive || differs {
+            let state = InstallState::Stale(if needs_archive {
+                "signed archive verification data is missing".into()
+            } else {
+                "installed bytes differ from the signed release archive".into()
+            });
             if comp.capsule_metadata.is_some() {
                 metadata_install_state = Some(state);
             } else {
@@ -545,7 +550,7 @@ async fn run_with_data_dir(
             platform_info,
             &platform,
         ) {
-            InstallState::Installed if !needs_archive => {
+            InstallState::Installed if !needs_archive && !differs => {
                 if let Some(platform_info) = platform_info {
                     if let Err(error) =
                         ensure_bundle_executable_link(&data_dir, name, platform_info)
@@ -4340,7 +4345,8 @@ fn plan_update_support<'a>(
 
 /// A root the plan leaves in place still has to close over this release.
 /// A dependency the new release dropped is refused. A dependency that is in
-/// the release and missing on disk is repaired.
+/// the release and missing on disk, or whose installed bytes differ from its
+/// signed archive, is repaired.
 #[cfg(unix)]
 fn repair_kept_closures<'a>(
     data_dir: &Path,
@@ -4353,6 +4359,7 @@ fn repair_kept_closures<'a>(
     let Some(pins) = records.next.pins.as_deref() else {
         return Ok(());
     };
+    let mut intact = std::collections::BTreeSet::new();
     let mut guard = 0usize;
     loop {
         guard += 1;
@@ -4395,12 +4402,18 @@ fn repair_kept_closures<'a>(
                 let Some((dep_name, dep_component)) = new.external.get_key_value(dep) else {
                     anyhow::bail!("{name} requires {dep}, which is not in the signed release");
                 };
-                if data_dir
+                // An installed dependency is kept only when its bytes are the
+                // signed archive's. Different bytes are replaced like a missing one.
+                let installed = data_dir
                     .join("capsules")
                     .join(dep)
                     .join("capsule.json")
-                    .is_file()
-                {
+                    .is_file();
+                let stale = installed
+                    && !intact.contains(dep)
+                    && installed_bytes_differ(&records.next, data_dir, dep);
+                if installed && !stale {
+                    intact.insert(dep.to_owned());
                     continue;
                 }
                 let Some(update) = kept_dependency_update(
@@ -4410,6 +4423,7 @@ fn repair_kept_closures<'a>(
                     dep_component,
                     platform,
                     records,
+                    stale,
                 ) else {
                     anyhow::bail!("{name} requires {dep}, which is not in the signed release");
                 };
@@ -4478,6 +4492,7 @@ fn kept_dependency_update<'a>(
     component: &'a Component,
     platform: &str,
     records: &crate::capsule_record::UpdateRecords,
+    stale: bool,
 ) -> Option<SupportUpdate<'a>> {
     let old_component = old.external.get(name);
     let old_info = old_component.and_then(|component| resolve_platform_info(component, platform));
@@ -4489,7 +4504,7 @@ fn kept_dependency_update<'a>(
         old_info,
     );
     let info = resolve_platform_info(component, platform)?;
-    let missing = release_archive_missing(&records.next, data_dir, name);
+    let missing = stale || release_archive_missing(&records.next, data_dir, name);
     let artifact = !matches!(state, InstallState::Installed)
         || component_signature(old_component, platform)
             != component_signature(Some(component), platform)
@@ -5498,6 +5513,44 @@ fn release_archive_missing(
             .is_some_and(|row| {
                 crate::release_closure::archive_path(data, &row).is_ok_and(|path| !path.is_file())
             })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (admission, data, name);
+        false
+    }
+}
+
+/// The installed capsule of `name` is there, its signed archive is cached, and
+/// the two hold different bytes. A missing folder or archive is judged by the
+/// caller. Fetch is absent, so the comparison publishes nothing.
+fn installed_bytes_differ(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(row) = admission
+            .pins
+            .as_ref()
+            .and_then(|pins| pins.resolve(name, false).ok())
+        else {
+            return false;
+        };
+        let Some(install) = row.info().install_path.as_deref() else {
+            return false;
+        };
+        if !data.join(install).join("capsule.json").is_file()
+            || !crate::release_closure::archive_path(data, &row).is_ok_and(|path| path.is_file())
+        {
+            return false;
+        }
+        let mut session = crate::release_closure::Session::new(data, None);
+        futures_lite::future::block_on(
+            session.open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
+        )
+        .is_err()
     }
     #[cfg(not(unix))]
     {
