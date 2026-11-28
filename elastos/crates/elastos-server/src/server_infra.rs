@@ -7312,26 +7312,25 @@ fn main() {
     }
 
     #[test]
-    fn a_rewrite_temp_directory_is_refused_as_a_directory() {
+    fn a_directory_named_like_an_old_temp_stays_and_the_file_migrates() {
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x56; 32];
+        let file_key = expected_localhost_file_key(&device_key);
         let root = TempDir::new().unwrap();
         let note = root.path().join("Users/note.bin");
-        let original = plant_device_envelope(&note, &device_key, b"keep");
+        plant_device_envelope(&note, &device_key, b"keep");
         set_localhost_migration_root_for_test(root.path());
         let temp_dir = rewrite_temp_path(&note).unwrap();
         fs::create_dir(&temp_dir).unwrap();
-        let err = localhost_provider_bridge_config(root.path(), &device_key).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("is not a file"), "{text}");
-        assert!(
-            text.contains("Remove the directory, then restart."),
-            "{text}"
-        );
-        assert!(!text.contains("Free space"), "{text}");
+        match localhost_bringup(root.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => {
+                panic!("a user directory blocked migration: {got}")
+            }
+        }
         assert!(temp_dir.is_dir());
-        assert_eq!(fs::read(&note).unwrap(), original);
-        assert!(!root.path().join("identity/localhost-file-key-v1").exists());
+        assert_envelope_opens_with_exactly_one_key(&note, b"keep", &device_key, &file_key);
+        assert_current_marker(root.path(), &device_key);
     }
 
     #[test]
@@ -7610,7 +7609,7 @@ fn main() {
         let file_key = expected_localhost_file_key(&device_key);
         let users = root.join("Users");
         let cross = users.join("cross.bin");
-        plant_device_envelope(&cross, &device_key, b"cross");
+        let planted = plant_device_envelope(&cross, &device_key, b"cross");
         fs::set_permissions(&cross, fs::Permissions::from_mode(0o400)).unwrap();
         let local = root.join("Local/local.bin");
         plant_device_envelope(&local, &device_key, b"local");
@@ -7622,28 +7621,31 @@ fn main() {
                 return;
             }
             seen.fetch_add(1, Ordering::Relaxed);
-            let parent = path.parent().unwrap();
+            let home = path.parent().unwrap().parent().unwrap();
+            let private = home.join("identity/localhost-file-migration");
             let mut temps = Vec::new();
-            for entry in fs::read_dir(parent).unwrap() {
+            for entry in fs::read_dir(&private).unwrap() {
                 let entry = entry.unwrap();
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .contains("elastos-localhost-file-key-v1.tmp")
-                {
+                if entry.file_name() != "journal" {
                     temps.push(entry.path());
                 }
             }
-            assert_eq!(temps.len(), 1, "the temp is in the target directory");
+            assert_eq!(temps.len(), 1, "the temp is in the migration directory");
             let temp = fs::symlink_metadata(&temps[0]).unwrap();
             let file = fs::symlink_metadata(path).unwrap();
-            assert_eq!(temp.dev(), file.dev());
-            assert_ne!(file.dev(), identity_dev);
+            assert_ne!(temp.dev(), file.dev());
+            assert_eq!(temp.dev(), identity_dev);
             assert_eq!(temp.mode() & 0o777, 0o400);
         })));
-        migrate_again(root, &device_key);
+        let err = localhost_provider_bridge_config(root, &device_key).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("Users/cross.bin"), "{text}");
+        assert!(
+            text.contains("Cross-device link") || text.contains("os error 18"),
+            "{text}"
+        );
         assert_eq!(hits.load(Ordering::Relaxed), 1);
-        assert_envelope_opens_with_exactly_one_key(&cross, b"cross", &device_key, &file_key);
+        assert_eq!(fs::read(&cross).unwrap(), planted);
         assert_envelope_opens_with_exactly_one_key(&local, b"local", &device_key, &file_key);
         set_localhost_migration_before_rename(None);
     }
@@ -9203,13 +9205,14 @@ fn main() {
         let identity = temp.path().join("identity");
         let marker = identity.join("localhost-file-key-v1");
         let marker_bytes = fs::read(&marker).unwrap();
-        let marker_temp = rewrite_temp_path(&marker).unwrap();
-        fs::write(&marker_temp, b"marker-temp").unwrap();
-        let mut near = marker_temp
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        set_localhost_migration_root_for_test(temp.path());
+        let legacy = rewrite_temp_path(&marker).unwrap();
+        fs::write(&legacy, b"marker-temp").unwrap();
+        let private = identity.join("localhost-file-migration");
+        let partial = private.join("4");
+        fs::write(&partial, b"short").unwrap();
+        fs::write(private.join("journal"), b"not a journal").unwrap();
+        let mut near = legacy.file_name().unwrap().to_string_lossy().into_owned();
         let flipped = if near.as_bytes()[1] == b'0' {
             b'1'
         } else {
@@ -9219,19 +9222,27 @@ fn main() {
         let near = identity.join(near);
         fs::write(&near, b"near").unwrap();
         localhost_provider_bridge_config(temp.path(), &device_key).unwrap();
-        assert!(!marker_temp.exists());
+        assert!(
+            fs::symlink_metadata(&partial).is_err(),
+            "a partial temp in the migration directory was kept"
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), b"marker-temp");
         assert_eq!(fs::read(&near).unwrap(), b"near");
         assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
         assert!(!identity.join("localhost-file-key-v1.seen").exists());
 
         let keeper = temp.path().join("keeper.bin");
         fs::write(&keeper, b"keep-me").unwrap();
-        std::os::unix::fs::symlink(&keeper, &marker_temp).unwrap();
+        fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink(&keeper, &legacy).unwrap();
+        let inside = private.join("9");
+        std::os::unix::fs::symlink(&keeper, &inside).unwrap();
         localhost_provider_bridge_config(temp.path(), &device_key).unwrap();
-        assert!(fs::symlink_metadata(&marker_temp)
+        assert!(fs::symlink_metadata(&legacy)
             .unwrap()
             .file_type()
             .is_symlink());
+        assert!(fs::symlink_metadata(&inside).is_err());
         assert_eq!(fs::read(&keeper).unwrap(), b"keep-me");
         assert_eq!(fs::read(&near).unwrap(), b"near");
         assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
@@ -11141,8 +11152,9 @@ fn main() {
         assert_update_refused_during_pass_two("installer prepare", &stored, journal, replaced);
     }
 
-    /// Cleanup unlinks only a lowercase rewrite temp this code writes. A user
-    /// file whose name is 64 uppercase hex characters stays.
+    /// A user file whose name is 64 uppercase hex characters stays. A file at
+    /// the old beside-file temp name stays too: cleanup does not guess names
+    /// next to user files.
     #[test]
     fn an_uppercase_hex_user_file_survives_cleanup() {
         let _guard = LocalAppsGuard::lock();
@@ -11166,12 +11178,14 @@ fn main() {
             LocalhostBringup::Refuse(got) => panic!("cleanup refused: {got}"),
         }
         assert_eq!(fs::read(&user_file).unwrap(), b"user file stays");
-        assert!(!temp.exists(), "owned rewrite temp was kept");
+        assert_eq!(
+            fs::read(&temp).unwrap(),
+            localhost_provider::FILE_KEY_ENVELOPE_MARK
+        );
     }
 
-    /// A user file whose name matches a rewrite temp stays. The sweep may
-    /// delete only a temp this migration wrote: the name of a file in that
-    /// directory, carrying the file-key header. A crash retry sweeps again.
+    /// A user file whose name matches an old rewrite temp stays. Migration
+    /// does not read or delete that name. A crash retry leaves it in place.
     #[test]
     fn a_user_file_named_like_a_rewrite_temp_survives_migration_and_a_crash_retry() {
         let _guard = LocalAppsGuard::lock();
@@ -11264,31 +11278,169 @@ fn main() {
 
         let blocked = TempDir::new().unwrap();
         let note = blocked.path().join("Users/note.bin");
-        let planted = plant_device_envelope(&note, &device_key, b"kept");
+        plant_device_envelope(&note, &device_key, b"kept");
         set_localhost_migration_root_for_test(blocked.path());
         let user_at_temp = rewrite_temp_path(&note).unwrap();
         fs::write(&user_at_temp, &user_bytes).unwrap();
         match localhost_bringup(blocked.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
             LocalhostBringup::Refuse(got) => {
-                assert!(got.contains("Users/note.bin"), "{got}");
+                panic!("a user file at the old temp name blocked migration: {got}")
+            }
+        }
+        assert_eq!(fs::read(&user_at_temp).unwrap(), user_bytes);
+        assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
+        assert_current_marker(blocked.path(), &device_key);
+        match localhost_bringup(blocked.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => panic!("the retry refused: {got}"),
+        }
+        assert_eq!(fs::read(&user_at_temp).unwrap(), user_bytes);
+        assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
+    }
+
+    /// Codex's event: a real v1 file sits at `Users/note.bin` and another real
+    /// v1 file sits at the old beside-file temp name. Neither file is deleted.
+    #[test]
+    fn a_v1_file_at_the_old_temp_name_is_kept() {
+        let _guard = LocalAppsGuard::lock();
+        let device_key = [0x62; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        let root = TempDir::new().unwrap();
+        set_localhost_migration_root_for_test(root.path());
+        let note = root.path().join("Users/note.bin");
+        plant_device_envelope(&note, &device_key, b"note");
+        let user = rewrite_temp_path(&note).unwrap();
+        plant_device_envelope(&user, &device_key, b"user-file");
+        match localhost_bringup(root.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => panic!("migration refused: {got}"),
+        }
+        let user_bytes = fs::read(&user).unwrap_or_default();
+        assert!(
+            !user_bytes.is_empty(),
+            "the v1 file at the old temp name was deleted"
+        );
+        assert_envelope_opens_with_exactly_one_key(&user, b"user-file", &device_key, &file_key);
+        assert_envelope_opens_with_exactly_one_key(&note, b"note", &device_key, &file_key);
+        assert_current_marker(root.path(), &device_key);
+    }
+
+    /// A kill during a short temp write leaves a partial temp. The next start
+    /// removes it and finishes the migration.
+    #[test]
+    fn a_short_temp_write_crash_is_recovered_on_the_next_start() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let device_key = [0x64; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let note = root.join("Users/note.bin");
+        let original = plant_device_envelope(&note, &device_key, b"short-secret");
+        let mut child = ReapChild(Some(spawn_kill_child(root, &device_key, "temp-short")));
+        let probe = root.join("kill-probe");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !probe.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "did not reach the short temp write"
+            );
+            if let Some(status) = child.child().try_wait().unwrap() {
+                panic!("child exited before the short temp write: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read(&probe).unwrap(), b"temp-short");
+        child.child().kill().unwrap();
+        let status = child.child().wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_eq!(fs::read(&note).unwrap(), original);
+        set_localhost_migration_root_for_test(root);
+        let beside = rewrite_temp_path(&note).unwrap();
+        let beside_len = fs::metadata(&beside).map(|meta| meta.len()).unwrap_or(0);
+        let private_short = short_private_temps(root);
+        assert!(
+            (1..64).contains(&beside_len) || private_short == 1,
+            "the crash left no short temp (beside {beside_len}, private {private_short})"
+        );
+        match localhost_provider_bridge_config(root, &device_key) {
+            Ok(_) => {}
+            Err(err) => panic!("short temp blocked recovery: {err}"),
+        }
+        assert_envelope_opens_with_exactly_one_key(&note, b"short-secret", &device_key, &file_key);
+        assert_current_marker(root, &device_key);
+        assert_eq!(short_private_temps(root), 0);
+        assert!(!beside.exists(), "a temp was left beside the user file");
+    }
+
+    fn short_private_temps(root: &std::path::Path) -> usize {
+        let dir = root.join("identity/localhost-file-migration");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return 0;
+        };
+        entries
+            .filter(|entry| {
+                let Ok(entry) = entry else {
+                    return false;
+                };
+                if entry.file_name() == "journal" {
+                    return false;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    return false;
+                };
+                meta.is_file() && (1..64).contains(&meta.len())
+            })
+            .count()
+    }
+
+    /// User bytes at the old temp name stay, and a crash retry still finishes.
+    #[test]
+    fn a_user_file_at_an_old_temp_name_survives_migration_and_a_crash_retry() {
+        let _guard = LocalAppsGuard::lock();
+        let _clear = ClearLocalhostMigrationFaults;
+        let device_key = [0x63; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        let user_bytes = b"user content stays".to_vec();
+
+        let crashed = TempDir::new().unwrap();
+        set_localhost_migration_root_for_test(crashed.path());
+        let note = crashed.path().join("Users/note.bin");
+        let planted = plant_device_envelope(&note, &device_key, b"kept");
+        let user = rewrite_temp_path(&note).unwrap();
+        fs::write(&user, &user_bytes).unwrap();
+        set_localhost_migration_write_error(Some(libc::ENOSPC));
+        match localhost_bringup(crashed.path(), &device_key) {
+            LocalhostBringup::Refuse(got) => {
                 assert!(got.contains("could not be written"), "{got}");
             }
-            LocalhostBringup::Start(_) => {
-                panic!("a user file at the temp path was deleted and the v1 file moved")
-            }
+            LocalhostBringup::Start(_) => panic!("the crash left a finished migration"),
         }
-        assert_eq!(fs::read(&user_at_temp).unwrap(), user_bytes);
+        assert_eq!(fs::read(&user).unwrap(), user_bytes);
         assert_eq!(fs::read(&note).unwrap(), planted);
-        assert!(!blocked
-            .path()
-            .join("identity/localhost-file-key-v1")
-            .exists());
-        match localhost_bringup(blocked.path(), &device_key) {
-            LocalhostBringup::Refuse(got) => assert!(got.contains("could not be written"), "{got}"),
-            LocalhostBringup::Start(_) => panic!("the retry deleted the user file"),
+        set_localhost_migration_write_error(None);
+        match localhost_bringup(crashed.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => panic!("crash retry refused: {got}"),
         }
-        assert_eq!(fs::read(&user_at_temp).unwrap(), user_bytes);
-        assert_eq!(fs::read(&note).unwrap(), planted);
+        assert_eq!(fs::read(&user).unwrap(), user_bytes);
+        assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
+        assert_current_marker(crashed.path(), &device_key);
+
+        let clean = TempDir::new().unwrap();
+        set_localhost_migration_root_for_test(clean.path());
+        let note = clean.path().join("Users/note.bin");
+        plant_device_envelope(&note, &device_key, b"kept");
+        let user = rewrite_temp_path(&note).unwrap();
+        fs::write(&user, &user_bytes).unwrap();
+        match localhost_bringup(clean.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => panic!("migration refused: {got}"),
+        }
+        assert_eq!(fs::read(&user).unwrap(), user_bytes);
+        assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
+        assert_current_marker(clean.path(), &device_key);
     }
 
     /// Pass two defers when the file-move claim is already held. Deleting the
@@ -12469,9 +12621,20 @@ fn main() {
         };
         if point == "temp-created" {
             assert_eq!(fs::read(&note).unwrap(), original);
-            assert_eq!(temps(&users), 1, "the temp is beside the file");
+            assert_eq!(temps(&users), 0, "a temp was left beside the file");
+            let private = root.join("identity/localhost-file-migration");
+            let private_temps = fs::read_dir(&private)
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().file_name() != "journal")
+                .count();
+            assert_eq!(private_temps, 1, "the temp is in the migration directory");
             assert!(!root.join("identity/localhost-file-key-v1").exists());
             localhost_provider_bridge_config(root, &device_key).unwrap();
+            let left = fs::read_dir(&private)
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().file_name() != "journal")
+                .count();
+            assert_eq!(left, 0);
             assert_eq!(temps(&users), 0);
             assert_envelope_opens_with_exactly_one_key(
                 &note,

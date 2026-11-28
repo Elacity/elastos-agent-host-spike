@@ -70,11 +70,14 @@
 //! including nanoseconds, are checked again after the temporary file is synced
 //! and before `rename`. After that check returns and before `rename` returns, a
 //! same-user swap can still replace the file. This platform has no
-//! inode-conditional rename. At the start of a walk, identity/ loses the
-//! marker temporary file when it is a regular file this Home owns. A symlink
-//! stays, with its target. A rewrite temp in a file root is removed only when
-//! its name is the temp of a file in that directory and the temp carries the
-//! file-key header. Any other name stays.
+//! inode-conditional rename. Every rewrite temp lives in
+//! `identity/localhost-file-migration`. The name is a counter. A journal in
+//! that directory maps the counter to the original path. Rename stays on the
+//! original's filesystem. A different filesystem is refused by name and the
+//! original stays. Cleanup and crash recovery read and delete only in that
+//! directory. A partial or unreadable temp there is removed, and the next walk
+//! migrates the original again. A file in a user root keeps its name and its
+//! bytes.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -93,7 +96,7 @@ const LOCALHOST_MIGRATION_MARKER: &str = "localhost-file-key-v1";
 const LOCALHOST_MIGRATION_LOCK: &str = "localhost-file-key.lock";
 #[cfg(unix)]
 const LOCALHOST_MIGRATION_RECORD: &[u8] = b"elastos-localhost-file-v1\n";
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 const LOCALHOST_REWRITE_SUFFIX: &str = ".elastos-localhost-file-key-v1.tmp";
 #[cfg(unix)]
 const ENVELOPE_HEADER: usize = 64;
@@ -368,6 +371,23 @@ fn kill_checkpoint(point: &str) {
     }
 }
 
+/// Writes a few bytes, then stops, so a kill leaves a short temp.
+#[cfg(all(unix, test))]
+fn kill_after_short_write(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let Ok(want) = std::env::var("ELASTOS_LOCALHOST_MIGRATION_KILL_AT") else {
+        return Ok(());
+    };
+    if want != "temp-short" {
+        return Ok(());
+    }
+    let n = bytes.len().min(8);
+    file.write_all(&bytes[..n])?;
+    file.sync_all()?;
+    kill_checkpoint("temp-short");
+    Ok(())
+}
+
 #[cfg(unix)]
 thread_local! {
     static MIGRATION_ROOT: std::cell::RefCell<std::path::PathBuf> =
@@ -619,22 +639,9 @@ fn opened_identity(meta: &std::fs::Metadata) -> OpenedIdentity {
     }
 }
 
-#[cfg(unix)]
-fn is_owned_rewrite_temp(name: &std::ffi::OsStr) -> bool {
-    let Some(hex_name) = name
-        .to_str()
-        .and_then(|name| name.strip_prefix('.'))
-        .and_then(|rest| rest.strip_suffix(LOCALHOST_REWRITE_SUFFIX))
-    else {
-        return false;
-    };
-    hex_name.len() == 64
-        && hex_name
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-#[cfg(unix)]
+/// The beside-file name this migration used before temps moved. Tests plant a
+/// user file there. Production does not read or delete that name.
+#[cfg(all(unix, test))]
 pub(crate) fn rewrite_temp_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
     use sha2::Digest;
     use std::os::unix::ffi::OsStrExt;
@@ -667,29 +674,47 @@ fn replace_file_fsync_rename(
             "localhost file has no directory",
         )
     })?;
-    let tmp = rewrite_temp_path(path)?;
-    release_rewrite_temp(&tmp)?;
+    let dir = ensure_private_dir()?;
+    let id = next_temp_id(&dir)?;
+    if let Err(err) = write_migration_journal(&dir, id, path) {
+        discard_temp(&dir, &dir.join(id.to_string()));
+        return Err(err);
+    }
+    let tmp = dir.join(id.to_string());
     charge_migration_write().map_err(io_error)?;
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
-        .open(&tmp)?;
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            discard_temp(&dir, &tmp);
+            return Err(err);
+        }
+    };
     #[cfg(test)]
     kill_checkpoint("temp-created");
-    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+        discard_temp(&dir, &tmp);
+        return Err(err);
+    }
     if let Err(err) = (|| {
         charge_migration_write().map_err(io_error)?;
         #[cfg(test)]
         if let Some(err) = injected_write_error() {
             return Err(err);
         }
+        #[cfg(test)]
+        kill_after_short_write(&mut file, bytes)?;
         file.write_all(bytes)?;
         charge_migration_write().map_err(io_error)?;
         file.sync_all()?;
         Ok(())
     })() {
-        let _ = std::fs::remove_file(&tmp);
+        discard_temp(&dir, &tmp);
         return Err(err);
     }
     drop(file);
@@ -699,20 +724,32 @@ fn replace_file_fsync_rename(
     // This platform has no inode-conditional rename.
     if let Some(opened) = opened {
         if let Err(err) = opened_file_still_matches(path, opened) {
-            let _ = std::fs::remove_file(&tmp);
+            discard_temp(&dir, &tmp);
             return Err(refusal_io(err));
         }
     }
+    let same = match same_device(&tmp, path) {
+        Ok(same) => same,
+        Err(err) => {
+            discard_temp(&dir, &tmp);
+            return Err(err);
+        }
+    };
+    if !same {
+        discard_temp(&dir, &tmp);
+        return Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+    }
     charge_migration_write().map_err(io_error)?;
     if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+        discard_temp(&dir, &tmp);
         return Err(err);
     }
     #[cfg(test)]
     kill_checkpoint("renamed");
+    clear_journal(&dir)?;
     charge_migration_write().map_err(io_error)?;
-    let dir = std::fs::File::open(parent)?;
-    dir.sync_all()?;
+    let parent_file = std::fs::File::open(parent)?;
+    parent_file.sync_all()?;
     Ok(())
 }
 
@@ -1005,101 +1042,267 @@ fn directory_names(dir: &Path) -> anyhow::Result<Vec<std::ffi::OsString>> {
     Ok(names)
 }
 
-/// Drop a crash leftover at `tmp` only when this migration can prove it wrote
-/// that file: an empty file from a kill after create, or the file-key header
-/// written before `rename`. Any other bytes stay, and the rewrite stops.
 #[cfg(unix)]
-fn release_rewrite_temp(tmp: &Path) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(tmp) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    if meta.file_type().is_file() && (meta.len() == 0 || file_key_header(tmp)?) {
-        std::fs::remove_file(tmp)
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "rewrite temp path holds another file",
-        ))
+fn migration_private_dir() -> std::io::Result<PathBuf> {
+    let root = MIGRATION_ROOT.with(|slot| slot.borrow().clone());
+    if root.as_os_str().is_empty() {
+        return Err(std::io::Error::other("localhost migration has no home"));
+    }
+    Ok(root.join("identity").join("localhost-file-migration"))
+}
+
+#[cfg(unix)]
+fn ensure_private_dir() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = migration_private_dir()?;
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::other(
+            "localhost migration directory is a link",
+        )),
+        Ok(meta) if meta.is_dir() => Ok(dir),
+        Ok(_) => Err(std::io::Error::other(
+            "localhost migration directory is not a directory",
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            charge_migration_write().map_err(io_error)?;
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => Ok(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&dir)?;
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        Ok(dir)
+                    } else {
+                        Err(std::io::Error::other(
+                            "localhost migration directory is not a directory",
+                        ))
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 
 #[cfg(unix)]
-fn file_key_header(path: &Path) -> std::io::Result<bool> {
+fn temp_id(name: &std::ffi::OsStr) -> Option<u64> {
+    let text = name.to_str()?;
+    if text.is_empty() || text.starts_with('0') {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+#[cfg(unix)]
+fn next_temp_id(dir: &Path) -> std::io::Result<u64> {
+    let mut max = 0u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(id) = temp_id(&entry.file_name()) {
+            max = max.max(id);
+        }
+    }
+    Ok(max.saturating_add(1))
+}
+
+#[cfg(unix)]
+fn path_stays_inside(path: &Path) -> bool {
+    !path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+}
+
+#[cfg(unix)]
+fn path_bytes_stay_inside(raw: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path_stays_inside(Path::new(std::ffi::OsStr::from_bytes(raw)))
+}
+
+#[cfg(unix)]
+fn parse_journal(bytes: &[u8]) -> Option<(u64, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.split('\n');
+    let magic = lines.next()?;
+    let id_line = lines.next()?;
+    let hex_line = lines.next()?;
+    let rest = lines.next()?;
+    if magic != "elastos-localhost-file-migration-v1" || !rest.is_empty() || lines.next().is_some()
+    {
+        return None;
+    }
+    if id_line.is_empty() || id_line.starts_with('0') {
+        return None;
+    }
+    let id = id_line.parse::<u64>().ok()?;
+    let raw = hex::decode(hex_line).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some((id, raw))
+}
+
+#[cfg(unix)]
+fn read_journal_file(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = std::fs::OpenOptions::new()
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return Err(std::io::Error::other(
+            "localhost migration journal is unreadable",
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    let mut header = [0u8; ENVELOPE_HEADER];
-    let n = file.read(&mut header)?;
-    Ok(localhost_provider::header_is_file_key_envelope(
-        &header[..n],
-    ))
+    let mut bytes = Vec::new();
+    file.take(4096).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(unix)]
-fn rewrite_temp_names(
-    dir: &Path,
-    names: &[std::ffi::OsString],
-) -> anyhow::Result<std::collections::HashSet<std::ffi::OsString>> {
-    let mut temps = std::collections::HashSet::new();
-    for name in names {
-        let path = dir.join(name);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(err).with_context(|| localhost_refused(&path, "cannot be read"));
-            }
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let temp = rewrite_temp_path(&path)
-            .map_err(|err| localhost_write_refused(&path, &err.to_string()))?;
-        if let Some(temp_name) = temp.file_name() {
-            temps.insert(temp_name.to_os_string());
+fn load_journal(dir: &Path) -> Option<(u64, Vec<u8>)> {
+    let bytes = read_journal_file(&dir.join("journal")).ok()?;
+    let (id, raw) = parse_journal(&bytes)?;
+    if path_bytes_stay_inside(&raw) {
+        Some((id, raw))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn write_journal_bytes(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = dir.join("journal");
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::other(
+                "localhost migration journal is not a file",
+            ));
         }
     }
-    Ok(temps)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]
-fn sweep_rewrite_temps(dir: &Path) -> anyhow::Result<()> {
-    let names = directory_names(dir)?;
-    let temps = rewrite_temp_names(dir, &names)?;
-    for name in &names {
-        if !is_owned_rewrite_temp(name) || !temps.contains(name) {
-            continue;
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_migration_journal(dir: &Path, id: u64, original: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let rel = relative_os_path(original);
+    if !path_stays_inside(&rel) {
+        return Err(std::io::Error::other(
+            "localhost migration journal path escapes",
+        ));
+    }
+    charge_migration_write().map_err(io_error)?;
+    let mut body = Vec::new();
+    body.extend_from_slice(b"elastos-localhost-file-migration-v1\n");
+    body.extend_from_slice(id.to_string().as_bytes());
+    body.push(b'\n');
+    body.extend_from_slice(hex::encode(rel.as_os_str().as_bytes()).as_bytes());
+    body.push(b'\n');
+    write_journal_bytes(dir, &body)?;
+    sync_dir(dir)
+}
+
+#[cfg(unix)]
+fn clear_journal(dir: &Path) -> std::io::Result<()> {
+    charge_migration_write().map_err(io_error)?;
+    write_journal_bytes(dir, b"")?;
+    sync_dir(dir)
+}
+
+#[cfg(unix)]
+fn discard_temp(dir: &Path, tmp: &Path) {
+    let _ = std::fs::remove_file(tmp);
+    let _ = clear_journal(dir);
+}
+
+#[cfg(unix)]
+fn same_device(temp: &Path, dest: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp_dev = std::fs::symlink_metadata(temp)?.dev();
+    let dest_dev = match std::fs::symlink_metadata(dest) {
+        Ok(meta) => meta.dev(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = dest.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "localhost file has no directory",
+                )
+            })?;
+            std::fs::symlink_metadata(parent)?.dev()
         }
-        let path = dir.join(name);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(err).with_context(|| localhost_refused(&path, "cannot be read"));
-            }
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            return Err(localhost_refused(&path, "is not a file"));
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        let header =
-            file_key_header(&path).map_err(|_| localhost_refused(&path, "cannot be read"))?;
-        if !header {
-            continue;
-        }
-        std::fs::remove_file(&path)
-            .map_err(|err| localhost_write_refused(&path, &err.to_string()))?;
+        Err(err) => return Err(err),
+    };
+    Ok(temp_dev == dest_dev)
+}
+
+/// Delete every file in the migration directory. A partial temp is removed and
+/// the walk migrates its original again. Nothing outside this directory is
+/// opened for deletion.
+#[cfg(unix)]
+fn recover_private_temps(identity: &Path) -> anyhow::Result<()> {
+    let dir = identity.join("localhost-file-migration");
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(localhost_refused(&dir, "cannot be read")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(localhost_refused(&dir, "is a directory link"));
+    }
+    if !meta.is_dir() {
+        return Err(localhost_refused(&dir, "is not a directory"));
+    }
+    if let Some((id, _)) = load_journal(&dir) {
+        remove_private_entry(&dir.join(id.to_string()))?;
+    }
+    for name in directory_names(&dir)? {
+        remove_private_entry(&dir.join(&name))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_private_entry(path: &Path) -> anyhow::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(localhost_refused(path, "cannot be read")),
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        std::fs::remove_file(path)
+            .map_err(|err| localhost_write_refused(path, &err.to_string()))?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        return Err(localhost_refused(path, "is not a file"));
     }
     Ok(())
 }
@@ -1170,7 +1373,6 @@ fn migrate_uri_sealed_tree(
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::FileTypeExt;
 
-    sweep_rewrite_temps(dir)?;
     for name in directory_names(dir)? {
         let path = dir.join(&name);
         let meta = std::fs::symlink_metadata(&path)
@@ -1231,7 +1433,6 @@ fn migrate_localhost_tree(
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-    sweep_rewrite_temps(dir)?;
     let mut spins = 0u32;
     loop {
         let names = directory_names(dir)?;
@@ -1497,15 +1698,7 @@ fn sweep_identity_temps(identity: &Path) -> anyhow::Result<()> {
     if home.file_type().is_symlink() || !home.is_dir() {
         return Ok(());
     }
-    let owner = std::os::unix::fs::MetadataExt::uid(&home);
-    let path = rewrite_temp_path(&identity.join(LOCALHOST_MIGRATION_MARKER))?;
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if meta.file_type().is_file() && std::os::unix::fs::MetadataExt::uid(&meta) == owner {
-            std::fs::remove_file(&path)
-                .map_err(|err| localhost_write_refused(&path, &err.to_string()))?;
-        }
-    }
-    Ok(())
+    recover_private_temps(identity)
 }
 
 #[cfg(unix)]
