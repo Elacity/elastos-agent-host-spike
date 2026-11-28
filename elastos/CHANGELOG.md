@@ -29,7 +29,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Sign-in screens use the same names for accounts and sign-in methods.
 - Direct messages reach contacts on other networks while both Homes are on. Chat explains why a message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
 - MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time. Marketplace opens these connection windows through Wallet.
-- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked. Browser website wallet requests also name the connector.
+- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked. Browser sends website wallet requests to the wallet you selected.
 - Inbox asks once before WalletConnect uses the internet. That permission covers WalletConnect in Wallet, Add wallet in System > Accounts and wallet sign-in. Turn Off in that Inbox entry ends all of them, including open sign-in attempts.
 - A connected account without a name shows Your wallet.
 - Model downloads and Library uploads show their progress and use the same units for file sizes.
@@ -42,8 +42,8 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names. Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
 - Home and apps can enter full screen in Safari and the desktop app. Apps load in Safari and other WebKit browsers.
 - Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System. Community posts keep arriving when one connection stalls.
-- To add another address from a connected wallet, choose Add address. Choose another account in your wallet, then get a new QR code and scan it. You can also scan with another wallet.
-- Wallet keeps your answer visible when its request list refreshes. A WalletConnect payment stays in Wallet, even after the request expires, until your wallet confirms or declines it or you press Dismiss.
+- To add another address from a wallet connected through WalletConnect, choose Add address. Choose another account in your wallet, then get a new QR code and scan it. You can also scan with another wallet.
+- Wallet keeps your rejection or dismissal visible when its request list refreshes. A WalletConnect payment stays in Wallet, even after the request expires, until your wallet confirms or declines it or you press Dismiss.
 - Assistant opens from Marketplace and offers to get a model when none is installed. Manage models opens System at its model section, including when System is maximized, minimized or on another Desktop.
 - Typing in a new document stays in the document.
 - After you refuse internet access, Browser asks again when you press Return, and returns to full screen when you allow it. Browser keeps your page when its internet access is renewed.
@@ -74,7 +74,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Sign-in screens use the same names for accounts and sign-in methods.
 - Direct messages reach contacts on other networks while both Homes are on. Chat explains why a message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
 - MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time. Marketplace opens these connection windows through Wallet.
-- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked. Browser website wallet requests also name the connector.
+- Wallet requests are headed by the action, such as Sign a message, and show the network and the app or website that asked. Browser sends website wallet requests to the wallet you selected.
 - Inbox asks once before WalletConnect uses the internet. That permission covers WalletConnect in Wallet, Add wallet in System > Accounts and wallet sign-in. Turn Off in that Inbox entry ends all of them, including open sign-in attempts.
 - A connected account without a name shows Your wallet.
 - Model downloads and Library uploads show their progress and use the same units for file sizes.
@@ -83,13 +83,13 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Fixed
 
-- Since 2.0.2-rc.1: Wallet sign-in moves to System > Accounts. Receive has a larger QR code. Add wallet in System and Connect in Wallet work during refresh. One Inbox permission covers all WalletConnect uses. Browser names the wallet connector, displays Chinese, Japanese and Korean text, and opens after its engine downloads. Marketplace adds Qwen3.5 9B. Manage models opens System's model section. Copy works in Wallet, its connection windows and Assistant.
+- Since 2.0.2-rc.1: Wallet sign-in moves to System > Accounts. Receive has a larger QR code. Add wallet in System and Connect in Wallet work during refresh. One Inbox permission covers all WalletConnect uses. Browser sends website wallet requests to the wallet you selected, displays Chinese, Japanese and Korean text, and opens after its engine downloads. Marketplace adds Qwen3.5 9B. Manage models opens System's model section.
 - Wallet shows a larger Receive QR code with more space around it.
 - New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names. Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
 - Home and apps can enter full screen in Safari and the desktop app. Apps load in Safari and other WebKit browsers.
 - Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System. Community posts keep arriving when one connection stalls.
-- To add another address from a connected wallet, choose Add address. Choose another account in your wallet, then get a new QR code and scan it. You can also scan with another wallet.
-- Wallet keeps your answer visible when its request list refreshes. A WalletConnect payment stays in Wallet, even after the request expires, until your wallet confirms or declines it or you press Dismiss.
+- To add another address from a wallet connected through WalletConnect, choose Add address. Choose another account in your wallet, then get a new QR code and scan it. You can also scan with another wallet.
+- Wallet keeps your rejection or dismissal visible when its request list refreshes. A WalletConnect payment stays in Wallet, even after the request expires, until your wallet confirms or declines it or you press Dismiss.
 - Assistant opens from Marketplace and offers to get a model when none is installed. Manage models opens System at its model section, including when System is maximized, minimized or on another Desktop.
 - Typing in a new document stays in the document.
 - After you refuse internet access, Browser asks again when you press Return, and returns to full screen when you allow it. Browser keeps your page when its internet access is renewed.
