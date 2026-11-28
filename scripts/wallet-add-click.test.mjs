@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setTimeout as delay} from 'node:timers/promises';
+import {signinFixture, installSigninProviders, evmAddress, bitcoinAddress} from './lib/wallet-signin-fixture.mjs';
+import {requireProductSmokePlaywright, productSmokeLaunchOptions} from './product-smoke-browser.mjs';
+import {startSystemFixtureServer, jsonResponse, makeAppearanceRecord, makeSystemSummary} from './system-uiux-fixture.mjs';
+
+async function requestBarrier(promise) {
+  let timer;
+  try {
+    return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Fixture account request did not settle')),5000);})]);
+  } finally {clearTimeout(timer);}
+}
+
+// Real capsule documents and native presses: locator.click() can retry a
+// detached target and hide the click a person loses during a focus refresh.
+for (const engine of ['chromium', 'webkit']) for (const target of ['system', 'wallet']) {
+  test(`Add wallet survives focus refresh in ${target} (${engine})`, {timeout:120000}, async () => {
+    const fixture = await signinFixture();
+    fixture.state.methods = []; fixture.state.connected = []; fixture.state.passkeyCount = 1;
+    let browser;
+    const counts = {engine, target, attempts:0, chooser:0, connector:0, during:{attempts:0, chooser:0, connector:0}, settled:{attempts:0, chooser:0, connector:0}};
+    try {
+      browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
+      for (let trial = 0; trial < 12; trial++) {
+        const context = await browser.newContext({viewport:{width:1440,height:1000}});
+        try {
+          await context.addInitScript(installSigninProviders, {evmAddress,bitcoinAddress});
+          const page = await context.newPage(); page.setDefaultTimeout(5000);
+          const errors = []; page.on('pageerror', error => errors.push(error.message));
+          await context.route('**/api/auth/passkeys', async route => {await delay(80); await route.continue();});
+          let hold = false, release = () => {}, requested = () => {}, finished = () => {};
+          let held = Promise.resolve();
+          await context.route('**/api/apps/wallet/wallet/inventory', async route => {
+            const response = await route.fetch();
+            if (hold && route.request().frame().url().includes(`/apps/${target}/`)) {
+              hold = false; requested(); await held; await delay(120);
+              await route.fulfill({response}); finished();
+            } else {await delay(120); await route.fulfill({response});}
+          });
+          await page.goto(fixture.origin + '/home/');
+          await page.waitForFunction(() => window.fixtureReady);
+          await page.evaluate(() => window.showFixtureApps());
+          const frame = page.frameLocator(`iframe[title=${target}]`);
+          if (target === 'wallet') await page.evaluate(() => document.querySelector('#show-wallet').click());
+          const add = frame.getByRole('button', {name:target === 'system' ? 'Add wallet' : 'Add wallet for apps',exact:true});
+          await add.waitFor();
+          // Let initial reads settle before a distinct window-focus refresh.
+          await delay(300);
+          const seen = new Promise(resolve => requested = resolve);
+          const done = new Promise(resolve => finished = resolve);
+          held = new Promise(resolve => release = resolve); hold = true;
+          await page.evaluate(() => {document.body.tabIndex = -1; document.body.focus();});
+          await frame.locator('body').evaluate(body => {body.tabIndex = -1; body.focus();});
+          // Wallet uses the trusted Home change message rather than a focus watcher.
+          if (target === 'wallet') await page.evaluate(() => document.querySelector('iframe[title=wallet]').contentWindow.postMessage({type:'home:wallet-signin-changed'}, '*'));
+          await requestBarrier(seen);
+          const during = trial % 2 === 0, group = counts[during ? 'during' : 'settled'];
+          const box = await add.boundingBox();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          if (during) await page.mouse.down();
+          release(); await requestBarrier(done);
+          // Allow the delivered body to paint before native release. This is
+          // a response barrier, not a locator retry of the pressed control.
+          await delay(80);
+          if (!during) await page.mouse.down();
+          await page.mouse.up(); counts.attempts++; group.attempts++;
+          const chooser = target === 'system' ? page.locator('.signin-dialog') : frame.getByRole('dialog',{name:'Add wallet for apps',exact:true});
+          const choice = target === 'system' ? chooser.locator('.connection-option').filter({hasText:'MetaMask'}) : chooser.locator('[data-wallet-open-method="wallet-metamask"]');
+          if (await choice.waitFor({state:'visible',timeout:1500}).then(() => true, () => false)) {
+            counts.chooser++; group.chooser++;
+            await choice.click();
+            const connector = target === 'system' ? chooser.getByRole('button',{name:'Sign message',exact:true}) : page.locator('iframe[title=wallet-metamask]');
+            if (await connector.waitFor({state:'visible',timeout:3000}).then(() => true, () => false)) {counts.connector++; group.connector++;}
+          }
+          assert.deepEqual(errors, []);
+        } finally {await context.close();}
+      }
+      console.log('ADD_WALLET_COUNTS ' + JSON.stringify(counts));
+      assert.equal(counts.chooser, counts.attempts, JSON.stringify(counts));
+      assert.equal(counts.connector, counts.chooser, JSON.stringify(counts));
+    } finally {await browser?.close(); await fixture.close();}
+  });
+}
+
+// This fixture captures intents only. The repeated journey above uses the real
+// Home chooser, signer and connector views; here we check release edge cases.
+for (const engine of ['chromium', 'webkit']) {
+  test(`Accounts refresh releases pointer and keyboard controls (${engine})`, {timeout:60000}, async () => {
+    const owner = {proof_binding_id:'passkey:one',principal_id:'alex',display_name:'Alex',role:'admin',current:true,added_from:'This computer'};
+    const method = {proof_binding_id:'wallet:one',connector:'wallet-metamask',address:evmAddress,chain_id:20,sign_in_enabled:true};
+    let label = 'This computer';
+    const fixture = await startSystemFixtureServer({
+      title:'Account press release',
+      hostScript:`window.intents=[];addEventListener('message',event=>{if(event.data?.type==='home:wallet-signin-request'||event.data?.type==='elastos.home.passkey-add.request/v1')window.intents.push(event.data);});`,
+      onApiRequest:async ({response,url}) => {
+        if (url.pathname === '/api/apps/system/summary') {jsonResponse(response,makeSystemSummary(makeAppearanceRecord()));return true;}
+        if (url.pathname === '/api/auth/passkeys') {jsonResponse(response,{passkeys:[{...owner,added_from:label}]});return true;}
+        if (url.pathname === '/api/apps/wallet/wallet/inventory') {jsonResponse(response,{schema:'elastos.wallet.inventory/v1',principal_id:'alex',entries:[{inventory_id:'wallet:one',accounts:[],sign_in:method}]});return true;}
+        return false;
+      },
+    });
+    let browser;
+    try {
+      browser = await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
+      for (const ending of ['inside','outside','pointercancel','lostpointercapture','blur','focusout','Space','Enter','passkeys-failed','methods-failed','Remove from sign-in','Add passkey']) {
+        const context = await browser.newContext({viewport:{width:1440,height:1000}});
+        let release = () => {};
+        try {
+          const page = await context.newPage();page.setDefaultTimeout(5000);
+          const errors=[];page.on('pageerror',error=>errors.push(error.message));
+          await page.goto(fixture.baseUrl + '/fixture?settings=account');
+          const frame = page.frameLocator('#system-frame');
+          await frame.locator('[data-wallet-method]').waitFor();
+          const name = ['Remove from sign-in','Add passkey'].includes(ending) ? ending : 'Add wallet';
+          const control = frame.getByRole('button',{name,exact:true});await control.scrollIntoViewIfNeeded();
+          await delay(100);
+          const endpoint = ending === 'passkeys-failed' ? '/api/auth/passkeys' : '/api/apps/wallet/wallet/inventory';
+          let requested,finished;
+          const seen = new Promise(resolve => requested = resolve), done = new Promise(resolve => finished = resolve);
+          const held = new Promise(resolve => release = resolve);
+          await context.route('**' + endpoint, async route => {
+            const response = await route.fetch();requested();await held;
+            await route.fulfill({response,...(ending.endsWith('-failed') ? {status:503,body:'{}'} : {})});finished();
+          });
+          if (ending === 'methods-failed') await context.route('**/api/auth/wallet-methods',route=>route.fulfill({status:503,contentType:'application/json',body:'{}'}));
+          label = 'Refresh ' + ending;
+          await page.evaluate(() => document.querySelector('#system-frame').contentWindow.postMessage({type:'home:wallet-signin-changed'},'*'));
+          await requestBarrier(seen);
+          const keyboard = ending === 'Space' || ending === 'Enter' || ending === 'focusout', key = ending === 'Enter' ? 'Enter' : 'Space';
+          if (keyboard) {await control.focus();await page.keyboard.down(key);}
+          else {
+            const box = await control.boundingBox();await page.mouse.move(box.x+box.width/2,box.y+box.height/2);await page.mouse.down();
+          }
+          release();await requestBarrier(done);await delay(80);
+          if (keyboard) {
+            if (ending === 'focusout') await frame.locator('body').evaluate(body=>{body.tabIndex=-1;body.focus();});
+            await page.keyboard.up(key);
+          }
+          else if (ending === 'outside') {await page.mouse.move(2,2);await page.mouse.up();}
+          else if (ending === 'blur') {await frame.locator('body').evaluate(()=>window.dispatchEvent(new Event('blur')));await page.mouse.up();}
+          else if (ending === 'pointercancel' || ending === 'lostpointercapture') {
+            await control.evaluate((node,type)=>node.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:1})),ending);
+            await page.mouse.move(2,2);await page.mouse.up();
+          } else await page.mouse.up();
+          const cancelled = ['outside','pointercancel','lostpointercapture','blur','focusout'].includes(ending);
+          if (cancelled) {
+            await delay(80);assert.equal(await page.evaluate(()=>window.intents.length),0,ending);
+          } else {
+            await page.waitForFunction(()=>window.intents.length===1);
+            const intent = await page.evaluate(()=>window.intents[0]);
+            assert.equal(intent.type,name === 'Add passkey' ? 'elastos.home.passkey-add.request/v1' : 'home:wallet-signin-request',ending);
+            if (name !== 'Add passkey') assert.equal(intent.action,name === 'Remove from sign-in' ? 'remove' : 'add',ending);
+          }
+          // The queue must drain on every release path, including cancelled presses.
+          if (!ending.endsWith('-failed')) await frame.getByText(label,{exact:true}).waitFor();
+          else await frame.getByText(ending === 'passkeys-failed' ? 'Home could not load sign-in methods.' : 'Home could not load wallet sign-in methods.',{exact:true}).waitFor();
+          assert.deepEqual(errors,[]);
+        } finally {release();await context.close();}
+      }
+      assert.deepEqual(fixture.requestFailures,[]);
+    } finally {await browser?.close();await fixture.close();}
+  });
+}
+
+for (const engine of ['chromium', 'webkit']) {
+  test(`Each Add method reaches its connection view after delayed reads (${engine})`, {timeout:60000}, async () => {
+    const fixture = await signinFixture();fixture.state.methods=[];fixture.state.connected=[];
+    let browser;
+    try {
+      browser = await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
+      for (const target of ['system','wallet']) for (const [method,name] of [['metamask','MetaMask'],['unisat','UniSat'],['walletconnect','WalletConnect']]) {
+        const context = await browser.newContext({viewport:{width:1440,height:1000}});
+        try {
+          await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress});
+          await context.route('**/api/auth/passkeys',async route=>{await delay(80);await route.continue();});
+          await context.route('**/api/apps/wallet/wallet/inventory',async route=>{await delay(120);await route.continue();});
+          const page=await context.newPage();page.setDefaultTimeout(5000);
+          const errors=[];page.on('pageerror',error=>errors.push(error.message));
+          await page.goto(fixture.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
+          if (target === 'wallet') await page.evaluate(()=>document.querySelector('#show-wallet').click());
+          const frame=page.frameLocator(`iframe[title=${target}]`);
+          await frame.getByRole('button',{name:target === 'system' ? 'Add wallet' : 'Add wallet for apps',exact:true}).click();
+          const chooser=target === 'system' ? page.locator('.signin-dialog') : frame.getByRole('dialog',{name:'Add wallet for apps',exact:true});
+          const choice=target === 'system' ? chooser.locator('.connection-option').filter({hasText:name}) : chooser.locator(`[data-wallet-open-method="wallet-${method}"]`);
+          await choice.click();
+          if (target === 'wallet') await page.locator(`iframe[title=wallet-${method}]`).waitFor();
+          else if (method === 'walletconnect') await page.locator('.signin-dialog[data-state=pairing]').waitFor();
+          else await chooser.getByRole('button',{name:'Sign message',exact:true}).waitFor();
+          console.log(`ADD_METHOD ${engine} ${target} ${method} PASS`);assert.deepEqual(errors,[]);
+        } finally {await context.close();}
+      }
+    } finally {await browser?.close();await fixture.close();}
+  });
+}

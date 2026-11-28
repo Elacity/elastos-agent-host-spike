@@ -212,7 +212,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1440,390])for(cons
   });
 }
 // Each control must act after a real background paint between down and up.
-for(const engine of ['chromium','webkit'])for(const width of [1440,390])for(const control of ['Open','Manage address','Try again']) {
+for(const engine of ['chromium','webkit'])for(const width of [1440,390])for(const control of ['Open','Manage address','Try again','Send','Receive']) {
   test(`one wallet list: held ${control} survives refresh in ${engine} at ${width}`,windowTestOptions(engine,45000),async()=>{
     const f=await setup(engine,width);let release=()=>{},partial=control==='Try again';
     try {
@@ -239,6 +239,7 @@ for(const engine of ['chromium','webkit'])for(const width of [1440,390])for(cons
       partial=false;await f.page.mouse.up();
       if(control==='Open')await f.wallet.getByRole('button',{name:'Back to wallets',exact:true}).waitFor();
       else if(control==='Manage address')await f.wallet.getByText('Rename',{exact:true}).waitFor();
+      else if(control==='Send'||control==='Receive')await f.wallet.getByRole('dialog',{name:control,exact:true}).waitFor();
       else {
         await f.wallet.getByRole('button',{name:'Try again',exact:true}).waitFor({state:'detached'});
         assert.equal(await f.wallet.getByText('Home could not load wallet sign-in use.',{exact:true}).count(),0);

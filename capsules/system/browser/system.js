@@ -42,6 +42,7 @@ const accountListNode = document.querySelector("#account-list");
 let walletSigninListVersion = 0;
 let walletSigninMethods = {principal_id:"", methods:[]};
 let walletSigninNotice = "";
+let waitForAccountListRelease = async () => {};
 const walletAddButton = document.querySelector("#wallet-signin-add");
 const passkeyAddButton = document.querySelector("#passkey-add");
 const passkeyRemoveDialog = document.querySelector("#passkey-remove-dialog");
@@ -1397,11 +1398,49 @@ function configurePasskeyAccess() {
     return;
   }
   if (accountListNode) {
+    configureAccountListPresses();
     watchWalletSigninMethods(() => refreshAccountList().catch(error => showError(error)), homeParentOrigin);
     walletAddButton?.addEventListener("click", () => changeWalletSignin("add"));
     accountListNode.addEventListener("click", onAccountListClick);
   }
   passkeyAddButton?.addEventListener("click", onPasskeyAdd);
+}
+
+function configureAccountListPresses() {
+  const pointers = new Map(), keys = new Set(), waiters = new Set();
+  let releasePending = false, cancelClick = false;
+  function finishPress() {
+    // Native click follows pointerup/keyup in the same task.
+    releasePending = true;
+    setTimeout(() => {
+      releasePending = false; cancelClick = false;
+      if (pointers.size || keys.size) return;
+      for (const resolve of waiters) resolve();
+      waiters.clear();
+    }, 0);
+  }
+  waitForAccountListRelease = () => pointers.size || keys.size || releasePending
+    ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
+  accountListNode.addEventListener('pointerdown', event => {
+    const control = event.target.closest('button, a') || event.target;
+    pointers.set(event.pointerId, control);
+    control.setPointerCapture(event.pointerId);
+  }, true);
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) document.addEventListener(type, event => {
+    const control = pointers.get(event.pointerId);
+    if (!control) return;
+    if (type === 'pointerup') cancelClick = !control.contains(document.elementFromPoint(event.clientX, event.clientY));
+    pointers.delete(event.pointerId); finishPress();
+  }, true);
+  accountListNode.addEventListener('click', event => {
+    if (cancelClick && event.detail) {event.preventDefault(); event.stopImmediatePropagation();}
+  }, true);
+  accountListNode.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
+  document.addEventListener('keyup', event => {if (keys.delete(event.key)) finishPress();}, true);
+  window.addEventListener('blur', () => {pointers.clear(); keys.clear(); finishPress();});
+  accountListNode.addEventListener('focusout', event => {
+    if (keys.size && !accountListNode.contains(event.relatedTarget)) {keys.clear(); finishPress();}
+  });
 }
 
 function configureRecoveryAccess() {
@@ -2577,6 +2616,7 @@ async function refreshAccountList() {
   let data;
   try { data = await fetchJson("/api/auth/passkeys", {headers:shellHeaders()}); }
   catch {
+    await waitForAccountListRelease();
     if (version !== walletSigninListVersion) return;
     accountListNode.replaceChildren();
     showSigninListFailure("Home could not load sign-in methods.");
@@ -2585,11 +2625,13 @@ async function refreshAccountList() {
   try {
     const inventory = await readWalletInventory(apiHomeToken).catch(() => null);
     const methods = inventory ? {principal_id: inventory.principal_id, methods: inventory.entries.filter(entry => entry.sign_in).map(entry => ({...entry.sign_in, inventory_id:entry.inventory_id, wallet_display_name:entry.wallet_display_name || entry.accounts[0]?.wallet_display_name}))} : await fetchJson('/api/auth/wallet-methods', {headers:shellHeaders()});
+    await waitForAccountListRelease();
     if (version !== walletSigninListVersion) return;
     if (walletSigninMethods.principal_id !== methods.principal_id) walletSigninNotice = "";
     walletSigninMethods = methods;
     renderAccounts(Array.isArray(data.passkeys) ? data.passkeys : []);
   } catch {
+    await waitForAccountListRelease();
     if (version !== walletSigninListVersion) return;
     walletSigninMethods = {principal_id:"", methods:[]};
     renderAccounts(Array.isArray(data.passkeys) ? data.passkeys : []);
