@@ -7,7 +7,7 @@ import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 const homeAddress = '0x42e8a1b23597c9d48605f162ab30cd84e9123a71';
 const btc = 'bip122:000000000019d6689c085ae165831e93';
 async function setup(engine, width, {empty = false, preload = false} = {}) {
-  const fixture = await signinFixture();
+  const fixture = await signinFixture({walletPreload:preload});
   const state = fixture.state;
   state.connected = empty ? [] : [
     {account_id:'home-address', address:homeAddress, chain_namespace:'eip155:20', proof_type:'managed_evm', label:'Home address'},
@@ -22,12 +22,6 @@ async function setup(engine, width, {empty = false, preload = false} = {}) {
   try {
     browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
     context = await browser.newContext({viewport:{width, height:1000}, reducedMotion:'reduce'});
-    if (preload) await context.route('**/apps/wallet/**', async route=>{
-      const url=new URL(route.request().url());
-      if (url.pathname!=='/apps/wallet/' || url.searchParams.has('preload')) return route.continue();
-      url.searchParams.set('preload','1');
-      await route.fulfill({status:302,headers:{location:url.href,'access-control-allow-origin':'*'},body:''});
-    });
     await context.addInitScript(installSigninProviders, {evmAddress, bitcoinAddress, theme:'light'});
     const page = await context.newPage(); page.setDefaultTimeout(5000);
     const errors = [], requests = []; page.on('pageerror', error => errors.push(error.message));
