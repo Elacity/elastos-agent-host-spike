@@ -8,7 +8,7 @@ import {scriptedPhoneWallet} from './walletconnect-phone-wallet.mjs';
 import {importProductSmokePlaywright, productSmokeLaunchOptions} from '../product-smoke-browser.mjs';
 const captures=new Map();
 export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={}) {
- const fixture=await windowFixture({port:Number(process.env.WALLET_RESTORE_TEST_PORT || 0)});
+ const fixture=await windowFixture();
  const apiGates=new Map(),gateReleases=[];
  t.after(()=>gateReleases.forEach(release=>release()));
  function holdApi(path,method='POST'){let enter,release;const entered=new Promise(resolve=>enter=resolve),wait=new Promise(resolve=>release=resolve);apiGates.set(method+' '+path,{enter,wait});gateReleases.push(release);return {entered,release};}

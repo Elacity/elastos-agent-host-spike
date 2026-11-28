@@ -463,7 +463,7 @@ async function startServer() {
     }
   });
 
-  await new Promise((resolvePromise) => server.listen(Number(process.env.WALLET_RESTORE_TEST_PORT || 0), "127.0.0.1", resolvePromise));
+  await new Promise((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
   return {
     baseUrl: `http://127.0.0.1:${server.address().port}`,
     state,

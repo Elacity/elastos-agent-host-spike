@@ -462,7 +462,7 @@ const server = createServer(async (req, res) => {
 async function listen() {
   await new Promise((resolveListen, rejectListen) => {
     server.once("error", rejectListen);
-    server.listen(Number(process.env.WALLET_RESTORE_TEST_PORT || 0), "127.0.0.1", resolveListen);
+    server.listen(0, "127.0.0.1", resolveListen);
   });
   const address = server.address();
   assert(address && typeof address === "object", "fixture server did not bind");
