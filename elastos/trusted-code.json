@@ -36,6 +36,8 @@
     "elastos/crates/elastos-server/src/auth.rs",
     "elastos/crates/elastos-server/src/auth_state_files.rs",
     "elastos/crates/elastos-server/src/object_authority.rs",
+    "elastos/crates/elastos-server/src/object_store.rs",
+    "elastos/crates/elastos-server/src/auth/object_adapter.rs",
     "elastos/crates/elastos-server/src/crypto.rs",
     "elastos/crates/elastos-server/src/auth/envelope_bound.rs",
     "elastos/crates/elastos-server/src/auth/verified_launch_token_signer.rs",
