@@ -1241,10 +1241,15 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     fn install_provision_probe(data_dir: &Path, body: &str) -> PathBuf {
+        install_provision_program(data_dir, &format!("fn main() {{ {body} }}"))
+    }
+
+    #[cfg(unix)]
+    fn install_provision_program(data_dir: &Path, program: &str) -> PathBuf {
         let dir = safe_ancestor_tempdir();
         let source = dir.path().join("probe.rs");
         let binary = dir.path().join("probe");
-        std::fs::write(&source, format!("fn main() {{ {body} }}")).unwrap();
+        std::fs::write(&source, program).unwrap();
         let compiled = std::process::Command::new("rustc")
             .args(["--edition", "2021", "-o"])
             .arg(&binary)
@@ -1257,6 +1262,54 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&compiled.stderr)
         );
         install_verified_custody_provider(data_dir, &std::fs::read(binary).unwrap())
+    }
+
+    /// One trimmed pid, parsed as `pid_t`. A second value, a sign, or a number
+    /// that does not fit is a broken probe, not a process id.
+    #[cfg(unix)]
+    fn read_one_pid(path: &Path) -> libc::pid_t {
+        let text = std::fs::read_to_string(path).unwrap();
+        let pid_text = text.trim();
+        assert!(
+            !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit()),
+            "pid file {} must hold exactly one pid, got {text:?}",
+            path.display()
+        );
+        let pid = pid_text.parse::<libc::pid_t>().unwrap_or_else(|error| {
+            panic!(
+                "pid file {} must hold exactly one pid, got {text:?}: {error}",
+                path.display()
+            )
+        });
+        assert!(pid > 0, "pid file held {pid_text}");
+        pid
+    }
+
+    /// Custody's filter allows `set_tid_address` and denies `getpid`.
+    /// `std::process::id` casts that denied call to `u32`, which does not fit
+    /// in `pid_t`. `set_tid_address` returns this process's thread id. The
+    /// probe is one thread, so that id is its pid.
+    #[cfg(target_os = "linux")]
+    fn linux_timeout_probe(pid_path: &Path) -> String {
+        format!(
+            "fn main() {{\n\
+                 let pid = live_tid();\n\
+                 if pid <= 0 {{ std::process::exit(97); }}\n\
+                 std::fs::write({pid_path:?}, pid.to_string()).unwrap();\n\
+                 loop {{ std::hint::spin_loop(); }}\n\
+             }}\n\
+             fn live_tid() -> i64 {{\n\
+                 extern \"C\" {{ fn syscall(number: i64, ...) -> i64; }}\n\
+                 let number: i64 = if cfg!(target_arch = \"x86_64\") {{\n\
+                     218\n\
+                 }} else if cfg!(target_arch = \"aarch64\") {{\n\
+                     96\n\
+                 }} else {{\n\
+                     return 0;\n\
+                 }};\n\
+                 unsafe {{ syscall(number, 0i64) }}\n\
+             }}\n"
+        )
     }
 
     #[cfg(unix)]
@@ -1694,9 +1747,15 @@ pub(crate) mod tests {
         );
 
         let pid_path = inactive_custody_state_root(&data_dir).join("timeout.pid");
-        install_provision_probe(&data_dir, &format!(
-            "std::fs::write({pid_path:?}, std::process::id().to_string()).unwrap(); loop {{ std::hint::spin_loop(); }}"
-        ));
+        #[cfg(target_os = "linux")]
+        install_provision_program(&data_dir, &linux_timeout_probe(&pid_path));
+        #[cfg(not(target_os = "linux"))]
+        install_provision_probe(
+            &data_dir,
+            &format!(
+                "std::fs::write({pid_path:?}, std::process::id().to_string()).unwrap(); loop {{ std::hint::spin_loop(); }}"
+            ),
+        );
         let timeout_error = run_provision_custody_node_for_test(
             data_dir.clone(),
             dir.path().join("timeout.descriptor.json"),
@@ -1708,8 +1767,17 @@ pub(crate) mod tests {
             timeout_error.to_string(),
             "custody provider state provisioning failed"
         );
-        let pid: i32 = std::fs::read_to_string(&pid_path).unwrap().parse().unwrap();
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        let pid = read_one_pid(&pid_path);
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "provider pid {pid} still exists"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "provider pid {pid} was not reaped"
+        );
     }
 
     #[cfg(unix)]
