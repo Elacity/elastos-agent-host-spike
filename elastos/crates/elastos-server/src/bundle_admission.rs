@@ -718,13 +718,9 @@ async fn close_release(
                     });
                 }
                 check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
-                let member_release = match release {
-                    RequirementRelease::RecordsAbsent => RequirementRelease::RecordsAbsent,
-                    RequirementRelease::Pins(_) | RequirementRelease::UnpinnedRefused => {
-                        RequirementRelease::UnpinnedRefused
-                    }
-                };
-                (walked, member_release)
+                // A by-CID bundle is not a release member. An unpinned name
+                // inside it is refused even when the root has no records.
+                (walked, RequirementRelease::UnpinnedRefused)
             };
             *budget = budget_after(*budget, &walked.report);
             if walked.bundle.manifest_name() != name {

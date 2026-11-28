@@ -444,6 +444,71 @@ async fn a_by_cid_member_keeps_its_own_unpinned_refusal() {
     assert_eq!(tree_snapshot(&home.data), before);
 }
 
+/// A pre-records Home has a signer and no capsule records. A by-CID dependency
+/// is still a pin, so an unpinned name inside that dependency is refused.
+#[test]
+fn a_pre_records_home_refuses_an_unpinned_requirement_of_a_by_cid_dependency() {
+    if crate::capsule_record::REQUIRED {
+        panic!("a pre-records Home is refused once capsule records are required");
+    }
+    let home = crate::installed_release::tests::Fixture::new();
+    let release = fs::read(elastos_common::localhost::publisher_release_manifest_path(
+        &home.data,
+    ))
+    .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&release).unwrap();
+    assert!(envelope["payload"].get("capsule_records").is_none());
+    assert!(installed_release_pins(&home.data).unwrap().is_none());
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(
+        temp.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("dep", &["loose"])).unwrap(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("payload.bin"), b"dep").unwrap();
+    let cid = crate::stage_cmd::bundle_cid(temp.path()).unwrap();
+    let parsed = cid.parse().unwrap();
+    copy_dir_recursive(
+        temp.path(),
+        &crate::bundle_admission::bundle_slot(&home.data, &parsed),
+    )
+    .unwrap();
+    fs::write(
+        crate::bundle_admission::bundle_signature_path(&home.data, &parsed),
+        crate::bundle_admission::tests::signed(&cid, &crate::bundle_admission::tests::key(71)),
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut manifest = closure_manifest("root", &[]);
+    manifest["requires"] = serde_json::json!([{
+        "name": "dep",
+        "kind": "capsule",
+        "cid": cid
+    }]);
+    fs::write(
+        root.path().join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("payload.bin"), b"root").unwrap();
+    let dest = home.data.join("capsules/root");
+    let before = tree_snapshot(&home.data);
+    let error = publish_checked_dir(
+        &home.data,
+        root.path(),
+        &dest,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_requirement_unpinned") && text.contains("loose"),
+        "{text}"
+    );
+    assert!(!dest.exists(), "{}", dest.display());
+    assert_eq!(tree_snapshot(&home.data), before);
+}
+
 #[test]
 fn a_failed_tool_copy_preserves_the_install_cid() {
     let data = tempfile::tempdir().unwrap();
