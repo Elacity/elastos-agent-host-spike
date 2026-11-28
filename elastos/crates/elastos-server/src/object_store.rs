@@ -39,9 +39,9 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn read_plaintext(&self) -> anyhow::Result<Vec<u8>> {
+        self.guard_path()?;
         let path = self.path;
         let (mut file, _) = auth::open_principal_root_object_file(path)?;
-        self.guard_path()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .with_context(|| format!("failed to read {path:?}"))?;
@@ -49,9 +49,9 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn open_protected(&self) -> anyhow::Result<ProtectedRead<'_>> {
+        self.guard_path()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
-        self.guard_path()?;
         let mut whole_read_budget = auth::MAX_MIGRATION_OBJECT_BYTES;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -93,9 +93,9 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn content_bound(&self) -> anyhow::Result<u64> {
+        self.guard_path()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
-        self.guard_path()?;
         let mut no_whole_reads = 0;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -113,6 +113,7 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn legacy_plaintext(&self) -> anyhow::Result<Vec<u8>> {
+        self.guard_path()?;
         let path = self.path;
         let too_large = || {
             anyhow!(
@@ -128,7 +129,6 @@ impl ObjectStore<'_> {
             )
         };
         let (file, len) = auth::open_principal_root_object_file(path)?;
-        self.guard_path()?;
         if len > auth::MAX_MIGRATION_OBJECT_BYTES {
             return Err(too_large());
         }

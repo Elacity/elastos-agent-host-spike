@@ -333,3 +333,152 @@ fn unprotected_bytes_stay_plaintext_and_create_stays_exclusive() {
     assert_eq!(store.read_plaintext().unwrap(), b"replaced");
     fixture.assert_auth_blocked();
 }
+
+fn guard_refusal(label: &str, result: anyhow::Result<()>, marker: &str) {
+    let message = match result {
+        Ok(()) => panic!("{label} accepted a path the guard must refuse"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        message.contains(marker),
+        "{label} opened the path before the guard: {message}"
+    );
+    assert!(
+        !message.contains("failed to read")
+            && !message.contains("failed to inspect")
+            && !message.contains("must be a regular file"),
+        "{label} opened the path before the guard: {message}"
+    );
+}
+
+fn refuse_each_read(store: &ObjectStore<'_>, marker: &str) {
+    let checks = [
+        ("read_plaintext", store.read_plaintext().map(|_| ())),
+        ("open_protected", store.open_protected().map(|_| ())),
+        ("content_bound", store.content_bound().map(|_| ())),
+        ("legacy_plaintext", store.legacy_plaintext().map(|_| ())),
+    ];
+    let mut missed = Vec::new();
+    for (label, result) in checks {
+        let message = match result {
+            Ok(()) => "accepted a path the guard must refuse".to_string(),
+            Err(error) => format!("{error:#}"),
+        };
+        if !message.contains(marker)
+            || message.contains("failed to read")
+            || message.contains("failed to inspect")
+            || message.contains("must be a regular file")
+        {
+            missed.push(format!("{label}: {message}"));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "opened the path before the guard:\n{}",
+        missed.join("\n")
+    );
+}
+
+/// The leaf is a directory, so an open that runs first returns "must be a
+/// regular file". A symlinked parent must be refused before that open.
+#[cfg(unix)]
+#[test]
+fn row_reads_refuse_symlink_parent_before_open() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let parent = fixture.path.parent().unwrap().to_path_buf();
+    fs::remove_dir(&parent).unwrap();
+    let other_dir = fixture.home.path().join("other-dir");
+    fs::create_dir(&other_dir).unwrap();
+    fs::create_dir(other_dir.join(fixture.path.file_name().unwrap())).unwrap();
+    symlink(&other_dir, &parent).unwrap();
+    refuse_each_read(
+        &fixture.store(),
+        "principal-root object path rejects symlink components",
+    );
+    assert!(fs::symlink_metadata(&parent)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(other_dir
+        .join(fixture.path.file_name().unwrap())
+        .metadata()
+        .unwrap()
+        .is_dir());
+    fixture.assert_auth_blocked();
+}
+
+/// A directory that is not the canonical object path. An open that runs first
+/// returns "must be a regular file" instead of the path refusal.
+#[cfg(unix)]
+#[test]
+fn row_reads_refuse_outside_path_before_open() {
+    let fixture = Fixture::new();
+    let outside = fixture.home.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let store = ObjectStore {
+        path: &outside,
+        ..fixture.store()
+    };
+    refuse_each_read(
+        &store,
+        "principal-root object path does not match its canonical URI path",
+    );
+    assert!(fs::metadata(&outside).unwrap().is_dir());
+    fixture.assert_auth_blocked();
+}
+
+/// Canonical filesystem path of a URI outside this principal root. Deleting
+/// the root-containment check lets the reads return the file.
+#[test]
+fn row_canonical_path_outside_principal_root_is_refused() {
+    let fixture = Fixture::new();
+    let object_uri = "localhost://Users/other/Documents/object.txt".to_string();
+    let path = rooted_localhost_fs_path(fixture.home.path(), &object_uri).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bytes = b"kept-bytes".to_vec();
+    fs::write(&path, &bytes).unwrap();
+    let store = ObjectStore {
+        data_dir: fixture.home.path(),
+        path: &path,
+        expected: PrincipalRootObjectExpectation {
+            principal_id: &fixture.protection.principal_id,
+            localhost_root: &fixture.protection.localhost_root,
+            object_uri: &object_uri,
+            data_key_id: Some(&fixture.protection.data_key_id),
+        },
+    };
+    assert!(!auth::object_uri_is_under_root(
+        store.expected.localhost_root,
+        store.expected.object_uri
+    ));
+    let principal_root =
+        rooted_localhost_fs_path(fixture.home.path(), store.expected.localhost_root).unwrap();
+    let canonical = fs::canonicalize(&path).unwrap();
+    let canonical_root = fs::canonicalize(&principal_root).unwrap();
+    assert!(
+        !canonical.starts_with(&canonical_root),
+        "canonical path {} escapes principal root {}",
+        canonical.display(),
+        canonical_root.display()
+    );
+    refuse_each_read(&store, "outside the principal root");
+    guard_refusal(
+        "replace",
+        store
+            .prepare_write(Some(&fixture.key), b"overwrite")
+            .unwrap()
+            .replace(),
+        "outside the principal root",
+    );
+    guard_refusal(
+        "create",
+        store
+            .prepare_write(Some(&fixture.key), b"create")
+            .unwrap()
+            .create(),
+        "outside the principal root",
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fixture.assert_auth_blocked();
+}
