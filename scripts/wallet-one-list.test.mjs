@@ -78,7 +78,7 @@ for (const engine of ['chromium','webkit']) {
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
-  test(`restored Wallet opening and refresh keep internet permission quiet in ${engine}`, windowTestOptions(engine,30000), async()=>{
+  test(`restored Wallet requests market prices only when shown in ${engine}`, windowTestOptions(engine,30000), async()=>{
     const f=await setup(engine,390,{empty:true});
     try {
       const reads=f.requests;
@@ -87,7 +87,7 @@ for (const engine of ['chromium','webkit']) {
       await f.wallet.locator('#wallet-connect-cta').click();
       await f.wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();
       assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/apps/wallet-walletconnect/internet' && call.body).length,0);
-      assert.equal(reads.filter(url=>url.searchParams.get('request_access')==='true').length,0);
+      assert(reads.some(url=>url.pathname==='/api/wallet/prices' && url.searchParams.get('request_access')==='true'),'visible Wallet requests market-price approval as in rc.1');
       f.fixture.state.internetStatus='required'; f.fixture.state.wcConnected=false;
       await f.wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').click();
       const connector=f.page.frameLocator('iframe[data-target=wallet-walletconnect]');

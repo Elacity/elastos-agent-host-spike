@@ -92,6 +92,9 @@ let currentDefaults = [];
 let currentBalanceRows = [];
 let currentPrices = {};
 let currentApprovalMethods = {};
+// Home preloads the Wallet rail out of sight. Ask for market prices only
+// after the person opens it, as in the window presentation.
+let walletShownToUser = readQueryParam("preload") !== "1";
 let pricesStale = false;
 let pricesUnavailable = false;
 let currentRequests = [];
@@ -479,6 +482,7 @@ function onWalletRefreshMessage(event) {
     return;
   }
   // Home sends this refresh when the user opens the Wallet rail.
+  walletShownToUser = true;
   refreshWalletState().catch((error) =>
     showStatus(String(error.message || error), "error"),
   );
@@ -595,7 +599,7 @@ async function refreshWalletMarketState() {
         walletMarketRefreshQueued = false;
         const revision = walletStateRevision;
         const [prices, balances] = await Promise.all([
-          loadPrices(),
+          loadPrices({ requestAccess: walletShownToUser }),
           loadBalanceRows(currentAccounts),
         ]);
         // A newer account read owns the view. Coalesce its market refresh too.
