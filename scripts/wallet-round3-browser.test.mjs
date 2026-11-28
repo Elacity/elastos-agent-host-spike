@@ -48,7 +48,7 @@ for(const width of [1280,390])test(`round3 title identity status and text focus 
     assert(result.title<result.identity&&result.identity<result.status,JSON.stringify(result));
     const site=await f.frame.locator('.connection-site-row').innerText();assert.match(site,/^[^/]+ in Browser$/);assert.doesNotMatch(await f.frame.locator('main').innerText(),/Requesting app|Site in Browser:/);
     const waiting=await f.frame.locator('.connection-status,.connection-notice').allTextContents();assert(waiting.join(' ').split(/[.!?](?: |$)/).filter(x=>x.trim()).length<=2);if(stage!=='request-extension'){assert.equal(result.focused,true);assert.equal(result.outline,'none');}
-    if(stage==='request-cancelled'){await f.top.evaluate(()=>{window.round5Navigation=[];addEventListener('message',event=>{if(event.data?.type==='home:open-target')round5Navigation.push(event.data);});});await f.action('open-wallet').click();const navigation=await f.top.evaluate(()=>round5Navigation);assert.equal(navigation.at(-1)?.target,'wallet');}
+    if(stage==='request-cancelled'){await f.top.evaluate(()=>{window.round5Navigation=[];addEventListener('message',event=>{if(event.data?.type==='home:open-target')round5Navigation.push(event.data);});});await f.action('open-wallet').click();await f.top.waitForFunction(()=>round5Navigation.some(message=>message.target==='wallet'));const navigation=await f.top.evaluate(()=>round5Navigation);assert.equal(navigation.at(-1)?.target,'wallet');}
     assert.equal(await f.action('close-window').count()>0||stage==='request-extension',true);await shot(f.top,`${stage}-${width}`);
    }finally{await f.close();}
   }
