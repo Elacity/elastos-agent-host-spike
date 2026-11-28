@@ -189,9 +189,15 @@ impl AgentPlane {
     /// and closes its pending plans, then stop the listener. The report says
     /// whether that session actually ended and whether a plan effect is still
     /// in flight. A caller signs `ok` only from those two facts.
-    pub(crate) async fn shutdown(mut self) -> Vec<EndedGuest> {
-        let register = self.runtime.register_gate.lock().await;
-        self.runtime.close_start_generation();
+    /// Tests call this directly. The routes hold the gate themselves and call
+    /// [`Self::shutdown_held`].
+    #[cfg(test)]
+    pub(crate) async fn shutdown(self) -> Vec<EndedGuest> {
+        let _hold = hold_off(&self.data_dir, None).await;
+        self.shutdown_held().await
+    }
+
+    async fn shutdown_held(mut self) -> Vec<EndedGuest> {
         let capsules = self.runtime.list_capsules().await;
         let mut ids = std::collections::HashSet::new();
         for info in &capsules {
@@ -236,7 +242,7 @@ impl AgentPlane {
                 effect_inflight,
             });
         }
-        drop(register);
+        pause_off_window(&self.data_dir).await;
         self.server.abort();
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.watcher).await;
         ended
@@ -306,6 +312,27 @@ fn home_gate(data_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     gates
         .entry(data_dir.to_path_buf())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+static START_EPOCHS: OnceLock<
+    Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<crate::runtime::StartEpoch>>>>,
+> = OnceLock::new();
+
+/// The Home's start/stop gate. It exists before a runtime is watched, and the
+/// plane binds its runtime to this same mutex.
+fn home_start_epoch(data_dir: &Path) -> Arc<tokio::sync::Mutex<crate::runtime::StartEpoch>> {
+    let mut epochs = START_EPOCHS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    epochs
+        .entry(data_dir.to_path_buf())
+        .or_insert_with(|| {
+            Arc::new(tokio::sync::Mutex::new(
+                crate::runtime::StartEpoch::default(),
+            ))
+        })
         .clone()
 }
 
@@ -526,6 +553,86 @@ pub(crate) fn arm_stop_gap() {
     STOP_GAP.store(true, Ordering::Release);
 }
 
+/// A test holds Off in the window after the guest is stopped and before the
+/// off flag is durable. Unarmed, Off does not wait.
+#[cfg(all(test, unix))]
+struct OffWindow {
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+static OFF_WINDOWS: OnceLock<Mutex<HashMap<PathBuf, OffWindow>>> = OnceLock::new();
+
+#[cfg(all(test, unix))]
+pub(crate) struct OffWindowPause {
+    pub(crate) entered: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn arm_off_window(data_dir: &Path) -> OffWindowPause {
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    OFF_WINDOWS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(
+            data_dir.to_path_buf(),
+            OffWindow {
+                entered: std::sync::Arc::clone(&entered),
+                release: std::sync::Arc::clone(&release),
+            },
+        );
+    OffWindowPause { entered, release }
+}
+
+/// The start/stop gate for every runtime this Home is still watching.
+/// The guards stay until this value is dropped.
+pub(crate) struct OffHold {
+    _guards: Vec<tokio::sync::OwnedMutexGuard<crate::runtime::StartEpoch>>,
+}
+
+/// Take this Home's start gate, then any watched runtime gate that is not
+/// that one, in address order. Bump the plane generation or one agent's
+/// generation. The caller writes the off flag before dropping the hold.
+pub(crate) async fn hold_off(data_dir: &Path, agent_id: Option<&str>) -> OffHold {
+    let mut epochs = vec![home_start_epoch(data_dir)];
+    for runtime in watched_runtimes(data_dir) {
+        epochs.push(runtime.start_epoch_handle());
+    }
+    epochs.sort_by_key(|epoch| Arc::as_ptr(epoch) as usize);
+    epochs.dedup_by(|left, right| Arc::ptr_eq(left, right));
+    let mut guards = Vec::with_capacity(epochs.len());
+    for epoch in epochs {
+        guards.push(epoch.lock_owned().await);
+    }
+    for guard in &mut guards {
+        guard.bump(agent_id);
+    }
+    OffHold { _guards: guards }
+}
+
+pub(crate) async fn pause_off_window(data_dir: &Path) {
+    #[cfg(all(test, unix))]
+    {
+        let window = OFF_WINDOWS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(data_dir);
+        if let Some(window) = window {
+            window.entered.notify_one();
+            window.release.notified().await;
+        }
+    }
+    #[cfg(not(all(test, unix)))]
+    {
+        let _ = data_dir;
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn release_dir_for_test(data_dir: &Path) {
     if let Ok(mut set) = dirs().lock() {
@@ -568,7 +675,7 @@ pub(crate) async fn stop_running(data_dir: &Path) -> (Vec<EndedGuest>, anyhow::R
     }
     let runtime = Arc::clone(&plane.runtime);
     let dir = plane.data_dir.clone();
-    let ended = plane.shutdown().await;
+    let ended = plane.shutdown_held().await;
     if !runtime_busy(&runtime).await {
         let mut homes = homes_lock();
         if let Some(slot) = homes.get_mut(data_dir) {
@@ -932,6 +1039,7 @@ async fn listen(
             elastos_compute::providers::ComponentProvider::new(),
         )),
     );
+    runtime.bind_home_epoch(home_start_epoch(&data_dir));
     // This Home already has the one plan book. A second Runtime, including a
     // plane that starts again after the previous one, uses that book.
     if let Some(book) = crate::runtime::wired_plan_book(&data_dir) {
@@ -1292,6 +1400,18 @@ mod tests {
     fn ending_the_listener_of_an_unknown_home_does_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
         assert!(!super::end_live_listener_for_test(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_off_window_pauses_until_the_test_releases_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pause = super::arm_off_window(dir.path());
+        let path = dir.path().to_path_buf();
+        let waiting = tokio::spawn(async move { super::pause_off_window(&path).await });
+        pause.entered.notified().await;
+        pause.release.notify_one();
+        waiting.await.expect("off window");
     }
 
     #[cfg(unix)]

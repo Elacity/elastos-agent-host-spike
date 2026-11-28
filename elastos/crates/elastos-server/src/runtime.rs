@@ -295,11 +295,40 @@ struct AgentModelCeiling {
     key: AgentKey,
 }
 
+/// The start/stop gate for one Runtime: the plane generation and one
+/// generation per agent. Off bumps a generation while it holds the mutex.
+#[derive(Default)]
+pub(crate) struct StartEpoch {
+    plane: u64,
+    agents: HashMap<String, u64>,
+}
+
+impl StartEpoch {
+    pub(crate) fn bump(&mut self, agent_id: Option<&str>) {
+        match agent_id {
+            Some(agent_id) => {
+                let generation = self.agents.entry(agent_id.to_string()).or_insert(0);
+                *generation = generation.saturating_add(1);
+            }
+            None => {
+                self.plane = self.plane.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// The plane generation and one agent's generation, read under the start gate.
+#[derive(Clone, Copy)]
+struct StartStamp {
+    plane: u64,
+    agent: u64,
+}
+
 /// One admitted Start that has not registered its guest yet.
 struct AdmittedLoad {
-    generation: u64,
+    plane: u64,
+    agent: u64,
     token: u64,
-    data_dir: PathBuf,
 }
 
 /// Drops this Start's admitted-load note. A later Start for the same agent
@@ -318,9 +347,8 @@ impl Drop for AdmittedLoadGuard<'_> {
 }
 
 impl<'a> AdmittedLoadGuard<'a> {
-    fn begin(runtime: &'a Runtime, agent_id: &str, data_dir: &Path) -> Self {
+    fn begin(runtime: &'a Runtime, agent_id: &str, stamp: StartStamp) -> Self {
         static LOAD_TOKENS: AtomicU64 = AtomicU64::new(1);
-        let generation = runtime.start_generation.load(Ordering::Acquire);
         let token = LOAD_TOKENS.fetch_add(1, Ordering::Relaxed);
         runtime
             .admitted_loads
@@ -329,9 +357,9 @@ impl<'a> AdmittedLoadGuard<'a> {
             .entry(agent_id.to_string())
             .or_default()
             .push(AdmittedLoad {
-                generation,
+                plane: stamp.plane,
+                agent: stamp.agent,
                 token,
-                data_dir: data_dir.to_path_buf(),
             });
         Self {
             runtime,
@@ -384,14 +412,14 @@ pub struct Runtime {
     /// a turn.
     live_runs: Arc<StdMutex<AgentLiveRuns>>,
     launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
-    /// Admitted Starts that have not registered yet. Off raises
-    /// `start_generation` under `register_gate` before it reads the guest
-    /// list, so a Start still loading cannot register after Off.
+    /// Off holds this gate, raises the plane or one agent's generation, and
+    /// writes the off flag before it lets the gate go. A Start reads the
+    /// generation under the gate, loads outside it, and registers under the
+    /// gate only when that generation and the on flag are unchanged.
     /// Every in-flight Start for one id keeps its own note. Dropping one
     /// does not erase the others.
-    start_generation: AtomicU64,
+    start_epoch: Arc<tokio::sync::Mutex<StartEpoch>>,
     admitted_loads: StdMutex<HashMap<String, Vec<AdmittedLoad>>>,
-    pub(crate) register_gate: tokio::sync::Mutex<()>,
     /// Reference to the component provider for ABI-specific launch.
     component_provider: Option<Arc<ComponentProvider>>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
@@ -1620,6 +1648,9 @@ struct AgentLiveRun {
     runs: Arc<StdMutex<AgentLiveRuns>>,
     agent_id: String,
     token: u64,
+    plane: u64,
+    agent_epoch: u64,
+    data_dir: PathBuf,
 }
 
 impl Drop for AgentLiveRun {
@@ -2220,9 +2251,8 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
-            start_generation: AtomicU64::new(0),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
             admitted_loads: StdMutex::new(HashMap::new()),
-            register_gate: tokio::sync::Mutex::new(()),
             component_provider: None,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2256,9 +2286,8 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
-            start_generation: AtomicU64::new(0),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
             admitted_loads: StdMutex::new(HashMap::new()),
-            register_gate: tokio::sync::Mutex::new(()),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2773,29 +2802,61 @@ impl Runtime {
             .any(|list| !list.is_empty())
     }
 
-    pub(crate) fn close_start_generation(&self) {
-        self.start_generation.fetch_add(1, Ordering::AcqRel);
+    /// The plane binds the Home gate before this runtime accepts a Start.
+    pub(crate) fn bind_home_epoch(&mut self, epoch: Arc<tokio::sync::Mutex<StartEpoch>>) {
+        self.start_epoch = epoch;
     }
 
-    fn admitted_register_refused(&self, agent_id: &str) -> bool {
-        let (generation_closed, dirs) = {
-            let loads = self
-                .admitted_loads
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            let Some(list) = loads.get(agent_id).filter(|list| !list.is_empty()) else {
-                return true;
-            };
-            let current = self.start_generation.load(Ordering::Acquire);
-            let generation_closed = list.iter().any(|load| load.generation != current);
-            let dirs: Vec<PathBuf> = list.iter().map(|load| load.data_dir.clone()).collect();
-            (generation_closed, dirs)
+    pub(crate) fn start_epoch_handle(&self) -> Arc<tokio::sync::Mutex<StartEpoch>> {
+        Arc::clone(&self.start_epoch)
+    }
+
+    async fn open_start(&self, agent_id: &str, data_dir: &Path) -> Result<StartStamp> {
+        let epoch = self.start_epoch.lock().await;
+        let stamp = StartStamp {
+            plane: epoch.plane,
+            agent: epoch.agents.get(agent_id).copied().unwrap_or(0),
         };
-        if generation_closed {
-            return true;
+        if let Some(reason) = crate::agents::refuse_start(data_dir, agent_id) {
+            return Err(ElastosError::InvalidManifest(reason));
         }
-        dirs.iter()
-            .any(|dir| crate::agents::stored_home_enabled(dir) == Some(false))
+        Ok(stamp)
+    }
+
+    fn admitted_stamp_held(&self, agent_id: &str, plane: u64, agent: u64) -> bool {
+        self.admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(agent_id)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|load| load.plane == plane && load.agent == agent)
+            })
+    }
+
+    async fn claim_agent_register(
+        &self,
+        run: &AgentLiveRun,
+        component: &ComponentProvider,
+        handle: &CapsuleHandle,
+    ) -> Result<tokio::sync::OwnedMutexGuard<StartEpoch>> {
+        let epoch = Arc::clone(&self.start_epoch).lock_owned().await;
+        let current = epoch.agents.get(&run.agent_id).copied().unwrap_or(0);
+        let same = epoch.plane == run.plane && current == run.agent_epoch;
+        let noted = self.admitted_stamp_held(&run.agent_id, run.plane, run.agent_epoch);
+        let off = crate::agents::refuse_start(&run.data_dir, &run.agent_id);
+        if same && noted && off.is_none() {
+            return Ok(epoch);
+        }
+        drop(epoch);
+        let _ = component.stop(handle).await;
+        let reason = off.unwrap_or_else(|| {
+            format!(
+                "agent '{}' cannot start after it was turned off",
+                run.agent_id
+            )
+        });
+        Err(ElastosError::InvalidManifest(reason))
     }
 
     /// Consume the short grant once. One live run for this agent refuses
@@ -2815,7 +2876,10 @@ impl Runtime {
                 crate::resource_bridge::PLAN_WAIT_FULL.into(),
             ));
         }
-        let _admitted = AdmittedLoadGuard::begin(self, facts.agent_id, facts.data_dir);
+        #[cfg(test)]
+        self.live_run_await("before-epoch").await;
+        let stamp = self.open_start(facts.agent_id, facts.data_dir).await?;
+        let _admitted = AdmittedLoadGuard::begin(self, facts.agent_id, stamp);
         #[cfg(test)]
         self.live_run_await("admitted").await;
         let capsules = &self.running_capsules;
@@ -2857,7 +2921,7 @@ impl Runtime {
                     "agent launch grant was already used".into(),
                 ));
             }
-            let Some(live_run) = self.admit_live_run(facts.agent_id) else {
+            let Some(live_run) = self.admit_live_run(facts.agent_id, stamp, facts.data_dir) else {
                 return Err(ElastosError::InvalidManifest(
                     Self::AGENT_ALREADY_RUNNING.into(),
                 ));
@@ -3173,7 +3237,12 @@ impl Runtime {
     }
 
     /// `Some` is this start's token. `None` means this agent already has one.
-    fn admit_live_run(&self, agent_id: &str) -> Option<AgentLiveRun> {
+    fn admit_live_run(
+        &self,
+        agent_id: &str,
+        stamp: StartStamp,
+        data_dir: &Path,
+    ) -> Option<AgentLiveRun> {
         let mut runs = self.live_runs.lock().unwrap_or_else(|err| err.into_inner());
         if runs.holds(agent_id) {
             return None;
@@ -3183,6 +3252,9 @@ impl Runtime {
             runs: Arc::clone(&self.live_runs),
             agent_id: agent_id.to_string(),
             token,
+            plane: stamp.plane,
+            agent_epoch: stamp.agent,
+            data_dir: data_dir.to_path_buf(),
         })
     }
 
@@ -4816,6 +4888,12 @@ impl Runtime {
         } else {
             None
         };
+        let register_hold = match (detached_component.as_ref(), carried.as_ref()) {
+            (Some(component), Some(run)) => {
+                Some(self.claim_agent_register(run, component, handle).await?)
+            }
+            _ => None,
+        };
         // The agent id, copied before the token moves into the watcher.
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
@@ -4832,18 +4910,6 @@ impl Runtime {
 
         if let Some(component) = detached_component {
             let id = handle.id.clone();
-            let _register = if plan_agent.is_some() {
-                Some(self.register_gate.lock().await)
-            } else {
-                None
-            };
-            if let Some(agent_id) = plan_agent.as_deref() {
-                if self.admitted_register_refused(agent_id) {
-                    return Err(ElastosError::InvalidManifest(
-                        crate::agents::NOT_ENABLED.to_string(),
-                    ));
-                }
-            }
             self.register_capsule(RunningCapsuleInfo {
                 id: id.0.clone(),
                 name: handle.manifest.name.clone(),
@@ -4861,7 +4927,7 @@ impl Runtime {
             if let Some(agent_id) = plan_agent {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
-            drop(_register);
+            drop(register_hold);
             self.watch_activation(
                 id,
                 handle.clone(),
@@ -7028,10 +7094,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn start_loaded_refuses_a_non_component_on_the_token_path() {
-        let (runtime, _dir) = test_runtime().await;
+        let (runtime, dir) = test_runtime().await;
         let agent = "agent:v2:0123456789abcdef0123456789abcdef";
         let token = runtime
-            .admit_live_run(agent)
+            .admit_live_run(agent, StartStamp { plane: 0, agent: 0 }, dir.path())
             .expect("the token path has a token");
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("plain-wasm")).unwrap();

@@ -11545,7 +11545,7 @@ mod tests {
 
         // The role stays one per account: the owner's other passkey is not
         // "another admin" that lets the owner be demoted.
-        let err = crate::auth::demote_passkey_to_guest(
+        let err = crate::agents::demote_passkey_and_stop_owner(
             temp.path(),
             &added.proof_binding_id,
             crate::auth::now_ts(),
@@ -11559,7 +11559,7 @@ mod tests {
             crate::auth::now_ts(),
         )
         .unwrap();
-        crate::auth::demote_passkey_to_guest(
+        crate::agents::demote_passkey_and_stop_owner(
             temp.path(),
             &added.proof_binding_id,
             crate::auth::now_ts(),
@@ -11654,8 +11654,12 @@ mod tests {
         let owner_binding = records_for(temp.path(), &owner.principal_id)[0]
             .proof_binding_id
             .clone();
-        crate::auth::demote_passkey_to_guest(temp.path(), &owner_binding, crate::auth::now_ts())
-            .unwrap();
+        crate::agents::demote_passkey_and_stop_owner(
+            temp.path(),
+            &owner_binding,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
         let err = complete_passkey_add_for(&state, &owner, &begin, b"late-passkey")
             .await
             .err()

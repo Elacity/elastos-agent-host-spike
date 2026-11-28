@@ -3541,6 +3541,38 @@ fn the_cargo_feature_is_read_in_one_place() {
 }
 
 #[test]
+fn demote_passkey_to_guest_is_only_reached_through_the_stop() {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    let mut callers: Vec<String> = files
+        .iter()
+        .filter(|path| {
+            let needle = ["demote_passkey_to_guest", "("].concat();
+            std::fs::read_to_string(path).unwrap().contains(&needle)
+        })
+        .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    callers.sort();
+    assert_eq!(
+        callers,
+        vec!["agents.rs".to_string(), "auth.rs".to_string()]
+    );
+}
+
+#[test]
 fn a_direct_demote_with_no_agents_does_not_run_a_stop() {
     let dir = tempfile::tempdir().unwrap();
     crate::agents::notify_owner_demoted(dir.path(), "nobody");

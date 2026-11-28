@@ -184,6 +184,9 @@ pub(in crate::api) async fn confirm_stopping_rows(
 ) -> anyhow::Result<()> {
     let lock = home_async_lock(data_dir, "confirm");
     let _held = lock.lock().await;
+    if let Err(error) = crate::agent_record_audit::reconcile_owed_stops(data_dir) {
+        tracing::warn!("owed agent stops were not signed: {error:#}");
+    }
     crate::api::agent_plane::release_idle_retiring(data_dir).await;
     let open = crate::agent_record_audit::open_stopping_sessions(data_dir)?;
     let watched = crate::api::agent_plane::watched_runtimes(data_dir);
@@ -808,7 +811,21 @@ where
     let lock = home_async_lock(data_dir, "finish");
     let _held = lock.lock().await;
     let stop_first = matches!(request.cause, "agents off" | "agent off");
-    if !stop_first {
+    let _gate = if stop_first {
+        let agent = if request.cause == "agent off" {
+            request.agent_id
+        } else {
+            None
+        };
+        Some(crate::api::agent_plane::hold_off(data_dir, agent).await)
+    } else {
+        None
+    };
+    if stop_first {
+        if let Err(error) = owe_for_stop(data_dir, request).await {
+            tracing::warn!("the owed stop was not stored before the guest stopped: {error:#}");
+        }
+    } else {
         owe_for_stop(data_dir, request).await?;
     }
     before_stop()?;
@@ -901,6 +918,7 @@ pub(in crate::api) async fn finish_task_ended(data_dir: &std::path::Path) {
         || {
             let data = data.clone();
             async move {
+                let _hold = crate::api::agent_plane::hold_off(&data, None).await;
                 let guests =
                     crate::api::agent_plane::end_plane_guests_after_task_panic(&data).await;
                 plain_end(live_end_of_guests(guests))
@@ -932,6 +950,7 @@ pub(super) async fn finish_gateway_stop(data_dir: &std::path::Path) {
         || {
             let data = data.clone();
             async move {
+                let _hold = crate::api::agent_plane::hold_off(&data, None).await;
                 let (guests, closed) = crate::api::agent_plane::stop_running(&data).await;
                 Ok((live_end_of_guests(guests), closed.err()))
             }
@@ -1187,9 +1206,7 @@ fn refuse_agent_off_before_stop(
     owner: &AgentsOwner,
     agent_id: &str,
 ) -> anyhow::Result<()> {
-    if !crate::agents::home_enabled(data_dir) {
-        return Err(crate::agents::Refused(crate::agents::NOT_ENABLED.to_string()).into());
-    }
+    crate::agents::require_agents_on(data_dir)?;
     let agent =
         crate::agents::stored_agent_for_stop(data_dir, &owner.principal.principal_id, agent_id)?;
     if agent.record.retired_at.is_some() {
@@ -1273,7 +1290,7 @@ pub(super) async fn agents_activate(
         let session_id = owner.context.session_id().to_string();
         let data = state.data_dir.clone();
         let agent = request.agent_id.clone();
-        finish_live_stop(
+        let stopped = finish_live_stop(
             &state.data_dir,
             &StopRequest {
                 actor: Some(&owner),
@@ -1294,6 +1311,7 @@ pub(super) async fn agents_activate(
                 let session_id = session_id.clone();
                 async move {
                     let end = stop_one_agent_for_off(&data, &agent).await?;
+                    crate::api::agent_plane::pause_off_window(&data).await;
                     let caller = crate::agents::Caller {
                         principal_id: &principal_id,
                         proof_binding_id: &proof_binding_id,
@@ -1306,13 +1324,15 @@ pub(super) async fn agents_activate(
                 }
             },
         )
-        .await?;
-        recorded_plan_close(crate::api::gateway::close_agent_plans(
+        .await;
+        let plans = recorded_plan_close(crate::api::gateway::close_agent_plans(
             &state.data_dir,
             &request.agent_id,
             "agent off",
-        ))?;
+        ));
         crate::resource_bridge::notify_plan_waiters();
+        stopped?;
+        plans?;
         let written = recorded
             .lock()
             .unwrap_or_else(|err| err.into_inner())

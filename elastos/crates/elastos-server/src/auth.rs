@@ -8075,7 +8075,7 @@ pub fn promote_passkey_to_admin(
     })
 }
 
-pub fn demote_passkey_to_guest(
+pub(crate) fn demote_passkey_to_guest(
     data_dir: &Path,
     proof_binding_id: &str,
     updated_at: u64,

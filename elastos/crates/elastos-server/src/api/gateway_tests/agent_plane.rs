@@ -312,6 +312,7 @@ async fn capsule_cause(url: &str, secret: &str, session: &str) -> Option<String>
 }
 
 async fn stop_plane(data: &Path) {
+    let _hold = crate::api::agent_plane::hold_off(data, None).await;
     let (_, closed) = crate::api::agent_plane::stop_running(data).await;
     closed.expect("agent plans closed");
 }
@@ -335,6 +336,33 @@ async fn port_closed(url: &str) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("listener stayed up at {url}");
+}
+
+async fn post_launch(
+    url: &str,
+    secret: &str,
+    dir: &Path,
+    agent: &str,
+    grant: &str,
+) -> (u16, String) {
+    let shell = shell_token(url, secret).await;
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap()
+        .post(format!("{url}/api/capsules"))
+        .header("authorization", format!("Bearer {shell}"))
+        .json(&json!({
+            "path": dir.display().to_string(),
+            "agent_id": agent,
+            "launch_grant": grant,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    (status, body)
 }
 
 async fn shell_token(url: &str, secret: &str) -> String {
@@ -3039,6 +3067,249 @@ async fn agent_off_stops_the_guest_when_the_confirmation_write_keeps_failing() {
 }
 
 #[tokio::test]
+async fn an_inflight_start_cannot_register_after_agents_off_returns() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Loading", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let started = runtime.arm_live_run_await("before-epoch");
+    let off = crate::api::agent_plane::arm_off_window(&home.data);
+    let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+        &home.data,
+        &agent,
+        HOST,
+        &home.context,
+    )
+    .unwrap();
+    let launch_dir = dir.clone();
+    let launch_agent = agent.clone();
+    let launch_url = gateway.agent_url.clone();
+    let launch_secret = gateway.secret.clone();
+    let mut launch = tokio::spawn(async move {
+        post_launch(
+            &launch_url,
+            &launch_secret,
+            &launch_dir,
+            &launch_agent,
+            &grant,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), started.entered.notified())
+        .await
+        .expect("the start did not reach the gate");
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let disabled = tokio::spawn(async move {
+        post_json(&addr, &token, "/api/apps/system/agents/disable", "{}").await
+    });
+    tokio::time::timeout(Duration::from_secs(20), off.entered.notified())
+        .await
+        .expect("agents off did not reach its window");
+    started.release.notify_one();
+    let early = tokio::time::timeout(Duration::from_secs(20), &mut launch).await;
+    off.release.notify_one();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(20), disabled)
+        .await
+        .expect("agents off did not finish")
+        .expect("off task");
+    assert_eq!(status, 200, "{body}");
+    let (launch_status, launch_body) = match early {
+        Ok(finished) => finished.expect("start task"),
+        Err(_) => tokio::time::timeout(Duration::from_secs(20), launch)
+            .await
+            .expect("the start did not finish")
+            .expect("start task"),
+    };
+    assert_ne!(launch_status, 200, "{launch_body}");
+    assert!(
+        launch_body.contains(&agent),
+        "the refusal did not name the agent: {launch_body}"
+    );
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(!running, "a start registered after agents off returned");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_start_cannot_register_after_one_agent_is_turned_off() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("One", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let off = crate::api::agent_plane::arm_off_window(&home.data);
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let agent_id = agent.clone();
+    let disabled = tokio::spawn(async move {
+        post_json(
+            &addr,
+            &token,
+            "/api/apps/system/agents/activate",
+            &json!({ "agent_id": agent_id, "active": false }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), off.entered.notified())
+        .await
+        .expect("agent off did not reach its window");
+    let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+        &home.data,
+        &agent,
+        HOST,
+        &home.context,
+    )
+    .unwrap();
+    let launch_dir = dir.clone();
+    let launch_agent = agent.clone();
+    let launch_url = gateway.agent_url.clone();
+    let launch_secret = gateway.secret.clone();
+    let mut launch = tokio::spawn(async move {
+        post_launch(
+            &launch_url,
+            &launch_secret,
+            &launch_dir,
+            &launch_agent,
+            &grant,
+        )
+        .await
+    });
+    let early = tokio::time::timeout(Duration::from_secs(20), &mut launch).await;
+    off.release.notify_one();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(20), disabled)
+        .await
+        .expect("agent off did not finish")
+        .expect("off task");
+    assert_eq!(status, 200, "{body}");
+    let (launch_status, launch_body) = match early {
+        Ok(finished) => finished.expect("start task"),
+        Err(_) => tokio::time::timeout(Duration::from_secs(20), launch)
+            .await
+            .expect("the start did not finish")
+            .expect("start task"),
+    };
+    assert_ne!(launch_status, 200, "{launch_body}");
+    assert!(
+        launch_body.contains(&agent),
+        "the refusal did not name the agent: {launch_body}"
+    );
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(
+        !running,
+        "a start registered after one agent was turned off"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_off_keeps_the_owed_stop_when_confirmation_keeps_failing() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Live", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let session = home.launch(&agent, &dir).await;
+    let mut up = false;
+    for _ in 0..50 {
+        if capsule_live(&gateway.agent_url, &gateway.secret, &session).await {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(up, "guest is up before agent off");
+    let plan = super::super::gateway_inspect_actions::submit_pending_agent_plan(
+        &home.data,
+        &home.owner,
+        &agent,
+        HOST,
+        &session,
+        &step_plan(),
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    let plan_id = plan["request_id"].as_str().unwrap().to_string();
+    super::seams::arm_persistent_record_fault(&home.data, "confirm");
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/activate",
+        &json!({ "agent_id": agent, "active": false }).to_string(),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+    assert!(
+        !capsule_live(&gateway.agent_url, &gateway.secret, &session).await,
+        "agent off left the guest running"
+    );
+    let owed = crate::agents::owed_stop_rows(&home.data);
+    let signed = crate::auth::load_auth_state(&home.data)
+        .unwrap()
+        .audit
+        .iter()
+        .any(|event| {
+            event.event_type == "agent.stopped" && event.session_id.as_deref() == Some(&session)
+        });
+    let plan_status = plan_file(&home.data, &plan_id)["status"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        (!owed.is_empty() || signed) && plan_status == "agent off",
+        "owed {} signed {signed} plan {plan_status}",
+        owed.len()
+    );
+    super::seams::clear_persistent_record_fault(&home.data);
+    super::super::gateway_agents::confirm_stopping_rows(&home.data)
+        .await
+        .unwrap();
+    let signed_after = crate::auth::load_auth_state(&home.data)
+        .unwrap()
+        .audit
+        .iter()
+        .any(|event| {
+            event.event_type == "agent.stopped" && event.session_id.as_deref() == Some(&session)
+        });
+    assert!(
+        signed_after,
+        "the next audit did not sign the owed agent.stopped row"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_corrupt_agent_file_refuses_agent_off_as_unavailable() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Live", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let path = crate::agents::agent_file_path(&home.data).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/activate",
+        &json!({ "agent_id": agent, "active": false }).to_string(),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+    assert!(
+        body.contains("agents are unavailable"),
+        "a corrupt agent file was answered as turned off: {body}"
+    );
+    assert!(
+        !body.contains(crate::agents::NOT_ENABLED),
+        "a corrupt agent file was answered as not enabled: {body}"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_unauthenticated_or_guest_caller_cannot_turn_agents_off() {
     let (home, dir) = live_home();
     let agent = home.create_agent("Live", &sign_probe(&dir));
@@ -4649,7 +4920,7 @@ async fn a_demotion_while_the_approval_waits_on_its_gate_refuses_it_by_name() {
         .await
         .expect("the approval did not reach its gate");
     let now = crate::auth::now_ts();
-    crate::auth::demote_passkey_to_guest(&home.data, &owner.proof_binding_id, now).unwrap();
+    crate::agents::demote_passkey_and_stop_owner(&home.data, &owner.proof_binding_id, now).unwrap();
     pause.release.notify_one();
     let (status, body) = approve.await.unwrap();
     assert_ne!(status, 200, "{body}");
@@ -4671,7 +4942,7 @@ async fn the_plane_refuses_a_grant_when_the_owner_is_not_an_admin() {
     register_live(&home, "capsule:plane-demote", &agent).await;
     let request_id = plant_pending(&home, "capsule:plane-demote", &agent).await;
     let now = crate::auth::now_ts();
-    crate::auth::demote_passkey_to_guest(&home.data, &owner.proof_binding_id, now).unwrap();
+    crate::agents::demote_passkey_and_stop_owner(&home.data, &owner.proof_binding_id, now).unwrap();
     let shell = shell_token(&gateway.agent_url, &gateway.secret).await;
     let response = reqwest::Client::new()
         .post(format!("{}/api/capability/grant", gateway.agent_url))

@@ -138,25 +138,53 @@ pub(crate) fn build_allows() -> bool {
     cfg!(feature = "prototype-agents")
 }
 
+/// Agents are on when the file says so. A missing file is not turned on.
+/// A file that cannot be read stays an error, so the caller can say the
+/// agents are unavailable.
+pub(crate) fn require_agents_on(data_dir: &Path) -> anyhow::Result<()> {
+    let opened = open(data_dir, false)?;
+    if opened.file.enabled.is_none() {
+        return refused(NOT_ENABLED);
+    }
+    Ok(())
+}
+
+/// A Start names the agent it refuses. A file that cannot be read is
+/// unavailable. A missing file, and a file with agents off, say they are
+/// not turned on.
+pub(crate) fn refuse_start(data_dir: &Path, agent_id: &str) -> Option<String> {
+    let opened = match open(data_dir, false) {
+        Ok(opened) => opened,
+        Err(error) => return Some(format!("agent '{agent_id}' cannot start: {error}")),
+    };
+    if opened.file.enabled.is_none() {
+        return Some(format!("agent '{agent_id}' cannot start: {NOT_ENABLED}"));
+    }
+    let Some(agent) = opened
+        .file
+        .agents
+        .iter()
+        .find(|agent| agent.record.principal_id == agent_id)
+    else {
+        return Some(format!("agent '{agent_id}' cannot start: {NO_SUCH_AGENT}"));
+    };
+    if agent.record.retired_at.is_some() {
+        return Some(format!(
+            "agent '{agent_id}' cannot start: {ALREADY_RETIRED}"
+        ));
+    }
+    if !agent.active {
+        return Some(format!("agent '{agent_id}' cannot start: {NOT_ACTIVE}"));
+    }
+    None
+}
+
 /// Whether the owner has allowed agents on this Home. A missing or unreadable
 /// file is off. This reads the record; it does not start the agent Runtime.
 pub(crate) fn home_enabled(data_dir: &Path) -> bool {
     open(data_dir, false)
         .map(|opened| opened.file.enabled.is_some())
         .unwrap_or(false)
-}
-
-/// `Some` when the agent file is present: whether agents are on.
-/// `Some(false)` when that file cannot be read. `None` when there is no file.
-pub(crate) fn stored_home_enabled(data_dir: &Path) -> Option<bool> {
-    let path = agent_file_path(data_dir).ok()?;
-    if !path.is_file() {
-        return None;
-    }
-    match open(data_dir, false) {
-        Ok(opened) => Some(opened.file.enabled.is_some()),
-        Err(_) => Some(false),
-    }
 }
 
 fn build_allows_for_home(data_dir: &Path) -> bool {

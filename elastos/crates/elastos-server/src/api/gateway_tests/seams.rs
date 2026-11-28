@@ -67,6 +67,11 @@ pub(crate) fn persistent_record_fault(data_dir: &Path) -> Option<&'static str> {
     guard(&PERSISTENT_RECORD).get(data_dir).copied()
 }
 
+#[cfg(all(unix, feature = "prototype-agents"))]
+pub(crate) fn clear_persistent_record_fault(data_dir: &Path) {
+    guard(&PERSISTENT_RECORD).remove(data_dir);
+}
+
 /// `crash` is the gap after the approval row and before the mint.
 /// The other fault is a failed approval append.
 pub(crate) fn arm_grant_fault(data_dir: &Path, crash: bool) {
