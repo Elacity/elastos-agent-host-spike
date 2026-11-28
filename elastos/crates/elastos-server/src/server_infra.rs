@@ -2863,9 +2863,9 @@ mod tests {
         set_localhost_migration_before_rename, set_localhost_migration_before_replace,
         set_localhost_migration_before_walk, set_localhost_migration_create_error,
         set_localhost_migration_during_pass_two, set_localhost_migration_during_walk,
-        set_localhost_migration_progress_clock, set_localhost_migration_write_budget,
-        set_localhost_migration_write_error, take_localhost_migration_bytes_read,
-        take_localhost_migration_opens, LocalhostBringup,
+        set_localhost_migration_progress_clock, set_localhost_migration_root_for_test,
+        set_localhost_migration_write_budget, set_localhost_migration_write_error,
+        take_localhost_migration_bytes_read, take_localhost_migration_opens, LocalhostBringup,
     };
     #[cfg(unix)]
     use std::ffi::CString;
@@ -7318,10 +7318,8 @@ fn main() {
         let root = TempDir::new().unwrap();
         let note = root.path().join("Users/note.bin");
         let original = plant_device_envelope(&note, &device_key, b"keep");
-        let temp_dir = root.path().join("Users").join(format!(
-            ".{}.elastos-localhost-file-key-v1.tmp",
-            "ab".repeat(32)
-        ));
+        set_localhost_migration_root_for_test(root.path());
+        let temp_dir = rewrite_temp_path(&note).unwrap();
         fs::create_dir(&temp_dir).unwrap();
         let err = localhost_provider_bridge_config(root.path(), &device_key).unwrap_err();
         let text = err.to_string();
@@ -11160,14 +11158,137 @@ fn main() {
         fs::write(&user_file, b"user file stays").unwrap();
         let note = users.join("note.bin");
         fs::write(&note, b"plain").unwrap();
+        set_localhost_migration_root_for_test(root.path());
         let temp = rewrite_temp_path(&note).unwrap();
-        fs::write(&temp, b"real temp").unwrap();
+        fs::write(&temp, localhost_provider::FILE_KEY_ENVELOPE_MARK).unwrap();
         match localhost_bringup(root.path(), &device_key) {
             LocalhostBringup::Start(_) => {}
             LocalhostBringup::Refuse(got) => panic!("cleanup refused: {got}"),
         }
         assert_eq!(fs::read(&user_file).unwrap(), b"user file stays");
         assert!(!temp.exists(), "owned rewrite temp was kept");
+    }
+
+    /// A user file whose name matches a rewrite temp stays. The sweep may
+    /// delete only a temp this migration wrote: the name of a file in that
+    /// directory, carrying the file-key header. A crash retry sweeps again.
+    #[test]
+    fn a_user_file_named_like_a_rewrite_temp_survives_migration_and_a_crash_retry() {
+        let _guard = LocalAppsGuard::lock();
+        let _clear = ClearLocalhostMigrationFaults;
+        let device_key = [0x61; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        let user_bytes = b"user content stays".to_vec();
+
+        let plant = |root: &std::path::Path| {
+            set_localhost_migration_root_for_test(root);
+            let public = root.join("Public");
+            fs::create_dir_all(&public).unwrap();
+            let plain = public.join("plain.txt");
+            fs::write(&plain, b"bare public").unwrap();
+            let mut kept = Vec::new();
+            let beside = rewrite_temp_path(&plain).unwrap();
+            fs::write(&beside, &user_bytes).unwrap();
+            kept.push((beside, user_bytes.clone()));
+            for (digit, bytes) in [
+                (b'0', user_bytes.clone()),
+                (b'1', localhost_provider::FILE_KEY_ENVELOPE_MARK.to_vec()),
+            ] {
+                let path = public.join(format!(
+                    ".{}.elastos-localhost-file-key-v1.tmp",
+                    (digit as char).to_string().repeat(64)
+                ));
+                fs::write(&path, &bytes).unwrap();
+                assert_ne!(
+                    path.file_name(),
+                    rewrite_temp_path(&plain).unwrap().file_name()
+                );
+                kept.push((path, bytes));
+            }
+            let note = root.join("Users/note.bin");
+            let planted = plant_device_envelope(&note, &device_key, b"kept");
+            (note, planted, kept)
+        };
+        let assert_kept = |kept: &[(std::path::PathBuf, Vec<u8>)], root: &std::path::Path| {
+            let mut gone = Vec::new();
+            for (path, expected) in kept {
+                match fs::read(path) {
+                    Ok(got) if got == *expected => {}
+                    Ok(_) => gone.push(format!(
+                        "changed {}",
+                        path.strip_prefix(root).unwrap().display()
+                    )),
+                    Err(_) => gone.push(format!(
+                        "missing {}",
+                        path.strip_prefix(root).unwrap().display()
+                    )),
+                }
+            }
+            assert!(gone.is_empty(), "{gone:?}");
+            assert_eq!(
+                fs::read(root.join("Public/plain.txt")).unwrap(),
+                b"bare public"
+            );
+        };
+
+        let clean = TempDir::new().unwrap();
+        let (note, _planted, kept) = plant(clean.path());
+        match localhost_bringup(clean.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => panic!("first migration refused: {got}"),
+        }
+        assert_kept(&kept, clean.path());
+        assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
+        assert_current_marker(clean.path(), &device_key);
+
+        let crashed = TempDir::new().unwrap();
+        let (note, planted, kept) = plant(crashed.path());
+        set_localhost_migration_write_error(Some(libc::ENOSPC));
+        match localhost_bringup(crashed.path(), &device_key) {
+            LocalhostBringup::Refuse(got) => {
+                assert!(got.contains("Users/note.bin"), "{got}");
+                assert!(got.contains("could not be written"), "{got}");
+            }
+            LocalhostBringup::Start(_) => panic!("the crash left a finished migration"),
+        }
+        assert_kept(&kept, crashed.path());
+        assert_eq!(fs::read(&note).unwrap(), planted);
+        set_localhost_migration_write_error(None);
+        match localhost_bringup(crashed.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => panic!("crash retry refused: {got}"),
+        }
+        assert_kept(&kept, crashed.path());
+        assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
+        assert_current_marker(crashed.path(), &device_key);
+
+        let blocked = TempDir::new().unwrap();
+        let note = blocked.path().join("Users/note.bin");
+        let planted = plant_device_envelope(&note, &device_key, b"kept");
+        set_localhost_migration_root_for_test(blocked.path());
+        let user_at_temp = rewrite_temp_path(&note).unwrap();
+        fs::write(&user_at_temp, &user_bytes).unwrap();
+        match localhost_bringup(blocked.path(), &device_key) {
+            LocalhostBringup::Refuse(got) => {
+                assert!(got.contains("Users/note.bin"), "{got}");
+                assert!(got.contains("could not be written"), "{got}");
+            }
+            LocalhostBringup::Start(_) => {
+                panic!("a user file at the temp path was deleted and the v1 file moved")
+            }
+        }
+        assert_eq!(fs::read(&user_at_temp).unwrap(), user_bytes);
+        assert_eq!(fs::read(&note).unwrap(), planted);
+        assert!(!blocked
+            .path()
+            .join("identity/localhost-file-key-v1")
+            .exists());
+        match localhost_bringup(blocked.path(), &device_key) {
+            LocalhostBringup::Refuse(got) => assert!(got.contains("could not be written"), "{got}"),
+            LocalhostBringup::Start(_) => panic!("the retry deleted the user file"),
+        }
+        assert_eq!(fs::read(&user_at_temp).unwrap(), user_bytes);
+        assert_eq!(fs::read(&note).unwrap(), planted);
     }
 
     /// Pass two defers when the file-move claim is already held. Deleting the
@@ -11349,6 +11470,78 @@ fn main() {
             fs::read(root.path().join("MyWebSite/plain.txt")).unwrap(),
             b"bare site"
         );
+    }
+
+    /// A v1 URI envelope the old reader accepts is migrated even when the
+    /// bytes are not the compact header. Pretty printing and field order
+    /// both still open after the marker is written.
+    #[test]
+    fn a_pretty_printed_and_reordered_v1_uri_file_migrates_and_reads_back() {
+        let _guard = LocalAppsGuard::lock();
+        let device_key = [0x62; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        let root = TempDir::new().unwrap();
+        let reshape = |plain: &[u8], pretty: bool| {
+            let sealed = localhost_provider::encrypt_bytes(&device_key, plain).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+            let bytes = if pretty {
+                serde_json::to_vec_pretty(&value).unwrap()
+            } else {
+                let mut map = serde_json::Map::new();
+                map.insert("ciphertext".to_string(), value["ciphertext"].clone());
+                map.insert("nonce".to_string(), value["nonce"].clone());
+                map.insert("version".to_string(), value["version"].clone());
+                serde_json::to_vec(&serde_json::Value::Object(map)).unwrap()
+            };
+            assert!(
+                !localhost_provider::header_is_device_key_envelope(&bytes),
+                "the reshaped envelope still matches the compact header"
+            );
+            assert_eq!(
+                localhost_provider::decrypt_bytes(&device_key, &bytes).unwrap(),
+                plain
+            );
+            bytes
+        };
+        let cases = [
+            ("Public/pretty.txt", b"pretty-print".as_slice(), true),
+            ("MyWebSite/order.txt", b"field-order".as_slice(), false),
+        ];
+        for (rel, plain, pretty) in cases {
+            let path = root.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, reshape(plain, pretty)).unwrap();
+        }
+        fs::write(root.path().join("Public/plain.txt"), b"bare public").unwrap();
+        let note = br#"{"version":1,"nonce":"00112233445566778899aabb","note":"plain json stays"}"#;
+        fs::write(root.path().join("MyWebSite/note.json"), note).unwrap();
+        match localhost_bringup(root.path(), &device_key) {
+            LocalhostBringup::Start(_) => {}
+            LocalhostBringup::Refuse(got) => panic!("uri migration refused: {got}"),
+        }
+        let mut missed = Vec::new();
+        for (rel, plain, _) in cases {
+            let path = root.path().join(rel);
+            let bytes = fs::read(&path).unwrap();
+            let opened = localhost_provider::decrypt_bytes(&file_key, &bytes).ok();
+            let read = localhost_provider::read_sealed_localhost_file(&file_key, &path, rel).ok();
+            let still_old = localhost_provider::decrypt_bytes(&device_key, &bytes).is_ok();
+            if opened.as_deref() != Some(plain) || read.as_deref() != Some(plain) || still_old {
+                missed.push(format!(
+                    "{rel} file_key={opened:?} read={read:?} old={still_old}"
+                ));
+            }
+        }
+        assert!(missed.is_empty(), "not migrated: {missed:?}");
+        assert_eq!(
+            fs::read(root.path().join("Public/plain.txt")).unwrap(),
+            b"bare public"
+        );
+        assert_eq!(
+            fs::read(root.path().join("MyWebSite/note.json")).unwrap(),
+            note
+        );
+        assert_current_marker(root.path(), &device_key);
     }
 
     /// Two Linux names that differ only in a non-UTF-8 byte both move.

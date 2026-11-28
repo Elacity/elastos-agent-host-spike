@@ -72,7 +72,9 @@
 //! same-user swap can still replace the file. This platform has no
 //! inode-conditional rename. At the start of a walk, identity/ loses the
 //! marker temporary file when it is a regular file this Home owns. A symlink
-//! stays, with its target, and any other name stays.
+//! stays, with its target. A rewrite temp in a file root is removed only when
+//! its name is the temp of a file in that directory and the temp carries the
+//! file-key header. Any other name stays.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -399,6 +401,12 @@ fn set_migration_root(root: &Path) {
     PROGRESS_AT.with(|slot| slot.set((0, progress_now())));
 }
 
+/// Tests plant a rewrite temp with the same relative name the walk hashes.
+#[cfg(all(unix, test))]
+pub(crate) fn set_localhost_migration_root_for_test(root: &Path) {
+    set_migration_root(root);
+}
+
 #[cfg(unix)]
 fn relative_os_path(path: &Path) -> PathBuf {
     MIGRATION_ROOT.with(|root| {
@@ -660,7 +668,7 @@ fn replace_file_fsync_rename(
         )
     })?;
     let tmp = rewrite_temp_path(path)?;
-    let _ = std::fs::remove_file(&tmp);
+    release_rewrite_temp(&tmp)?;
     charge_migration_write().map_err(io_error)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -997,15 +1005,98 @@ fn directory_names(dir: &Path) -> anyhow::Result<Vec<std::ffi::OsString>> {
     Ok(names)
 }
 
+/// Drop a crash leftover at `tmp` only when this migration can prove it wrote
+/// that file: an empty file from a kill after create, or the file-key header
+/// written before `rename`. Any other bytes stay, and the rewrite stops.
+#[cfg(unix)]
+fn release_rewrite_temp(tmp: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(tmp) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_file() && (meta.len() == 0 || file_key_header(tmp)?) {
+        std::fs::remove_file(tmp)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "rewrite temp path holds another file",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn file_key_header(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut header = [0u8; ENVELOPE_HEADER];
+    let n = file.read(&mut header)?;
+    Ok(localhost_provider::header_is_file_key_envelope(
+        &header[..n],
+    ))
+}
+
+#[cfg(unix)]
+fn rewrite_temp_names(
+    dir: &Path,
+    names: &[std::ffi::OsString],
+) -> anyhow::Result<std::collections::HashSet<std::ffi::OsString>> {
+    let mut temps = std::collections::HashSet::new();
+    for name in names {
+        let path = dir.join(name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| localhost_refused(&path, "cannot be read"));
+            }
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let temp = rewrite_temp_path(&path)
+            .map_err(|err| localhost_write_refused(&path, &err.to_string()))?;
+        if let Some(temp_name) = temp.file_name() {
+            temps.insert(temp_name.to_os_string());
+        }
+    }
+    Ok(temps)
+}
+
 #[cfg(unix)]
 fn sweep_rewrite_temps(dir: &Path) -> anyhow::Result<()> {
-    for name in directory_names(dir)? {
-        if !is_owned_rewrite_temp(&name) {
+    let names = directory_names(dir)?;
+    let temps = rewrite_temp_names(dir, &names)?;
+    for name in &names {
+        if !is_owned_rewrite_temp(name) || !temps.contains(name) {
             continue;
         }
         let path = dir.join(name);
-        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| localhost_refused(&path, "cannot be read"));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             return Err(localhost_refused(&path, "is not a file"));
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let header =
+            file_key_header(&path).map_err(|_| localhost_refused(&path, "cannot be read"))?;
+        if !header {
+            continue;
         }
         std::fs::remove_file(&path)
             .map_err(|err| localhost_write_refused(&path, &err.to_string()))?;
@@ -1049,13 +1140,24 @@ fn old_device_envelope(path: &Path) -> anyhow::Result<bool> {
                 localhost_refused(path, "cannot be read")
             }
         })?;
+    let len = file
+        .metadata()
+        .with_context(|| localhost_refused(path, "cannot be read"))?
+        .len();
     let mut header = [0u8; ENVELOPE_HEADER];
     let read = file
         .read(&mut header)
         .with_context(|| localhost_refused(path, "cannot be read"))?;
-    Ok(localhost_provider::header_is_device_key_envelope(
-        &header[..read],
-    ))
+    // Same parser the file walk uses. A compact header is its fast path.
+    // Spacing and key order still parse as version 1. The forced length also
+    // makes a cut-off compact header report version 1 before the scanner runs.
+    // That header is not an envelope the old reader accepts, so it stays.
+    let forced = len.max(localhost_provider::ENVELOPE_BYTE_LIMIT + 1);
+    let (version, _) = localhost_provider::envelope_version(&header[..read], forced, &mut file)
+        .with_context(|| localhost_refused(path, "cannot be read"))?;
+    let cutoff =
+        localhost_provider::header_looks_like_device_key_envelope_at(&header[..read], forced);
+    Ok(version == Some(1) && !cutoff)
 }
 
 #[cfg(unix)]
