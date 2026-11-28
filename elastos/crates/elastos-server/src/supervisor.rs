@@ -3193,7 +3193,8 @@ mod tests {
             "sha256": hex::encode(sha2::Sha256::digest(&archive)),
         }))
         .unwrap();
-        let data = tempfile::tempdir().unwrap().keep();
+        let kept = tempfile::tempdir().unwrap();
+        let data = kept.path();
         let registry = ComponentsManifest {
             extra: Default::default(),
             model_catalog: None,
@@ -3212,7 +3213,7 @@ mod tests {
                 "data": {"data": base64::engine::general_purpose::STANDARD.encode(&served)}
             }))
             .await;
-            let mut supervisor = Supervisor::new(data.clone(), registry.clone());
+            let mut supervisor = Supervisor::new(data.to_path_buf(), registry.clone());
             supervisor.set_provider_registry(provider);
             let result = supervisor.ensure_capsule("fixture-app").await;
             assert_eq!(result.is_ok(), accepted, "{result:?}");
