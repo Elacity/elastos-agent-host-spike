@@ -751,8 +751,12 @@ async fn a_start_charges_each_dependency_once() {
     let dest = home.data.join(row.info().install_path.as_ref().unwrap());
     let wide = crate::bundle_admission::BUNDLE_WALK_BUDGET;
     let (_temp, folder) = crate::release_closure::unpack(&dep, &row).unwrap();
-    let archived = crate::bundle_admission::walk_folder(&folder, wide).unwrap();
-    let installed = crate::bundle_admission::walk_folder(&dest, wide).unwrap();
+    let archived =
+        crate::bundle_admission::walk_folder(&folder, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+            .unwrap();
+    let installed =
+        crate::bundle_admission::walk_folder(&dest, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+            .unwrap();
     let budget = elastos_bundle_identity::Budget {
         max_total_bytes: archived.report.bytes.max(installed.report.bytes),
         max_entries: archived.report.entries.max(installed.report.entries),
