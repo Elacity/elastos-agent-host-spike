@@ -1407,10 +1407,11 @@ function configurePasskeyAccess() {
 }
 
 function configureAccountListPresses() {
+  const accountControls = accountListNode.parentElement;
   const pointers = new Map(), keys = new Set(), waiters = new Set();
   let releasePending = false, cancelClick = false;
   function finishPress() {
-    // Native click follows pointerup/keyup in the same task.
+    // Defer pending renders past this release event's listeners.
     releasePending = true;
     setTimeout(() => {
       releasePending = false; cancelClick = false;
@@ -1421,7 +1422,7 @@ function configureAccountListPresses() {
   }
   waitForAccountListRelease = () => pointers.size || keys.size || releasePending
     ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
-  accountListNode.addEventListener('pointerdown', event => {
+  accountControls.addEventListener('pointerdown', event => {
     const control = event.target.closest('button, a') || event.target;
     pointers.set(event.pointerId, control);
     control.setPointerCapture(event.pointerId);
@@ -1432,14 +1433,14 @@ function configureAccountListPresses() {
     if (type === 'pointerup') cancelClick = !control.contains(document.elementFromPoint(event.clientX, event.clientY));
     pointers.delete(event.pointerId); finishPress();
   }, true);
-  accountListNode.addEventListener('click', event => {
+  accountControls.addEventListener('click', event => {
     if (cancelClick && event.detail) {event.preventDefault(); event.stopImmediatePropagation();}
   }, true);
-  accountListNode.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
+  accountControls.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
   document.addEventListener('keyup', event => {if (keys.delete(event.key)) finishPress();}, true);
   window.addEventListener('blur', () => {pointers.clear(); keys.clear(); finishPress();});
-  accountListNode.addEventListener('focusout', event => {
-    if (keys.size && !accountListNode.contains(event.relatedTarget)) {keys.clear(); finishPress();}
+  accountControls.addEventListener('focusout', event => {
+    if (keys.size && !accountControls.contains(event.relatedTarget)) {keys.clear(); finishPress();}
   });
 }
 
