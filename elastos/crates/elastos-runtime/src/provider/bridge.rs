@@ -5610,117 +5610,33 @@ int main(void) {
         assert_eq!(take_sigkills(), Vec::<libc::pid_t>::new());
     }
 
-    const REUSE_HELPER: &str = r#"
-#include <errno.h>
-#include <stdlib.h>
-#include <unistd.h>
-#include <sys/wait.h>
-int main(int argc, char **argv) {
-    if (argc != 3) return 2;
-    pid_t target = (pid_t)atoi(argv[1]);
-    int ready = atoi(argv[2]);
-    long left = 2000000;
-    if (target <= 0 || ready < 0) return 2;
-    while (left > 0) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            if (errno == EAGAIN) { usleep(1000); continue; }
-            return 3;
-        }
-        left -= 1;
-        if (pid == 0) {
-            if (getpid() != target) _exit(0);
-            if (setpgid(0, 0) != 0) _exit(4);
-            char byte = 1;
-            if (write(ready, &byte, 1) != 1) _exit(5);
-            for (;;) pause();
-        }
-        if (pid == target) {
-            close(ready);
-            int status = 0;
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            return 0;
-        }
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    }
-    return 6;
-}
-"#;
+    /// Stops the stand-in when the row ends, red or green.
+    #[cfg(unix)]
+    struct StopStandIn(std::process::Child);
 
     #[cfg(unix)]
-    fn compile_reuse_helper(dir: &Path) -> PathBuf {
-        let source = dir.join("reuse-pid.c");
-        let binary = dir.join("reuse-pid");
-        std::fs::write(&source, REUSE_HELPER).unwrap();
-        let mut errors = String::new();
-        for compiler in ["/usr/bin/clang", "/usr/bin/cc", "/usr/bin/gcc"] {
-            if !Path::new(compiler).is_file() {
-                continue;
-            }
-            let output = std::process::Command::new(compiler)
-                .args(["-O2", "-o"])
-                .arg(&binary)
-                .arg(&source)
-                .output()
-                .expect("run the C compiler");
-            if output.status.success() {
-                return binary;
-            }
-            errors.push_str(&String::from_utf8_lossy(&output.stderr));
+    impl Drop for StopStandIn {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-        panic!("could not compile the pid reuse helper: {errors}");
     }
 
     #[cfg(unix)]
-    fn wait_for_reuse_byte(fd: i32, helper: &mut std::process::Child, target: libc::pid_t) {
-        let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_secs(300) {
-            let mut pollfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN | libc::POLLHUP,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut pollfd, 1, 200) };
-            if ready > 0 && (pollfd.revents & libc::POLLIN) != 0 {
-                let mut byte = [0u8; 1];
-                assert_eq!(
-                    unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) },
-                    1,
-                    "the stand-in must announce itself"
-                );
-                return;
-            }
-            if ready > 0 && (pollfd.revents & libc::POLLHUP) != 0 {
-                let status = helper.try_wait().ok().flatten();
-                panic!("pid reuse helper closed the pipe before pid {target}: {status:?}");
-            }
-            if let Ok(Some(status)) = helper.try_wait() {
-                panic!("pid reuse helper exited before pid {target} was reused: {status}");
-            }
-        }
-        panic!("pid {target} was not reused within 300s");
+    fn stand_in_alive(stand_in: &mut StopStandIn) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        matches!(stand_in.0.try_wait(), Ok(None))
     }
 
-    /// `true` when the stand-in's pipe has closed, which is what a group
-    /// SIGKILL does to that process.
-    #[cfg(unix)]
-    fn stand_in_was_signalled(fd: i32) -> bool {
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLHUP | libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut pollfd, 1, 300) };
-        ready > 0 && (pollfd.revents & (libc::POLLHUP | libc::POLLIN)) != 0
-    }
-
-    /// The leader has exited and been reaped, then its pid leads a new
-    /// process group. `force_kill` and `drop` must not signal that group.
+    /// The leader exits and is reaped. The row then points the fork's pid at
+    /// a live stand-in that leads its own process group, which is what a
+    /// reused number looks like to `force_kill`. Neither `force_kill` nor
+    /// `drop` may signal it. The pid space is never cycled, so the row is the
+    /// same on any `pid_max`.
     #[cfg(unix)]
     #[tokio::test]
     async fn provider_group_reused_pid_is_not_signalled() {
-        let temp = tempfile::tempdir().unwrap();
+        use std::os::unix::process::CommandExt as _;
         let leader = unsafe { libc::fork() };
         if leader == 0 {
             unsafe { libc::_exit(0) };
@@ -5736,76 +5652,44 @@ int main(int argc, char **argv) {
             }
         };
         for _ in 0..500 {
-            let gone = unsafe { libc::kill(leader, 0) } != 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if gone {
+            if lock_reap(&fork_child.reap).reaped {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(
+            lock_reap(&fork_child.reap).reaped,
+            "the reaper must reap the exited leader"
+        );
         assert_pid_reaped(leader, "leader");
-        let helper_bin = compile_reuse_helper(temp.path());
-        let mut pipes = [0; 2];
-        assert_eq!(unsafe { libc::pipe(pipes.as_mut_ptr()) }, 0);
-        let flags = unsafe { libc::fcntl(pipes[1], libc::F_GETFD) };
-        assert!(flags >= 0);
+        let mut stand_in = StopStandIn(
+            std::process::Command::new("/bin/sleep")
+                .arg("600")
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start the stand-in"),
+        );
+        let stand_in_pid = ProviderPid::from_child_id(Some(stand_in.0.id()))
+            .expect("the stand-in is a pid a provider signal may name");
         assert_eq!(
-            unsafe { libc::fcntl(pipes[1], libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
-            0
+            unsafe { libc::getpgid(stand_in_pid.get()) },
+            stand_in_pid.get(),
+            "the stand-in must lead its own process group"
         );
-        let helper = std::process::Command::new(&helper_bin)
-            .arg(leader.to_string())
-            .arg(pipes[1].to_string())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("start the pid reuse helper");
-        unsafe { libc::close(pipes[1]) };
-        struct StopHelper {
-            helper: std::process::Child,
-            read_fd: i32,
-            pid: libc::pid_t,
-        }
-        impl Drop for StopHelper {
-            fn drop(&mut self) {
-                let mut pollfd = libc::pollfd {
-                    fd: self.read_fd,
-                    events: libc::POLLHUP | libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
-                let gone = ready > 0 && (pollfd.revents & (libc::POLLHUP | libc::POLLIN)) != 0;
-                if !gone && unsafe { libc::getpgid(self.pid) } == self.pid {
-                    unsafe {
-                        libc::kill(-self.pid, libc::SIGKILL);
-                        libc::kill(self.pid, libc::SIGKILL);
-                    }
-                }
-                unsafe { libc::close(self.read_fd) };
-                let _ = self.helper.kill();
-                let _ = self.helper.wait();
-            }
-        }
-        let mut stand_in = StopHelper {
-            helper,
-            read_fd: pipes[0],
-            pid: leader,
-        };
-        wait_for_reuse_byte(stand_in.read_fd, &mut stand_in.helper, leader);
-        assert_eq!(
-            unsafe { libc::getpgid(leader) },
-            leader,
-            "the stand-in must lead the reused process group"
-        );
-        assert!(
-            !stand_in_was_signalled(stand_in.read_fd),
-            "the stand-in exited before force_kill"
-        );
+        fork_child.pid = stand_in_pid;
+        let _ = take_sigkills();
         fork_child.force_kill();
-        assert!(
-            !stand_in_was_signalled(stand_in.read_fd),
+        assert_eq!(
+            take_sigkills(),
+            Vec::<libc::pid_t>::new(),
             "force_kill signalled the reused process group"
+        );
+        assert!(
+            stand_in_alive(&mut stand_in),
+            "force_kill killed the stand-in"
         );
         // Drop calls force_kill when the status is not visible yet. The
         // reaper has already sent, so replace that receiver and release the
@@ -5819,10 +5703,12 @@ int main(int argc, char **argv) {
         });
         drop(fork_child);
         releaser.join().unwrap();
-        assert!(
-            !stand_in_was_signalled(stand_in.read_fd),
+        assert_eq!(
+            take_sigkills(),
+            Vec::<libc::pid_t>::new(),
             "drop signalled the reused process group"
         );
+        assert!(stand_in_alive(&mut stand_in), "drop killed the stand-in");
     }
 
     #[cfg(all(
