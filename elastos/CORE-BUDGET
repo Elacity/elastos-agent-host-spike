@@ -76,4 +76,6 @@
 # 27 Nov 2026.
 # +85: custody provisioning shares the fenced launch, bounded output, and child reap.
 # +2: the raw fenced-entry export for custody protocol tests is counted as core code.
-13697
+# +56: P2-4 P1 round 8 puts each provider in its own process group and kills that
+# group when the bridge times the child out or drops it. Measured 28 Nov 2026.
+13753

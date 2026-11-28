@@ -447,6 +447,53 @@ pub use super::bridge_protocol::{BridgeError, ProviderConfig, ProviderRequest, P
 
 // === ProviderBridge ===
 
+/// SIGKILL every member of the provider's process group when `pid` leads it,
+/// then SIGKILL `pid`. A pid that is not the leader is signalled alone, so
+/// another group stays untouched.
+fn signal_provider_tree(pid: libc::pid_t) {
+    if pid <= 0 {
+        return;
+    }
+    if unsafe { libc::getpgid(pid) } == pid {
+        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+/// A provider child. Drop kills its process group while the pid is still the
+/// one `id` names, before the inner child is reaped.
+struct GroupChild {
+    inner: Child,
+}
+
+impl GroupChild {
+    fn new(inner: Child) -> Self {
+        Self { inner }
+    }
+}
+
+impl Drop for GroupChild {
+    fn drop(&mut self) {
+        if let Some(pid) = self.inner.id() {
+            signal_provider_tree(pid as libc::pid_t);
+        }
+    }
+}
+
+impl std::ops::Deref for GroupChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for GroupChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 /// Internal I/O state for the bridge
 struct ProviderIo {
     writer: Box<dyn AsyncWrite + Unpin + Send>,
@@ -460,7 +507,7 @@ struct ProviderIo {
 /// them one at a time).
 pub struct ProviderBridge {
     io: Arc<Mutex<ProviderIo>>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<GroupChild>>>,
     /// A forked provider whose pid this process owns. At most one of `child`
     /// and `fork` is set. The blocking `waitpid` task is the only reaper.
     fork: Mutex<Option<ForkChild>>,
@@ -989,11 +1036,11 @@ impl ForkChild {
     }
 
     fn force_kill(&self) {
+        // The group shares this leader. On Linux the pidfd still names this
+        // process, so the wait's child is the one signalled.
+        signal_provider_tree(self.pid);
         #[cfg(target_os = "linux")]
         {
-            // The pid stays with the wait. The signal names the pidfd opened
-            // for this process.
-            let _ = self.pid;
             let _ = unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
@@ -1003,10 +1050,6 @@ impl ForkChild {
                     0,
                 )
             };
-        }
-        #[cfg(not(target_os = "linux"))]
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
         }
     }
 }
@@ -1743,9 +1786,12 @@ fn insert_chain_operator_settings(config: &mut ProviderConfig) {
 
 impl ProviderBridge {
     async fn force_child_reap(
-        child: &mut Child,
+        child: &mut GroupChild,
         shutdown_timeout: std::time::Duration,
     ) -> Result<(), BridgeError> {
+        if let Some(pid) = child.id() {
+            signal_provider_tree(pid as libc::pid_t);
+        }
         child.start_kill().map_err(BridgeError::Io)?;
         match tokio::time::timeout(shutdown_timeout, child.wait()).await {
             Ok(Ok(_)) => Ok(()),
@@ -1755,7 +1801,7 @@ impl ProviderBridge {
     }
 
     async fn terminate_child_for_init_failure(
-        child_mutex: &Mutex<Option<Child>>,
+        child_mutex: &Mutex<Option<GroupChild>>,
         shutdown_timeout: std::time::Duration,
     ) {
         let mut child_guard = child_mutex.lock().await;
@@ -1999,8 +2045,9 @@ impl ProviderBridge {
     }
 
     /// Provision custody inside its Runtime fence. The fixed state root and
-    /// rights are identical to `spawn_path_allow`; dropping this future kills
-    /// and reaps the child before its verified executable copy is released.
+    /// rights are identical to `spawn_path_allow`. Dropping this future kills
+    /// the child's process group and reaps the child before its verified
+    /// executable copy is released.
     pub async fn spawn_custody_provision(
         binary_path: &CheckedExecutable,
         data_dir: &Path,
@@ -2316,7 +2363,7 @@ impl ProviderBridge {
             .lock()
             .await
             .as_ref()
-            .and_then(tokio::process::Child::id)
+            .and_then(|child| child.id())
             .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
         let birth = match super::local_model_broker::process_birth(pid) {
             Some(birth) => birth,
@@ -2412,7 +2459,7 @@ impl ProviderBridge {
             .lock()
             .await
             .as_ref()
-            .and_then(tokio::process::Child::id)
+            .and_then(|child| child.id())
             .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
         let birth = match super::local_model_broker::process_birth(pid) {
             Some(birth) => birth,
@@ -2778,6 +2825,7 @@ impl ProviderBridge {
         stderr: std::process::Stdio,
         own_helpers: bool,
     ) -> Result<Self, BridgeError> {
+        use std::os::unix::process::CommandExt as _;
         #[cfg(unix)]
         let helper_owner = if own_helpers {
             let owner = elastos_common::process_lifetime::ParentLifetime::new()
@@ -2793,14 +2841,18 @@ impl ProviderBridge {
         let _ = own_helpers;
         #[cfg(target_os = "linux")]
         prepared.configure_command(&mut command);
+        // The child leads its own group, so a timeout can signal its children.
+        command.as_std_mut().process_group(0);
         swap_after_verify();
-        let mut child = command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(stderr)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(BridgeError::Spawn)?;
+        let mut child = GroupChild::new(
+            command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(stderr)
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(BridgeError::Spawn)?,
+        );
         // Linux has exec'd the held descriptor; the child keeps its own copy
         // when a script needs one. macOS keeps the private copy in the bridge.
         #[cfg(not(target_os = "macos"))]
@@ -2863,6 +2915,9 @@ impl ProviderBridge {
                             // Dropping a bridge ends its provider. Hold the copy
                             // until the child is reaped, even across that drop.
                             if Arc::strong_count(&child) == 1 {
+                                if let Some(pid) = process.id() {
+                                    signal_provider_tree(pid as libc::pid_t);
+                                }
                                 let _ = process.start_kill();
                             }
                             matches!(process.try_wait(), Ok(Some(_)))
@@ -4376,6 +4431,63 @@ mod tests {
             .unwrap()
     }
 
+    /// The whole trimmed file is one positive `pid_t`. A second pid, a sign,
+    /// or a value that does not fit is not a process id.
+    #[cfg(unix)]
+    fn read_one_pid(path: &Path) -> libc::pid_t {
+        let text = std::fs::read_to_string(path).unwrap();
+        let pid_text = text.trim();
+        assert!(
+            !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit()),
+            "pid file {} must hold exactly one pid, got {text:?}",
+            path.display()
+        );
+        let pid = pid_text.parse::<libc::pid_t>().unwrap_or_else(|error| {
+            panic!(
+                "pid file {} must hold exactly one pid, got {text:?}: {error}",
+                path.display()
+            )
+        });
+        assert!(pid > 0, "pid file held {pid_text}");
+        pid
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_reaped(pid: libc::pid_t, role: &str) {
+        let mut errno = 0;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::ESRCH {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{role} pid {pid} is still present after the provider stopped (errno {errno})");
+    }
+
+    /// Kills a provider that outlived the assertion so a red row cannot hold
+    /// the test output pipe open.
+    #[cfg(unix)]
+    struct ReapProviderTree {
+        leader: libc::pid_t,
+        grandchild: libc::pid_t,
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReapProviderTree {
+        fn drop(&mut self) {
+            unsafe {
+                if libc::getpgid(self.leader) == self.leader {
+                    libc::kill(-self.leader, libc::SIGKILL);
+                }
+                libc::kill(self.leader, libc::SIGKILL);
+                libc::kill(self.grandchild, libc::SIGKILL);
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn process_is_running(pid: u32) -> bool {
         std::process::Command::new("sh")
@@ -5119,6 +5231,61 @@ int main(void) {
         assert!(matches!(error, BridgeError::InitFailed(_)), "{error}");
         let pid = std::fs::read_to_string(&pid_path).unwrap();
         assert_process_absent(pid.trim());
+    }
+
+    /// A provider that never answers Init is timed out. Its looping grandchild
+    /// stays in the provider's process group (`set +m`), so both must be gone.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_init_timeout_kills_provider_and_looping_grandchild() {
+        let tempdir = TempDir::new().unwrap();
+        let provider_pid_path = tempdir.path().join("provider.pid");
+        let grandchild_pid_path = tempdir.path().join("grandchild.pid");
+        let script = format!(
+            "#!/bin/sh\n\
+             set +m\n\
+             printf '%s\\n' \"$$\" > '{}'\n\
+             ( while :; do :; done ) &\n\
+             printf '%s\\n' \"$!\" > '{}'\n\
+             while IFS= read -r _line; do :; done\n",
+            provider_pid_path.display(),
+            grandchild_pid_path.display(),
+        );
+        let script_path = write_provider_script(&tempdir, "grandchild-provider.sh", &script);
+        let task = tokio::spawn(async move {
+            spawn_test_bridge_with_timeouts(
+                &script_path,
+                ProviderConfig::default(),
+                INIT_TIMEOUT,
+                std::time::Duration::from_secs(1),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        wait_for_file(&provider_pid_path);
+        wait_for_file(&grandchild_pid_path);
+        let provider_pid = read_one_pid(&provider_pid_path);
+        let grandchild_pid = read_one_pid(&grandchild_pid_path);
+        assert_ne!(provider_pid, grandchild_pid);
+        let _reap = ReapProviderTree {
+            leader: provider_pid,
+            grandchild: grandchild_pid,
+        };
+        tokio::time::advance(INIT_TIMEOUT).await;
+        tokio::time::resume();
+        let error = match task.await.unwrap() {
+            Ok(_) => panic!("init timeout should not return a usable bridge"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                BridgeError::InitFailed(ref detail) if detail.starts_with("provider init timed out")
+            ),
+            "{error}"
+        );
+        assert_pid_reaped(provider_pid, "provider");
+        assert_pid_reaped(grandchild_pid, "grandchild");
     }
 
     #[cfg(unix)]

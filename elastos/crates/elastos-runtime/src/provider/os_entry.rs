@@ -517,6 +517,7 @@ fn macos_launch(
             Ok(())
         });
     }
+    command.process_group(0);
     let child = command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output))

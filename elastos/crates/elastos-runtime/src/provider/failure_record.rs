@@ -44,6 +44,7 @@ fn apply_pre_fork_storage_swap(_storage_root: &Path) {}
 const RECORD_LEN: usize = 12;
 const EXEC_TAG: u32 = 7;
 const DUP2_TAG: u32 = 8;
+const GROUP_TAG: u32 = 10;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -370,6 +371,13 @@ fn launch(
         )));
     }
     if pid == 0 {
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            let errno = unsafe { *libc::__errno_location() };
+            unsafe {
+                libc::close(pipe[0]);
+            }
+            write_record_and_exit(pipe[1], &error_record(GROUP_TAG, errno));
+        }
         unsafe {
             libc::close(pipe[0]);
         }
@@ -410,6 +418,7 @@ fn launch(
         let errno = unsafe { *libc::__errno_location() };
         write_record_and_exit(pipe[1], &error_record(EXEC_TAG, errno));
     }
+    let _ = unsafe { libc::setpgid(pid, pid) };
     drop(stderr_null);
     unsafe {
         libc::close(pipe[1]);
@@ -601,6 +610,11 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     if tag == DUP2_TAG {
         return format!("provider start is refused: dup2 failed with errno {errno}");
     }
+    if tag == GROUP_TAG {
+        return format!(
+            "provider start is refused: the process group could not be set: errno {errno}"
+        );
+    }
     if tag == 3 {
         if let Some((name, path)) =
             prepared.and_then(|prepared| prepared.added_rule(index as usize))
@@ -687,6 +701,13 @@ mod tests {
         assert_eq!(
             decode(&error_record(DUP2_TAG, libc::EBADF), None),
             "provider start is refused: dup2 failed with errno 9"
+        );
+        assert_eq!(
+            decode(&error_record(GROUP_TAG, libc::EPERM), None),
+            format!(
+                "provider start is refused: the process group could not be set: errno {}",
+                libc::EPERM
+            )
         );
     }
 
