@@ -73,11 +73,13 @@
 //! inode-conditional rename. Every rewrite temp lives in
 //! `identity/localhost-file-migration`. The name is a counter. A journal in
 //! that directory maps the counter to the original path. Rename stays on the
-//! original's filesystem. A different filesystem is refused by name and the
-//! original stays. Cleanup and crash recovery read and delete only in that
-//! directory. A partial or unreadable temp there is removed, and the next walk
-//! migrates the original again. A file in a user root keeps its name and its
-//! bytes.
+//! original's filesystem. A different filesystem is refused by name. The
+//! private directory must be on the same volume as the Home, and the original
+//! stays. Cleanup and crash recovery read and delete only in that directory.
+//! A journal that names an absolute path, a parent path, or a symlinked entry
+//! refuses, and cleanup deletes nothing. A partial or unreadable temp there is
+//! removed, and the next walk migrates the original again. A file in a user
+//! root keeps its name and its bytes.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -481,6 +483,11 @@ fn localhost_refused(path: &Path, why: &str) -> anyhow::Error {
             "{rel} does not match this Home (restored or copied folder, changed device key). Restore the matching identity/device.key, or move AppCapsules, ElastOS, Local, Users, and UsersAI aside to start empty, then restart."
         );
     }
+    if why == "escapes" {
+        return anyhow::anyhow!(
+            "{rel} names a path outside the private directory. Move the journal out of the folder, then restart."
+        );
+    }
     let (cause, remedy) = if why.contains("directory link") {
         (
             "a directory link",
@@ -535,6 +542,14 @@ fn localhost_write_refused(path: &Path, io_text: &str) -> anyhow::Error {
     let rel = relative_path(path);
     anyhow::anyhow!(
         "{rel} could not be written ({io_text}). Free space, or fix the folder's permissions, then restart."
+    )
+}
+
+#[cfg(unix)]
+fn localhost_volume_refused(path: &Path) -> anyhow::Error {
+    let rel = relative_path(path);
+    anyhow::anyhow!(
+        "{rel} could not be written. The private directory must be on the same volume as the Home, then restart."
     )
 }
 
@@ -771,6 +786,9 @@ fn migration_io(path: &Path, why: &str, err: std::io::Error) -> anyhow::Error {
     }
     if let Some(sentence) = text.strip_prefix("localhost-refusal\n") {
         return anyhow::anyhow!("{sentence}");
+    }
+    if why == "cannot be replaced" && err.raw_os_error() == Some(libc::EXDEV) {
+        return localhost_volume_refused(path);
     }
     if why == "cannot be replaced" {
         return localhost_write_refused(path, &text);
@@ -1167,14 +1185,66 @@ fn read_journal_file(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn load_journal(dir: &Path) -> Option<(u64, Vec<u8>)> {
-    let bytes = read_journal_file(&dir.join("journal")).ok()?;
-    let (id, raw) = parse_journal(&bytes)?;
-    if path_bytes_stay_inside(&raw) {
-        Some((id, raw))
-    } else {
-        None
+fn symlink_in_journal_path(journal: &Path, raw: &[u8]) -> anyhow::Result<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let rel = Path::new(std::ffi::OsStr::from_bytes(raw));
+    if !path_stays_inside(rel) {
+        return Ok(None);
     }
+    let mut cursor = MIGRATION_ROOT.with(|slot| slot.borrow().clone());
+    if cursor.as_os_str().is_empty() {
+        return Err(localhost_refused(journal, "cannot be read"));
+    }
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(name) => cursor.push(name),
+            std::path::Component::CurDir => continue,
+            _ => return Ok(None),
+        }
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(cursor)),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(localhost_refused(journal, "cannot be read")),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn load_journal(dir: &Path) -> anyhow::Result<Option<(u64, Vec<u8>)>> {
+    let path = dir.join("journal");
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(localhost_refused(&path, "cannot be read")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(localhost_refused(&path, "is a link"));
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return Ok(None);
+    }
+    let bytes = match read_journal_file(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    let Some((id, raw)) = parse_journal(&bytes) else {
+        return Ok(None);
+    };
+    if !path_bytes_stay_inside(&raw) {
+        return Err(localhost_refused(&path, "escapes"));
+    }
+    if let Some(link) = symlink_in_journal_path(&path, &raw)? {
+        let why = if std::fs::metadata(&link).is_ok_and(|meta| meta.is_dir()) {
+            "is a directory link"
+        } else {
+            "is a link"
+        };
+        return Err(localhost_refused(&link, why));
+    }
+    Ok(Some((id, raw)))
 }
 
 #[cfg(unix)]
@@ -1265,7 +1335,8 @@ fn same_device(temp: &Path, dest: &Path) -> std::io::Result<bool> {
 
 /// Delete every file in the migration directory. A partial temp is removed and
 /// the walk migrates its original again. Nothing outside this directory is
-/// opened for deletion.
+/// opened for deletion. A journal that names an absolute path, a parent path,
+/// or a symlinked entry refuses, and this deletes nothing.
 #[cfg(unix)]
 fn recover_private_temps(identity: &Path) -> anyhow::Result<()> {
     let dir = identity.join("localhost-file-migration");
@@ -1280,7 +1351,7 @@ fn recover_private_temps(identity: &Path) -> anyhow::Result<()> {
     if !meta.is_dir() {
         return Err(localhost_refused(&dir, "is not a directory"));
     }
-    if let Some((id, _)) = load_journal(&dir) {
+    if let Some((id, _)) = load_journal(&dir)? {
         remove_private_entry(&dir.join(id.to_string()))?;
     }
     for name in directory_names(&dir)? {
@@ -1304,7 +1375,7 @@ fn remove_private_entry(path: &Path) -> anyhow::Result<()> {
     if meta.is_dir() {
         return Err(localhost_refused(path, "is not a file"));
     }
-    Ok(())
+    refuse_special(path, &meta, "is a link")
 }
 
 #[cfg(unix)]

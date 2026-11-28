@@ -7638,11 +7638,9 @@ fn main() {
             assert_eq!(temp.mode() & 0o777, 0o400);
         })));
         let err = localhost_provider_bridge_config(root, &device_key).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("Users/cross.bin"), "{text}");
-        assert!(
-            text.contains("Cross-device link") || text.contains("os error 18"),
-            "{text}"
+        assert_eq!(
+            err.to_string(),
+            "Users/cross.bin could not be written. The private directory must be on the same volume as the Home, then restart."
         );
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         assert_eq!(fs::read(&cross).unwrap(), planted);
@@ -11358,11 +11356,24 @@ fn main() {
         assert_eq!(fs::read(&note).unwrap(), original);
         set_localhost_migration_root_for_test(root);
         let beside = rewrite_temp_path(&note).unwrap();
-        let beside_len = fs::metadata(&beside).map(|meta| meta.len()).unwrap_or(0);
-        let private_short = short_private_temps(root);
         assert!(
-            (1..64).contains(&beside_len) || private_short == 1,
-            "the crash left no short temp (beside {beside_len}, private {private_short})"
+            fs::symlink_metadata(&beside).is_err(),
+            "a short temp was left beside {}",
+            beside.display()
+        );
+        let private_dir = root.join("identity/localhost-file-migration");
+        let mut names = fs::read_dir(&private_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["1".to_string(), "journal".to_string()]);
+        let short = fs::symlink_metadata(private_dir.join("1")).unwrap();
+        assert!(short.is_file());
+        assert!(
+            (1..64).contains(&short.len()),
+            "the short temp is {} bytes",
+            short.len()
         );
         match localhost_provider_bridge_config(root, &device_key) {
             Ok(_) => {}
@@ -11393,6 +11404,272 @@ fn main() {
                 meta.is_file() && (1..64).contains(&meta.len())
             })
             .count()
+    }
+
+    fn migration_journal_bytes(id: u64, raw: &[u8]) -> Vec<u8> {
+        let mut body = format!("elastos-localhost-file-migration-v1\n{id}\n").into_bytes();
+        body.extend_from_slice(hex::encode(raw).as_bytes());
+        body.push(b'\n');
+        body
+    }
+
+    fn plant_confined_home(
+        root: &std::path::Path,
+        device_key: &[u8; 32],
+        raw: &[u8],
+    ) -> (
+        std::path::PathBuf,
+        Vec<u8>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let note = root.join("Users/note.bin");
+        let planted = plant_device_envelope(&note, device_key, b"kept");
+        let private = root.join("identity/localhost-file-migration");
+        fs::create_dir_all(&private).unwrap();
+        let journal = private.join("journal");
+        fs::write(&journal, migration_journal_bytes(1, raw)).unwrap();
+        let temp = private.join("1");
+        fs::write(&temp, b"temp-stays").unwrap();
+        (note, planted, journal, temp)
+    }
+
+    fn assert_bytes(path: &std::path::Path, bytes: &[u8]) {
+        assert_eq!(fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+
+    /// A valid journal that names an absolute path refuses cleanup. The named
+    /// file, the original, the journal, and the temp all stay.
+    #[test]
+    fn a_journal_absolute_path_refuses_cleanup_and_deletes_nothing() {
+        let _guard = LocalAppsGuard::lock();
+        let device_key = [0x71; 32];
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let keeper = outside.path().join("keeper.bin");
+        fs::write(&keeper, b"keep-me").unwrap();
+        assert!(keeper.is_absolute());
+        let (note, planted, journal, temp) =
+            plant_confined_home(root.path(), &device_key, keeper.as_os_str().as_bytes());
+        let journal_bytes = fs::read(&journal).unwrap();
+        expect_refusal(
+            root.path(),
+            &device_key,
+            "identity/localhost-file-migration/journal names a path outside the private directory. Move the journal out of the folder, then restart.",
+            true,
+        );
+        assert_bytes(&keeper, b"keep-me");
+        assert_bytes(&note, &planted);
+        assert_bytes(&journal, &journal_bytes);
+        assert_bytes(&temp, b"temp-stays");
+    }
+
+    /// A valid journal that names `..` refuses cleanup and deletes nothing.
+    #[test]
+    fn a_journal_parent_path_refuses_cleanup_and_deletes_nothing() {
+        let _guard = LocalAppsGuard::lock();
+        let device_key = [0x72; 32];
+        let root = TempDir::new().unwrap();
+        let name = format!(
+            "r45-keeper-{}",
+            root.path().file_name().unwrap().to_string_lossy()
+        );
+        let keeper = root.path().join("..").join(&name);
+        fs::write(&keeper, b"keep-me").unwrap();
+        struct RemoveFile(std::path::PathBuf);
+        impl Drop for RemoveFile {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _remove = RemoveFile(keeper.clone());
+        let rel = format!("../{name}");
+        let (note, planted, journal, temp) =
+            plant_confined_home(root.path(), &device_key, rel.as_bytes());
+        let journal_bytes = fs::read(&journal).unwrap();
+        expect_refusal(
+            root.path(),
+            &device_key,
+            "identity/localhost-file-migration/journal names a path outside the private directory. Move the journal out of the folder, then restart.",
+            true,
+        );
+        assert_bytes(&keeper, b"keep-me");
+        assert_bytes(&note, &planted);
+        assert_bytes(&journal, &journal_bytes);
+        assert_bytes(&temp, b"temp-stays");
+    }
+
+    /// A symlinked private directory, a symlinked journal, or a journal that
+    /// names a symlink refuses cleanup. The target bytes stay.
+    #[test]
+    fn a_symlinked_migration_entry_refuses_cleanup_and_deletes_nothing() {
+        let _guard = LocalAppsGuard::lock();
+        let device_key = [0x73; 32];
+        let outside = TempDir::new().unwrap();
+        let keeper = outside.path().join("keeper.bin");
+        fs::write(&keeper, b"keep-me").unwrap();
+
+        {
+            let named = TempDir::new().unwrap();
+            let (note, planted, journal, temp) =
+                plant_confined_home(named.path(), &device_key, b"Users/link");
+            let link = named.path().join("Users/link");
+            std::os::unix::fs::symlink(&keeper, &link).unwrap();
+            let journal_bytes = fs::read(&journal).unwrap();
+            expect_refusal(
+                named.path(),
+                &device_key,
+                "Users/link is linked. Replace the link with a regular file, then restart.",
+                true,
+            );
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_bytes(&keeper, b"keep-me");
+            assert_bytes(&note, &planted);
+            assert_bytes(&journal, &journal_bytes);
+            assert_bytes(&temp, b"temp-stays");
+        }
+
+        {
+            let linked_journal = TempDir::new().unwrap();
+            let payload_dir = TempDir::new().unwrap();
+            let payload = payload_dir.path().join("payload");
+            let payload_bytes = migration_journal_bytes(1, keeper.as_os_str().as_bytes());
+            fs::write(&payload, &payload_bytes).unwrap();
+            let (note, planted, journal, temp) =
+                plant_confined_home(linked_journal.path(), &device_key, b"Users/note.bin");
+            fs::remove_file(&journal).unwrap();
+            std::os::unix::fs::symlink(&payload, &journal).unwrap();
+            expect_refusal(
+                linked_journal.path(),
+                &device_key,
+                "identity/localhost-file-migration/journal is linked. Replace the link with a regular file, then restart.",
+                true,
+            );
+            assert!(fs::symlink_metadata(&journal)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_bytes(&payload, &payload_bytes);
+            assert_bytes(&keeper, b"keep-me");
+            assert_bytes(&note, &planted);
+            assert_bytes(&temp, b"temp-stays");
+        }
+
+        {
+            let linked_dir = TempDir::new().unwrap();
+            let target = TempDir::new().unwrap();
+            let doomed = target.path().join("keeper.bin");
+            fs::write(&doomed, b"doomed-if-followed").unwrap();
+            let numbered = target.path().join("1");
+            fs::write(&numbered, b"temp-in-target").unwrap();
+            let note = linked_dir.path().join("Users/note.bin");
+            let planted = plant_device_envelope(&note, &device_key, b"kept");
+            fs::create_dir_all(linked_dir.path().join("identity")).unwrap();
+            let private = linked_dir.path().join("identity/localhost-file-migration");
+            std::os::unix::fs::symlink(target.path(), &private).unwrap();
+            expect_refusal(
+                linked_dir.path(),
+                &device_key,
+                "identity/localhost-file-migration is a directory link. Replace the link with a directory, then restart.",
+                true,
+            );
+            assert!(fs::symlink_metadata(&private)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_bytes(&doomed, b"doomed-if-followed");
+            assert_bytes(&numbered, b"temp-in-target");
+            assert_bytes(&note, &planted);
+        }
+    }
+
+    /// A rewrite that fails after the temp exists removes that temp.
+    #[test]
+    fn a_rewrite_that_fails_mid_way_removes_its_temp() {
+        let _guard = LocalAppsGuard::lock();
+        let _clear = ClearLocalhostMigrationFaults;
+        let device_key = [0x74; 32];
+        let root = TempDir::new().unwrap();
+        let note = root.path().join("Users/note.bin");
+        let planted = plant_device_envelope(&note, &device_key, b"kept");
+        set_localhost_migration_write_error(Some(libc::ENOSPC));
+        match localhost_bringup(root.path(), &device_key) {
+            LocalhostBringup::Refuse(got) => {
+                assert!(got.contains("Users/note.bin"), "{got}");
+                assert!(got.contains("could not be written"), "{got}");
+                assert!(got.contains("Free space"), "{got}");
+            }
+            LocalhostBringup::Start(_) => panic!("the failed rewrite finished"),
+        }
+        assert_eq!(fs::read(&note).unwrap(), planted);
+        let private = root.path().join("identity/localhost-file-migration");
+        let mut temps = Vec::new();
+        for entry in fs::read_dir(&private).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "journal" {
+                temps.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        assert!(temps.is_empty(), "temp left behind: {temps:?}");
+    }
+
+    /// A pipe or socket in the private directory is refused by name.
+    #[test]
+    fn a_pipe_or_socket_in_the_private_directory_is_refused() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let _guard = LocalAppsGuard::lock();
+        let device_key = [0x75; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+
+        let pipe_root = TempDir::new().unwrap();
+        let note = pipe_root.path().join("Users/note.bin");
+        plant_device_envelope(&note, &device_key, b"note");
+        let journal = pipe_root
+            .path()
+            .join("identity/localhost-file-migration/journal");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let c_path = CString::new(journal.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        expect_refusal(
+            pipe_root.path(),
+            &device_key,
+            "identity/localhost-file-migration/journal is a pipe. Remove the pipe, then restart.",
+            true,
+        );
+        assert!(fs::symlink_metadata(&journal)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+        fs::remove_file(&journal).unwrap();
+        migrate_again(pipe_root.path(), &device_key);
+        assert_envelope_opens_with_exactly_one_key(&note, b"note", &device_key, &file_key);
+
+        let socket_root = TempDir::new_in("/tmp").unwrap();
+        let note = socket_root.path().join("Users/note.bin");
+        plant_device_envelope(&note, &device_key, b"note");
+        let journal = socket_root
+            .path()
+            .join("identity/localhost-file-migration/journal");
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&journal).unwrap();
+        expect_refusal(
+            socket_root.path(),
+            &device_key,
+            "identity/localhost-file-migration/journal is a socket. Remove the socket, then restart.",
+            true,
+        );
+        assert!(fs::symlink_metadata(&journal)
+            .unwrap()
+            .file_type()
+            .is_socket());
+        drop(listener);
+        fs::remove_file(&journal).unwrap();
+        migrate_again(socket_root.path(), &device_key);
+        assert_envelope_opens_with_exactly_one_key(&note, b"note", &device_key, &file_key);
     }
 
     /// User bytes at the old temp name stay, and a crash retry still finishes.
