@@ -5,6 +5,167 @@ use anyhow::{anyhow, Context};
 use rand::RngCore;
 use std::{fs::File, io::Read, path::Path};
 
+/// Library receives an admitted identity and a byte adapter. The existing
+/// adapter retains current protection, key selection and mutation locking.
+pub(crate) struct LibraryContext<'a> {
+    pub authority: crate::object_authority::ObjectAuthorityV1,
+    pub store: &'a dyn LibraryObjectStore,
+}
+
+pub(crate) trait LibraryObjectStore {
+    fn guard_target(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<()>;
+    fn read_file(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+    ) -> anyhow::Result<Vec<u8>>;
+    fn read(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+    ) -> anyhow::Result<Vec<u8>>;
+    fn write(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+        bytes: &[u8],
+        create_only: bool,
+    ) -> anyhow::Result<()>;
+}
+
+impl LibraryContext<'_> {
+    // The legacy adapter reauthorizes each content operation under its existing
+    // lock. This metadata assertion carries identity only; it grants no plaintext
+    // or protected content capability. Supplied stores use explicit content access.
+    pub(crate) fn existing(data_dir: &Path, principal_id: &str) -> anyhow::Result<Self> {
+        let root = auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?;
+        let authority =
+            crate::object_authority::ObjectAuthorityV1::from_request(&serde_json::json!({
+                "principal_id": principal_id,
+                "_runtime_object_authority": {
+                    "schema": "elastos.object-authority/v1", "version": 1,
+                    "principal_id": principal_id, "root": root.localhost_root(),
+                    "access": { "mode": "metadata" }
+                }
+            }))?;
+        Ok(Self {
+            authority,
+            store: &ExistingLibraryStore,
+        })
+    }
+
+    pub(crate) fn root(&self) -> &str {
+        self.authority.root()
+    }
+    pub(crate) fn principal_id(&self) -> &str {
+        self.authority.principal_id()
+    }
+    pub(crate) fn read(&self, data_dir: &Path, uri: &str, path: &Path) -> anyhow::Result<Vec<u8>> {
+        self.store.read(data_dir, &self.authority, uri, path)
+    }
+    pub(crate) fn write(
+        &self,
+        data_dir: &Path,
+        uri: &str,
+        path: &Path,
+        bytes: &[u8],
+        create_only: bool,
+    ) -> anyhow::Result<()> {
+        self.store
+            .write(data_dir, &self.authority, uri, path, bytes, create_only)
+    }
+}
+
+struct ExistingLibraryStore;
+
+impl LibraryObjectStore for ExistingLibraryStore {
+    fn guard_target(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<()> {
+        crate::auth_state_files::refuse_object_helper_recovery_key_create(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+        )
+    }
+    fn read_file(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        match self.read(data_dir, authority, uri, path) {
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause
+                        .to_string()
+                        .contains(auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED)
+                }) =>
+            {
+                auth::protect_legacy_plaintext_principal_root_object(
+                    data_dir,
+                    authority.principal_id(),
+                    authority.root(),
+                    uri,
+                    path,
+                )
+            }
+            result => result,
+        }
+    }
+    fn read(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        auth::read_principal_root_object(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+            uri,
+            path,
+        )
+    }
+    fn write(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+        bytes: &[u8],
+        create_only: bool,
+    ) -> anyhow::Result<()> {
+        let write = if create_only {
+            auth::create_principal_root_object
+        } else {
+            auth::write_principal_root_object
+        };
+        write(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+            uri,
+            path,
+            bytes,
+        )
+    }
+}
+
 pub(crate) struct ObjectStore<'a> {
     pub data_dir: &'a Path,
     pub expected: PrincipalRootObjectExpectation<'a>,
