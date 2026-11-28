@@ -65,6 +65,16 @@ pub struct Launched {
 mod failure_record;
 
 #[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn arm_looping_grandchild(path: Option<&std::path::Path>) {
+    failure_record::arm_looping_grandchild(path);
+}
+
+#[cfg(all(
     not(elastos_unsupported_os_check),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -535,6 +545,16 @@ fn macos_launch(
         omitted_libraries,
         prepared,
     })
+}
+
+/// Test launches use the same `process_group(0)` as a Seatbelt provider.
+#[cfg(all(test, not(elastos_unsupported_os_check), target_os = "macos"))]
+pub(super) fn launch_test_provider_group(
+    command: std::process::Command,
+    stdio: ChildStdio,
+    prepared: super::checked_executable::PreparedExecutable,
+) -> Result<Launched, String> {
+    macos_launch(command, stdio, prepared, Vec::new())
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]

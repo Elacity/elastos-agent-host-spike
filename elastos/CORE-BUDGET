@@ -78,4 +78,7 @@
 # +2: the raw fenced-entry export for custody protocol tests is counted as core code.
 # +56: P2-4 P1 round 8 puts each provider in its own process group and kills that
 # group when the bridge times the child out or drops it. Measured 28 Nov 2026.
-13753
+# +80: P2-4 P1 round 9 signals a provider group only while its leader is unreaped,
+# then reaps it. The Linux pidfd still names that leader after the number is
+# reused. Measured 29 Nov 2026.
+13833
