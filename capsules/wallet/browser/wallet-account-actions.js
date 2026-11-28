@@ -256,7 +256,7 @@ export function createWalletAccountActions({
     );
     const key = textNode("code", recoveryKeyText, "wallet-secret");
     const details = [
-      flowStaticRow("Wallet", readText(account.name) || accountName(account)),
+      flowStaticRow("Address", readText(account.name) || accountName(account)),
       flowStaticRow("Network", readText(account.network) || chainLabel(readText(account.chain_namespace))),
       flowStaticRow("Address", shortAddress(account.address)),
     ];
