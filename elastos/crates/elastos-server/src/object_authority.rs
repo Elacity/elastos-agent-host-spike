@@ -58,6 +58,7 @@ pub enum ContentProtection<'a> {
 }
 
 /// `elastos-auth` token bounds. Empty is left to the caller's own check.
+/// A non-empty id that `parse_localhost_uri` trims away is not an id.
 fn principal_id_within_bounds(principal_id: &str) -> bool {
     if principal_id.len() > 512 {
         return false;
@@ -74,12 +75,13 @@ fn principal_id_within_bounds(principal_id: &str) -> bool {
     {
         return false;
     }
-    true
+    !canonical_parser_drops_segment(principal_id)
 }
 
 /// `elastos-auth` localhost root segment: not `self`, `.`, or `..`, at most 256
 /// bytes, and no slash, backslash, ASCII whitespace, or ASCII control.
-fn directory_accepted(directory: &str) -> bool {
+/// `rooted_localhost_fs_path` must keep that same directory.
+fn directory_accepted(root: &str, directory: &str) -> bool {
     if directory.is_empty() {
         return false;
     }
@@ -101,7 +103,29 @@ fn directory_accepted(directory: &str) -> bool {
     {
         return false;
     }
-    true
+    canonical_root_preserves_directory(root, directory)
+}
+
+/// `parse_localhost_uri` trims Unicode whitespace. A non-empty segment that
+/// trims to nothing is the blank `validate_auth_token_like_id` refuses.
+/// Empty is not this case.
+fn canonical_parser_drops_segment(segment: &str) -> bool {
+    let uri = format!("localhost://Users/{segment}");
+    match elastos_common::localhost::parse_localhost_uri(&uri) {
+        Some(("Users", rest)) => rest.is_empty() && !segment.is_empty(),
+        _ => false,
+    }
+}
+
+/// The canonical walk trims, then resolves. Its final component has to be the
+/// raw directory, so a trimmed mark cannot select `Users` or `self`.
+fn canonical_root_preserves_directory(root: &str, directory: &str) -> bool {
+    let Some(resolved) =
+        elastos_common::localhost::rooted_localhost_fs_path(std::path::Path::new("."), root)
+    else {
+        return false;
+    };
+    resolved.file_name().and_then(|name| name.to_str()) == Some(directory)
 }
 
 fn is_lowercase_hex(byte: u8) -> bool {
@@ -131,7 +155,7 @@ impl ObjectAuthorityV1 {
             .strip_prefix("localhost://Users/")
             .or_else(|| wire.root.strip_prefix("localhost://UsersAI/"))
             .ok_or_else(|| anyhow!(BAD_ROOT))?;
-        if !directory_accepted(directory) {
+        if !directory_accepted(&wire.root, directory) {
             bail!(BAD_ROOT);
         }
         if let Access::Protected { data_key_id } = &wire.access {
@@ -428,7 +452,17 @@ mod tests {
 
     #[test]
     fn from_request_enforces_directory_character_bounds() {
-        for directory in ["a/b", "a\\b", "a b", "a\nb", "a\u{0001}b", ".", ".."] {
+        for directory in [
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\nb",
+            "a\u{0001}b",
+            ".",
+            "..",
+            "\u{00A0}",
+            "self\u{00A0}",
+        ] {
             let root = format!("localhost://Users/{directory}");
             assert!(
                 ObjectAuthorityV1::from_request(&request_with_root(&root)).is_err(),
@@ -449,10 +483,28 @@ mod tests {
 
     #[test]
     fn from_request_enforces_principal_id_character_bounds() {
-        for principal_id in [" ", "\t", "\n", "\u{0001}", "a/b", "a\\b", ".", ".."] {
+        for principal_id in [
+            " ", "\t", "\n", "\u{0001}", "a/b", "a\\b", ".", "..", "\u{00A0}",
+        ] {
             assert!(
                 ObjectAuthorityV1::from_request(&request_with_principal(principal_id)).is_err(),
                 "{principal_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_request_refuses_unicode_whitespace_canonical_parsers_collapse() {
+        assert!(ObjectAuthorityV1::from_request(&request_with_principal("\u{00A0}")).is_err());
+        for root in [
+            "localhost://Users/\u{00A0}",
+            "localhost://Users/self\u{00A0}",
+            "localhost://UsersAI/\u{00A0}",
+            "localhost://UsersAI/self\u{00A0}",
+        ] {
+            assert!(
+                ObjectAuthorityV1::from_request(&request_with_root(root)).is_err(),
+                "{root:?}"
             );
         }
     }
