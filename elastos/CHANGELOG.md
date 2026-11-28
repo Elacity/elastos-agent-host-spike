@@ -13,14 +13,14 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
   unfinished test, ends with one PASS or FAIL verdict, and stops its workers
   when the gate exits. Plain smoke scripts finish naturally with process.exitCode.
 
-## [2.0.2] - 2026-11-27
+## [2.0.2] - 2026-11-28
 
 ### Added
 
 - Marketplace adds Qwen3.5 9B for use on this computer. After updating, press Use again on each model you already use.
 - In System > Accounts, Add wallet takes one wallet signature, then a passkey approves sign-in access. Wallet manages payment connections. Sign in offers your available methods and can remember your choice on this device.
 - WalletConnect connects your wallet to Wallet. Scan the QR code with your wallet, or copy the connection link. Compatible browser wallets can connect through the MetaMask option, which uses MetaMask when it is installed.
-- The Home address card in Wallet shows your ESC and Base balances.
+- Wallet shows ESC and Base balances for built-in EVM addresses.
 - To start Home without opening a browser window, use elastos home --browser --no-open. Updates and Undo keep this choice.
 
 ### Changed
@@ -50,7 +50,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Browser displays Chinese, Japanese and Korean text, and opens on the first try after its engine finishes downloading.
 - Copy works in Wallet, its connection windows and Assistant.
 - Updating works for a Home installed through a linked folder.
-- A newly connected wallet appears right away. Wallet buttons still work while the list refreshes, and the Wallet window scrolls without clicking elsewhere.
+- A newly connected wallet appears right away. System's Add wallet and Wallet's Connect buttons respond when pressed while the screen refreshes. The Wallet window scrolls without clicking elsewhere.
 
 ### Security
 
@@ -58,14 +58,14 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Protected-content pools are switched off in this release.
 - Known issue: Home can still get every app's permissions. Background programs run with your account's rights; only the program that runs models is partly limited. Approval requests do not yet appear on a screen that apps cannot imitate (#173). Importing a Recovery Kit does not yet ask for your passkey again (#403), and on Linux the Browser helper is installed without a hash check (#406).
 
-## [2.0.2-rc.2] - 2026-11-27
+## [2.0.2-rc.3] - 2026-11-28
 
 ### Added
 
 - Marketplace adds Qwen3.5 9B for use on this computer. After updating, press Use again on each model you already use.
 - In System > Accounts, Add wallet takes one wallet signature, then a passkey approves sign-in access. Wallet manages payment connections. Sign in offers your available methods and can remember your choice on this device.
 - WalletConnect connects your wallet to Wallet. Scan the QR code with your wallet, or copy the connection link. Compatible browser wallets can connect through the MetaMask option, which uses MetaMask when it is installed.
-- The Home address card in Wallet shows your ESC and Base balances.
+- Wallet shows ESC and Base balances for built-in EVM addresses.
 - To start Home without opening a browser window, use elastos home --browser --no-open. Updates and Undo keep this choice.
 
 ### Changed
@@ -83,8 +83,8 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Fixed
 
+- Since 2.0.2-rc.1: Wallet sign-in moves to System > Accounts. Receive has a larger QR code. Add wallet in System and Connect in Wallet work during refresh. One Inbox permission covers all WalletConnect uses. Browser names the wallet connector, displays Chinese, Japanese and Korean text, and opens after its engine downloads. Marketplace adds Qwen3.5 9B. Manage models opens System's model section. Copy works in Wallet, its connection windows and Assistant.
 - Wallet shows a larger Receive QR code with more space around it.
-- Since 2.0.2-rc.1: Marketplace adds Qwen3.5 9B. One Inbox permission covers every WalletConnect use, including sign-in. Wallet keeps its screens, and System > Accounts manages wallet sign-in. Wallet shows ESC and Base balances. Browser names the wallet connector, displays Chinese, Japanese and Korean text, and opens on the first try after its engine downloads. Manage models in Assistant opens System at its model section. Copy works in Wallet, its connection windows and Assistant.
 - New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names. Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
 - Home and apps can enter full screen in Safari and the desktop app. Apps load in Safari and other WebKit browsers.
 - Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System. Community posts keep arriving when one connection stalls.
@@ -96,7 +96,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 - Browser displays Chinese, Japanese and Korean text, and opens on the first try after its engine finishes downloading.
 - Copy works in Wallet, its connection windows and Assistant.
 - Updating works for a Home installed through a linked folder.
-- A newly connected wallet appears right away. Wallet buttons still work while the list refreshes, and the Wallet window scrolls without clicking elsewhere.
+- A newly connected wallet appears right away. System's Add wallet and Wallet's Connect buttons respond when pressed while the screen refreshes. The Wallet window scrolls without clicking elsewhere.
 
 ### Security
 
