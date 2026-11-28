@@ -75,6 +75,16 @@ pub(super) fn arm_looping_grandchild(path: Option<&std::path::Path>) {
 }
 
 #[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(super) fn arm_failure_after_grandchild(fail: bool) {
+    failure_record::arm_failure_after_grandchild(fail);
+}
+
+#[cfg(all(
     not(elastos_unsupported_os_check),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")

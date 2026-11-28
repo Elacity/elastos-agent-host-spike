@@ -81,4 +81,7 @@
 # +80: P2-4 P1 round 9 signals a provider group only while its leader is unreaped,
 # then reaps it. The Linux pidfd still names that leader after the number is
 # reused. Measured 29 Nov 2026.
-13833
+# +30: P2-4 P1 round 10 types every provider signal target: a ProviderPid is above
+# 1, not this process and not its group, so no group kill can be kill(-1) or
+# kill(0). Measured 29 Nov 2026.
+13863

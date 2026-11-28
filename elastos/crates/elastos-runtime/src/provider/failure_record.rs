@@ -544,6 +544,14 @@ fn launch(
 #[cfg(test)]
 thread_local! {
     static ARMED_GRANDCHILD: std::cell::Cell<[u8; 1024]> = const { std::cell::Cell::new([0; 1024]) };
+    static FAIL_AFTER_GRANDCHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next armed `launch` on this thread fails after its grandchild forks:
+/// the provider child exits before exec, so the grandchild is orphaned.
+#[cfg(test)]
+pub(super) fn arm_failure_after_grandchild(fail: bool) {
+    FAIL_AFTER_GRANDCHILD.with(|cell| cell.set(fail));
 }
 
 /// The next `launch` on this thread forks a looping grandchild after
@@ -580,6 +588,10 @@ fn spawn_armed_grandchild(path: &[u8; 1024]) {
     }
     let child = unsafe { libc::fork() };
     if child != 0 {
+        // A const thread-local has no lazy setup, so the forked child reads it.
+        if child > 0 && FAIL_AFTER_GRANDCHILD.with(|cell| cell.get()) {
+            unsafe { libc::_exit(127) };
+        }
         return;
     }
     // The report pipe is CLOEXEC in the provider child. This grandchild must
