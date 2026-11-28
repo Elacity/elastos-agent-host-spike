@@ -511,6 +511,39 @@ async fn a_release_on_demand_install_materializes_its_dependency() {
 }
 
 #[tokio::test]
+async fn an_installed_launch_does_not_take_the_installation_writer() {
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, _, served) =
+        signed_closure_fixture(&[("root".into(), root), ("dep".into(), dep)], &[], &[]);
+    let first = transport::FILES
+        .scope(
+            served,
+            ensure_capsule_component_for_home_launch(&home.data, "root"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status, "materialized");
+    let _held = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    let second = ensure_capsule_component_for_home_launch(&home.data, "root")
+        .await
+        .unwrap();
+    assert_eq!(second.status, "installed");
+    fs::remove_dir_all(home.data.join("capsules/dep")).unwrap();
+    let blocked = ensure_capsule_component_for_home_launch(&home.data, "dep")
+        .await
+        .unwrap_err();
+    let text = format!("{blocked:#}");
+    assert!(
+        text.contains("another writer owns the installation lock"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn an_update_closes_over_the_next_release_in_private_staging() {
     struct Owner;
     impl crate::update::RestartOwner for Owner {

@@ -1745,14 +1745,13 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         .ok_or_else(|| anyhow::anyhow!("capsule component '{name}' is missing install_path"))?;
     validate_capsule_component_install_path(name, install_path)?;
 
-    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)?;
+    // An installed folder whose archive is already kept needs no writer.
+    // A launch while an update holds the installation lock can open it.
     let install_state =
         component_install_state_for_name(&manifest, data_dir, name, component, Some(platform_info));
-    let needs_archive = admitted
-        .as_ref()
-        .is_some_and(|release| release_archive_missing(&release.admission, data_dir, name));
-    if matches!(install_state, InstallState::Installed) && !needs_archive {
-        drop(admitted);
+    if matches!(install_state, InstallState::Installed)
+        && !release_archive_missing_readonly(data_dir, name)?
+    {
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -1768,6 +1767,8 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
             detail: None,
         });
     }
+
+    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)?;
 
     validate_capsule_package_identity(name, manifest.capsules.get(name), platform_info)?;
     if platform_info.strategy.as_deref() == Some("source-build") {
@@ -5140,6 +5141,22 @@ fn component_space_fits(
     }
     elastos_common::require_free_space(temp.1, staged)?;
     Ok(elastos_common::require_free_space(dest.1, unpacked)?)
+}
+
+fn release_archive_missing_readonly(data: &Path, name: &str) -> anyhow::Result<bool> {
+    #[cfg(unix)]
+    {
+        Ok(installed_release_pins(data)?
+            .and_then(|pins| pins.resolve(name, false).ok())
+            .is_some_and(|row| {
+                crate::release_closure::archive_path(data, &row).is_ok_and(|path| !path.is_file())
+            }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data, name);
+        Ok(false)
+    }
 }
 
 fn release_archive_missing(
