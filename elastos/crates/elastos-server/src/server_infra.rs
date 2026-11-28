@@ -8049,6 +8049,56 @@ fn main() {
         );
         assert!(!root.join("identity/localhost-file-key-v1").exists());
         assert_no_localhost_rewrite_temps(root);
+        let private_dir = root.join("identity/localhost-file-migration");
+        let mut names = fs::read_dir(&private_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["journal".to_string()],
+            "private directory entries: {names:?}"
+        );
+    }
+
+    /// A device-key envelope whose `version` key is the JSON escape
+    /// `\u0076ersion`. The opener accepts it. Migration must rewrite it
+    /// before the marker, or the next start leaves it on the device key.
+    #[test]
+    fn an_escaped_version_key_is_migrated_and_opens_with_the_file_key() {
+        let device_key = [0x46; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let note = root.join("Users/note.bin");
+        let sealed = plant_device_envelope(&note, &device_key, b"kept");
+        let text = String::from_utf8(sealed).unwrap();
+        let escaped = text.replacen("\"version\"", "\"\\u0076ersion\"", 1);
+        assert_ne!(escaped, text);
+        fs::write(&note, escaped.as_bytes()).unwrap();
+        assert_eq!(
+            localhost_provider::decrypt_bytes(&device_key, escaped.as_bytes()).unwrap(),
+            b"kept",
+            "the old reader rejected an escaped version key"
+        );
+        let config = localhost_provider_bridge_config(root, &device_key).unwrap();
+        assert_eq!(config.encryption_key, hex::encode(file_key));
+        let migrated = fs::read(&note).unwrap();
+        assert!(
+            localhost_provider::decrypt_bytes(&device_key, &migrated).is_err(),
+            "Users/note.bin stayed on the device key after the marker"
+        );
+        assert_eq!(
+            localhost_provider::read_sealed_localhost_file(&file_key, &note, "Users/note.bin")
+                .unwrap(),
+            b"kept"
+        );
+        assert_current_marker(root, &device_key);
+        let again = localhost_provider_bridge_config(root, &device_key).unwrap();
+        assert_eq!(again.encryption_key, hex::encode(file_key));
+        assert_eq!(fs::read(&note).unwrap(), migrated);
+        assert_no_localhost_rewrite_temps(root);
     }
 
     #[test]

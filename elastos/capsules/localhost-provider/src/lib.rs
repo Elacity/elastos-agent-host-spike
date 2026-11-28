@@ -188,7 +188,9 @@ fn read_body_within_hard_limit(
     Ok(bytes)
 }
 
-/// Envelope keys are `version`, `nonce`, and `ciphertext`. Over 32 MiB the stream stops at any other key and keeps no value.
+/// Envelope keys are `version`, `nonce`, and `ciphertext`. A backslash in a
+/// key is one JSON escape, decoded before the name is matched. Over 32 MiB
+/// the stream stops at any other key and keeps no value.
 mod scan {
     use super::{header_rules_out_envelope, ENVELOPE_BYTE_LIMIT};
     use std::io::{self, Read};
@@ -261,16 +263,49 @@ mod scan {
                 }
             }
         }
+        fn escaped_ascii(&mut self) -> io::Result<Option<u8>> {
+            let Some(mark) = self.byte()? else {
+                return Ok(None);
+            };
+            if mark != b'u' {
+                return Ok(match mark {
+                    b'"' | b'\\' | b'/' => Some(mark),
+                    b'b' => Some(8),
+                    b'f' => Some(12),
+                    b'n' => Some(b'\n'),
+                    b'r' => Some(b'\r'),
+                    b't' => Some(b'\t'),
+                    _ => None,
+                });
+            }
+            let mut unit = 0u16;
+            for _ in 0..4 {
+                let Some(digit) = self.byte()? else {
+                    return Ok(None);
+                };
+                let Some(nibble) = super::hex_nibble(digit) else {
+                    return Ok(None);
+                };
+                unit = (unit << 4) | u16::from(nibble);
+            }
+            Ok(u8::try_from(unit).ok().filter(|byte| byte.is_ascii()))
+        }
         fn key(&mut self) -> io::Result<Option<u8>> {
             let (mut name, mut k) = ([0u8; 10], 0);
-            while let Some(b) = self.byte()? {
+            while let Some(mut b) = self.byte()? {
                 if b == b'"' {
                     return Ok([b"version".as_slice(), b"nonce", b"ciphertext"]
                         .iter()
                         .position(|x| *x == &name[..k])
                         .map(|id| id as u8));
                 }
-                if k == 10 || b == b'\\' {
+                if b == b'\\' {
+                    let Some(decoded) = self.escaped_ascii()? else {
+                        return Ok(None);
+                    };
+                    b = decoded;
+                }
+                if k == 10 {
                     return Ok(None);
                 }
                 name[k] = b;
@@ -906,6 +941,46 @@ mod tests {
             upper.len() as u64
         ));
         assert_eq!(version_of(&upper), Some(1));
+    }
+
+    #[test]
+    fn an_escaped_envelope_key_reads_as_its_version() {
+        let device = [8u8; 32];
+        let file = [9u8; 32];
+        let text = String::from_utf8(encrypt_bytes(&device, b"escaped-key").unwrap()).unwrap();
+        let escaped = text.replacen("\"version\"", "\"\\u0076ersion\"", 1);
+        assert_ne!(escaped, text);
+        assert_eq!(
+            decrypt_bytes(&device, escaped.as_bytes()).unwrap(),
+            b"escaped-key"
+        );
+        let over = ENVELOPE_BYTE_LIMIT + 1;
+        let version_of = |bytes: &[u8]| {
+            let n = bytes.len().min(ENVELOPE_HEADER);
+            envelope_version(&bytes[..n], over, &mut &bytes[n..])
+                .unwrap()
+                .0
+        };
+        assert_eq!(version_of(escaped.as_bytes()), Some(1));
+        match rekey_device_envelope(&device, &file, escaped.into_bytes(), true).unwrap() {
+            RekeyOutcome::Rewritten(next) => {
+                assert_eq!(decrypt_bytes(&file, &next).unwrap(), b"escaped-key");
+            }
+            RekeyOutcome::Opens | RekeyOutcome::AlreadyFileKey | RekeyOutcome::NotEnvelope => {
+                panic!("an escaped version key was not rewritten")
+            }
+        }
+        let nonce = "00112233445566778899aabb";
+        let body = "00".repeat(16);
+        for text in [
+            format!(r#"{{"\u006eonce":"{nonce}","version":1,"ciphertext":"{body}"}}"#),
+            format!(r#"{{"ciphertex\u0074":"{body}","nonce":"{nonce}","version":1}}"#),
+            format!(r#"{{"ver\u0073ion":1,"nonce":"{nonce}","ciphertext":"{body}"}}"#),
+        ] {
+            assert_eq!(version_of(text.as_bytes()), Some(1), "{text}");
+        }
+        let note = br#"{"\u006eote":"plain text stays plain when the key is not an envelope key"}"#;
+        assert_eq!(version_of(note), None);
     }
 
     #[test]
