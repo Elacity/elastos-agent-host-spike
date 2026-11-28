@@ -530,6 +530,7 @@ impl ReleasePins {
 /// signed path before the directory is created. A symlink in the ancestor,
 /// including macOS `/var` and `/private/var`, resolves to one path. Any other
 /// error refuses the path.
+#[cfg(unix)]
 pub(crate) fn canonical_install_path(
     path: &std::path::Path,
 ) -> std::io::Result<std::path::PathBuf> {
