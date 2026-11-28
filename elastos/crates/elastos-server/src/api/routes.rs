@@ -9363,71 +9363,10 @@ pub(crate) mod tests {
         assert!(runtime.list_capsules().await.is_empty());
     }
 
-    /// On a build that cannot walk a launch closure, a requirement is refused
-    /// before the capsule starts. Unix builds check that closure instead.
+    /// The operating-system refusal row. It is compiled only for that build,
+    /// and only with the agents feature, so a run cannot pass by returning.
     #[cfg(any(not(unix), elastos_unsupported_os_check))]
-    #[tokio::test]
-    async fn an_agent_launch_with_requirements_is_an_os_refusal() {
-        if crate::agents::require_build().is_err() {
-            return;
-        }
-        use axum::{body::Body, http::Request, routing::post};
-        use tower::ServiceExt;
-        let (runtime, temp) = crate::runtime::tests::test_runtime().await;
-        let folder = temp.path().join("host");
-        std::fs::create_dir(&folder).unwrap();
-        let mut manifest: serde_json::Value = serde_json::from_str(
-            &crate::runtime::tests::component_manifest_json("http-closure"),
-        )
-        .unwrap();
-        manifest["requires"] = serde_json::json!([{
-            "name": "missing-dep",
-            "kind": "capsule",
-            "cid": crate::bundle_admission::tests::CID_A
-        }]);
-        std::fs::write(
-            folder.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            folder.join(manifest["entrypoint"].as_str().unwrap()),
-            crate::runtime::tests::quiet_component(),
-        )
-        .unwrap();
-        let runtime = Arc::new(runtime);
-        let app = axum::Router::new()
-            .route("/api/capsules", post(launch_capsule))
-            .layer(Extension(Some(temp.path().to_owned())))
-            .layer(Extension(Arc::new(AuditLog::new())))
-            .layer(Extension(runtime.clone()));
-        let request = Request::builder()
-            .method("POST")
-            .uri("/api/capsules")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "path": folder,
-                    "agent_id": "agent:v2:0123456789abcdef0123456789abcdef"
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = String::from_utf8(
-            axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(
-            text.contains(super::AGENT_LAUNCH_REQUIREMENTS_UNCHECKED),
-            "{text}"
-        );
-        assert!(runtime.list_capsules().await.is_empty());
-    }
+    mod os_launch_refusal;
 
     #[tokio::test]
     async fn agent_launch_feature_off_refuses_before_start() {
