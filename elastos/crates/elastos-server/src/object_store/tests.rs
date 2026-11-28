@@ -408,23 +408,44 @@ fn row_reads_refuse_symlink_parent_before_open() {
     fixture.assert_auth_blocked();
 }
 
-/// A directory that is not the canonical object path. An open that runs first
-/// returns "must be a regular file" instead of the path refusal.
+/// The old reader opened the path it was given. A recovery backup and a media
+/// source are regular files that are not the URI's lexical path. Writes still
+/// require that path. This row goes red if reads start refusing the mismatch.
 #[cfg(unix)]
 #[test]
-fn row_reads_refuse_outside_path_before_open() {
+fn row_reads_open_a_noncanonical_file_and_writes_refuse_it() {
     let fixture = Fixture::new();
-    let outside = fixture.home.path().join("outside");
-    fs::create_dir(&outside).unwrap();
+    let outside = fixture.home.path().join("outside-object");
+    let bytes = fixture.existing_envelope(b"backup bytes");
+    fs::write(&outside, &bytes).unwrap();
     let store = ObjectStore {
         path: &outside,
         ..fixture.store()
     };
-    refuse_each_read(
-        &store,
+    assert_eq!(store.read_plaintext().unwrap(), bytes);
+    assert_eq!(
+        store.open_protected().unwrap().read(&fixture.key).unwrap(),
+        b"backup bytes"
+    );
+    assert!(store.content_bound().is_ok());
+    assert_eq!(store.legacy_plaintext().unwrap(), bytes);
+    guard_refusal(
+        "replace",
+        store
+            .prepare_write(Some(&fixture.key), b"overwrite")
+            .unwrap()
+            .replace(),
         "principal-root object path does not match its canonical URI path",
     );
-    assert!(fs::metadata(&outside).unwrap().is_dir());
+    guard_refusal(
+        "create",
+        store
+            .prepare_write(Some(&fixture.key), b"create")
+            .unwrap()
+            .create(),
+        "principal-root object path does not match its canonical URI path",
+    );
+    assert_eq!(fs::read(&outside).unwrap(), bytes);
     fixture.assert_auth_blocked();
 }
 

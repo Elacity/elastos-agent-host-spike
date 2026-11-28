@@ -26,10 +26,17 @@ pub(crate) struct ObjectWrite<'a> {
 }
 
 impl ObjectStore<'_> {
-    fn guard_path(&self) -> anyhow::Result<()> {
+    fn guard_uri(&self) -> anyhow::Result<()> {
         if !auth::object_uri_is_under_root(self.expected.localhost_root, self.expected.object_uri) {
             anyhow::bail!("principal-root object URI is outside the principal root");
         }
+        Ok(())
+    }
+
+    /// Writes keep the pre-move rule: the path must be the URI's lexical file,
+    /// and no component of that path may be a symlink.
+    fn guard_path(&self) -> anyhow::Result<()> {
+        self.guard_uri()?;
         auth::validate_principal_root_object_path(
             self.data_dir,
             self.expected.object_uri,
@@ -38,8 +45,26 @@ impl ObjectStore<'_> {
         auth::ensure_no_symlink_components(self.data_dir, self.path)
     }
 
+    /// Reads keep the pre-move rule. The old reader opened the path it was
+    /// given and did not compare it with `rooted_localhost_fs_path`. A recovery
+    /// backup and a media source are not that lexical file. When the path is
+    /// that file, symlink components are still refused before the open.
+    fn guard_read(&self) -> anyhow::Result<()> {
+        self.guard_uri()?;
+        if auth::validate_principal_root_object_path(
+            self.data_dir,
+            self.expected.object_uri,
+            self.path,
+        )
+        .is_ok()
+        {
+            auth::ensure_no_symlink_components(self.data_dir, self.path)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_plaintext(&self) -> anyhow::Result<Vec<u8>> {
-        self.guard_path()?;
+        self.guard_read()?;
         let path = self.path;
         let (mut file, _) = auth::open_principal_root_object_file(path)?;
         let mut bytes = Vec::new();
@@ -49,7 +74,7 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn open_protected(&self) -> anyhow::Result<ProtectedRead<'_>> {
-        self.guard_path()?;
+        self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
         let mut whole_read_budget = auth::MAX_MIGRATION_OBJECT_BYTES;
@@ -93,7 +118,7 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn content_bound(&self) -> anyhow::Result<u64> {
-        self.guard_path()?;
+        self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
         let mut no_whole_reads = 0;
@@ -113,7 +138,7 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn legacy_plaintext(&self) -> anyhow::Result<Vec<u8>> {
-        self.guard_path()?;
+        self.guard_read()?;
         let path = self.path;
         let too_large = || {
             anyhow!(
