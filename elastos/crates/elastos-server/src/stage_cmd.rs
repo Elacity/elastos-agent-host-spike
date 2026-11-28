@@ -758,7 +758,8 @@ mod tests {
         // Ten of those calls are the product: the verifier and its folder
         // walk, the release close, the by-CID start, the slot it accepts,
         // agent admission, the install's fetched and local verifiers, and
-        // the two walks that open a release archive.
+        // the two walks that open a release archive. The legacy registry
+        // unpack reuses the install's local verifier and adds no walk.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());

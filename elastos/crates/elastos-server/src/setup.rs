@@ -5608,34 +5608,44 @@ pub(crate) fn verify_acquired_capsule_closure(
     };
     let release =
         crate::bundle_admission::RequirementRelease::from_pins(pins.as_deref(), records_absent);
-    crate::bundle_admission::verify_bundle_closure(
+    futures_lite::future::block_on(verify_release_folder(
+        data_dir,
+        data_dir,
         folder,
-        &trust,
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
-        Some(data_dir),
+        &trust,
         release,
-    )
-    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    Ok(())
+        None,
+    ))
 }
 
-#[cfg(not(unix))]
-pub(crate) fn verify_acquired_capsule_closure(
+/// The one closure check an install makes before it publishes a folder. The
+/// legacy registry unpack uses it too. `store` holds the pinned slots. With
+/// `fetch`, a missing slot is fetched and published for `data_dir`.
+#[cfg(unix)]
+async fn verify_release_folder(
     data_dir: &Path,
+    store: &Path,
     folder: &Path,
+    budget: elastos_bundle_identity::Budget,
+    trust: &elastos_runtime::signature::SignatureVerifier,
+    release: crate::bundle_admission::RequirementRelease<'_>,
+    fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
-    let trust = elastos_runtime::signature::SignatureVerifier::new();
-    let release = crate::bundle_admission::RequirementRelease::from_pins(
-        None,
-        !crate::capsule_record::REQUIRED,
-    );
-    crate::bundle_admission::verify_bundle_closure(
-        folder,
-        &trust,
-        crate::bundle_admission::BUNDLE_WALK_BUDGET,
-        Some(data_dir),
-        release,
-    )
+    if fetch.is_some() {
+        crate::bundle_admission::verify_bundle_closure_async(
+            folder,
+            trust,
+            budget,
+            Some(store),
+            release,
+            fetch,
+            Some(data_dir),
+        )
+        .await
+    } else {
+        crate::bundle_admission::verify_bundle_closure(folder, trust, budget, Some(store), release)
+    }
     .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     Ok(())
 }
@@ -5688,27 +5698,7 @@ async fn publish_release_dir(
             };
             let release =
                 crate::bundle_admission::RequirementRelease::from_pins(pins, records_absent);
-            if fetch.is_some() {
-                crate::bundle_admission::verify_bundle_closure_async(
-                    folder,
-                    &trust,
-                    budget,
-                    Some(store),
-                    release,
-                    fetch,
-                    Some(data_dir),
-                )
-                .await
-            } else {
-                crate::bundle_admission::verify_bundle_closure(
-                    folder,
-                    &trust,
-                    budget,
-                    Some(store),
-                    release,
-                )
-            }
-            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+            verify_release_folder(data_dir, store, folder, budget, &trust, release, fetch).await?;
             atomic_copy_dir(folder, dest)
         }
     }
