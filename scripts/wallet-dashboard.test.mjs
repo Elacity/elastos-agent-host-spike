@@ -6,7 +6,7 @@ import {windowTestOptions} from './lib/walletconnect-window-resources.mjs';
 
 const homeAddress = '0x42e8a1b23597c9d48605f162ab30cd84e9123a71';
 const btc = 'bip122:000000000019d6689c085ae165831e93';
-async function setup(engine, width, {empty = false} = {}) {
+async function setup(engine, width, {empty = false, preload = false} = {}) {
   const fixture = await signinFixture();
   const state = fixture.state;
   state.connected = empty ? [] : [
@@ -22,6 +22,12 @@ async function setup(engine, width, {empty = false} = {}) {
   try {
     browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
     context = await browser.newContext({viewport:{width, height:1000}, reducedMotion:'reduce'});
+    if (preload) await context.route('**/apps/wallet/**', async route=>{
+      const url=new URL(route.request().url());
+      if (url.pathname!=='/apps/wallet/' || url.searchParams.has('preload')) return route.continue();
+      url.searchParams.set('preload','1');
+      await route.fulfill({status:302,headers:{location:url.href,'access-control-allow-origin':'*'},body:''});
+    });
     await context.addInitScript(installSigninProviders, {evmAddress, bitcoinAddress, theme:'light'});
     const page = await context.newPage(); page.setDefaultTimeout(5000);
     const errors = [], requests = []; page.on('pageerror', error => errors.push(error.message));
@@ -101,19 +107,12 @@ for (const engine of ['chromium','webkit']) {
     } finally {await f.close();}
   });
   test(`preloaded Wallet waits for its visible rail before requesting prices in ${engine}`, windowTestOptions(engine,30000), async()=>{
-    const f=await setup(engine,390,{empty:true});
+    const f=await setup(engine,390,{empty:true,preload:true});
     try {
-      const quietRead=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices' && !new URL(response.url()).searchParams.has('request_access'));
-      await f.page.evaluate(()=>{
-        const frame=document.querySelector('iframe[title=wallet]');
-        const url=new URL(frame.src);url.searchParams.set('preload','1');frame.src=url.href;
-      });
-      await quietRead;
-      const start=f.requests.length;
       const hiddenRefresh=f.page.waitForResponse(response=>new URL(response.url()).pathname==='/api/wallet/prices' && !new URL(response.url()).searchParams.has('request_access'));
       await f.refresh();
       await hiddenRefresh;
-      assert.equal(f.requests.slice(start).filter(url=>url.searchParams.get('request_access')==='true').length,0,'hidden refresh keeps price approval quiet');
+      assert.equal(f.requests.filter(url=>url.searchParams.get('request_access')==='true').length,0,'preload and hidden refresh keep price approval quiet');
       const shownRead=f.page.waitForResponse(response=>new URL(response.url()).searchParams.get('request_access')==='true');
       // The real Home GUI is sandboxed. Its refresh arrives from a null origin.
       await f.wallet.locator('body').evaluate(()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:'null',data:{type:'elastos:wallet-refresh'}})));
