@@ -913,6 +913,7 @@ impl Supervisor {
         let tar_gz = flate2::read::GzDecoder::new(&bytes[..]);
         let mut archive = tar::Archive::new(tar_gz);
         archive.unpack(staged.path())?;
+        crate::setup::verify_acquired_capsule_closure(&self.data_dir, staged.path())?;
         std::fs::write(staged.path().join(CACHED_CID_FILE), format!("{}\n", cid))?;
         write_artifact_sha256_receipt(staged.path(), sha256)?;
         crate::setup::record_install_cid(&self.data_dir, staged.path(), dest);
@@ -3106,17 +3107,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capsule_refresh_keeps_the_old_cache_until_new_bytes_verify() {
+    async fn a_legacy_registry_install_refuses_an_explicit_cid_with_no_store_slot() {
         use sha2::Digest;
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": "fixture-app",
+            "version": "0.1.0",
+            "role": "content",
+            "type": "data",
+            "projections": ["content"],
+            "entrypoint": "payload.bin",
+            "requires": [{
+                "name": "missing",
+                "kind": "capsule",
+                "cid": crate::bundle_admission::tests::CID_A
+            }]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut builder = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(2);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "capsule.json", &b"{}"[..])
-            .unwrap();
+        for (name, bytes) in [
+            ("capsule.json", manifest_bytes.as_slice()),
+            ("payload.bin", &b"app"[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
+        let archive = builder.into_inner().unwrap().finish().unwrap();
+        let entry: CapsuleEntry = serde_json::from_value(serde_json::json!({
+            "cid": TEST_SUPERVISOR_CID,
+            "size": archive.len(),
+            "sha256": hex::encode(sha2::Sha256::digest(&archive)),
+        }))
+        .unwrap();
+        let data = tempfile::tempdir().unwrap().keep();
+        let registry = ComponentsManifest {
+            extra: Default::default(),
+            model_catalog: None,
+            collaboration_network: None,
+            external: std::collections::HashMap::new(),
+            capsules: std::collections::HashMap::from([("fixture-app".to_string(), entry)]),
+            profiles: std::collections::HashMap::new(),
+        };
+        let cache = data.join("capsules/fixture-app");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("capsule.json"), b"previous").unwrap();
+        let provider = registry_with_content_provider(serde_json::json!({
+            "status": "ok",
+            "data": {"data": base64::engine::general_purpose::STANDARD.encode(&archive)}
+        }))
+        .await;
+        let mut supervisor = Supervisor::new(data, registry);
+        supervisor.set_provider_registry(provider);
+        let error = supervisor.ensure_capsule("fixture-app").await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("store holds no bundle"), "{text}");
+        assert_eq!(
+            std::fs::read(cache.join("capsule.json")).unwrap(),
+            b"previous"
+        );
+    }
+
+    #[tokio::test]
+    async fn capsule_refresh_keeps_the_old_cache_until_new_bytes_verify() {
+        use sha2::Digest;
+        let manifest = br#"{"schema":"elastos.capsule/v1","name":"fixture-app","version":"0.1.0","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"}"#;
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, bytes) in [
+            ("capsule.json", &manifest[..]),
+            ("payload.bin", &b"payload"[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
         let archive = builder.into_inner().unwrap().finish().unwrap();
         let entry: CapsuleEntry = serde_json::from_value(serde_json::json!({
             "cid": TEST_SUPERVISOR_CID, "size": archive.len(),
@@ -3150,7 +3220,7 @@ mod tests {
             assert_eq!(
                 installed,
                 if accepted {
-                    &b"{}"[..]
+                    &manifest[..]
                 } else {
                     &b"previous"[..]
                 }

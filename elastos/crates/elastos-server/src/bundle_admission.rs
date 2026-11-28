@@ -588,10 +588,11 @@ impl<'a> RequirementRelease<'a> {
 }
 
 /// Walks `folder` once. With `store`, [`judge_closure`] follows each pin.
-/// `release` resolves an unpinned name only when this bundle is one of its capsules.
-/// [`RequirementRelease::RecordsAbsent`] is set only when the release lists no
-/// capsule records and records are not required: an unpinned name is then not
-/// a closure member.
+/// When `release` is [`RequirementRelease::Pins`], every requirement is a member
+/// of that release, including one that names a CID. The CID is the member's
+/// bundle. [`RequirementRelease::RecordsAbsent`] is set only when the release
+/// lists no capsule records and records are not required: an unpinned name is
+/// then not a closure member, and an explicit CID is still a store pin.
 pub(crate) fn verify_bundle_closure(
     folder: &Path,
     trust: &SignatureVerifier,
@@ -691,18 +692,28 @@ async fn close_release(
         root_pin,
         root_name,
         pins,
-        None,
-        move |_, name, pin, row| async move {
+        ClosedRequirement {
+            row: None,
+            bundle_cid: None,
+        },
+        move |_, name, pin, closed| async move {
             let mut state = state_ref.lock().await;
             let (budget, session) = &mut *state;
-            let (walked, member_release) = if let Some(row) = row {
-                (
-                    session
-                        .open(&row, *budget)
-                        .await
-                        .map_err(|error| release_refusal(&name, &error))?,
-                    release,
-                )
+            let (walked, member_release) = if let Some(row) = closed.row {
+                let walked = session
+                    .open(&row, *budget)
+                    .await
+                    .map_err(|error| release_refusal(&name, &error))?;
+                if let Some(expected) = closed.bundle_cid {
+                    let computed = walked.bundle.cid().to_string();
+                    if computed != expected {
+                        return Err(BundleRefusal::CidMismatch {
+                            asked: expected,
+                            computed,
+                        });
+                    }
+                }
+                (walked, release)
             } else {
                 let cid = LabCid::from_str(&pin)
                     .map_err(|_| BundleRefusal::CidFormInvalid(pin.clone()))?;
@@ -718,7 +729,7 @@ async fn close_release(
                     });
                 }
                 check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
-                // A by-CID bundle is not a release member. An unpinned name
+                // A store bundle is not a release member. An unpinned name
                 // inside it is refused even when the root has no records.
                 (walked, RequirementRelease::UnpinnedRefused)
             };
@@ -763,10 +774,18 @@ fn plain_requirement(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && name.bytes().all(plain)
 }
 
+#[derive(Clone)]
+struct ClosedRequirement {
+    row: Option<crate::capsule_record::AdmittedRow>,
+    /// Set when the requirement names a bundle CID. The opened archive's
+    /// bundle must be that CID. Absent for a name resolved only by the release.
+    bundle_cid: Option<String>,
+}
+
 fn requirement_pins(
     bytes: &[u8],
     release: RequirementRelease<'_>,
-) -> Result<Vec<(String, String, Option<crate::capsule_record::AdmittedRow>)>, BundleRefusal> {
+) -> Result<Vec<(String, String, ClosedRequirement)>, BundleRefusal> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| walk_refusal(Refusal::ManifestUnparsed(error.to_string())))?;
     let Some(requires) = value.get("requires").and_then(|list| list.as_array()) else {
@@ -781,6 +800,7 @@ fn requirement_pins(
         if !plain_requirement(name) {
             return Err(BundleRefusal::RequirementNameInvalid(name.to_string()));
         }
+        let external = requirement.get("kind").and_then(|kind| kind.as_str()) == Some("external");
         if let Some(cid) = requirement.get("cid") {
             let Some(pin) = cid.as_str() else {
                 return Err(release_walk(
@@ -789,7 +809,33 @@ fn requirement_pins(
                     "cid is not text",
                 ));
             };
-            pins.push((name.to_owned(), pin.to_owned(), None));
+            // A recorded release admits the dependency by name. The CID then
+            // has to be that member's bundle, not a store object beside it.
+            if let RequirementRelease::Pins(release_pins) = release {
+                let row = release_pins
+                    .resolve(name, external)
+                    .map_err(|error| release_refusal(name, &error))?;
+                if !external {
+                    let checksum = row.info().checksum.clone().unwrap_or_default();
+                    pins.push((
+                        name.to_owned(),
+                        format!("{checksum}\n{pin}"),
+                        ClosedRequirement {
+                            row: Some(row),
+                            bundle_cid: Some(pin.to_owned()),
+                        },
+                    ));
+                }
+                continue;
+            }
+            pins.push((
+                name.to_owned(),
+                pin.to_owned(),
+                ClosedRequirement {
+                    row: None,
+                    bundle_cid: None,
+                },
+            ));
             continue;
         }
         let RequirementRelease::Pins(release) = release else {
@@ -798,7 +844,6 @@ fn requirement_pins(
             }
             return Err(BundleRefusal::RequirementUnpinned(name.to_owned()));
         };
-        let external = requirement.get("kind").and_then(|kind| kind.as_str()) == Some("external");
         let row = release
             .resolve(name, external)
             .map_err(|error| release_refusal(name, &error))?;
@@ -808,7 +853,10 @@ fn requirement_pins(
             pins.push((
                 name.to_owned(),
                 row.info().checksum.clone().unwrap_or_default(),
-                Some(row),
+                ClosedRequirement {
+                    row: Some(row),
+                    bundle_cid: None,
+                },
             ));
         }
     }

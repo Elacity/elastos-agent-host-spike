@@ -1752,6 +1752,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     if matches!(install_state, InstallState::Installed)
         && !release_archive_missing_readonly(data_dir, name)?
     {
+        verify_installed_launch_closure(data_dir, name).await?;
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -4273,7 +4274,7 @@ fn plan_update_support<'a>(
     platform: &str,
     home: bool,
     records: &crate::capsule_record::UpdateRecords,
-) -> Vec<SupportUpdate<'a>> {
+) -> anyhow::Result<Vec<SupportUpdate<'a>>> {
     let mut plan = Vec::new();
     for (name, component) in &new.external {
         if name == browser_vm_image::NAME {
@@ -4332,7 +4333,181 @@ fn plan_update_support<'a>(
             });
         }
     }
-    plan
+    #[cfg(unix)]
+    repair_kept_closures(data_dir, old, new, platform, records, &mut plan)?;
+    Ok(plan)
+}
+
+/// A root the plan leaves in place still has to close over this release.
+/// A dependency the new release dropped is refused. A dependency that is in
+/// the release and missing on disk is repaired.
+#[cfg(unix)]
+fn repair_kept_closures<'a>(
+    data_dir: &Path,
+    old: &'a ComponentsManifest,
+    new: &'a ComponentsManifest,
+    platform: &str,
+    records: &crate::capsule_record::UpdateRecords,
+    plan: &mut Vec<SupportUpdate<'a>>,
+) -> anyhow::Result<()> {
+    let Some(pins) = records.next.pins.as_deref() else {
+        return Ok(());
+    };
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        anyhow::ensure!(
+            guard <= new.external.len().saturating_add(1),
+            "kept closure repair did not settle"
+        );
+        let mut added = false;
+        let planned: Vec<&str> = plan.iter().map(|item| item.name).collect();
+        for (name, component) in &new.external {
+            if name == browser_vm_image::NAME || planned.contains(&name.as_str()) {
+                continue;
+            }
+            if resolve_platform_info(component, platform).is_none() {
+                continue;
+            }
+            let Ok(row) = pins.resolve(name, false) else {
+                continue;
+            };
+            let Some(install) = row.info().install_path.as_deref() else {
+                continue;
+            };
+            if !data_dir.join(install).join("capsule.json").is_file() {
+                continue;
+            }
+            for requirement in signed_archive_requirements(data_dir, &row)? {
+                let Some(dep) = requirement_name(&requirement) else {
+                    anyhow::bail!("{name} has a requirement the signed release cannot read");
+                };
+                let external =
+                    requirement.get("kind").and_then(|kind| kind.as_str()) == Some("external");
+                if let Err(error) = pins.resolve(dep, external) {
+                    anyhow::bail!(
+                        "{name} requires {dep}, which is not in the signed release: {error:#}"
+                    );
+                }
+                if external || planned.contains(&dep) || plan.iter().any(|item| item.name == dep) {
+                    continue;
+                }
+                let Some((dep_name, dep_component)) = new.external.get_key_value(dep) else {
+                    anyhow::bail!("{name} requires {dep}, which is not in the signed release");
+                };
+                if data_dir
+                    .join("capsules")
+                    .join(dep)
+                    .join("capsule.json")
+                    .is_file()
+                {
+                    continue;
+                }
+                let Some(update) = kept_dependency_update(
+                    data_dir,
+                    old,
+                    dep_name.as_str(),
+                    dep_component,
+                    platform,
+                    records,
+                ) else {
+                    anyhow::bail!("{name} requires {dep}, which is not in the signed release");
+                };
+                if update.artifact || update.metadata {
+                    plan.push(update);
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn requirement_name(requirement: &serde_json::Value) -> Option<&str> {
+    requirement
+        .as_object()
+        .and_then(|object| object.get("name"))
+        .and_then(|name| name.as_str())
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(unix)]
+fn signed_archive_requirements(
+    data_dir: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let path = crate::release_closure::archive_path(data_dir, row)?;
+    let bytes = fs::read(&path).with_context(|| {
+        format!(
+            "{} is installed without its signed release archive",
+            row.name()
+        )
+    })?;
+    verify_release_bytes(row.name(), &bytes, row.info())?;
+    let (temp, folder) = crate::release_closure::unpack(&bytes, row)?;
+    let manifest = fs::read(folder.join("capsule.json"))
+        .with_context(|| format!("{} signed archive has no capsule.json", row.name()))?;
+    drop(temp);
+    let value: serde_json::Value = serde_json::from_slice(&manifest)?;
+    match value.get("requires") {
+        None => Ok(Vec::new()),
+        Some(list) => list
+            .as_array()
+            .cloned()
+            .with_context(|| format!("{} signed archive requirements are unreadable", row.name())),
+    }
+}
+
+#[cfg(unix)]
+fn kept_dependency_update<'a>(
+    data_dir: &Path,
+    old: &'a ComponentsManifest,
+    name: &'a str,
+    component: &'a Component,
+    platform: &str,
+    records: &crate::capsule_record::UpdateRecords,
+) -> Option<SupportUpdate<'a>> {
+    let old_component = old.external.get(name);
+    let old_info = old_component.and_then(|component| resolve_platform_info(component, platform));
+    let state = component_install_state_for_name(
+        old,
+        data_dir,
+        name,
+        old_component.unwrap_or(component),
+        old_info,
+    );
+    let info = resolve_platform_info(component, platform)?;
+    let missing = release_archive_missing(&records.next, data_dir, name);
+    let artifact = !matches!(state, InstallState::Installed)
+        || component_signature(old_component, platform)
+            != component_signature(Some(component), platform)
+        || records.changed(name, old_info, info)
+        || missing && component.capsule_metadata.is_none();
+    let metadata_info = |component: &'a Component| {
+        component.capsule_metadata.as_ref().and_then(|metadata| {
+            resolve_component_capsule_metadata_platform_info(metadata, platform)
+        })
+    };
+    let metadata = component.capsule_metadata.is_some()
+        && (artifact
+            || component_capsule_metadata_changed(old_component, component, platform)
+            || metadata_info(component).is_some_and(|info| {
+                records.changed(name, old_component.and_then(metadata_info), info)
+            })
+            || archive_executable_receipt_missing(data_dir, name, component, platform)
+            || missing);
+    Some(SupportUpdate {
+        name,
+        component,
+        info,
+        old: old_component,
+        artifact,
+        metadata,
+    })
 }
 
 /// Install and refresh support after the updater installs the verified manifest
@@ -4428,7 +4603,7 @@ async fn refresh_support(
         platform,
         home,
         records,
-    );
+    )?;
     admit_planned_records(&plan, platform, records)?;
     for item in plan {
         let SupportUpdate {
@@ -4505,7 +4680,7 @@ pub(crate) async fn stage_update_support(
     let old: ComponentsManifest = serde_json::from_slice(old_bytes)?;
     let new: ComponentsManifest = serde_json::from_slice(new_bytes)?;
     // System updates run from the installed Home.
-    let plan = plan_update_support(data_dir, &old, &new, platform, true, records);
+    let plan = plan_update_support(data_dir, &old, &new, platform, true, records)?;
     admit_planned_records(&plan, platform, records)?;
     let stage = tempfile::tempdir_in(data_dir)?;
     let mut paths = std::collections::BTreeMap::new();
@@ -4649,6 +4824,7 @@ pub(crate) async fn stage_update_support(
             dest.join("capsule.json").is_file(),
             "capsule manifest missing"
         );
+        verify_acquired_capsule_closure(data_dir, &dest)?;
         fs::write(dest.join(CACHED_CID_FILE), format!("{}\n", entry.cid))?;
         write_artifact_sha256_receipt(&dest, &entry.sha256)?;
         paths.insert(relative, dest);
@@ -5185,6 +5361,50 @@ fn release_archive_missing(
     }
 }
 
+/// An installed root is opened only when its signed archive and every
+/// dependency still match. Fetch is absent, so this publishes nothing and
+/// takes no installation writer.
+#[cfg(unix)]
+async fn verify_installed_launch_closure(data_dir: &Path, name: &str) -> anyhow::Result<()> {
+    let Some(pins) = installed_release_pins(data_dir)? else {
+        return Ok(());
+    };
+    let Ok(row) = pins.resolve(name, false) else {
+        return Ok(());
+    };
+    let mut session = crate::release_closure::Session::new(data_dir, None);
+    let walked = session
+        .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+        .await?;
+    let manifest = walked
+        .bundle
+        .entry(elastos_bundle_identity::MANIFEST_FILE)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{name}: installed bytes differ from the signed release archive")
+        })?
+        .to_vec();
+    session.publish()?;
+    let trust = release_trust(data_dir)?;
+    crate::bundle_admission::judge_release_closure(
+        &walked.bundle.cid().to_string(),
+        name,
+        &manifest,
+        &trust,
+        crate::bundle_admission::budget_after(
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            &walked.report,
+        ),
+        data_dir,
+        crate::bundle_admission::RequirementRelease::Pins(&pins),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[cfg(not(unix))]
+async fn verify_installed_launch_closure(_data_dir: &Path, _name: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// Pins are admitted from the installed release's signed capsule records.
 #[cfg(unix)]
 pub(crate) fn installed_release_pins(
@@ -5213,6 +5433,54 @@ pub(crate) fn release_trust(
     };
     trust.add_trusted_key(crate::crypto::decode_did_key(signer)?)?;
     Ok(trust)
+}
+
+/// The closure check both legacy registry unpacks use. A recorded release
+/// resolves every requirement, including an explicit CID. A release without
+/// records still refuses an explicit CID whose store slot is missing.
+#[cfg(unix)]
+pub(crate) fn verify_acquired_capsule_closure(
+    data_dir: &Path,
+    folder: &Path,
+) -> anyhow::Result<()> {
+    let pins = installed_release_pins(data_dir)?;
+    let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
+    let trust = match pins.as_deref() {
+        Some(pins) => pins.trust()?,
+        None => release_trust(data_dir)?,
+    };
+    let release =
+        crate::bundle_admission::RequirementRelease::from_pins(pins.as_deref(), records_absent);
+    crate::bundle_admission::verify_bundle_closure(
+        folder,
+        &trust,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        Some(data_dir),
+        release,
+    )
+    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_acquired_capsule_closure(
+    data_dir: &Path,
+    folder: &Path,
+) -> anyhow::Result<()> {
+    let trust = elastos_runtime::signature::SignatureVerifier::new();
+    let release = crate::bundle_admission::RequirementRelease::from_pins(
+        None,
+        !crate::capsule_record::REQUIRED,
+    );
+    crate::bundle_admission::verify_bundle_closure(
+        folder,
+        &trust,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        Some(data_dir),
+        release,
+    )
+    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -8978,6 +9246,7 @@ pub(crate) mod tests {
                     true,
                     &crate::capsule_record::UpdateRecords::default(),
                 )
+                .expect("support plan")
                 .into_iter()
                 .map(|item| (item.name.to_string(), item.artifact, item.metadata))
                 .collect::<Vec<_>>()
@@ -9532,6 +9801,7 @@ pub(crate) mod tests {
                 false,
                 records,
             )
+            .expect("support plan")
             .into_iter()
             .map(|item| item.name.to_string())
             .collect::<Vec<_>>()
