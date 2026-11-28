@@ -14,7 +14,7 @@ async function fixture(t) {
 test('Accounts Add wallet uses the Home chooser and a second click returns to that request',async t=>{
   const {f,page,system,dialog,open}=await fixture(t);await open();await dialog.locator('.connection-option').nth(2).waitFor();
   assert.equal(await dialog.locator('.connection-option').count(),3);assert.match(await dialog.innerText(),/Rainbow, Trust and other phone wallets/);
-  assert.equal(await page.frameLocator('iframe[title=wallet]').locator('#wallet-signers').count(),0);
+  assert.equal(await page.frameLocator('iframe[title=wallet]').locator('#wallet-signers[data-signin], #wallet-signin-actions').count(),0);
   const original=await dialog.elementHandle();await system.getByRole('button',{name:'Add wallet',exact:true}).evaluate(el=>el.click());
   assert.equal(await original.evaluate(node=>node===document.querySelector('.signin-dialog')),true);
   await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await dialog.waitFor({state:'detached'});
