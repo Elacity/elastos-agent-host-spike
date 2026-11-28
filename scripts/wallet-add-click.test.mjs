@@ -52,7 +52,7 @@ async function waitForAccountRead(frame, before, target = 'system') {
 
 // Real capsule documents and native presses: locator.click() can retry a
 // detached target and hide the click a person loses during a focus refresh.
-for (const engine of ['chromium', 'webkit']) for (const target of ['system', 'wallet']) {
+for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
   test(`Add wallet survives focus refresh in ${target} (${engine})`, windowTestOptions(engine,180000), async () => {
     const fixture = await signinFixture();
     fixture.state.methods = []; fixture.state.connected = []; fixture.state.passkeyCount = 1;
@@ -81,20 +81,16 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system', 'wa
           await page.waitForFunction(() => window.fixtureReady);
           await page.evaluate(() => window.showFixtureApps());
           const frame = page.frameLocator(`iframe[title=${target}]`);
-          if (target === 'wallet') await page.evaluate(() => document.querySelector('#show-wallet').click());
-          const add = frame.getByRole('button', {name:target === 'system' ? 'Add wallet' : 'Add wallet for apps',exact:true});
+          const add = frame.getByRole('button', {name:'Add wallet',exact:true});
           await add.waitFor();
           // System shows this heading only after its first complete list render.
-          if (target === 'system') await frame.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
-          else await frame.locator('#wallet-inventory .one-heading').waitFor();
+          await frame.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
           const before = await accountReads(frame);
           const seen = new Promise(resolve => requested = resolve);
           const done = new Promise(resolve => finished = resolve);
           held = new Promise(resolve => release = resolve); hold = true;
           await page.evaluate(() => {document.body.tabIndex = -1; document.body.focus();});
           await frame.locator('body').evaluate(body => {body.tabIndex = -1; body.focus();});
-          // Wallet uses the trusted Home change message rather than a focus watcher.
-          if (target === 'wallet') await page.evaluate(() => document.querySelector('iframe[title=wallet]').contentWindow.postMessage({type:'home:wallet-signin-changed'}, '*'));
           await requestBarrier(seen);
           const during = trial % 2 === 0, group = counts[during ? 'during' : 'settled'];
           const box = await add.boundingBox();
@@ -106,12 +102,12 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system', 'wa
           await waitForAccountRead(frame, before, target);
           if (!during) await page.mouse.down();
           await page.mouse.up(); counts.attempts++; group.attempts++;
-          const chooser = target === 'system' ? page.locator('.signin-dialog') : frame.getByRole('dialog',{name:'Add wallet for apps',exact:true});
-          const choice = target === 'system' ? chooser.locator('.connection-option').filter({hasText:'MetaMask'}) : chooser.locator('[data-wallet-open-method="wallet-metamask"]');
+          const chooser = page.locator('.signin-dialog');
+          const choice = chooser.locator('.connection-option').filter({hasText:'MetaMask'});
           await choice.waitFor({state:'visible'});
           counts.chooser++; group.chooser++;
           await choice.click();
-          const connector = target === 'system' ? chooser.getByRole('button',{name:'Sign message',exact:true}) : page.locator('iframe[title=wallet-metamask]');
+          const connector = chooser.getByRole('button',{name:'Sign message',exact:true});
           await connector.waitFor({state:'visible'});
           counts.connector++; group.connector++;
           assert.deepEqual(errors, []);
@@ -120,6 +116,74 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system', 'wa
       console.log('ADD_WALLET_COUNTS ' + JSON.stringify(counts));
       assert.equal(counts.chooser, counts.attempts, JSON.stringify(counts));
       assert.equal(counts.connector, counts.chooser, JSON.stringify(counts));
+    } finally {await browser?.close(); await fixture.close();}
+  });
+}
+
+// Restored Wallet connects directly from Wallets & signers. Its summary read
+// rebuilds the view while a single native press is held on each Connect button.
+for (const engine of ['chromium', 'webkit']) {
+  test(`Wallet signer Connect survives delayed refresh (${engine})`, windowTestOptions(engine,90000), async () => {
+    const fixture = await signinFixture();
+    fixture.state.methods = []; fixture.state.connected = []; fixture.state.passkeyCount = 1;
+    const counts = {engine, during:0, settled:0};
+    let browser;
+    try {
+      browser = await requireProductSmokePlaywright()[engine].launch({headless:true, ...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
+      for (const [method,name] of [['metamask','MetaMask'],['unisat','UniSat'],['walletconnect','WalletConnect']]) for (const during of [true,false]) {
+        const context = await browser.newContext({viewport:{width:1440,height:1000}});
+        let release = () => {};
+        try {
+          await context.addInitScript(installSigninProviders, {evmAddress,bitcoinAddress});
+          await context.addInitScript(observeAccountReads);
+          await context.route('**/api/auth/passkeys', async route => {await delay(80); await route.continue();});
+          let hold = false, requested, finished;
+          const seen = new Promise(resolve => requested = resolve), done = new Promise(resolve => finished = resolve);
+          const held = new Promise(resolve => release = resolve);
+          await context.route('**/api/apps/wallet/wallet/summary', async route => {
+            const response = await route.fetch();
+            if (hold && route.request().frame().url().includes('/apps/wallet/')) {
+              hold = false; requested(); await held; await delay(120);
+              await route.fulfill({response}); finished();
+            } else {await delay(120); await route.fulfill({response});}
+          });
+          const page = await context.newPage(); page.setDefaultTimeout(15000);
+          const errors = []; page.on('pageerror', error => errors.push(error.message));
+          await page.goto(fixture.origin + '/home/');
+          await page.waitForFunction(() => window.fixtureReady);
+          await page.evaluate(() => {window.showFixtureApps(); document.querySelector('#show-wallet').click();});
+          const frame = page.frameLocator('iframe[title=wallet]');
+          await frame.getByRole('heading',{name:'Wallets & signers',exact:true}).waitFor();
+          const connect = frame.getByRole('region',{name,exact:true}).getByRole('button',{name:'Connect',exact:true});
+          await connect.scrollIntoViewIfNeeded();
+          const before = await accountReads(frame);
+          hold = true;
+          await page.evaluate(() => document.querySelector('iframe[title=wallet]').contentWindow.postMessage({type:'home:wallet-signin-changed'}, '*'));
+          await requestBarrier(seen);
+          const box = await connect.boundingBox();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          if (during) await page.mouse.down();
+          release(); await requestBarrier(done);
+          await frame.locator('body').evaluate((_body,before) => new Promise((resolve,reject) => {
+            const deadline = Date.now() + 15000;
+            function check() {
+              if (window.fixtureAccountReadTasks.summary > before.summary) return resolve();
+              if (Date.now() >= deadline) return reject(new Error('Wallet summary response was not consumed'));
+              setTimeout(check, 10);
+            }
+            check();
+          }), before);
+          if (!during) await page.mouse.down();
+          await page.mouse.up();
+          await page.locator(`iframe[title=wallet-${method}]`).waitFor({state:'visible'});
+          await page.frameLocator(`iframe[title=wallet-${method}]`).getByRole('heading',{name,exact:true}).waitFor();
+          counts[during ? 'during' : 'settled']++;
+          console.log(`WALLET_CONNECT ${engine} ${method} ${during ? 'held' : 'settled'} PASS`);
+          assert.deepEqual(errors, []);
+        } finally {release(); await context.close();}
+      }
+      assert.deepEqual(counts, {engine,during:3,settled:3});
+      console.log('WALLET_CONNECT_COUNTS ' + JSON.stringify(counts));
     } finally {await browser?.close(); await fixture.close();}
   });
 }
@@ -219,7 +283,7 @@ for (const engine of ['chromium', 'webkit']) {
     let browser;
     try {
       browser = await requireProductSmokePlaywright()[engine].launch({headless:true,...(engine === 'chromium' ? productSmokeLaunchOptions() : {})});
-      for (const target of ['system','wallet']) for (const [method,name] of [['metamask','MetaMask'],['unisat','UniSat'],['walletconnect','WalletConnect']]) {
+      for (const target of ['system']) for (const [method,name] of [['metamask','MetaMask'],['unisat','UniSat'],['walletconnect','WalletConnect']]) {
         const context = await browser.newContext({viewport:{width:1440,height:1000}});
         try {
           await context.addInitScript(installSigninProviders,{evmAddress,bitcoinAddress});
@@ -228,14 +292,12 @@ for (const engine of ['chromium', 'webkit']) {
           const page=await context.newPage();page.setDefaultTimeout(15000);
           const errors=[];page.on('pageerror',error=>errors.push(error.message));
           await page.goto(fixture.origin+'/home/');await page.waitForFunction(()=>window.fixtureReady);await page.evaluate(()=>window.showFixtureApps());
-          if (target === 'wallet') await page.evaluate(()=>document.querySelector('#show-wallet').click());
           const frame=page.frameLocator(`iframe[title=${target}]`);
-          await frame.getByRole('button',{name:target === 'system' ? 'Add wallet' : 'Add wallet for apps',exact:true}).click();
-          const chooser=target === 'system' ? page.locator('.signin-dialog') : frame.getByRole('dialog',{name:'Add wallet for apps',exact:true});
-          const choice=target === 'system' ? chooser.locator('.connection-option').filter({hasText:name}) : chooser.locator(`[data-wallet-open-method="wallet-${method}"]`);
+          await frame.getByRole('button',{name:'Add wallet',exact:true}).click();
+          const chooser=page.locator('.signin-dialog');
+          const choice=chooser.locator('.connection-option').filter({hasText:name});
           await choice.click();
-          if (target === 'wallet') await page.locator(`iframe[title=wallet-${method}]`).waitFor();
-          else if (method === 'walletconnect') await page.locator('.signin-dialog[data-state=pairing]').waitFor();
+          if (method === 'walletconnect') await page.locator('.signin-dialog[data-state=pairing]').waitFor();
           else await chooser.getByRole('button',{name:'Sign message',exact:true}).waitFor();
           console.log(`ADD_METHOD ${engine} ${target} ${method} PASS`);assert.deepEqual(errors,[]);
         } finally {await context.close();}
