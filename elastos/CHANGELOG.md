@@ -25,7 +25,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Changed
 
-- Wallet lists every wallet and who uses it. System manages sign-in access. One switch controls whether apps can use a wallet. Saved sign-in wallets keep working after the update.
+- Wallet keeps its address, Send, Receive and signer screens. Manage wallet sign-in in System > Accounts. Saved sign-in wallets keep working after the update.
 - Sign-in screens use the same names for accounts and sign-in methods.
 - Direct messages reach contacts on other networks while both Homes are on. Chat explains why a message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
 - MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time. Marketplace opens these connection windows through Wallet.
@@ -69,7 +69,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Changed
 
-- Wallet lists every wallet and who uses it. System manages sign-in access. One switch controls whether apps can use a wallet. Saved sign-in wallets keep working after the update.
+- Wallet keeps its address, Send, Receive and signer screens. Manage wallet sign-in in System > Accounts. Saved sign-in wallets keep working after the update.
 - Sign-in screens use the same names for accounts and sign-in methods.
 - Direct messages reach contacts on other networks while both Homes are on. Chat explains why a message is Delivery unconfirmed and what you can do, such as checking that both Homes and their networks are on.
 - MetaMask, UniSat and WalletConnect open in smaller windows that show one step at a time. Marketplace opens these connection windows through Wallet.
@@ -82,7 +82,7 @@ release's Added, Changed, Fixed, Removed and Security bullets before you update;
 
 ### Fixed
 
-- Since 2.0.2-rc.1: Marketplace adds Qwen3.5 9B. One Inbox permission covers every WalletConnect use, including sign-in. Wallet lists wallets and who uses them, and System manages sign-in. Wallet shows ESC and Base balances. Browser names the wallet connector, displays Chinese, Japanese and Korean text, and opens on the first try after its engine downloads. Manage models in Assistant opens System at its model section. Copy works in Wallet, its connection windows and Assistant.
+- Since 2.0.2-rc.1: Marketplace adds Qwen3.5 9B. One Inbox permission covers every WalletConnect use, including sign-in. Wallet keeps its screens, and System > Accounts manages wallet sign-in. Wallet shows ESC and Base balances. Browser names the wallet connector, displays Chinese, Japanese and Korean text, and opens on the first try after its engine downloads. Manage models in Assistant opens System at its model section. Copy works in Wallet, its connection windows and Assistant.
 - New passkeys show which Home they belong to in the browser's picker. Existing passkeys keep their saved names. Home keeps at least one admin passkey. Removing a passkey asks you to confirm and signs out the windows that used it.
 - Home and apps can enter full screen in Safari and the desktop app. Apps load in Safari and other WebKit browsers.
 - Home repairs local Community connection failures, keeps trying while it runs, and shows the same reconnecting state in Chat and System. Community posts keep arriving when one connection stalls.
