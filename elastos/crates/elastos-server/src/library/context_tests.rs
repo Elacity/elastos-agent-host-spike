@@ -6,6 +6,29 @@ use crate::object_store::{LibraryObjectStore, ObjectStore};
 struct ExplicitStore;
 
 impl LibraryObjectStore for ExplicitStore {
+    fn is_protected(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+    ) -> anyhow::Result<u64> {
+        ObjectStore {
+            data_dir,
+            path,
+            expected: PrincipalRootObjectExpectation {
+                principal_id: authority.principal_id(),
+                localhost_root: authority.root(),
+                object_uri: uri,
+                data_key_id: None,
+            },
+        }
+        .content_bound()
+    }
+
     fn guard_target(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<()> {
         Ok(())
     }

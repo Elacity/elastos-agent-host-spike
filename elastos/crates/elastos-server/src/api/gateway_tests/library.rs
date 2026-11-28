@@ -13466,3 +13466,63 @@ async fn viewer_gate_refuses_home_even_if_manifest_role_changes() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn row_b_webspace_extraction_writes_event_through_protected_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    crate::auth::store_test_principal_root_protection(dir.path(), &authority.principal_id);
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let (status, body) = post_library(
+        app.clone(),
+        &token,
+        "archive_extract_entries",
+        json!({
+            "uri": "localhost://WebSpaces/Operator/Projects/Bundle.zip",
+            "destination_uri": "localhost://WebSpaces/OperatorMutable/Folder",
+            "entries": ["alpha.txt"],
+            "conflict_policy": "replace",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok", "{body}");
+    let (events_status, events) = post_library(app, &token, "events", json!({})).await;
+    assert_eq!(events_status, StatusCode::OK);
+    assert_eq!(events["status"], "ok", "{events}");
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let event_uri = format!("{root}/.AppData/LocalHost/.Runtime/Library/events.jsonl");
+    let event_path =
+        elastos_common::localhost::rooted_localhost_fs_path(dir.path(), &event_uri).unwrap();
+    let event_rows = events["data"]["events"].as_array().expect("event rows");
+    assert!(
+        event_rows
+            .iter()
+            .any(|event| event["op"] == "archive_extract_entries"
+                && event["uri"] == "localhost://WebSpaces/OperatorMutable/Folder"),
+        "{events}"
+    );
+    let stored = std::fs::read(&event_path).expect("event log");
+    let plaintext = crate::auth::read_principal_root_object(
+        dir.path(),
+        &authority.principal_id,
+        &root,
+        &event_uri,
+        &event_path,
+    )
+    .unwrap();
+    let records: Vec<Value> = String::from_utf8(plaintext)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records, *event_rows);
+    assert!(
+        !stored
+            .windows(b"archive_extract_entries".len())
+            .any(|window| window == b"archive_extract_entries"),
+        "events.jsonl stored the extract event in plaintext"
+    );
+}

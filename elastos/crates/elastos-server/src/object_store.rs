@@ -12,7 +12,19 @@ pub(crate) struct LibraryContext<'a> {
     pub store: &'a dyn LibraryObjectStore,
 }
 
-pub(crate) trait LibraryObjectStore {
+pub(crate) trait LibraryObjectStore: Sync {
+    fn is_protected(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<bool>;
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+    ) -> anyhow::Result<u64>;
     fn guard_target(
         &self,
         data_dir: &Path,
@@ -89,6 +101,42 @@ impl LibraryContext<'_> {
 struct ExistingLibraryStore;
 
 impl LibraryObjectStore for ExistingLibraryStore {
+    fn is_protected(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<bool> {
+        Ok(auth::load_principal_root_protection(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+        )?
+        .is_some())
+    }
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+    ) -> anyhow::Result<u64> {
+        let protection = auth::load_principal_root_protection(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+        )?;
+        auth::principal_root_object_content_bound(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+            uri,
+            path,
+            protection
+                .as_ref()
+                .map(|protection| protection.data_key_id.as_str()),
+        )
+    }
+
     fn guard_target(
         &self,
         data_dir: &Path,

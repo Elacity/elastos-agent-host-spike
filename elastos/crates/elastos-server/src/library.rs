@@ -534,57 +534,16 @@ impl Provider for ObjectProvider {
 
         let data_dir = self.data_dir.clone();
         let result = match request {
-            ObjectProviderRequest::Publish {
-                principal_id,
-                uri,
-                if_revision,
-                protection,
-            } => {
+            request @ (ObjectProviderRequest::Publish { .. }
+            | ObjectProviderRequest::Unpublish { .. }
+            | ObjectProviderRequest::Repair { .. }) => {
                 let Some(registry) = self.registry.upgrade() else {
                     return Ok(provider_error(
                         "library_error",
                         "object provider registry unavailable",
                     ));
                 };
-                library_publish(
-                    &data_dir,
-                    registry,
-                    &principal_id,
-                    &uri,
-                    if_revision.as_deref(),
-                    protection,
-                    None,
-                )
-                .await
-            }
-            ObjectProviderRequest::Unpublish {
-                principal_id,
-                uri,
-                if_revision,
-            } => {
-                let Some(registry) = self.registry.upgrade() else {
-                    return Ok(provider_error(
-                        "library_error",
-                        "object provider registry unavailable",
-                    ));
-                };
-                library_unpublish(
-                    &data_dir,
-                    registry,
-                    &principal_id,
-                    &uri,
-                    if_revision.as_deref(),
-                )
-                .await
-            }
-            ObjectProviderRequest::Repair { principal_id, uri } => {
-                let Some(registry) = self.registry.upgrade() else {
-                    return Ok(provider_error(
-                        "library_error",
-                        "object provider registry unavailable",
-                    ));
-                };
-                library_repair(&data_dir, registry, &principal_id, &uri).await
+                handle_library_coordinator_request(&data_dir, registry, request, None).await
             }
             request @ (ObjectProviderRequest::Status { .. }
             | ObjectProviderRequest::Share { .. }
@@ -661,8 +620,16 @@ pub fn handle_library_upload_bytes(
     if_revision: Option<&str>,
     bytes: &[u8],
 ) -> anyhow::Result<Value> {
-    let object =
-        write_library_file_bytes(data_dir, principal_id, uri, mime, if_revision, false, bytes)?;
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let object = write_library_file_bytes_in_context(
+        data_dir,
+        &context,
+        uri,
+        mime,
+        if_revision,
+        false,
+        bytes,
+    )?;
     Ok(provider_ok(json!({
         "object": object,
         "transport": "raw-body",
@@ -739,8 +706,9 @@ pub(crate) fn handle_library_download_bytes_with_format(
     uri: &str,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
     let (object, filename, bytes) =
-        library_download_object(data_dir, principal_id, uri, archive_format)?;
+        library_download_object_in_context(data_dir, &context, uri, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: object.mime,
@@ -754,8 +722,8 @@ pub(crate) fn handle_library_download_selection_bytes_with_format(
     uris: &[String],
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
-    let (filename, bytes) =
-        archive_library_selection(data_dir, principal_id, uris, archive_format)?;
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let (filename, bytes) = archive_library_selection(data_dir, &context, uris, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: archive_format.mime().to_string(),
@@ -821,7 +789,12 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
 
     let data_dir = data_dir.to_path_buf();
     if library_request_touches_webspace(&request) {
-        let result = handle_library_webspace_request(&data_dir, &registry, request).await;
+        let result = match LibraryContext::existing(&data_dir, request.principal_id()) {
+            Ok(context) => {
+                handle_library_webspace_request(&data_dir, &registry, &context, request).await
+            }
+            Err(error) => Err(error),
+        };
         return match result {
             Ok(data) => provider_ok(data),
             Err(err) => provider_error_from("library_error", &err),
@@ -829,39 +802,11 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
     }
 
     let result = match request {
-        ObjectProviderRequest::Publish {
-            principal_id,
-            uri,
-            if_revision,
-            protection,
-        } => {
-            library_publish(
-                &data_dir,
-                registry,
-                &principal_id,
-                &uri,
-                if_revision.as_deref(),
-                protection,
-                gateway_authority,
-            )
-            .await
-        }
-        ObjectProviderRequest::Unpublish {
-            principal_id,
-            uri,
-            if_revision,
-        } => {
-            library_unpublish(
-                &data_dir,
-                registry,
-                &principal_id,
-                &uri,
-                if_revision.as_deref(),
-            )
-            .await
-        }
-        ObjectProviderRequest::Repair { principal_id, uri } => {
-            library_repair(&data_dir, registry, &principal_id, &uri).await
+        request @ (ObjectProviderRequest::Publish { .. }
+        | ObjectProviderRequest::Unpublish { .. }
+        | ObjectProviderRequest::Repair { .. }) => {
+            handle_library_coordinator_request(&data_dir, registry, request, gateway_authority)
+                .await
         }
         request @ (ObjectProviderRequest::ListRuntimeCustody { .. }
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
@@ -884,6 +829,45 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
     match result {
         Ok(data) => provider_ok(data),
         Err(err) => provider_error_from("library_error", &err),
+    }
+}
+
+/// Runtime admits one context for the complete coordinator operation.
+async fn handle_library_coordinator_request(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    request: ObjectProviderRequest,
+    gateway_authority: Option<(
+        &crate::api::gateway::GatewayState,
+        &crate::api::gateway::RuntimeWalletAuthority,
+    )>,
+) -> anyhow::Result<Value> {
+    let context = LibraryContext::existing(data_dir, request.principal_id())?;
+    match request {
+        ObjectProviderRequest::Publish {
+            uri,
+            if_revision,
+            protection,
+            ..
+        } => {
+            library_publish(
+                data_dir,
+                registry,
+                &context,
+                &uri,
+                if_revision.as_deref(),
+                protection,
+                gateway_authority,
+            )
+            .await
+        }
+        ObjectProviderRequest::Unpublish {
+            uri, if_revision, ..
+        } => library_unpublish(data_dir, registry, &context, &uri, if_revision.as_deref()).await,
+        ObjectProviderRequest::Repair { uri, .. } => {
+            library_repair(data_dir, registry, &context, &uri).await
+        }
+        _ => bail!("invalid Library coordinator operation"),
     }
 }
 
@@ -1185,10 +1169,17 @@ fn reject_forbidden_protected_content_fields(value: &Value) -> anyhow::Result<()
 async fn handle_library_webspace_request(
     data_dir: &Path,
     registry: &ProviderRegistry,
+    context: &LibraryContext<'_>,
     request: ObjectProviderRequest,
 ) -> anyhow::Result<Value> {
+    if request.principal_id() != context.principal_id() {
+        bail!("Library context principal does not match the request");
+    }
     match request {
-        ObjectProviderRequest::List { principal_id, uri } => {
+        ObjectProviderRequest::List {
+            principal_id: _,
+            uri,
+        } => {
             let uri = clean_webspace_uri(uri.as_deref().unwrap_or("localhost://WebSpaces"))?;
             webspace_try_refresh_index_from_adapter(data_dir, registry, &uri).await?;
             let data = webspace_provider_data(
@@ -1208,7 +1199,7 @@ async fn handle_library_webspace_request(
                 .map(|entry| webspace_entry_object(data_dir, &uri, entry))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             if uri == "localhost://WebSpaces" {
-                objects.push(localhost_space_pointer_object(data_dir, &principal_id)?);
+                objects.push(localhost_space_pointer_object(data_dir, context)?);
                 sort_spaces_root_objects(&mut objects);
             }
             let object = webspace_stat_object(data_dir, registry, &uri).await?;
@@ -1259,7 +1250,7 @@ async fn handle_library_webspace_request(
             )
         }
         ObjectProviderRequest::ArchiveExtractEntries {
-            principal_id,
+            principal_id: _,
             uri,
             destination_uri,
             entries,
@@ -1274,10 +1265,10 @@ async fn handle_library_webspace_request(
                 let archive_name = object.name.clone();
                 (uri, archive_name, bytes)
             } else {
-                let target = library_target(data_dir, &principal_id, &uri)?;
-                check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+                let target = library_target_in_context(data_dir, context, &uri)?;
+                check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
                 let archive_name = library_archive_name(&target, "selected extraction")?;
-                let bytes = read_library_file_bytes(data_dir, &principal_id, &target)?;
+                let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
                 (target.uri.clone(), archive_name, bytes)
             };
             let request = ArchiveExtractRequest {
@@ -1290,24 +1281,17 @@ async fn handle_library_webspace_request(
             };
             if is_webspace_uri(destination_uri.as_str()) {
                 extract_archive_entries_to_webspace_destination(
-                    data_dir,
-                    registry,
-                    &principal_id,
-                    bytes,
-                    request,
+                    data_dir, registry, context, bytes, request,
                 )
                 .await
             } else {
-                extract_archive_entries_to_local_destination(
-                    data_dir,
-                    &principal_id,
-                    bytes,
-                    request,
-                )
+                extract_archive_entries_to_local_destination(data_dir, context, bytes, request)
             }
         }
-        ObjectProviderRequest::Sync { principal_id, uri } => {
-            let _ = principal_id;
+        ObjectProviderRequest::Sync {
+            principal_id: _,
+            uri,
+        } => {
             let uri = clean_webspace_uri(&uri)?;
             let receipt = webspace_sync_bytes(data_dir, registry, &uri).await?;
             Ok(json!({
@@ -1453,17 +1437,17 @@ fn handle_library_request_in_context(
             }))
         }
         ObjectProviderRequest::ExtractArchive {
-            principal_id,
+            principal_id: _,
             uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let extracted_uri = extract_library_archive(data_dir, &principal_id, &target)?;
-            let object = library_object(data_dir, &principal_id, &extracted_uri)?;
-            append_library_event(
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let extracted_uri = extract_library_archive(data_dir, context, &target)?;
+            let object = library_object_in_context(data_dir, context, &extracted_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "extract_archive",
                 &extracted_uri,
                 json!({
@@ -1476,22 +1460,25 @@ fn handle_library_request_in_context(
                 "source_uri": target.uri,
             }))
         }
-        ObjectProviderRequest::ArchiveEntries { principal_id, uri } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            Ok(library_archive_entries(data_dir, &principal_id, &target)?)
+        ObjectProviderRequest::ArchiveEntries {
+            principal_id: _,
+            uri,
+        } => {
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            Ok(library_archive_entries(data_dir, context, &target)?)
         }
         ObjectProviderRequest::ArchivePreviewEntry {
-            principal_id,
+            principal_id: _,
             uri,
             entry,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            archive_preview_entry(data_dir, &principal_id, &target, &entry)
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            archive_preview_entry(data_dir, context, &target, &entry)
         }
         ObjectProviderRequest::ArchiveExtractEntries {
-            principal_id,
+            principal_id: _,
             uri,
             destination_uri,
             entries,
@@ -1499,11 +1486,11 @@ fn handle_library_request_in_context(
             if_revision,
             cancel,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             extract_library_archive_entries(
                 data_dir,
-                &principal_id,
+                context,
                 &target,
                 &destination_uri,
                 &entries,
@@ -1512,14 +1499,14 @@ fn handle_library_request_in_context(
             )
         }
         ObjectProviderRequest::CompressArchive {
-            principal_id,
+            principal_id: _,
             uri,
             uris,
             if_revision,
         } => {
             let object = compress_library_archive(
                 data_dir,
-                &principal_id,
+                context,
                 uri.as_deref(),
                 &uris,
                 if_revision.as_deref(),
@@ -1857,36 +1844,40 @@ fn handle_library_request_in_context(
             )?;
             Ok(json!({ "deleted_count": deleted_count }))
         }
-        ObjectProviderRequest::Status { principal_id, uri } => {
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let record = read_publish_record(data_dir, &principal_id, &uri).ok();
+        ObjectProviderRequest::Status {
+            principal_id: _,
+            uri,
+        } => {
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let record = read_publish_record_in_context(data_dir, context, &uri).ok();
             Ok(json!({
                 "object": object,
                 "published": record,
             }))
         }
-        ObjectProviderRequest::Sync { principal_id, .. } => {
-            let _ = principal_id;
+        ObjectProviderRequest::Sync {
+            principal_id: _, ..
+        } => {
             bail!("library sync is only supported for Spaces objects")
         }
         ObjectProviderRequest::Events {
-            principal_id,
+            principal_id: _,
             uri,
             since,
             limit,
         } => Ok(json!({
             "schema": "elastos.library.events/v1",
-            "events": library_events(data_dir, &principal_id, uri.as_deref(), since, limit)?,
+            "events": library_events(data_dir, context, uri.as_deref(), since, limit)?,
         })),
         ObjectProviderRequest::Share {
-            principal_id,
+            principal_id: _,
             uri,
             recipients,
             policy,
             key_release_policy,
         } => {
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let mut record = read_publish_record(data_dir, &principal_id, &uri)
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let mut record = read_publish_record_in_context(data_dir, context, &uri)
                 .context("library share requires a published object")?;
             if !record_is_published(&record) {
                 bail!("library share requires an actively published object");
@@ -1917,10 +1908,10 @@ fn handle_library_request_in_context(
                     )
                 })
                 .collect();
-            write_publish_record(data_dir, &principal_id, &record)?;
-            append_library_event(
+            write_publish_record_in_context(data_dir, context, &record)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "share",
                 &uri,
                 json!({
@@ -1934,7 +1925,7 @@ fn handle_library_request_in_context(
             )?;
             Ok(json!({
                 "schema": "elastos.library.share/v1",
-                "object": library_object(data_dir, &principal_id, &uri)?,
+                "object": library_object_in_context(data_dir, context, &uri)?,
                 "uri": format!("elastos://{}", record.cid),
                 "cid": record.cid,
                 "policy": record.share_policy,
@@ -1949,13 +1940,13 @@ fn handle_library_request_in_context(
             }))
         }
         ObjectProviderRequest::SharedAccess {
-            principal_id,
+            principal_id: _,
             uri,
             recipient,
             recipient_proof,
         } => {
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let record = read_publish_record(data_dir, &principal_id, &uri)
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let record = read_publish_record_in_context(data_dir, context, &uri)
                 .context("library shared_access requires a published object")?;
             if !record_is_published(&record) || record.shared_at.is_none() {
                 bail!("library shared_access requires an actively shared object");
@@ -1967,9 +1958,9 @@ fn handle_library_request_in_context(
             {
                 Ok(access) => access,
                 Err(err) => {
-                    append_library_event(
+                    append_library_event_in_context(
                         data_dir,
-                        &principal_id,
+                        context,
                         "shared_access",
                         &uri,
                         json!({
@@ -1983,9 +1974,9 @@ fn handle_library_request_in_context(
                     return Err(err);
                 }
             };
-            append_library_event(
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "shared_access",
                 &uri,
                 json!({
@@ -2144,7 +2135,7 @@ async fn handle_runtime_custody_library_request(
 async fn library_publish(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
     protection: Option<LibraryPublishProtectionRequest>,
@@ -2153,16 +2144,16 @@ async fn library_publish(
         &crate::api::gateway::RuntimeWalletAuthority,
     )>,
 ) -> anyhow::Result<Value> {
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     if let Some(protection) = protection {
-        check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+        check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
         anyhow::ensure!(
             crate::protected_content_runtime::protected_content_enabled(data_dir),
             "protected content is not available in this release"
         );
         let loaded =
-            validate_runtime_custody_publish_input(data_dir, principal_id, &target, protection)?;
-        let source_storage = published_source_storage(data_dir, principal_id, &target)?.to_string();
+            validate_runtime_custody_publish_input(data_dir, context, &target, protection)?;
+        let source_storage = published_source_storage(data_dir, context)?.to_string();
         let Some((state, authority)) = gateway_authority else {
             anyhow::bail!(
                 "Runtime custody creator mint requires verified gateway Wallet authority"
@@ -2171,14 +2162,14 @@ async fn library_publish(
         let creator_binding = crate::api::gateway::resolve_runtime_custody_creator_publish_binding(
             state,
             authority,
-            principal_id,
+            context.principal_id(),
             &target.uri,
             &source_storage,
         )
         .await?;
         let runtime_input = crate::protected_content_runtime::RuntimeCustodyLibrarySourceInput {
             object_uri: target.uri.clone(),
-            principal_id: principal_id.to_string(),
+            principal_id: context.principal_id().to_string(),
             source_file_path: target.path.clone(),
             wallet_account_id: creator_binding.account_id,
             wallet_account_address: creator_binding.address,
@@ -2211,11 +2202,11 @@ async fn library_publish(
             publication_id: None,
             size_bytes: None,
         };
-        write_publish_record(data_dir, principal_id, &record)?;
-        let object = library_object(data_dir, principal_id, &target.uri)?;
-        append_library_event(
+        write_publish_record_in_context(data_dir, context, &record)?;
+        let object = library_object_in_context(data_dir, context, &target.uri)?;
+        append_library_event_in_context(
             data_dir,
-            principal_id,
+            context,
             "publish",
             &target.uri,
             json!({
@@ -2239,7 +2230,7 @@ async fn library_publish(
         }));
     }
     Ok(
-        publish_plain_library_file(data_dir, &registry, principal_id, &target, if_revision)
+        publish_plain_library_file(data_dir, &registry, context, &target, if_revision)
             .await?
             .data,
     )
@@ -2285,7 +2276,7 @@ static PUBLICATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn publish_library_uri_locked(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
     publication_id: Option<String>,
@@ -2296,11 +2287,11 @@ async fn publish_library_uri_locked(
             PUBLISH_NOT_ALLOWED_HERE,
         ));
     }
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     publish_plain_locked(
         data_dir,
         registry,
-        principal_id,
+        context,
         &target,
         if_revision,
         publication_id,
@@ -2311,23 +2302,23 @@ async fn publish_library_uri_locked(
 async fn publish_plain_library_file(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
 ) -> anyhow::Result<LibraryFilePublication> {
     let _serialized = PUBLICATIONS.lock().await;
-    publish_plain_locked(data_dir, registry, principal_id, target, if_revision, None).await
+    publish_plain_locked(data_dir, registry, context, target, if_revision, None).await
 }
 
 async fn publish_plain_locked(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
     publication_id: Option<String>,
 ) -> anyhow::Result<LibraryFilePublication> {
-    let (bytes, revision) = read_publish_source(data_dir, principal_id, target, if_revision)?;
+    let (bytes, revision) = read_publish_source(data_dir, context, target, if_revision)?;
     let name = target
         .uri
         .rsplit('/')
@@ -2336,7 +2327,7 @@ async fn publish_plain_locked(
         .unwrap_or("object.bin")
         .to_string();
     let size_bytes = bytes.len() as u64;
-    if let Some(record) = read_publish_record(data_dir, principal_id, &target.uri)
+    if let Some(record) = read_publish_record_in_context(data_dir, context, &target.uri)
         .ok()
         .filter(record_is_published)
     {
@@ -2352,7 +2343,7 @@ async fn publish_plain_locked(
                 PUBLISH_CHANGED_SINCE_PUBLISH,
             ));
         }
-        let object = library_object(data_dir, principal_id, &target.uri)?;
+        let object = library_object_in_context(data_dir, context, &target.uri)?;
         return Ok(LibraryFilePublication {
             data: publication_response(&record, object),
             publication_id: record_publication_id(&record),
@@ -2373,7 +2364,7 @@ async fn publish_plain_locked(
         "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
         "pin": true,
         "availability_policy": crate::content::LOCAL_PIN_AVAILABILITY_POLICY,
-        "publisher_did": principal_id,
+        "publisher_did": context.principal_id(),
     });
     drop(bytes);
     let response = registry.send_raw("content", &publish_request).await;
@@ -2409,7 +2400,7 @@ async fn publish_plain_locked(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "unknown"}));
-    let content_security = published_content_security(data_dir, principal_id, target)?;
+    let content_security = published_content_security(data_dir, context, target)?;
     let record = LibraryPublishRecord {
         schema: "elastos.library.publish-record/v1".to_string(),
         object_uri: target.uri.clone(),
@@ -2427,11 +2418,11 @@ async fn publish_plain_locked(
         publication_id: Some(publication_id.clone()),
         size_bytes: Some(size_bytes),
     };
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "publish",
         &target.uri,
         json!({
@@ -2477,7 +2468,7 @@ fn is_publishable_place(localhost_root: &str, uri: &str) -> bool {
 /// before any oversized read, and when its revision is stale.
 fn read_publish_source(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
 ) -> anyhow::Result<(Vec<u8>, String)> {
@@ -2518,7 +2509,7 @@ fn read_publish_source(
             "This file is too large to publish.",
         ));
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
     if if_revision.is_some_and(|expected| !expected.trim().is_empty() && expected != revision) {
         return Err(library_refusal(
@@ -2561,18 +2552,6 @@ fn remove_runtime_file(data_dir: &Path, uri: &str) -> anyhow::Result<()> {
     }
 }
 
-fn write_runtime_json(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-    value: &impl Serialize,
-) -> anyhow::Result<()> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    write_runtime_json_with_root(data_dir, principal_id, &root, uri, value)
-}
-
 fn write_runtime_json_with_root_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -2591,17 +2570,6 @@ fn write_runtime_json_with_root_in_context(
         &serde_json::to_vec_pretty(value)?,
         false,
     )
-}
-
-fn read_runtime_json<T: serde::de::DeserializeOwned>(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-) -> anyhow::Result<T> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    read_runtime_json_with_root(data_dir, principal_id, &root, uri)
 }
 
 fn read_runtime_json_with_root_in_context<T: serde::de::DeserializeOwned>(
@@ -2682,18 +2650,10 @@ struct ChatAttachBinding {
     size_bytes: Option<u64>,
 }
 
-fn chat_attach_binding_uri(
-    data_dir: &Path,
-    principal_id: &str,
-    request_id: &str,
-) -> anyhow::Result<String> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+fn chat_attach_binding_uri(context: &LibraryContext<'_>, request_id: &str) -> String {
+    let root = context.root().to_string();
     let digest = hex::encode(Sha256::digest(request_id.as_bytes()));
-    Ok(format!(
-        "{root}/{LIBRARY_RUNTIME_DIR}/ChatAttach/{digest}.json"
-    ))
+    format!("{root}/{LIBRARY_RUNTIME_DIR}/ChatAttach/{digest}.json")
 }
 
 /// The publication for one Chat attach request, under the publications lock
@@ -2715,10 +2675,37 @@ pub(crate) async fn chat_attach_publication(
     if_revision: Option<&str>,
     check_send_allowed: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<LibraryFilePublication> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    chat_attach_publication_in_context(
+        data_dir,
+        registry,
+        &context,
+        request_id,
+        uri,
+        if_revision,
+        check_send_allowed,
+    )
+    .await
+}
+
+async fn chat_attach_publication_in_context(
+    data_dir: &Path,
+    registry: &ProviderRegistry,
+    context: &LibraryContext<'_>,
+    request_id: &str,
+    uri: &str,
+    if_revision: Option<&str>,
+    check_send_allowed: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<LibraryFilePublication> {
     let _serialized = PUBLICATIONS.lock().await;
     let uri = uri.trim();
-    let binding_uri = chat_attach_binding_uri(data_dir, principal_id, request_id)?;
-    let saved = read_runtime_json::<ChatAttachBinding>(data_dir, principal_id, &binding_uri).ok();
+    let binding_uri = chat_attach_binding_uri(context, request_id);
+    let saved = read_runtime_json_with_root_in_context::<ChatAttachBinding>(
+        data_dir,
+        context,
+        &binding_uri,
+    )
+    .ok();
     if let Some(mut binding) = saved {
         if binding.uri != uri || binding.if_revision.as_deref() != if_revision {
             return Err(library_refusal(
@@ -2726,14 +2713,14 @@ pub(crate) async fn chat_attach_publication(
                 "This request was already used for another file.",
             ));
         }
-        let by_id = plain_publish_records(data_dir, principal_id)
+        let by_id = plain_publish_records_in_context(data_dir, context)
             .into_iter()
             .find(|record| record_publication_id(record) == binding.publication_id);
         // Interrupted after reusing the file's existing publication, before
         // its id was saved here: that publication is the one for this file
         // and revision, withdrawn since this request began or still active.
         let reused = || {
-            read_publish_record(data_dir, principal_id, &binding.uri)
+            read_publish_record_in_context(data_dir, context, &binding.uri)
                 .ok()
                 .filter(|record| !record_is_runtime_custody(record))
                 .filter(|record| {
@@ -2755,9 +2742,14 @@ pub(crate) async fn chat_attach_publication(
                         .name
                         .or_else(|| binding.uri.rsplit('/').next().map(str::to_string));
                     binding.size_bytes = binding.size_bytes.or(record.size_bytes);
-                    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+                    write_runtime_json_with_root_in_context(
+                        data_dir,
+                        context,
+                        &binding_uri,
+                        &binding,
+                    )?;
                 }
-                let object = library_object(data_dir, principal_id, &record.object_uri)?;
+                let object = library_object_in_context(data_dir, context, &record.object_uri)?;
                 return Ok(LibraryFilePublication {
                     data: publication_response(&record, object),
                     name: binding.name.unwrap_or_default(),
@@ -2782,11 +2774,11 @@ pub(crate) async fn chat_attach_publication(
         name: None,
         size_bytes: None,
     };
-    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+    write_runtime_json_with_root_in_context(data_dir, context, &binding_uri, &binding)?;
     let publication = match publish_library_uri_locked(
         data_dir,
         registry,
-        principal_id,
+        context,
         uri,
         if_revision,
         Some(binding.publication_id.clone()),
@@ -2797,7 +2789,7 @@ pub(crate) async fn chat_attach_publication(
         Err(err) => {
             // A record this request wrote keeps its binding; otherwise
             // nothing was published and nothing stays bound to this id.
-            let recorded = plain_publish_records(data_dir, principal_id)
+            let recorded = plain_publish_records_in_context(data_dir, context)
                 .iter()
                 .any(|record| record_publication_id(record) == binding.publication_id);
             if !recorded {
@@ -2811,7 +2803,7 @@ pub(crate) async fn chat_attach_publication(
     binding.publication_id = publication.publication_id.clone();
     binding.name = Some(publication.name.clone());
     binding.size_bytes = Some(publication.size_bytes);
-    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+    write_runtime_json_with_root_in_context(data_dir, context, &binding_uri, &binding)?;
     Ok(publication)
 }
 
@@ -2877,14 +2869,14 @@ pub(crate) fn find_library_refusal(error: &anyhow::Error) -> Option<&LibraryRefu
 async fn library_unpublish(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
 ) -> anyhow::Result<Value> {
     let _serialized = PUBLICATIONS.lock().await;
-    let target = library_target(data_dir, principal_id, uri)?;
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
-    let mut record = read_publish_record(data_dir, principal_id, &target.uri)
+    let target = library_target_in_context(data_dir, context, uri)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
+    let mut record = read_publish_record_in_context(data_dir, context, &target.uri)
         .context("library unpublish requires a published object")?;
     if !record_is_published(&record) {
         bail!("library object is not actively published");
@@ -2903,7 +2895,7 @@ async fn library_unpublish(
                     "op": "unpublish",
                     "cid": record.cid,
                     "object_did": target.uri,
-                    "publisher_did": principal_id,
+                    "publisher_did": context.principal_id(),
                 }),
             )
             .await
@@ -2937,11 +2929,11 @@ async fn library_unpublish(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "local_unpinned"}));
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "unpublish",
         &target.uri,
         json!({
@@ -2963,18 +2955,18 @@ async fn library_unpublish(
 async fn library_repair(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<Value> {
     let _serialized = PUBLICATIONS.lock().await;
-    let target = library_target(data_dir, principal_id, uri)?;
-    let mut record = read_publish_record(data_dir, principal_id, &target.uri)
+    let target = library_target_in_context(data_dir, context, uri)?;
+    let mut record = read_publish_record_in_context(data_dir, context, &target.uri)
         .context("library repair requires a published object")?;
     let mut request = json!({
         "op": "repair",
         "cid": record.cid,
         "object_did": target.uri,
-        "publisher_did": principal_id,
+        "publisher_did": context.principal_id(),
     });
     if !record_is_runtime_custody(&record) {
         // A plain publication stays on this Home: Repair pins it here again.
@@ -3005,11 +2997,11 @@ async fn library_repair(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "unknown"}));
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "repair",
         &target.uri,
         json!({
@@ -3817,11 +3809,9 @@ fn webspace_stat_to_object(
 
 fn localhost_space_pointer_object(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
 ) -> anyhow::Result<LibraryObject> {
-    let uri = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let uri = context.root().to_string();
     let target = library_target_from_root(data_dir, &uri, &uri)?;
     let metadata = fs::metadata(&target.path).ok();
     let modified_at = metadata
@@ -3998,291 +3988,6 @@ fn inferred_webspace_target_uri(uri: &str) -> Option<String> {
     } else {
         Some(format!("elastos://{cid}"))
     }
-}
-
-// Slice 4 callers retain these admission adapters. Local operations pass their context.
-fn library_target(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryTarget> {
-    library_target_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-    )
-}
-
-fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryObject> {
-    library_object_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-    )
-}
-
-fn read_library_file_bytes(
-    data_dir: &Path,
-    principal_id: &str,
-    target: &LibraryTarget,
-) -> anyhow::Result<Vec<u8>> {
-    read_library_file_bytes_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        target,
-    )
-}
-
-fn write_library_file_bytes(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-    _mime: Option<&str>,
-    if_revision: Option<&str>,
-    create_only: bool,
-    bytes: &[u8],
-) -> anyhow::Result<LibraryObject> {
-    write_library_file_bytes_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-        _mime,
-        if_revision,
-        create_only,
-        bytes,
-    )
-}
-
-#[cfg(all(test, unix))]
-fn copy_library_directory(
-    data_dir: &Path,
-    principal_id: &str,
-    rule: &StartWalkRule,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-) -> anyhow::Result<()> {
-    copy_library_directory_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        rule,
-        from,
-        to,
-    )
-}
-
-#[cfg(all(test, unix))]
-fn move_library_directory(
-    data_dir: &Path,
-    principal_id: &str,
-    rule: &StartWalkRule,
-    from: &LibraryTarget,
-    to: &LibraryTarget,
-) -> anyhow::Result<()> {
-    move_library_directory_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        rule,
-        from,
-        to,
-    )
-}
-
-fn check_revision(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-    expected: Option<&str>,
-) -> anyhow::Result<()> {
-    check_revision_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-        expected,
-    )
-}
-
-fn unique_child_uri(
-    data_dir: &Path,
-    principal_id: &str,
-    parent_uri: &str,
-    name: &str,
-) -> anyhow::Result<String> {
-    unique_child_uri_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        parent_uri,
-        name,
-    )
-}
-
-#[cfg(all(test, unix))]
-fn read_trash_record(
-    data_dir: &Path,
-    principal_id: &str,
-    trash_uri: &str,
-) -> anyhow::Result<LibraryTrashRecord> {
-    read_trash_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        trash_uri,
-    )
-}
-
-#[cfg(all(test, unix))]
-fn write_trash_record(
-    data_dir: &Path,
-    principal_id: &str,
-    record: &LibraryTrashRecord,
-) -> anyhow::Result<()> {
-    write_trash_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        record,
-    )
-}
-
-#[cfg(all(test, unix))]
-fn remove_trash_record(data_dir: &Path, principal_id: &str, trash_uri: &str) -> anyhow::Result<()> {
-    remove_trash_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        trash_uri,
-    )
-}
-
-fn read_publish_record(
-    data_dir: &Path,
-    principal_id: &str,
-    object_uri: &str,
-) -> anyhow::Result<LibraryPublishRecord> {
-    read_publish_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        object_uri,
-    )
-}
-
-fn write_publish_record(
-    data_dir: &Path,
-    principal_id: &str,
-    record: &LibraryPublishRecord,
-) -> anyhow::Result<()> {
-    write_publish_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        record,
-    )
-}
-
-#[cfg(all(test, unix))]
-fn remove_publish_record(
-    data_dir: &Path,
-    principal_id: &str,
-    object_uri: &str,
-) -> anyhow::Result<()> {
-    remove_publish_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        object_uri,
-    )
-}
-
-#[cfg(all(test, unix))]
-fn move_publish_record(
-    data_dir: &Path,
-    principal_id: &str,
-    from_uri: &str,
-    to_uri: &str,
-) -> anyhow::Result<()> {
-    move_publish_record_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        from_uri,
-        to_uri,
-    )
-}
-
-fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
-    publish_records(data_dir, principal_id)
-        .into_iter()
-        .filter(|record| !record_is_runtime_custody(record))
-        .collect()
-}
-
-fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
-    let context = match LibraryContext::existing(data_dir, principal_id) {
-        Ok(context) => context,
-        Err(error) => {
-            tracing::warn!(%error, "library: skipping unresolved publish-record principal");
-            return Vec::new();
-        }
-    };
-    publish_records_in_context(data_dir, &context)
-}
-
-fn write_runtime_json_with_root(
-    data_dir: &Path,
-    principal_id: &str,
-    root: &str,
-    uri: &str,
-    value: &impl Serialize,
-) -> anyhow::Result<()> {
-    let context = LibraryContext::existing(data_dir, principal_id)?;
-    if context.root() != root {
-        bail!("Library context root mismatch");
-    }
-    write_runtime_json_with_root_in_context(data_dir, &context, uri, value)
-}
-
-fn read_runtime_json_with_root<T: serde::de::DeserializeOwned>(
-    data_dir: &Path,
-    principal_id: &str,
-    root: &str,
-    uri: &str,
-) -> anyhow::Result<T> {
-    let context = LibraryContext::existing(data_dir, principal_id)?;
-    if context.root() != root {
-        bail!("Library context root mismatch");
-    }
-    read_runtime_json_with_root_in_context(data_dir, &context, uri)
-}
-
-fn append_library_event(
-    data_dir: &Path,
-    principal_id: &str,
-    op: &str,
-    uri: &str,
-    details: Value,
-) -> anyhow::Result<LibraryEvent> {
-    append_library_event_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        op,
-        uri,
-        details,
-    )
-}
-
-fn read_library_events_with_root(
-    data_dir: &Path,
-    principal_id: &str,
-    root: &str,
-) -> anyhow::Result<Vec<LibraryEvent>> {
-    let context = LibraryContext::existing(data_dir, principal_id)?;
-    if context.root() != root {
-        bail!("Library context root mismatch");
-    }
-    read_library_events_with_root_in_context(data_dir, &context)
-}
-
-#[cfg(all(test, unix))]
-fn write_library_events_with_root(
-    data_dir: &Path,
-    principal_id: &str,
-    root: &str,
-    events: &[LibraryEvent],
-) -> anyhow::Result<()> {
-    let context = LibraryContext::existing(data_dir, principal_id)?;
-    if context.root() != root {
-        bail!("Library context root mismatch");
-    }
-    write_library_events_with_root_in_context(data_dir, &context, events)
 }
 
 fn library_target_in_context(
@@ -4891,20 +4596,6 @@ fn write_library_file_bytes_in_context(
     Ok(object)
 }
 
-fn library_download_object(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-    archive_format: LibraryArchiveFormat,
-) -> anyhow::Result<(LibraryObject, String, Vec<u8>)> {
-    library_download_object_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-        archive_format,
-    )
-}
-
 fn library_download_object_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -4912,8 +4603,8 @@ fn library_download_object_in_context(
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<(LibraryObject, String, Vec<u8>)> {
     let target = library_target_in_context(data_dir, context, uri)?;
-    let object = library_object_in_context(data_dir, context, &target.uri)?;
     if target.path.is_file() {
+        let object = library_object_in_context(data_dir, context, &target.uri)?;
         let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
         let filename = object.name.clone();
         return Ok((object, filename, bytes));
@@ -4921,8 +4612,8 @@ fn library_download_object_in_context(
     if !target.path.is_dir() {
         bail!("library download target must be a file or directory");
     }
-    let bytes =
-        archive_library_directory(data_dir, context.principal_id(), &target, archive_format)?;
+    let bytes = archive_library_directory(data_dir, context, &target, archive_format)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
     let filename = format!(
         "{}.{}",
         safe_archive_name(&object.name),
@@ -4936,7 +4627,7 @@ fn library_download_object_in_context(
 
 fn compress_library_archive(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: Option<&str>,
     uris: &[String],
     if_revision: Option<&str>,
@@ -4948,29 +4639,23 @@ fn compress_library_archive(
         if if_revision.is_some() {
             bail!("library selected compress_archive does not accept if_revision");
         }
-        let (parent_uri, targets) =
-            library_selection_archive_targets(data_dir, principal_id, uris)?;
-        ensure_library_archive_budget(
-            data_dir,
-            principal_id,
-            &targets,
-            LibraryArchiveBudget::Compress,
-        )?;
-        let bytes = archive_library_selection_zip(data_dir, principal_id, &targets)?;
+        let (parent_uri, targets) = library_selection_archive_targets(data_dir, context, uris)?;
+        ensure_library_archive_budget(data_dir, context, &targets, LibraryArchiveBudget::Compress)?;
+        let bytes = archive_library_selection_zip(data_dir, context, &targets)?;
         let filename = library_selection_archive_filename(&parent_uri, LibraryArchiveFormat::Zip);
-        let archive_uri = unique_child_uri(data_dir, principal_id, &parent_uri, &filename)?;
-        let object = write_library_file_bytes(
+        let archive_uri = unique_child_uri_in_context(data_dir, context, &parent_uri, &filename)?;
+        let object = write_library_file_bytes_in_context(
             data_dir,
-            principal_id,
+            context,
             &archive_uri,
             Some(LibraryArchiveFormat::Zip.mime()),
             None,
             false,
             &bytes,
         )?;
-        append_library_event(
+        append_library_event_in_context(
             data_dir,
-            principal_id,
+            context,
             "compress_archive",
             &archive_uri,
             json!({
@@ -4982,7 +4667,7 @@ fn compress_library_archive(
     }
 
     let uri = uri.ok_or_else(|| anyhow!("library compress_archive requires uri or uris"))?;
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     if target.uri == target.localhost_root {
         bail!("library root compress is not supported; use Recovery Kit for full backups");
     }
@@ -4995,11 +4680,11 @@ fn compress_library_archive(
     // Before the revision check, which reads the whole object.
     ensure_library_archive_budget(
         data_dir,
-        principal_id,
+        context,
         std::slice::from_ref(&target),
         LibraryArchiveBudget::Compress,
     )?;
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
     let parent_uri = target
         .uri
         .rsplit_once('/')
@@ -5012,20 +4697,20 @@ fn compress_library_archive(
         .filter(|name| !name.is_empty())
         .unwrap_or("Library");
     let filename = format!("{}.zip", safe_archive_name(name));
-    let bytes = archive_library_single_zip(data_dir, principal_id, &target)?;
-    let archive_uri = unique_child_uri(data_dir, principal_id, &parent_uri, &filename)?;
-    let object = write_library_file_bytes(
+    let bytes = archive_library_single_zip(data_dir, context, &target)?;
+    let archive_uri = unique_child_uri_in_context(data_dir, context, &parent_uri, &filename)?;
+    let object = write_library_file_bytes_in_context(
         data_dir,
-        principal_id,
+        context,
         &archive_uri,
         Some(LibraryArchiveFormat::Zip.mime()),
         None,
         false,
         &bytes,
     )?;
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "compress_archive",
         &archive_uri,
         json!({
@@ -5038,7 +4723,7 @@ fn compress_library_archive(
 
 fn archive_library_directory(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<Vec<u8>> {
@@ -5050,15 +4735,13 @@ fn archive_library_directory(
     }
     ensure_library_archive_budget(
         data_dir,
-        principal_id,
+        context,
         std::slice::from_ref(target),
         LibraryArchiveBudget::Download,
     )?;
     match archive_format {
-        LibraryArchiveFormat::TarGz => {
-            archive_library_directory_tar_gz(data_dir, principal_id, target)
-        }
-        LibraryArchiveFormat::Zip => archive_library_directory_zip(data_dir, principal_id, target),
+        LibraryArchiveFormat::TarGz => archive_library_directory_tar_gz(data_dir, context, target),
+        LibraryArchiveFormat::Zip => archive_library_directory_zip(data_dir, context, target),
     }
 }
 
@@ -5112,28 +4795,13 @@ impl std::error::Error for LibraryArchiveTooLarge {}
 /// judged from its head and tail (`principal_root_object_content_bound`).
 fn ensure_library_archive_budget(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
     budget: LibraryArchiveBudget,
 ) -> anyhow::Result<()> {
-    let Some(localhost_root) = targets.first().map(|target| target.localhost_root.as_str()) else {
-        return Ok(());
-    };
-    let protection =
-        crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?;
-    let data_key_id = protection
-        .as_ref()
-        .map(|protection| protection.data_key_id.as_str());
     let (mut total, mut largest) = (0u64, 0u64);
     for target in targets {
-        add_library_archive_source_bytes(
-            data_dir,
-            principal_id,
-            data_key_id,
-            target,
-            &mut total,
-            &mut largest,
-        )?;
+        add_library_archive_source_bytes(data_dir, context, target, &mut total, &mut largest)?;
     }
     if !budget.admits(total, largest) {
         return Err(LibraryArchiveTooLarge(budget).into());
@@ -5143,43 +4811,32 @@ fn ensure_library_archive_budget(
 
 fn add_library_archive_source_bytes(
     data_dir: &Path,
-    principal_id: &str,
-    data_key_id: Option<&str>,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     total: &mut u64,
     largest: &mut u64,
 ) -> anyhow::Result<()> {
     if !fs::metadata(&target.path)?.is_dir() {
-        let content = crate::auth::principal_root_object_content_bound(
-            data_dir,
-            principal_id,
-            &target.localhost_root,
-            &target.uri,
-            &target.path,
-            data_key_id,
-        )?;
+        let content =
+            context
+                .store
+                .content_bound(data_dir, &context.authority, &target.uri, &target.path)?;
         *total = total.saturating_add(content);
         *largest = (*largest).max(content);
         return Ok(());
     }
     for entry in fs::read_dir(&target.path)? {
         let name = entry?.file_name().to_string_lossy().to_string();
-        let child = library_target(data_dir, principal_id, &format!("{}/{}", target.uri, name))?;
-        add_library_archive_source_bytes(
-            data_dir,
-            principal_id,
-            data_key_id,
-            &child,
-            total,
-            largest,
-        )?;
+        let child =
+            library_target_in_context(data_dir, context, &format!("{}/{}", target.uri, name))?;
+        add_library_archive_source_bytes(data_dir, context, &child, total, largest)?;
     }
     Ok(())
 }
 
 fn archive_library_directory_tar_gz(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -5192,7 +4849,7 @@ fn archive_library_directory_tar_gz(
             .filter(|name| !name.is_empty())
             .unwrap_or("Library"),
     ));
-    append_library_archive_entry(&mut builder, data_dir, principal_id, target, &archive_root)?;
+    append_library_archive_entry(&mut builder, data_dir, context, target, &archive_root)?;
     let encoder = builder.into_inner()?;
     let bytes = encoder.finish()?;
     Ok(bytes)
@@ -5200,7 +4857,7 @@ fn archive_library_directory_tar_gz(
 
 fn archive_library_directory_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5212,30 +4869,23 @@ fn archive_library_directory_zip(
             .filter(|name| !name.is_empty())
             .unwrap_or("Library"),
     ));
-    append_library_zip_entry(&mut writer, data_dir, principal_id, target, &archive_root)?;
+    append_library_zip_entry(&mut writer, data_dir, context, target, &archive_root)?;
     Ok(writer.finish()?.into_inner())
 }
 
 fn archive_library_selection(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uris: &[String],
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<(String, Vec<u8>)> {
-    let (parent_uri, targets) = library_selection_archive_targets(data_dir, principal_id, uris)?;
-    ensure_library_archive_budget(
-        data_dir,
-        principal_id,
-        &targets,
-        LibraryArchiveBudget::Download,
-    )?;
+    let (parent_uri, targets) = library_selection_archive_targets(data_dir, context, uris)?;
+    ensure_library_archive_budget(data_dir, context, &targets, LibraryArchiveBudget::Download)?;
     let bytes = match archive_format {
         LibraryArchiveFormat::TarGz => {
-            archive_library_selection_tar_gz(data_dir, principal_id, &targets)?
+            archive_library_selection_tar_gz(data_dir, context, &targets)?
         }
-        LibraryArchiveFormat::Zip => {
-            archive_library_selection_zip(data_dir, principal_id, &targets)?
-        }
+        LibraryArchiveFormat::Zip => archive_library_selection_zip(data_dir, context, &targets)?,
     };
     Ok((
         library_selection_archive_filename(&parent_uri, archive_format),
@@ -5245,7 +4895,7 @@ fn archive_library_selection(
 
 fn library_selection_archive_targets(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uris: &[String],
 ) -> anyhow::Result<(String, Vec<LibraryTarget>)> {
     if uris.len() < 2 {
@@ -5255,7 +4905,7 @@ fn library_selection_archive_targets(
     let mut parent_uri: Option<String> = None;
     let mut targets = Vec::new();
     for uri in uris {
-        let target = library_target(data_dir, principal_id, uri)?;
+        let target = library_target_in_context(data_dir, context, uri)?;
         if !seen.insert(target.uri.clone()) {
             continue;
         }
@@ -5307,7 +4957,7 @@ fn library_selection_archive_filename(
 
 fn archive_library_selection_tar_gz(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
 ) -> anyhow::Result<Vec<u8>> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -5322,7 +4972,7 @@ fn archive_library_selection_tar_gz(
         append_library_archive_entry(
             &mut builder,
             data_dir,
-            principal_id,
+            context,
             target,
             &PathBuf::from(safe_archive_name(name)),
         )?;
@@ -5333,7 +4983,7 @@ fn archive_library_selection_tar_gz(
 
 fn archive_library_selection_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5347,7 +4997,7 @@ fn archive_library_selection_zip(
         append_library_zip_entry(
             &mut writer,
             data_dir,
-            principal_id,
+            context,
             target,
             &PathBuf::from(safe_archive_name(name)),
         )?;
@@ -5357,7 +5007,7 @@ fn archive_library_selection_zip(
 
 fn archive_library_single_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5370,7 +5020,7 @@ fn archive_library_single_zip(
     append_library_zip_entry(
         &mut writer,
         data_dir,
-        principal_id,
+        context,
         target,
         &PathBuf::from(safe_archive_name(name)),
     )?;
@@ -5379,7 +5029,7 @@ fn archive_library_single_zip(
 
 fn library_archive_entries(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Value> {
     if !target.path.is_file() {
@@ -5392,9 +5042,9 @@ fn library_archive_entries(
     if !is_extractable_archive_name(&name) {
         bail!("library archive listing only supports .tar, .tar.gz, .tgz, and .zip archives");
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     archive_entries_for_object(
-        library_object(data_dir, principal_id, &target.uri)?,
+        library_object_in_context(data_dir, context, &target.uri)?,
         &target.uri,
         &name,
         bytes,
@@ -5403,7 +5053,7 @@ fn library_archive_entries(
 
 fn archive_preview_entry(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     entry: &str,
 ) -> anyhow::Result<Value> {
@@ -5417,10 +5067,10 @@ fn archive_preview_entry(
     if !is_extractable_archive_name(&name) {
         bail!("library archive preview only supports .tar, .tar.gz, .tgz, and .zip archives");
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     archive_preview_entry_for_object(
         data_dir,
-        library_object(data_dir, principal_id, &target.uri)?,
+        library_object_in_context(data_dir, context, &target.uri)?,
         &target.uri,
         &name,
         bytes,
@@ -6035,7 +5685,7 @@ struct ArchiveExtractResponseInput<'a> {
 
 fn extract_library_archive_entries(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     destination_uri: &str,
     entries: &[String],
@@ -6054,7 +5704,7 @@ fn extract_library_archive_entries(
             "library archive selected extraction only supports .tar, .tar.gz, .tgz, and .zip archives"
         );
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let request = ArchiveExtractRequest {
         source_uri: &target.uri,
         archive_name: &name,
@@ -6063,12 +5713,12 @@ fn extract_library_archive_entries(
         conflict_policy,
         cancel,
     };
-    extract_archive_entries_to_local_destination(data_dir, principal_id, bytes, request)
+    extract_archive_entries_to_local_destination(data_dir, context, bytes, request)
 }
 
 fn extract_archive_entries_to_local_destination(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     bytes: Vec<u8>,
     request: ArchiveExtractRequest<'_>,
 ) -> anyhow::Result<Value> {
@@ -6077,7 +5727,7 @@ fn extract_archive_entries_to_local_destination(
             "library archive selected extraction only supports .tar, .tar.gz, .tgz, and .zip archives"
         );
     }
-    let destination = library_target(data_dir, principal_id, request.destination_uri)?;
+    let destination = library_target_in_context(data_dir, context, request.destination_uri)?;
     if destination.path.exists() && !destination.path.is_dir() {
         bail!("library archive selected extraction destination must be a directory");
     }
@@ -6085,7 +5735,7 @@ fn extract_archive_entries_to_local_destination(
     let selected_entries = selected_archive_entries(request.entries)?;
     let mut outcome = ArchiveExtractOutcome::new(selected_entries);
     if request.cancel {
-        let destination_object = library_object(data_dir, principal_id, &destination.uri)?;
+        let destination_object = library_object_in_context(data_dir, context, &destination.uri)?;
         return Ok(archive_extract_entries_response(
             ArchiveExtractResponseInput {
                 destination_object,
@@ -6112,7 +5762,7 @@ fn extract_archive_entries_to_local_destination(
         &mut |write, outcome| {
             apply_selected_archive_write_to_local(
                 data_dir,
-                principal_id,
+                context,
                 &destination,
                 &rule,
                 write,
@@ -6127,7 +5777,7 @@ fn extract_archive_entries_to_local_destination(
     } else {
         "completed_with_blocked_entries"
     };
-    let destination_object = library_object(data_dir, principal_id, &destination.uri)?;
+    let destination_object = library_object_in_context(data_dir, context, &destination.uri)?;
     let response = archive_extract_entries_response(ArchiveExtractResponseInput {
         destination_object,
         source_uri: request.source_uri,
@@ -6138,9 +5788,9 @@ fn extract_archive_entries_to_local_destination(
         outcome,
         cancel_requested: false,
     });
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "archive_extract_entries",
         &destination.uri,
         json!({
@@ -6353,7 +6003,7 @@ fn read_selected_zip_entries(
 /// is listed as blocked, with its path, and nothing is written for it.
 fn apply_selected_archive_write_to_local(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     rule: &StartWalkRule,
     write: ArchiveExtractWrite,
@@ -6379,7 +6029,7 @@ fn apply_selected_archive_write_to_local(
     }
     match write {
         ArchiveExtractWrite::Directory { path } => {
-            create_selected_archive_directory(data_dir, principal_id, destination, &path)?;
+            create_selected_archive_directory(data_dir, context, destination, &path)?;
             outcome.written.push(json!({
                 "path": path,
                 "uri": uri,
@@ -6389,7 +6039,7 @@ fn apply_selected_archive_write_to_local(
         ArchiveExtractWrite::File { path, bytes } => {
             write_selected_archive_file(
                 data_dir,
-                principal_id,
+                context,
                 destination,
                 &path,
                 &bytes,
@@ -6404,7 +6054,7 @@ fn apply_selected_archive_write_to_local(
 async fn extract_archive_entries_to_webspace_destination(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     bytes: Vec<u8>,
     request: ArchiveExtractRequest<'_>,
 ) -> anyhow::Result<Value> {
@@ -6478,9 +6128,9 @@ async fn extract_archive_entries_to_webspace_destination(
         outcome,
         cancel_requested: false,
     });
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "archive_extract_entries",
         &destination_uri,
         json!({
@@ -6600,19 +6250,19 @@ async fn ensure_webspace_archive_parent_dirs(
 
 fn create_selected_archive_directory(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     normalized_path: &str,
 ) -> anyhow::Result<()> {
     let uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
-    let target = library_target(data_dir, principal_id, &uri)?;
+    let target = library_target_in_context(data_dir, context, &uri)?;
     fs::create_dir_all(&target.path)?;
     Ok(())
 }
 
 fn write_selected_archive_file(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     normalized_path: &str,
     bytes: &[u8],
@@ -6622,7 +6272,7 @@ fn write_selected_archive_file(
     let candidate_uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
     let target_uri = selected_archive_conflict_uri(
         data_dir,
-        principal_id,
+        context,
         &candidate_uri,
         normalized_path,
         policy,
@@ -6631,18 +6281,11 @@ fn write_selected_archive_file(
     let Some(target_uri) = target_uri else {
         return Ok(());
     };
-    let target = library_target(data_dir, principal_id, &target_uri)?;
+    let target = library_target_in_context(data_dir, context, &target_uri)?;
     if let Some(parent) = target.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &target.localhost_root,
-        &target.uri,
-        &target.path,
-        bytes,
-    )?;
+    context.write(data_dir, &target.uri, &target.path, bytes, false)?;
     outcome.written.push(json!({
         "path": normalized_path,
         "uri": target.uri,
@@ -6654,13 +6297,13 @@ fn write_selected_archive_file(
 
 fn selected_archive_conflict_uri(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     candidate_uri: &str,
     normalized_path: &str,
     policy: ArchiveConflictPolicy,
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<Option<String>> {
-    let target = library_target(data_dir, principal_id, candidate_uri)?;
+    let target = library_target_in_context(data_dir, context, candidate_uri)?;
     if !target.path.exists() {
         return Ok(Some(candidate_uri.to_string()));
     }
@@ -6685,7 +6328,7 @@ fn selected_archive_conflict_uri(
             let (parent_uri, name) = candidate_uri
                 .rsplit_once('/')
                 .ok_or_else(|| anyhow!("archive selected extraction target has no parent"))?;
-            unique_child_uri(data_dir, principal_id, parent_uri, name).map(Some)
+            unique_child_uri_in_context(data_dir, context, parent_uri, name).map(Some)
         }
     }
 }
@@ -6737,7 +6380,7 @@ fn archive_extract_entries_response(input: ArchiveExtractResponseInput<'_>) -> V
 
 fn extract_library_archive(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<String> {
     if !target.path.is_file() {
@@ -6761,17 +6404,18 @@ fn extract_library_archive(
         .map(|(parent, _)| parent)
         .ok_or_else(|| anyhow!("library archive extraction target has no parent"))?;
     let destination_name = archive_extract_folder_name(name);
-    let destination_uri = unique_child_uri(data_dir, principal_id, parent_uri, &destination_name)?;
-    let destination = library_target(data_dir, principal_id, &destination_uri)?;
+    let destination_uri =
+        unique_child_uri_in_context(data_dir, context, parent_uri, &destination_name)?;
+    let destination = library_target_in_context(data_dir, context, &destination_uri)?;
     let rule = StartWalkRule::new(data_dir, &destination.localhost_root);
     rule.folder(&destination.uri)?;
 
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let archive_display =
         crate::auth::principal_root_home_relative_path(&destination.localhost_root, &target.uri);
     let archive = WholeArchiveExtract {
         data_dir,
-        principal_id,
+        context,
         archive: &archive_display,
         destination: &destination,
         rule: &rule,
@@ -6834,7 +6478,7 @@ thread_local! {
 /// or the archive.
 struct WholeArchiveExtract<'a> {
     data_dir: &'a Path,
-    principal_id: &'a str,
+    context: &'a LibraryContext<'a>,
     /// Printable, for refusals.
     archive: &'a str,
     destination: &'a LibraryTarget,
@@ -6929,13 +6573,12 @@ impl WholeArchiveExtract<'_> {
                 if let Some(parent) = entry_target.path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                crate::auth::write_principal_root_object(
+                self.context.write(
                     self.data_dir,
-                    self.principal_id,
-                    &entry_target.localhost_root,
                     &entry_target.uri,
                     &entry_target.path,
                     &entry_bytes,
+                    false,
                 )?;
             }
         }
@@ -6961,7 +6604,7 @@ impl WholeArchiveExtract<'_> {
                 bail!("library archive extraction rejects non-file archive entries")
             }
         }
-        library_target(self.data_dir, self.principal_id, &entry_uri).map(Some)
+        library_target_in_context(self.data_dir, self.context, &entry_uri).map(Some)
     }
 }
 
@@ -7346,7 +6989,7 @@ fn archive_extract_folder_name(name: &str) -> String {
 fn append_library_archive_entry(
     builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
@@ -7357,19 +7000,19 @@ fn append_library_archive_entry(
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             let child_uri = format!("{}/{}", target.uri, name);
-            let child_target = library_target(data_dir, principal_id, &child_uri)?;
+            let child_target = library_target_in_context(data_dir, context, &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
             append_library_archive_entry(
                 builder,
                 data_dir,
-                principal_id,
+                context,
                 &child_target,
                 &child_archive_path,
             )?;
         }
         return Ok(());
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
     header.set_mode(0o644);
@@ -7385,7 +7028,7 @@ fn append_library_archive_entry(
 fn append_library_zip_entry(
     writer: &mut ZipWriter<Cursor<Vec<u8>>>,
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
@@ -7398,19 +7041,19 @@ fn append_library_zip_entry(
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             let child_uri = format!("{}/{}", target.uri, name);
-            let child_target = library_target(data_dir, principal_id, &child_uri)?;
+            let child_target = library_target_in_context(data_dir, context, &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
             append_library_zip_entry(
                 writer,
                 data_dir,
-                principal_id,
+                context,
                 &child_target,
                 &child_archive_path,
             )?;
         }
         return Ok(());
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let options = zip_file_options_for_entry(archive_path, bytes.len());
     writer.start_file(zip_archive_entry_name(archive_path, false)?, options)?;
     writer.write_all(&bytes)?;
@@ -7758,12 +7401,9 @@ async fn protected_content_provider_runtime_status(
 
 fn published_source_storage(
     data_dir: &Path,
-    principal_id: &str,
-    target: &LibraryTarget,
+    context: &LibraryContext<'_>,
 ) -> anyhow::Result<&'static str> {
-    if crate::auth::load_principal_root_protection(data_dir, principal_id, &target.localhost_root)?
-        .is_some()
-    {
+    if context.store.is_protected(data_dir, &context.authority)? {
         Ok("protected_principal_root")
     } else {
         Ok("plain_localhost_root")
@@ -7792,13 +7432,13 @@ fn runtime_custody_library_identity_metadata(record: &LibraryPublishRecord) -> O
 
 fn published_content_security(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Value> {
     Ok(json!({
         "schema": "elastos.library.published-content-security/v1",
         "object_uri": target.uri,
-        "source_storage": published_source_storage(data_dir, principal_id, target)?,
+        "source_storage": published_source_storage(data_dir, context)?,
         "published_payload": "plain_content",
         "key_release_required": false,
         "status": "not_required_for_plain_published_content",
@@ -7809,7 +7449,7 @@ fn published_content_security(
 
 fn validate_runtime_custody_publish_input(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     protection: LibraryPublishProtectionRequest,
 ) -> anyhow::Result<LoadedRuntimeCustodyPublishInput> {
@@ -7819,7 +7459,7 @@ fn validate_runtime_custody_publish_input(
     if target_metadata.file_type().is_symlink() || !target_metadata.is_file() {
         bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
     }
-    let _ = (data_dir, principal_id);
+    let _ = (data_dir, context.principal_id());
     Ok(LoadedRuntimeCustodyPublishInput { copies, price })
 }
 
@@ -8792,13 +8432,14 @@ pub(crate) fn cid_is_published_here(data_dir: &Path, cid: &str) -> bool {
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn withdraw_as_alpha25_for_test(data_dir: &Path, principal_id: &str, object_uri: &str) {
-    let mut record = read_publish_record(data_dir, principal_id, object_uri).unwrap();
+    let context = &LibraryContext::existing(data_dir, principal_id).unwrap();
+    let mut record = read_publish_record_in_context(data_dir, context, object_uri).unwrap();
     record.publication_id = None;
     record.unpublished_at = Some(record.published_at + 1);
     let root = crate::auth::principal_localhost_root(principal_id);
-    write_runtime_json(
+    write_runtime_json_with_root_in_context(
         data_dir,
-        principal_id,
+        context,
         &publish_record_uri(&root, object_uri),
         &record,
     )
@@ -8818,7 +8459,14 @@ pub fn reconcile_published_cids(data_dir: &Path) {
         .collect();
     let mut publications = std::collections::BTreeMap::new();
     for principal in &principals {
-        for record in publish_records(data_dir, principal) {
+        let context = match LibraryContext::existing(data_dir, principal) {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!(%error, "library: skipping unresolved publish-record principal");
+                continue;
+            }
+        };
+        for record in publish_records_in_context(data_dir, &context) {
             if record_is_published(&record) {
                 publications.insert(
                     published_index_key(principal, &record),
@@ -8995,19 +8643,17 @@ fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyh
 
 fn library_events(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri_filter: Option<&str>,
     since: Option<u64>,
     limit: Option<usize>,
 ) -> anyhow::Result<Vec<LibraryEvent>> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     let uri_filter = uri_filter
         .map(|uri| clean_library_uri(&root, uri))
         .transpose()?;
     let limit = limit.unwrap_or(64).clamp(1, MAX_LIBRARY_EVENTS);
-    let mut events = read_library_events_with_root(data_dir, principal_id, &root)?;
+    let mut events = read_library_events_with_root_in_context(data_dir, context)?;
     events.retain(|event| {
         since.map(|since| event.at > since).unwrap_or(true)
             && uri_filter
@@ -9596,23 +9242,33 @@ mod tests {
             parent.push_str(&format!("/{level}"));
         }
         for writer in ["copy", "move"] {
-            let from = library_target(
-                dir.path(),
-                principal_id,
-                &format!("{root}/Documents/Source-{writer}"),
-            )
-            .unwrap();
-            let to =
-                library_target(dir.path(), principal_id, &format!("{parent}/{writer}")).unwrap();
+            let from = LibraryContext::existing(dir.path(), principal_id)
+                .and_then(|context| {
+                    library_target_in_context(
+                        dir.path(),
+                        &context,
+                        &format!("{root}/Documents/Source-{writer}"),
+                    )
+                })
+                .unwrap();
+            let to = LibraryContext::existing(dir.path(), principal_id)
+                .and_then(|context| {
+                    library_target_in_context(dir.path(), &context, &format!("{parent}/{writer}"))
+                })
+                .unwrap();
             fs::create_dir_all(&from.path).unwrap();
             // The empty source lands 15 folders deep: allowed.
             rule.tree(&from.path, &to.uri).unwrap();
             // A folder added now would land 16 deep.
             fs::create_dir(from.path.join("late")).unwrap();
             let result = if writer == "copy" {
-                copy_library_directory(dir.path(), principal_id, &rule, &from, &to)
+                LibraryContext::existing(dir.path(), principal_id).and_then(|context| {
+                    copy_library_directory_in_context(dir.path(), &context, &rule, &from, &to)
+                })
             } else {
-                move_library_directory(dir.path(), principal_id, &rule, &from, &to)
+                LibraryContext::existing(dir.path(), principal_id).and_then(|context| {
+                    move_library_directory_in_context(dir.path(), &context, &rule, &from, &to)
+                })
             };
             let message = result.unwrap_err().to_string();
             assert!(
@@ -9848,18 +9504,27 @@ mod tests {
         );
         let root = crate::auth::principal_localhost_root(principal_id);
         let archive_uri = format!("{root}/Documents/Pax.tar");
-        write_library_file_bytes(
+        LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| {
+                write_library_file_bytes_in_context(
+                    dir.path(),
+                    &context,
+                    &archive_uri,
+                    None,
+                    None,
+                    false,
+                    &bytes,
+                )
+            })
+            .unwrap();
+        let target = LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &archive_uri))
+            .unwrap();
+        let whole = extract_library_archive(
             dir.path(),
-            principal_id,
-            &archive_uri,
-            None,
-            None,
-            false,
-            &bytes,
-        )
-        .unwrap();
-        let target = library_target(dir.path(), principal_id, &archive_uri).unwrap();
-        let whole = extract_library_archive(dir.path(), principal_id, &target);
+            &LibraryContext::existing(dir.path(), principal_id).unwrap(),
+            &target,
+        );
         assert_eq!(
             whole.unwrap_err().to_string(),
             "Documents/Pax.tar holds a sparse file entry; Library does not open archives like \
@@ -9963,17 +9628,22 @@ mod tests {
             .unwrap();
         writer.write_all(b"extracted").unwrap();
         let bytes = writer.finish().unwrap().into_inner();
-        write_library_file_bytes(
-            dir.path(),
-            principal_id,
-            &archive_uri,
-            None,
-            None,
-            false,
-            &bytes,
-        )
-        .unwrap();
-        let target = library_target(dir.path(), principal_id, &archive_uri).unwrap();
+        LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| {
+                write_library_file_bytes_in_context(
+                    dir.path(),
+                    &context,
+                    &archive_uri,
+                    None,
+                    None,
+                    false,
+                    &bytes,
+                )
+            })
+            .unwrap();
+        let target = LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &archive_uri))
+            .unwrap();
 
         EXTRACT_BEFORE_WRITE_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(|destination: &Path| {
@@ -9981,20 +9651,27 @@ mod tests {
                 fs::write(destination.join("ok.txt"), b"theirs").unwrap();
             }));
         });
-        let message = extract_library_archive(dir.path(), principal_id, &target)
-            .unwrap_err()
-            .to_string();
+        let message = extract_library_archive(
+            dir.path(),
+            &LibraryContext::existing(dir.path(), principal_id).unwrap(),
+            &target,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             message,
             "Documents/Pack appeared while the archive was being checked, so nothing was \
              extracted. Try again."
         );
-        let theirs = library_target(
-            dir.path(),
-            principal_id,
-            &format!("{root}/Documents/Pack/ok.txt"),
-        )
-        .unwrap();
+        let theirs = LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| {
+                library_target_in_context(
+                    dir.path(),
+                    &context,
+                    &format!("{root}/Documents/Pack/ok.txt"),
+                )
+            })
+            .unwrap();
         assert_eq!(fs::read(&theirs.path).unwrap(), b"theirs");
     }
 
@@ -10659,7 +10336,8 @@ mod tests {
             write["message"], "library create-only write does not accept if_revision",
             "{write}"
         );
-        assert!(!library_target(dir.path(), principal_id, &file_uri)
+        assert!(!LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &file_uri))
             .unwrap()
             .path
             .exists());
@@ -10838,7 +10516,10 @@ mod publish_tests {
         }
 
         fn path(&self, path: &str) -> PathBuf {
-            library_target(self.dir.path(), self.principal, &self.uri(path))
+            LibraryContext::existing(self.dir.path(), self.principal)
+                .and_then(|context| {
+                    library_target_in_context(self.dir.path(), &context, &self.uri(path))
+                })
                 .unwrap()
                 .path
         }
@@ -10959,28 +10640,31 @@ mod publish_tests {
         let uri = home.uri("Documents/film.mp4");
         let mut content_security = default_publish_content_security();
         content_security["published_payload"] = json!(RUNTIME_CUSTODY_PUBLISHED_PAYLOAD);
-        write_publish_record(
-            home.dir.path(),
-            home.principal,
-            &LibraryPublishRecord {
-                schema: "elastos.library.publish-record/v1".to_string(),
-                object_uri: uri.clone(),
-                cid: "bafyprotected".to_string(),
-                published_at: 1,
-                unpublished_at: None,
-                shared_at: None,
-                share_policy: None,
-                share_grants: Vec::new(),
-                content_security,
-                receipt: json!({}),
-                availability: json!({ "status": "local_pinned" }),
-                listing_uri: Some("elastos://bafylisting".to_string()),
-                revision: None,
-                publication_id: None,
-                size_bytes: None,
-            },
-        )
-        .unwrap();
+        LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| {
+                write_publish_record_in_context(
+                    home.dir.path(),
+                    &context,
+                    &LibraryPublishRecord {
+                        schema: "elastos.library.publish-record/v1".to_string(),
+                        object_uri: uri.clone(),
+                        cid: "bafyprotected".to_string(),
+                        published_at: 1,
+                        unpublished_at: None,
+                        shared_at: None,
+                        share_policy: None,
+                        share_grants: Vec::new(),
+                        content_security,
+                        receipt: json!({}),
+                        availability: json!({ "status": "local_pinned" }),
+                        listing_uri: Some("elastos://bafylisting".to_string()),
+                        revision: None,
+                        publication_id: None,
+                        size_bytes: None,
+                    },
+                )
+            })
+            .unwrap();
 
         let repair = home.call("repair", json!({ "uri": uri })).await;
         assert_eq!(repair["status"], "ok", "{repair}");
@@ -11085,7 +10769,7 @@ mod publish_tests {
         let refused = publish_library_uri_locked(
             home.dir.path(),
             &home.registry,
-            home.principal,
+            &LibraryContext::existing(home.dir.path(), home.principal).unwrap(),
             "file:///etc/passwd",
             None,
             None,
@@ -11140,7 +10824,7 @@ mod publish_tests {
             let refused = publish_library_uri_locked(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &LibraryContext::existing(home.dir.path(), home.principal).unwrap(),
                 &home.uri(hidden),
                 None,
                 None,
@@ -11319,7 +11003,10 @@ mod publish_tests {
         );
         assert_eq!(rename["status"], "ok", "{rename}");
         // Whichever ran first, no publication is left at a missing path.
-        for record in plain_publish_records(home.dir.path(), home.principal) {
+        for record in LibraryContext::existing(home.dir.path(), home.principal)
+            .map(|context| plain_publish_records_in_context(home.dir.path(), &context))
+            .unwrap_or_default()
+        {
             assert_eq!(record.object_uri, home.uri("Documents/b.txt"), "{publish}");
         }
         if publish["status"] == "ok" {
@@ -11337,22 +11024,27 @@ mod publish_tests {
         home.write("Documents/post.txt", b"post me").await;
         let uri = home.uri("Documents/post.txt");
         let bind = |request_id: &str, publication_id: &str| {
-            write_runtime_json(
-                home.dir.path(),
-                home.principal,
-                &chat_attach_binding_uri(home.dir.path(), home.principal, request_id).unwrap(),
-                &ChatAttachBinding {
-                    schema: "elastos.library.chat-attach/v1".to_string(),
-                    request_id: request_id.to_string(),
-                    uri: uri.clone(),
-                    if_revision: None,
-                    publication_id: publication_id.to_string(),
-                    bound_at: now_ts(),
-                    name: None,
-                    size_bytes: None,
-                },
-            )
-            .unwrap();
+            LibraryContext::existing(home.dir.path(), home.principal)
+                .and_then(|context| {
+                    write_runtime_json_with_root_in_context(
+                        home.dir.path(),
+                        &context,
+                        &LibraryContext::existing(home.dir.path(), home.principal)
+                            .map(|context| chat_attach_binding_uri(&context, request_id))
+                            .unwrap(),
+                        &ChatAttachBinding {
+                            schema: "elastos.library.chat-attach/v1".to_string(),
+                            request_id: request_id.to_string(),
+                            uri: uri.clone(),
+                            if_revision: None,
+                            publication_id: publication_id.to_string(),
+                            bound_at: now_ts(),
+                            name: None,
+                            size_bytes: None,
+                        },
+                    )
+                })
+                .unwrap();
         };
         let attach = |request_id: &'static str| {
             chat_attach_publication(
@@ -11372,7 +11064,7 @@ mod publish_tests {
             publish_library_uri_locked(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &LibraryContext::existing(home.dir.path(), home.principal).unwrap(),
                 &uri,
                 None,
                 Some("intended-id".to_string()),
@@ -11518,28 +11210,54 @@ mod publish_tests {
             }
         }))
         .unwrap();
-        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| write_publish_record_in_context(home.dir.path(), &context, &record))
+            .unwrap();
 
         arm_move_gap(1);
-        let stopped = move_publish_record(home.dir.path(), home.principal, &from, &to);
+        let stopped =
+            LibraryContext::existing(home.dir.path(), home.principal).and_then(|context| {
+                move_publish_record_in_context(home.dir.path(), &context, &from, &to)
+            });
         assert!(stopped.is_err(), "{stopped:?}");
-        assert!(read_publish_record(home.dir.path(), home.principal, &from).is_err());
-        assert!(read_publish_record(home.dir.path(), home.principal, &to).is_err());
+        assert!(LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| read_publish_record_in_context(home.dir.path(), &context, &from))
+            .is_err());
+        assert!(LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| read_publish_record_in_context(home.dir.path(), &context, &to))
+            .is_err());
         assert!(!cid_is_published_here(home.dir.path(), "cid-move-order"));
 
-        write_publish_record(home.dir.path(), home.principal, &record).unwrap();
+        LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| write_publish_record_in_context(home.dir.path(), &context, &record))
+            .unwrap();
         arm_move_gap(2);
-        let index_stopped = move_publish_record(home.dir.path(), home.principal, &from, &to);
+        let index_stopped =
+            LibraryContext::existing(home.dir.path(), home.principal).and_then(|context| {
+                move_publish_record_in_context(home.dir.path(), &context, &from, &to)
+            });
         assert!(index_stopped.is_err(), "{index_stopped:?}");
-        assert!(read_publish_record(home.dir.path(), home.principal, &from).is_err());
-        let kept = read_publish_record(home.dir.path(), home.principal, &to).unwrap();
+        assert!(LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| read_publish_record_in_context(home.dir.path(), &context, &from))
+            .is_err());
+        let kept = LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| read_publish_record_in_context(home.dir.path(), &context, &to))
+            .unwrap();
         assert_eq!(kept.object_uri, to);
         assert!(record_is_published(&kept));
         assert!(!cid_is_published_here(home.dir.path(), "cid-move-order"));
 
-        move_publish_record(home.dir.path(), home.principal, &to, &later).unwrap();
-        assert!(read_publish_record(home.dir.path(), home.principal, &to).is_err());
-        assert!(read_publish_record(home.dir.path(), home.principal, &later).is_ok());
+        LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| {
+                move_publish_record_in_context(home.dir.path(), &context, &to, &later)
+            })
+            .unwrap();
+        assert!(LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| read_publish_record_in_context(home.dir.path(), &context, &to))
+            .is_err());
+        assert!(LibraryContext::existing(home.dir.path(), home.principal)
+            .and_then(|context| read_publish_record_in_context(home.dir.path(), &context, &later))
+            .is_ok());
         assert!(cid_is_published_here(home.dir.path(), "cid-move-order"));
     }
 }
@@ -11715,12 +11433,15 @@ mod r5a_tests {
                 .is_ok_and(|value| value["deleted_count"] == 1),
             "{result:?}"
         );
-        let events = read_library_events_with_root(
-            agent.path(),
-            r4_fixture::AGENT_ID,
-            r4_fixture::AGENT_ROOT,
-        )
-        .unwrap();
+        let events = LibraryContext::existing(agent.path(), r4_fixture::AGENT_ID)
+            .and_then(|context| {
+                anyhow::ensure!(
+                    context.root() == r4_fixture::AGENT_ROOT,
+                    "Library context root mismatch"
+                );
+                read_library_events_with_root_in_context(agent.path(), &context)
+            })
+            .unwrap();
         assert_eq!(
             events.last().unwrap().uri,
             format!("{}/.Trash", r4_fixture::AGENT_ROOT)
@@ -11765,38 +11486,37 @@ mod r5a_tests {
         let kept_path = rooted_localhost_fs_path(agent.path(), kept_uri).unwrap();
         fs::create_dir_all(kept_path.parent().unwrap()).unwrap();
         fs::write(&kept_path, b"kept-published").unwrap();
-        write_trash_record(
-            agent.path(),
-            r4_fixture::AGENT_ID,
-            &LibraryTrashRecord {
+        LibraryContext::existing(agent.path(), r4_fixture::AGENT_ID).and_then(|context| write_trash_record_in_context(agent.path(), &context , &LibraryTrashRecord {
                 schema: LIBRARY_TRASH_RECORD_SCHEMA.into(),
                 trash_uri: kept_uri.into(),
                 original_uri: "localhost://UsersAI/ba287e12925d9408db0f24e3/Documents/kept.txt"
                     .into(),
                 original_name: "kept.txt".into(),
                 trashed_at: 1,
-            },
-        )
+            }))
         .unwrap();
         let kept_record_path = rooted_localhost_fs_path(agent.path(), kept_record_uri).unwrap();
         assert!(
             kept_record_path.is_file(),
             "trash record was not seeded at the literal path"
         );
-        write_runtime_json(
-            agent.path(),
-            r4_fixture::AGENT_ID,
-            kept_publish_uri,
-            &json!({
-                "schema": "elastos.library.publish/v1",
-                "object_uri": kept_uri,
-                "cid": "cid-r5b-kept",
-                "published_at": 1,
-                "receipt": {},
-                "availability": {},
-            }),
-        )
-        .unwrap();
+        LibraryContext::existing(agent.path(), r4_fixture::AGENT_ID)
+            .and_then(|context| {
+                write_runtime_json_with_root_in_context(
+                    agent.path(),
+                    &context,
+                    kept_publish_uri,
+                    &json!({
+                        "schema": "elastos.library.publish/v1",
+                        "object_uri": kept_uri,
+                        "cid": "cid-r5b-kept",
+                        "published_at": 1,
+                        "receipt": {},
+                        "availability": {},
+                    }),
+                )
+            })
+            .unwrap();
         let refused = handle_library_request(
             agent.path(),
             ObjectProviderRequest::EmptyTrash {
@@ -11827,18 +11547,14 @@ mod r5a_tests {
         let gone_path = rooted_localhost_fs_path(clear.path(), gone_uri).unwrap();
         fs::create_dir_all(gone_path.parent().unwrap()).unwrap();
         fs::write(&gone_path, b"gone-trash").unwrap();
-        write_trash_record(
-            clear.path(),
-            r4_fixture::AGENT_ID,
-            &LibraryTrashRecord {
+        LibraryContext::existing(clear.path(), r4_fixture::AGENT_ID).and_then(|context| write_trash_record_in_context(clear.path(), &context , &LibraryTrashRecord {
                 schema: LIBRARY_TRASH_RECORD_SCHEMA.into(),
                 trash_uri: gone_uri.into(),
                 original_uri: "localhost://UsersAI/ba287e12925d9408db0f24e3/Documents/gone.txt"
                     .into(),
                 original_name: "gone.txt".into(),
                 trashed_at: 1,
-            },
-        )
+            }))
         .unwrap();
         let gone_record_path = rooted_localhost_fs_path(clear.path(), gone_record_uri).unwrap();
         assert!(
@@ -11869,12 +11585,15 @@ mod r5a_tests {
         ] {
             let dir = home(kind);
             let uri = format!("{root}/.AppData/LocalHost/.Runtime/Library/R5a/write.json");
-            let result = write_runtime_json(
-                dir.path(),
-                r4_fixture::principal_id(kind),
-                &uri,
-                &json!({"site": 3}),
-            );
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    write_runtime_json_with_root_in_context(
+                        dir.path(),
+                        &context,
+                        &uri,
+                        &json!({"site": 3}),
+                    )
+                });
             assert!(result.is_ok(), "{root}: {result:?}");
             let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
             assert!(path.is_file(), "{uri}");
@@ -11882,7 +11601,9 @@ mod r5a_tests {
         let absent = tempfile::tempdir().unwrap();
         let uri = format!("{}/R5a/write.json", r4_fixture::HUMAN_ROOT);
         let decoy = id_rule_decoy(absent.path(), &uri, b"id-rule json");
-        let result = write_runtime_json(absent.path(), r4_fixture::ID, &uri, &json!({}));
+        let result = LibraryContext::existing(absent.path(), r4_fixture::ID).and_then(|context| {
+            write_runtime_json_with_root_in_context(absent.path(), &context, &uri, &json!({}))
+        });
         assert!(
             result
                 .as_ref()
@@ -11913,7 +11634,9 @@ mod r5a_tests {
             )
             .unwrap();
             let result: anyhow::Result<Value> =
-                read_runtime_json(dir.path(), r4_fixture::principal_id(kind), &uri);
+                LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind)).and_then(
+                    |context| read_runtime_json_with_root_in_context(dir.path(), &context, &uri),
+                );
             assert!(
                 result.as_ref().is_ok_and(|value| value["site"] == 4),
                 "{uri}: {result:?}"
@@ -11922,7 +11645,9 @@ mod r5a_tests {
         let absent = tempfile::tempdir().unwrap();
         let uri = format!("{}/R5a/read.json", r4_fixture::HUMAN_ROOT);
         let decoy = id_rule_decoy(absent.path(), &uri, br#"{"site":4}"#);
-        let result = read_runtime_json::<Value>(absent.path(), r4_fixture::ID, &uri);
+        let result = LibraryContext::existing(absent.path(), r4_fixture::ID).and_then(|context| {
+            read_runtime_json_with_root_in_context::<Value>(absent.path(), &context, &uri)
+        });
         assert!(
             result.is_err(),
             "read an unstored principal's JSON: {result:?}"
@@ -11937,23 +11662,8 @@ mod r5a_tests {
     }
 
     #[cfg(unix)]
-    #[derive(Clone)]
-    struct WarningWriter(Arc<Mutex<Vec<u8>>>);
-
-    #[cfg(unix)]
-    impl std::io::Write for WarningWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn publish_records_uses_stored_root_and_skips_unresolved_principals() {
+    fn publish_records_uses_stored_root_and_refuses_unresolved_principals() {
         for (kind, root) in [
             (PrincipalKind::Agent, r4_fixture::AGENT_ROOT),
             (PrincipalKind::Human, r4_fixture::HUMAN_ROOT),
@@ -11977,7 +11687,9 @@ mod r5a_tests {
                 &serde_json::to_vec(&record).unwrap(),
             )
             .unwrap();
-            let records = publish_records(dir.path(), r4_fixture::principal_id(kind));
+            let records = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .map(|context| publish_records_in_context(dir.path(), &context))
+                .unwrap_or_default();
             assert_eq!(records.len(), 1, "{root}");
             assert_eq!(records[0].object_uri, format!("{root}/Documents/r5a.txt"));
         }
@@ -11992,25 +11704,16 @@ mod r5a_tests {
         }))
         .unwrap();
         let decoy = id_rule_decoy(absent.path(), &uri, &bytes);
-        let warnings = Arc::new(Mutex::new(Vec::new()));
-        let writer = WarningWriter(warnings.clone());
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .without_time()
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
-        });
-        // An unresolved principal returns before this directory is read.
-        assert!(!runtime_json_dir_reads(absent.path()).contains(&dir_uri));
-        let warning = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();
+        let result = LibraryContext::existing(absent.path(), r4_fixture::ID)
+            .map(|context| publish_records_in_context(absent.path(), &context));
         assert!(
-            warning.contains("skipping unresolved publish-record principal")
-                && warning.contains("has no stored record"),
-            "{warning}"
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("has no stored record")),
+            "{result:?}"
         );
+        // Admission refuses before the records directory is read.
+        assert!(!runtime_json_dir_reads(absent.path()).contains(&dir_uri));
         decoy.untouched();
     }
 
@@ -12034,7 +11737,8 @@ mod r5a_tests {
         ] {
             let dir = home(kind);
             let record = trash(root);
-            let result = write_trash_record(dir.path(), r4_fixture::principal_id(kind), &record);
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| write_trash_record_in_context(dir.path(), &context, &record));
             let uri = trash_record_uri(root, &record.trash_uri);
             assert!(
                 result.is_ok()
@@ -12048,7 +11752,8 @@ mod r5a_tests {
         let record = trash(r4_fixture::HUMAN_ROOT);
         let id_uri = trash_record_uri(r4_fixture::HUMAN_ROOT, &record.trash_uri);
         let id_path = seed_id_rule_file(dir.path(), &id_uri, b"id-rule trash record");
-        let result = write_trash_record(dir.path(), r4_fixture::ID, &record);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| write_trash_record_in_context(dir.path(), &context, &record));
         assert!(
             result
                 .as_ref()
@@ -12075,12 +11780,13 @@ mod r5a_tests {
         ] {
             let dir = home(kind);
             let record = trash(root);
-            write_trash_record(dir.path(), r4_fixture::principal_id(kind), &record).unwrap();
-            let result = read_trash_record(
-                dir.path(),
-                r4_fixture::principal_id(kind),
-                &record.trash_uri,
-            );
+            LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| write_trash_record_in_context(dir.path(), &context, &record))
+                .unwrap();
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    read_trash_record_in_context(dir.path(), &context, &record.trash_uri)
+                });
             assert!(
                 result
                     .as_ref()
@@ -12093,7 +11799,9 @@ mod r5a_tests {
         let id_uri = trash_record_uri(r4_fixture::HUMAN_ROOT, &record.trash_uri);
         let bytes = serde_json::to_vec(&record).unwrap();
         let id_path = seed_id_rule_file(dir.path(), &id_uri, &bytes);
-        let result = read_trash_record(dir.path(), r4_fixture::ID, &record.trash_uri);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID).and_then(|context| {
+            read_trash_record_in_context(dir.path(), &context, &record.trash_uri)
+        });
         assert!(
             result
                 .as_ref()
@@ -12114,22 +11822,25 @@ mod r5a_tests {
         ] {
             let dir = home(kind);
             let record = trash(root);
-            write_trash_record(dir.path(), r4_fixture::principal_id(kind), &record).unwrap();
+            LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| write_trash_record_in_context(dir.path(), &context, &record))
+                .unwrap();
             let uri = trash_record_uri(root, &record.trash_uri);
             let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
             assert!(path.is_file(), "{uri}");
-            let result = remove_trash_record(
-                dir.path(),
-                r4_fixture::principal_id(kind),
-                &record.trash_uri,
-            );
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    remove_trash_record_in_context(dir.path(), &context, &record.trash_uri)
+                });
             assert!(result.is_ok() && !path.exists(), "{uri}: {result:?}");
         }
         let dir = tempfile::tempdir().unwrap();
         let record = trash(r4_fixture::HUMAN_ROOT);
         let id_uri = trash_record_uri(r4_fixture::HUMAN_ROOT, &record.trash_uri);
         let id_path = seed_id_rule_file(dir.path(), &id_uri, b"id-rule trash record");
-        let result = remove_trash_record(dir.path(), r4_fixture::ID, &record.trash_uri);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID).and_then(|context| {
+            remove_trash_record_in_context(dir.path(), &context, &record.trash_uri)
+        });
         assert!(
             result
                 .as_ref()
@@ -12164,12 +11875,15 @@ mod r5a_tests {
             let dir = home(kind);
             let record = published(root);
             let uri = publish_record_uri(root, &record.object_uri);
-            write_runtime_json(dir.path(), r4_fixture::principal_id(kind), &uri, &record).unwrap();
-            let result = read_publish_record(
-                dir.path(),
-                r4_fixture::principal_id(kind),
-                &record.object_uri,
-            );
+            LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    write_runtime_json_with_root_in_context(dir.path(), &context, &uri, &record)
+                })
+                .unwrap();
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    read_publish_record_in_context(dir.path(), &context, &record.object_uri)
+                });
             assert!(
                 result
                     .as_ref()
@@ -12182,7 +11896,9 @@ mod r5a_tests {
         let id_uri = publish_record_uri(r4_fixture::HUMAN_ROOT, &record.object_uri);
         let bytes = serde_json::to_vec(&record).unwrap();
         let id_path = seed_id_rule_file(dir.path(), &id_uri, &bytes);
-        let result = read_publish_record(dir.path(), r4_fixture::ID, &record.object_uri);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID).and_then(|context| {
+            read_publish_record_in_context(dir.path(), &context, &record.object_uri)
+        });
         assert!(
             result
                 .as_ref()
@@ -12204,7 +11920,8 @@ mod r5a_tests {
             let dir = home(kind);
             let record = published(root);
             let uri = publish_record_uri(root, &record.object_uri);
-            let result = write_publish_record(dir.path(), r4_fixture::principal_id(kind), &record);
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| write_publish_record_in_context(dir.path(), &context, &record));
             assert!(
                 result.is_ok()
                     && rooted_localhost_fs_path(dir.path(), &uri)
@@ -12217,7 +11934,8 @@ mod r5a_tests {
         let record = published(r4_fixture::HUMAN_ROOT);
         let id_uri = publish_record_uri(r4_fixture::HUMAN_ROOT, &record.object_uri);
         let id_path = seed_id_rule_file(dir.path(), &id_uri, b"id-rule publish record");
-        let result = write_publish_record(dir.path(), r4_fixture::ID, &record);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| write_publish_record_in_context(dir.path(), &context, &record));
         assert!(
             result
                 .as_ref()
@@ -12241,7 +11959,8 @@ mod r5a_tests {
         let before = br#"{"schema":"elastos.library.published-cids/v1","publications":{}}"#;
         fs::write(&index_path, before).unwrap();
         let record = published(r4_fixture::HUMAN_ROOT);
-        let result = write_publish_record(dir.path(), r4_fixture::ID, &record);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| write_publish_record_in_context(dir.path(), &context, &record));
         assert!(
             result
                 .as_ref()
@@ -12265,21 +11984,26 @@ mod r5a_tests {
             let dir = home(kind);
             let record = published(root);
             let uri = publish_record_uri(root, &record.object_uri);
-            write_runtime_json(dir.path(), r4_fixture::principal_id(kind), &uri, &record).unwrap();
+            LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    write_runtime_json_with_root_in_context(dir.path(), &context, &uri, &record)
+                })
+                .unwrap();
             let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
             assert!(path.is_file(), "{uri}");
-            let result = remove_publish_record(
-                dir.path(),
-                r4_fixture::principal_id(kind),
-                &record.object_uri,
-            );
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    remove_publish_record_in_context(dir.path(), &context, &record.object_uri)
+                });
             assert!(result.is_ok() && !path.exists(), "{uri}: {result:?}");
         }
         let dir = tempfile::tempdir().unwrap();
         let record = published(r4_fixture::HUMAN_ROOT);
         let id_uri = publish_record_uri(r4_fixture::HUMAN_ROOT, &record.object_uri);
         let id_path = seed_id_rule_file(dir.path(), &id_uri, b"id-rule publish record");
-        let result = remove_publish_record(dir.path(), r4_fixture::ID, &record.object_uri);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID).and_then(|context| {
+            remove_publish_record_in_context(dir.path(), &context, &record.object_uri)
+        });
         assert!(
             result
                 .as_ref()
@@ -12314,21 +12038,17 @@ mod r5a_tests {
             (PrincipalKind::Human, r4_fixture::HUMAN_ROOT),
         ] {
             let dir = home(kind);
-            write_library_events_with_root(
-                dir.path(),
-                r4_fixture::principal_id(kind),
-                root,
-                &[event(root)],
-            )
-            .unwrap();
+            LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    anyhow::ensure!(context.root() == root, "Library context root mismatch");
+                    write_library_events_with_root_in_context(dir.path(), &context, &[event(root)])
+                })
+                .unwrap();
             let filter = format!("{root}/Documents/e.txt");
-            let result = library_events(
-                dir.path(),
-                r4_fixture::principal_id(kind),
-                Some(&filter),
-                None,
-                None,
-            );
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| {
+                    library_events(dir.path(), &context, Some(&filter), None, None)
+                });
             assert!(
                 result
                     .as_ref()
@@ -12343,7 +12063,8 @@ mod r5a_tests {
             serde_json::to_string(&event(r4_fixture::HUMAN_ROOT)).unwrap()
         );
         let id_path = seed_id_rule_file(dir.path(), &id_uri, bytes.as_bytes());
-        let result = library_events(dir.path(), r4_fixture::ID, None, None, None);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| library_events(dir.path(), &context, None, None, None));
         assert!(
             result
                 .as_ref()
@@ -12364,13 +12085,16 @@ mod r5a_tests {
         let agent = home(PrincipalKind::Agent);
         let doc_uri = "localhost://UsersAI/ba287e12925d9408db0f24e3/Documents/e.txt";
         let log_uri = "localhost://UsersAI/ba287e12925d9408db0f24e3/.AppData/LocalHost/.Runtime/Library/events.jsonl";
-        let result = append_library_event(
-            agent.path(),
-            r4_fixture::AGENT_ID,
-            "note",
-            doc_uri,
-            json!({ "marker": "r5b-append" }),
-        );
+        let result =
+            LibraryContext::existing(agent.path(), r4_fixture::AGENT_ID).and_then(|context| {
+                append_library_event_in_context(
+                    agent.path(),
+                    &context,
+                    "note",
+                    doc_uri,
+                    json!({ "marker": "r5b-append" }),
+                )
+            });
         let log_path = rooted_localhost_fs_path(agent.path(), log_uri).unwrap();
         let logged = crate::auth::read_principal_root_object(
             agent.path(),
@@ -12394,13 +12118,15 @@ mod r5a_tests {
         let absent = tempfile::tempdir().unwrap();
         let id_log_uri = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.AppData/LocalHost/.Runtime/Library/events.jsonl";
         let id_path = seed_id_rule_file(absent.path(), id_log_uri, b"id-rule event log");
-        let refused = append_library_event(
-            absent.path(),
-            r4_fixture::ID,
-            "note",
-            doc_uri,
-            json!({ "marker": "r5b-append" }),
-        );
+        let refused = LibraryContext::existing(absent.path(), r4_fixture::ID).and_then(|context| {
+            append_library_event_in_context(
+                absent.path(),
+                &context,
+                "note",
+                doc_uri,
+                json!({ "marker": "r5b-append" }),
+            )
+        });
         assert!(
             refused
                 .as_ref()
@@ -12489,8 +12215,8 @@ mod r5a_tests {
             (PrincipalKind::Human, r4_fixture::HUMAN_ROOT),
         ] {
             let dir = home(kind);
-            let result =
-                chat_attach_binding_uri(dir.path(), r4_fixture::principal_id(kind), "r5b-attach");
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .map(|context| chat_attach_binding_uri(&context, "r5b-attach"));
             assert!(
                 result.as_ref().is_ok_and(|uri| uri.starts_with(&format!(
                     "{root}/.AppData/LocalHost/.Runtime/Library/ChatAttach/"
@@ -12504,7 +12230,8 @@ mod r5a_tests {
             "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.AppData/LocalHost/.Runtime/Library/ChatAttach/8fef004934571f09cf782aad202bffc7b697cb5556927323270becfd7073c080.json",
             b"id-rule attach",
         );
-        let result = chat_attach_binding_uri(dir.path(), r4_fixture::ID, "r5b-attach");
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .map(|context| chat_attach_binding_uri(&context, "r5b-attach"));
         assert!(
             result
                 .as_ref()
@@ -12522,7 +12249,8 @@ mod r5a_tests {
             (PrincipalKind::Human, r4_fixture::HUMAN_ROOT),
         ] {
             let dir = home(kind);
-            let result = localhost_space_pointer_object(dir.path(), r4_fixture::principal_id(kind));
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| localhost_space_pointer_object(dir.path(), &context));
             assert!(
                 result.as_ref().is_ok_and(|object| object.uri == root),
                 "{root}: {result:?}"
@@ -12530,7 +12258,8 @@ mod r5a_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let decoy = id_rule_decoy(dir.path(), r4_fixture::HUMAN_ROOT, b"id-rule space");
-        let result = localhost_space_pointer_object(dir.path(), r4_fixture::ID);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| localhost_space_pointer_object(dir.path(), &context));
         assert!(
             result
                 .as_ref()
@@ -12549,7 +12278,8 @@ mod r5a_tests {
         ] {
             let dir = home(kind);
             let uri = format!("{root}/Documents/a.txt");
-            let result = library_target(dir.path(), r4_fixture::principal_id(kind), &uri);
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| library_target_in_context(dir.path(), &context, &uri));
             assert!(
                 result.as_ref().is_ok_and(|target| target.uri == uri),
                 "{root}: {}",
@@ -12563,7 +12293,8 @@ mod r5a_tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = format!("{}/Documents/a.txt", r4_fixture::HUMAN_ROOT);
         let decoy = id_rule_decoy(dir.path(), &uri, b"id-rule target");
-        let result = library_target(dir.path(), r4_fixture::ID, &uri);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &uri));
         assert!(
             result
                 .as_ref()
@@ -12636,31 +12367,17 @@ mod r5a_tests {
         let trash = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.Trash/p.txt";
         let parent = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/Pictures";
         match op {
-            "publish" => block(library_publish(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
-                file,
-                None,
-                None,
-                None,
-            ))
-            .map(|_| ()),
-            "unpublish" => block(library_unpublish(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
-                file,
-                None,
-            ))
-            .map(|_| ()),
-            "repair" => block(library_repair(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
-                file,
-            ))
-            .map(|_| ()),
+            "publish" | "unpublish" | "repair" => {
+                let response = block(handle_object_provider_runtime_request(
+                    dir,
+                    Arc::new(ProviderRegistry::new()),
+                    &json!({"op": op, "principal_id": r4_fixture::ID, "uri": file}),
+                ));
+                if response["status"] == "error" {
+                    bail!("{}", response["message"].as_str().unwrap());
+                }
+                Ok(())
+            }
             "chat_attach" => {
                 let registry = ProviderRegistry::new();
                 block(chat_attach_publication(
@@ -12880,3 +12597,6 @@ mod windows_published_index_refusal {
 
 #[cfg(all(test, unix))]
 mod context_tests;
+
+#[cfg(all(test, unix))]
+mod coordinator_tests;
