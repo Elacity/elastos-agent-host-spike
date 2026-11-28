@@ -7640,7 +7640,7 @@ fn main() {
         let err = localhost_provider_bridge_config(root, &device_key).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Users/cross.bin could not be written. The private directory must be on the same volume as the Home, then restart."
+            "Users/cross.bin could not be written: it is on another volume than identity/localhost-file-migration, and a rewrite cannot cross volumes. Move what is in Users into a plain folder with the same name on the Home folder's volume, then restart."
         );
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         assert_eq!(fs::read(&cross).unwrap(), planted);
@@ -7690,6 +7690,55 @@ fn main() {
         }
         let _detach = Detach(users.clone());
         prove_temp_on_the_targets_file_system(root.path());
+
+        // Follow the remedy: Users becomes a plain folder on the Home's volume.
+        let cross = users.join("cross.bin");
+        let kept = fs::read(&cross).unwrap();
+        let detached = std::process::Command::new("hdiutil")
+            .arg("detach")
+            .arg(&users)
+            .output()
+            .unwrap();
+        assert!(
+            detached.status.success(),
+            "{}",
+            String::from_utf8_lossy(&detached.stderr)
+        );
+        fs::create_dir_all(&users).unwrap();
+        fs::write(&cross, &kept).unwrap();
+        let device_key = [0x93; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        localhost_provider_bridge_config(root.path(), &device_key).unwrap();
+        assert_envelope_opens_with_exactly_one_key(&cross, b"cross", &device_key, &file_key);
+    }
+
+    /// The cross-volume refusal on every Unix, Linux CI included: the temp
+    /// goes, the original stays, the sentence names the file, the private
+    /// directory and the remedy, and the next start migrates the file.
+    #[test]
+    fn a_cross_volume_rewrite_is_refused_by_name_on_every_unix() {
+        let _guard = LocalAppsGuard::lock();
+        let _clear = ClearLocalhostMigrationFaults;
+        let device_key = [0x76; 32];
+        let file_key = expected_localhost_file_key(&device_key);
+        let root = TempDir::new().unwrap();
+        let note = root.path().join("Users/note.bin");
+        let planted = plant_device_envelope(&note, &device_key, b"kept");
+        set_localhost_migration_write_error(Some(libc::EXDEV));
+        let err = localhost_provider_bridge_config(root.path(), &device_key).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Users/note.bin could not be written: it is on another volume than identity/localhost-file-migration, and a rewrite cannot cross volumes. Put Users/note.bin and identity/localhost-file-migration on one volume, then restart."
+        );
+        assert_eq!(fs::read(&note).unwrap(), planted);
+        let private = root.path().join("identity/localhost-file-migration");
+        for entry in fs::read_dir(&private).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert_eq!(name, "journal", "temp left behind: {name:?}");
+        }
+        set_localhost_migration_write_error(None);
+        localhost_provider_bridge_config(root.path(), &device_key).unwrap();
+        assert_envelope_opens_with_exactly_one_key(&note, b"kept", &device_key, &file_key);
     }
 
     #[test]
@@ -11505,7 +11554,7 @@ fn main() {
         expect_refusal(
             root.path(),
             &device_key,
-            "identity/localhost-file-migration/journal names a path outside the private directory. Move the journal out of the folder, then restart.",
+            "identity/localhost-file-migration/journal names a path outside the Home folder. Move the journal out of the folder, then restart.",
             true,
         );
         assert_bytes(&keeper, b"keep-me");
@@ -11540,7 +11589,7 @@ fn main() {
         expect_refusal(
             root.path(),
             &device_key,
-            "identity/localhost-file-migration/journal names a path outside the private directory. Move the journal out of the folder, then restart.",
+            "identity/localhost-file-migration/journal names a path outside the Home folder. Move the journal out of the folder, then restart.",
             true,
         );
         assert_bytes(&keeper, b"keep-me");

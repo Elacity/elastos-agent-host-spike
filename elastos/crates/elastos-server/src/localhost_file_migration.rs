@@ -73,13 +73,13 @@
 //! inode-conditional rename. Every rewrite temp lives in
 //! `identity/localhost-file-migration`. The name is a counter. A journal in
 //! that directory maps the counter to the original path. Rename stays on the
-//! original's filesystem. A different filesystem is refused by name. The
-//! private directory must be on the same volume as the Home, and the original
-//! stays. Cleanup and crash recovery read and delete only in that directory.
-//! A journal that names an absolute path, a parent path, or a symlinked entry
-//! refuses, and cleanup deletes nothing. A partial or unreadable temp there is
-//! removed, and the next walk migrates the original again. A file in a user
-//! root keeps its name and its bytes.
+//! original's filesystem. A different filesystem is refused by name: the
+//! sentence names the file, the private directory, and the folder that is a
+//! separate volume, and the original stays. Cleanup and crash recovery read
+//! and delete only in that directory. A journal that names an absolute path,
+//! a parent path, or a symlinked entry refuses, and cleanup deletes nothing.
+//! A partial or unreadable temp there is removed, and the next walk migrates
+//! the original again. A file in a user root keeps its name and its bytes.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -485,7 +485,7 @@ fn localhost_refused(path: &Path, why: &str) -> anyhow::Error {
     }
     if why == "escapes" {
         return anyhow::anyhow!(
-            "{rel} names a path outside the private directory. Move the journal out of the folder, then restart."
+            "{rel} names a path outside the Home folder. Move the journal out of the folder, then restart."
         );
     }
     let (cause, remedy) = if why.contains("directory link") {
@@ -545,11 +545,44 @@ fn localhost_write_refused(path: &Path, io_text: &str) -> anyhow::Error {
     )
 }
 
+/// The highest folder from the Home down to `dir` that is a separate volume.
+#[cfg(unix)]
+fn separate_volume(dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = MIGRATION_ROOT.with(|slot| slot.borrow().clone());
+    let home = std::fs::metadata(&root).ok()?.dev();
+    let mut at = root.clone();
+    for part in dir.strip_prefix(&root).ok()?.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).ok()?.dev() != home {
+            return Some(at);
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 fn localhost_volume_refused(path: &Path) -> anyhow::Error {
     let rel = relative_path(path);
+    let private = migration_private_dir().unwrap_or_default();
+    let mut moved: Vec<String> = [
+        path.parent().and_then(separate_volume),
+        separate_volume(&private),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| relative_path(&dir))
+    .collect();
+    moved.dedup();
+    let private = relative_path(&private);
+    let remedy = match moved.as_slice() {
+        [] => format!("Put {rel} and {private} on one volume"),
+        [one] => format!("Move what is in {one} into a plain folder with the same name on the Home folder's volume"),
+        _ => format!("Move what is in {} into plain folders with the same names on the Home folder's volume", moved.join(" and ")),
+    };
     anyhow::anyhow!(
-        "{rel} could not be written. The private directory must be on the same volume as the Home, then restart."
+        "{rel} could not be written: it is on another volume than {private}, and a rewrite cannot cross volumes. {remedy}, then restart."
     )
 }
 
