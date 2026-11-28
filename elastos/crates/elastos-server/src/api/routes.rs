@@ -1071,33 +1071,74 @@ pub(crate) mod tests {
         assert!(err.1.contains("not authorized"));
     }
 
-    /// `POST /api/capsules` with a launch grant, for a pinned manifest: the
-    /// handler's own manifest parse refuses it, before the grant is looked at.
-    #[test]
-    fn a_launch_with_a_grant_stops_at_its_manifest_parse_for_a_pinned_requirement() {
-        use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
-        let dir = tempfile::tempdir().unwrap();
-        let capsule_dir = write_fixture_capsule(dir.path(), PINNED_MANIFEST);
-        let grant = Some("any-grant".to_string());
-        let err =
-            principal_from_launch_request(Some(dir.path()), &capsule_dir, None, grant).unwrap_err();
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-        let expected =
-            "launch_name_not_walked: parse the launching capsule's manifest: unknown field `cid`";
-        assert!(err.1.starts_with(expected), "{}", err.1);
-    }
-
-    /// A grantless folder still walks before launch. The pinned manifest is
-    /// refused at that walk, so the launch entry is never reached.
+    /// `POST /api/capsules` with a launch grant, for a pinned manifest. The
+    /// walk accepts the pin, so the grant is checked against this Home's
+    /// gateway identity, and the handler's own manifest parse then refuses it.
     #[tokio::test]
-    async fn a_launch_without_a_grant_stops_at_the_walk_for_a_pinned_requirement() {
+    async fn a_launch_with_a_grant_stops_at_its_manifest_parse_for_a_pinned_requirement() {
         use crate::runtime::tests::{test_runtime, write_fixture_capsule, PINNED_MANIFEST};
         let (runtime, temp) = test_runtime().await;
+        let capsule_dir = write_fixture_capsule(temp.path(), PINNED_MANIFEST);
+        let context = gateway::bind_device_session_grant(temp.path(), &["pinned-fixture"]).unwrap();
+        let grant =
+            gateway::issue_home_launch_token_with_context(temp.path(), "pinned-fixture", &context)
+                .unwrap();
+        let audit_log = std::sync::Arc::new(AuditLog::new());
+        let response = launch_capsule(
+            Extension(std::sync::Arc::new(runtime)),
+            Extension(audit_log.clone()),
+            Extension(Some(temp.path().to_path_buf())),
+            Json(LaunchRequest {
+                path: capsule_dir.to_string_lossy().into_owned(),
+                principal_id: None,
+                launch_grant: Some(grant),
+                agent_id: None,
+            }),
+        )
+        .await;
+        let Err((status, message)) = response else {
+            panic!("a pinned manifest was launched");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let expected = "Invalid manifest: Failed to parse capsule.json: unknown field `cid`";
+        assert!(message.starts_with(expected), "{message}");
+        assert!(audit_log.recent_events(2).is_empty());
+    }
+
+    /// A grantless folder walks before launch. The requirement is written the
+    /// way the product writes one (`name` and `kind`), so the manifest parses,
+    /// the folder walk runs, and the start refuses that requirement by name.
+    #[tokio::test]
+    async fn a_launch_without_a_grant_stops_at_the_walk_for_a_pinned_requirement() {
+        use crate::runtime::tests::{quiet_component, test_runtime};
+        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
+        let (runtime, temp) = test_runtime().await;
+        let key = SigningKey::from_bytes(&[0x44; 32]);
         runtime
-            .configure_capsule_admission(temp.path(), &[], true)
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
             .await
             .unwrap();
-        let capsule_dir = write_fixture_capsule(temp.path(), PINNED_MANIFEST);
+        let mut value: serde_json::Value = serde_json::from_str(
+            &crate::runtime::tests::component_manifest_json("pinned-fixture"),
+        )
+        .unwrap();
+        value["requires"] = serde_json::json!([{"name": "viewer", "kind": "capsule"}]);
+        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_value(value).unwrap();
+        let wasm = quiet_component();
+        sign_capsule(&key, &mut manifest, &hash_content(&wasm)).unwrap();
+        let capsule_dir = temp.path().join("pinned-fixture");
+        std::fs::create_dir_all(&capsule_dir).unwrap();
+        let entrypoint = manifest.entrypoint.clone();
+        std::fs::write(
+            capsule_dir.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(capsule_dir.join(&entrypoint), &wasm).unwrap();
         let audit_log = std::sync::Arc::new(AuditLog::new());
         let response = launch_capsule(
             Extension(std::sync::Arc::new(runtime)),
@@ -1115,8 +1156,7 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected =
-            "launch_name_not_walked: parse the launching capsule's manifest: unknown field `cid`";
+        let expected = "Invalid manifest: bundle_requirement_unpinned: viewer";
         assert!(message.starts_with(expected), "{message}");
         assert!(audit_log.recent_events(2).is_empty());
     }
