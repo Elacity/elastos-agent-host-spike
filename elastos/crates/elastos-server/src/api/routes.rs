@@ -9294,6 +9294,75 @@ pub(crate) mod tests {
         assert!(runtime.list_capsules().await.is_empty());
     }
 
+    /// A Home with no capsule records still refuses an unpinned requirement
+    /// at agent launch. The walk does not skip that name.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn an_agent_launch_without_records_refuses_an_unpinned_requirement() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+        let (runtime, temp) = crate::runtime::tests::test_runtime().await;
+        let folder = temp.path().join("host");
+        std::fs::create_dir(&folder).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(
+            &crate::runtime::tests::component_manifest_json("http-closure"),
+        )
+        .unwrap();
+        manifest["requires"] = serde_json::json!([{
+            "name": "loose",
+            "kind": "capsule"
+        }]);
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join(manifest["entrypoint"].as_str().unwrap()),
+            crate::runtime::tests::quiet_component(),
+        )
+        .unwrap();
+        let runtime = Arc::new(runtime);
+        let app = axum::Router::new()
+            .route("/api/capsules", post(launch_capsule))
+            .layer(Extension(Some(temp.path().to_owned())))
+            .layer(Extension(Arc::new(AuditLog::new())))
+            .layer(Extension(runtime.clone()));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/capsules")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "path": folder,
+                    "agent_id": "agent:v2:0123456789abcdef0123456789abcdef"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("bundle_requirement_unpinned") && text.contains("loose"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("launch grant"),
+            "the walk let an unpinned requirement through: {text}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
     /// On a build that cannot walk a launch closure, a requirement is refused
     /// before the capsule starts. Unix builds check that closure instead.
     #[cfg(any(not(unix), elastos_unsupported_os_check))]

@@ -377,11 +377,13 @@ pub(crate) fn manifest_signed_by_release(
 }
 
 /// The install closure, over the bytes [`walk_launch`] already read.
+/// An unpinned requirement is refused here. A launch grant is minted only
+/// after [`verify_agent_host`], which refuses that requirement, so a Home
+/// with no capsule records does not skip the name on this walk.
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
-    let records_absent = release.is_none() && !crate::capsule_record::REQUIRED;
     crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
@@ -393,7 +395,7 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
             release
                 .as_deref()
                 .filter(|pins| pins.member(data_dir, &walked.directory)),
-            records_absent,
+            false,
         ),
     )
     .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
