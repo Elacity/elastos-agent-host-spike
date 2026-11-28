@@ -112,7 +112,9 @@ fn settling_stop_landed(data_dir: &Path, session: &str) -> anyhow::Result<bool> 
 pub(crate) fn signed_stop_kept(data_dir: &Path, session_id: &str) -> anyhow::Result<bool> {
     let state = crate::auth::load_auth_state(data_dir)?;
     Ok(state.audit.iter().any(|row| {
-        row.event_type == "agent.stopped" && row.session_id.as_deref() == Some(session_id)
+        row.event_type == "agent.stopped"
+            && row.result == "ok"
+            && row.session_id.as_deref() == Some(session_id)
     }))
 }
 

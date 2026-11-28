@@ -176,7 +176,22 @@ pub(crate) fn refuse_start(data_dir: &Path, agent_id: &str) -> Option<String> {
     if !agent.active {
         return Some(format!("agent '{agent_id}' cannot start: {NOT_ACTIVE}"));
     }
-    None
+    // Admission already required an admin owner. Registration reads it again,
+    // under the start gate, so a demotion or last-passkey revocation that
+    // landed while this Start was loading is refused here.
+    let owner_id = agent.record.owner.as_deref().unwrap_or("");
+    if owner_id.is_empty() {
+        return Some(format!(
+            "agent '{agent_id}' cannot start: {OWNER_NOT_ADMIN}"
+        ));
+    }
+    match owner_is_admin_now(data_dir, owner_id) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "agent '{agent_id}' cannot start: {OWNER_NOT_ADMIN}"
+        )),
+        Err(error) => Some(format!("agent '{agent_id}' cannot start: {error}")),
+    }
 }
 
 /// Whether the owner has allowed agents on this Home. A missing or unreadable

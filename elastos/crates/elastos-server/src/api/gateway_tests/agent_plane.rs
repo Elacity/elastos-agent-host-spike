@@ -3497,6 +3497,302 @@ async fn agents_off_refuses_a_start_that_is_still_loading() {
 }
 
 #[tokio::test]
+async fn agent_off_refuses_a_start_that_is_still_loading() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Loading", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let pause = runtime.arm_live_run_await("load");
+    let data = home.data.clone();
+    let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+        &home.data,
+        &agent,
+        HOST,
+        &home.context,
+    )
+    .unwrap();
+    let launch_dir = dir.clone();
+    let launch_agent = agent.clone();
+    let started = tokio::spawn(async move {
+        super::super::gateway_home_runtime::launch_runtime_agent(
+            &data,
+            &launch_dir,
+            &launch_agent,
+            &grant,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), pause.entered.notified())
+        .await
+        .expect("the start did not reach load");
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/activate",
+        &json!({ "agent_id": agent, "active": false }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pause.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(20), started)
+        .await
+        .expect("the start did not finish")
+        .expect("start task");
+    assert!(
+        result.is_err(),
+        "a start still loading registered after agent off"
+    );
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(
+        !running,
+        "a start still loading was left running after agent off"
+    );
+    gateway.shutdown().await;
+}
+
+/// Start is past admission and still loading. `route` is demote-guest or revoke.
+async fn loading_start_must_refuse_after_owner_loss(route: &'static str) {
+    let home = Home::open();
+    let owner = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Owner"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "r5-load-owner",
+    );
+    let other = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "r5-load-other",
+    );
+    let dir = home._temp.path().join("probe");
+    let agent = create_owned_agent(&home.data, &owner, &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let pause = runtime.arm_live_run_await("load");
+    let context = passkey_context(&owner);
+    let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+        &home.data, &agent, HOST, &context,
+    )
+    .unwrap();
+    let launch_url = gateway.agent_url.clone();
+    let launch_secret = gateway.secret.clone();
+    let launch_dir = dir.clone();
+    let launch_agent = agent.clone();
+    let started = tokio::spawn(async move {
+        post_launch(
+            &launch_url,
+            &launch_secret,
+            &launch_dir,
+            &launch_agent,
+            &grant,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), pause.entered.notified())
+        .await
+        .expect("the start did not reach load");
+    let (status, body) = home_http(
+        &gateway.addr,
+        &other.system_token,
+        reqwest::Method::POST,
+        &format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    pause.release.notify_one();
+    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(20), started)
+        .await
+        .expect("the start did not finish")
+        .expect("start task");
+    assert_ne!(launch_status, 200, "{launch_body}");
+    assert!(
+        launch_body.contains("not an admin"),
+        "the loading start was not refused for the owner's authority: {launch_body}"
+    );
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(
+        !running,
+        "a start still loading was left running after the owner lost admin"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_start_loading_when_its_owner_is_demoted_refuses() {
+    loading_start_must_refuse_after_owner_loss("demote-guest").await;
+}
+
+#[tokio::test]
+async fn a_start_loading_when_its_owners_last_passkey_is_revoked_refuses() {
+    loading_start_must_refuse_after_owner_loss("revoke").await;
+}
+
+#[tokio::test]
+async fn a_start_during_retire_is_not_running_when_retire_returns() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Retiring", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let load = runtime.arm_live_run_await("load");
+    let gap = super::super::gateway_agents::arm_retire_gap(&home.data);
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let retire_agent = agent.clone();
+    let retired = tokio::spawn(async move {
+        post_json(
+            &addr,
+            &token,
+            "/api/apps/system/agents/retire",
+            &json!({ "agent_id": retire_agent }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .expect("retire did not reach the tombstone");
+    let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+        &home.data,
+        &agent,
+        HOST,
+        &home.context,
+    )
+    .unwrap();
+    let launch_url = gateway.agent_url.clone();
+    let launch_secret = gateway.secret.clone();
+    let launch_dir = dir.clone();
+    let launch_agent = agent.clone();
+    let mut launch = tokio::spawn(async move {
+        post_launch(
+            &launch_url,
+            &launch_secret,
+            &launch_dir,
+            &launch_agent,
+            &grant,
+        )
+        .await
+    });
+    let reached_load = tokio::time::timeout(Duration::from_secs(8), load.entered.notified()).await;
+    if reached_load.is_ok() {
+        load.release.notify_one();
+        let early = tokio::time::timeout(Duration::from_secs(20), &mut launch).await;
+        gap.release.notify_one();
+        let (status, body) = tokio::time::timeout(Duration::from_secs(20), retired)
+            .await
+            .expect("retire did not finish")
+            .expect("retire task");
+        assert_eq!(status, 200, "{body}");
+        let (launch_status, launch_body) = early
+            .expect("the start did not finish during retire")
+            .expect("start task");
+        assert_ne!(
+            launch_status, 200,
+            "a start registered while retire was writing the tombstone: {launch_body}"
+        );
+    } else {
+        load.release.notify_one();
+        gap.release.notify_one();
+        let (status, body) = tokio::time::timeout(Duration::from_secs(20), retired)
+            .await
+            .expect("retire did not finish")
+            .expect("retire task");
+        assert_eq!(status, 200, "{body}");
+        let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(20), launch)
+            .await
+            .expect("the start did not finish")
+            .expect("start task");
+        assert_ne!(launch_status, 200, "{launch_body}");
+    }
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(!running, "a session was running after retire returned");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_off_signs_the_stop_when_the_owed_record_fails() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Live", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let session = home.launch(&agent, &dir).await;
+    let mut up = false;
+    for _ in 0..50 {
+        if capsule_live(&gateway.agent_url, &gateway.secret, &session).await {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(up, "guest is up before agent off");
+    super::seams::arm_grant_kind(&home.data, "owe-reported");
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/activate",
+        &json!({ "agent_id": agent, "active": false }).to_string(),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.contains("injected owed stop record failure"), "{body}");
+    assert!(
+        !capsule_live(&gateway.agent_url, &gateway.secret, &session).await,
+        "agent off left the guest running when the owed record failed"
+    );
+    let signed_ok = crate::auth::load_auth_state(&home.data)
+        .unwrap()
+        .audit
+        .iter()
+        .any(|event| {
+            event.event_type == "agent.stopped"
+                && event.result == "ok"
+                && event.session_id.as_deref() == Some(&session)
+        });
+    assert!(
+        signed_ok,
+        "agent.stopped ok was skipped when the owed record failed"
+    );
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stopping_audit_row_is_not_the_kept_stop() {
+    let home = Home::open();
+    let session = "session-stopping-only";
+    crate::agent_record_audit::append_agent_row(
+        &home.data,
+        elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: "audit:stopping-only".to_string(),
+            event_type: "agent.stopped".to_string(),
+            principal_id: Some(home.owner.clone()),
+            proof_binding_id: Some(home.proof.clone()),
+            session_id: Some(session.to_string()),
+            challenge_id: None,
+            capsule_id: Some(HOST.to_string()),
+            result: "stopping".to_string(),
+            reason: "{}".to_string(),
+            occurred_at: 1,
+            signer_did: None,
+            signature: None,
+        },
+    )
+    .unwrap();
+    let kept = crate::agent_record_audit::signed_stop_kept(&home.data, session).unwrap();
+    assert!(!kept, "a stopping row counted as the finished stop");
+}
+
+#[tokio::test]
 async fn a_second_start_dropped_while_waiting_cannot_let_the_first_register_after_off() {
     let (home, dir) = live_home();
     let agent = home.create_agent("Loading", &sign_probe(&dir));

@@ -2803,6 +2803,7 @@ impl Runtime {
     }
 
     /// The plane binds the Home gate before this runtime accepts a Start.
+    #[cfg(unix)]
     pub(crate) fn bind_home_epoch(&mut self, epoch: Arc<tokio::sync::Mutex<StartEpoch>>) {
         self.start_epoch = epoch;
     }

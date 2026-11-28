@@ -604,6 +604,36 @@ fn empty_end() -> LiveEnd {
     }
 }
 
+/// A plan effect is still open and no capsule is live. The stopping answer
+/// comes from the plan book. Stop's launch turn stays free for a Start that
+/// is still loading and will take this gate at registration.
+fn stopping_end(agent_id: &str, sessions: Vec<String>) -> LiveEnd {
+    let outcome = super::gateway_home_runtime::RuntimeAgentStop {
+        stopping: sessions
+            .into_iter()
+            .map(
+                |session_id| super::gateway_home_runtime::StoppedRuntimeAgent {
+                    session_id,
+                    status: "stopping".to_string(),
+                    ended: false,
+                },
+            )
+            .collect(),
+        ..super::gateway_home_runtime::RuntimeAgentStop::default()
+    };
+    live_end(agent_id, outcome)
+}
+
+fn open_plan_sessions(data_dir: &std::path::Path, agent_id: &str) -> Vec<String> {
+    let mut sessions = Vec::new();
+    for runtime in crate::api::agent_plane::watched_runtimes(data_dir) {
+        sessions.extend(runtime.inflight_plan_sessions(agent_id));
+    }
+    sessions.sort();
+    sessions.dedup();
+    sessions
+}
+
 fn live_end(agent_id: &str, outcome: super::gateway_home_runtime::RuntimeAgentStop) -> LiveEnd {
     let mut runs = Vec::new();
     for session in &outcome.stopped {
@@ -772,6 +802,10 @@ fn owe_reported(
     request: &StopRequest<'_>,
     report: &LiveEnd,
 ) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if crate::api::gateway::seams::take_grant_kind(data_dir, "owe-reported") {
+        anyhow::bail!("injected owed stop record failure");
+    }
     let Some(actor) = request.actor else {
         return Ok(());
     };
@@ -802,7 +836,7 @@ async fn finish_live_stop<B, F, Fut>(
     request: &StopRequest<'_>,
     before_stop: B,
     stop: F,
-) -> anyhow::Result<LiveEnd>
+) -> anyhow::Result<(LiveEnd, Option<crate::api::agent_plane::OffHold>)>
 where
     B: FnOnce() -> anyhow::Result<()>,
     F: FnOnce() -> Fut,
@@ -811,11 +845,13 @@ where
     let lock = home_async_lock(data_dir, "finish");
     let _held = lock.lock().await;
     let stop_first = matches!(request.cause, "agents off" | "agent off");
-    let _gate = if stop_first {
-        let agent = if request.cause == "agent off" {
-            request.agent_id
-        } else {
+    // Retire keeps this guard until the tombstone is stored. Off writes its
+    // flag inside `stop` before the guard returns to the caller.
+    let gate = if stop_first || request.cause == "retire" {
+        let agent = if request.cause == "agents off" {
             None
+        } else {
+            request.agent_id
         };
         Some(crate::api::agent_plane::hold_off(data_dir, agent).await)
     } else {
@@ -834,7 +870,7 @@ where
         Err(error) if stop_is_a_refusal(&error) => {
             if request.idle_ok {
                 settle_idle_stop(data_dir, request);
-                return Ok(empty_end());
+                return Ok((empty_end(), gate));
             }
             return Err(error);
         }
@@ -850,9 +886,13 @@ where
             return Err(error);
         }
     };
-    if stop_first {
-        owe_reported(data_dir, request, &report)?;
-    }
+    // A failed owed-row write must not skip the signature. The route still
+    // reports that write after the signature is stored.
+    let owed_after_stop = if stop_first {
+        owe_reported(data_dir, request, &report).err()
+    } else {
+        None
+    };
     #[cfg(test)]
     if crate::api::gateway::seams::take_grant_kind(data_dir, "after-stop")
         || crate::api::gateway::seams::take_grant_kind(data_dir, "after-off-stop")
@@ -863,11 +903,11 @@ where
     report
         .runs
         .sort_by(|left, right| left.session_id.cmp(&right.session_id));
+    let mut recorded = Vec::new();
+    let mut unrecorded = Vec::new();
     if request.idle_ok && report.runs.is_empty() {
         settle_idle_stop(data_dir, request);
     } else {
-        let mut recorded = Vec::new();
-        let mut unrecorded = Vec::new();
         for run in &report.runs {
             if crate::agent_record_audit::signed_stop_kept(data_dir, &run.session_id)? {
                 recorded.push(run.session_id.clone());
@@ -884,19 +924,22 @@ where
                 Err(_) => unrecorded.push(run.session_id.clone()),
             }
         }
-        if !unrecorded.is_empty() {
-            let name = request.agent_id.unwrap_or("agent");
-            anyhow::bail!(
-                "agent '{name}' stopped session(s) {}; the signed stop row was not recorded for session(s) {}",
-                recorded.join(", "),
-                unrecorded.join(", ")
-            );
-        }
+    }
+    if let Some(error) = owed_after_stop {
+        return Err(error);
+    }
+    if !unrecorded.is_empty() {
+        let name = request.agent_id.unwrap_or("agent");
+        anyhow::bail!(
+            "agent '{name}' stopped session(s) {}; the signed stop row was not recorded for session(s) {}",
+            recorded.join(", "),
+            unrecorded.join(", ")
+        );
     }
     if let Some(error) = plan_close {
         recorded_plan_close(Err::<usize, _>(error))?;
     }
-    Ok(report)
+    Ok((report, gate))
 }
 
 /// The listener task panicked. Owe each live session, end it, and sign the
@@ -1010,7 +1053,7 @@ pub(super) async fn agents_disable(
         },
     )
     .await;
-    let ended = match ended {
+    let (ended, _gate) = match ended {
         Ok(ended) => ended,
         Err(error) => {
             crate::resource_bridge::notify_plan_waiters();
@@ -1098,13 +1141,18 @@ pub(super) async fn agents_retire(
         // the agent retired. The next open under the agent lock finds that
         // sequence without its audit event and appends the retire row once.
         // This route still answers "agent is already retired" on that call.
+        //
+        // The start gate is held from the stop through that tombstone. A
+        // Start cannot register in the gap. The gate is not one of the three
+        // locks above, and it is dropped when the guest is still stopping.
         crate::agents::list(&state.data_dir, &owner.caller())?;
         crate::agents::stored_agent_for_stop(
             &state.data_dir,
             &owner.principal.principal_id,
             &request.agent_id,
         )?;
-        let ended = end_live_agent(&state.data_dir, &request.agent_id).await?;
+        let (ended, gate) = end_live_agent(&state.data_dir, &request.agent_id).await?;
+        let _gate = gate;
         if ended.iter().any(|(_, result)| *result == "stopping") {
             return Err(Refused("this agent is still stopping; wait".to_string()).into());
         }
@@ -1114,6 +1162,10 @@ pub(super) async fn agents_retire(
             "instance ended",
         ))?;
         crate::resource_bridge::notify_plan_waiters();
+        // A test holds the route after Stop and before the tombstone. The
+        // product path does not wait.
+        #[cfg(all(test, unix, feature = "prototype-agents"))]
+        pause_retire_gap(&state.data_dir).await;
         crate::agents::retire(
             &state.data_dir,
             &owner.caller(),
@@ -1132,11 +1184,14 @@ pub(super) async fn agents_retire(
 pub(super) async fn end_live_agent(
     data_dir: &std::path::Path,
     agent_id: &str,
-) -> anyhow::Result<Vec<(String, &'static str)>> {
+) -> anyhow::Result<(
+    Vec<(String, &'static str)>,
+    Option<crate::api::agent_plane::OffHold>,
+)> {
     let owner = owner_signer(data_dir, agent_id, "retire")?;
     let data = data_dir.to_path_buf();
     let agent = agent_id.to_string();
-    let report = finish_live_stop(
+    let (report, gate) = finish_live_stop(
         data_dir,
         &StopRequest {
             actor: Some(&owner),
@@ -1152,6 +1207,16 @@ pub(super) async fn end_live_agent(
             let data = data.clone();
             let agent = agent.clone();
             async move {
+                // No capsule yet: a loading Start holds the launch turn and
+                // needs this gate to register. Stop takes that turn, so it
+                // runs only when a session is already live.
+                if !agent_has_live_session(&data, &agent).await {
+                    let open = open_plan_sessions(&data, &agent);
+                    if open.is_empty() {
+                        return plain_end(empty_end());
+                    }
+                    return plain_end(stopping_end(&agent, open));
+                }
                 match stop_runtime_agent(&data, &agent).await {
                     Ok(outcome) => plain_end(live_end(&agent, outcome)),
                     Err(error) if stop_is_a_refusal(&error) => plain_end(empty_end()),
@@ -1161,11 +1226,14 @@ pub(super) async fn end_live_agent(
         },
     )
     .await?;
-    Ok(report
-        .runs
-        .into_iter()
-        .map(|run| (run.session_id, run.result))
-        .collect())
+    Ok((
+        report
+            .runs
+            .into_iter()
+            .map(|run| (run.session_id, run.result))
+            .collect(),
+        gate,
+    ))
 }
 
 fn stop_found_no_live_guest(error: &anyhow::Error) -> bool {
@@ -1227,6 +1295,16 @@ async fn stop_one_agent_for_off(
         None => Vec::new(),
     };
     crate::api::agent_plane::revoke_agent_grants(&data, &agent).await;
+    // The Off gate is already held. A loading Start has no capsule, holds the
+    // launch turn, and takes the gate at registration. Stopping here would
+    // wait on that turn while the Start waits on the gate.
+    if prior.is_empty() {
+        let open = open_plan_sessions(&data, &agent);
+        if open.is_empty() {
+            return Ok(empty_end());
+        }
+        return Ok(stopping_end(&agent, open));
+    }
     let outcome = match stop_runtime_agent(&data, &agent).await {
         Ok(outcome) => outcome,
         Err(error) if stop_is_a_refusal(&error) => Default::default(),
@@ -1756,8 +1834,10 @@ async fn agent_has_live_session(data_dir: &std::path::Path, agent_id: &str) -> b
 
 /// Demotion and last-passkey revocation use Stop's signed rows. `signer` is
 /// the admin who demoted or revoked. Open asks and plans close as `cause`.
-/// Only an agent with a live session is stopped; an idle, off or retired
-/// agent, or a build without agents, has nothing to stop and that is done.
+/// Every agent of this owner is bumped first, including one with no live
+/// session, so a Start that is still loading re-checks the owner's authority
+/// when it registers. The bump is dropped before Stop. Stop then runs only
+/// when a session is already live. A build without agents has nothing to do.
 pub(in crate::api) async fn stop_agents_after_admin_lost(
     data_dir: &std::path::Path,
     actor: &HomeLaunchTokenContext,
@@ -1777,6 +1857,11 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
         // Plans close before Stop. Denying the ask here lets a parked guest
         // finish and leave Stop with no session, so the denial is inside Stop.
         let _ = crate::api::gateway::close_owner_open_plans(data_dir, &agent_id, cause);
+        // A Start inside registration holds the gate, so this waits until that
+        // check has read the owner's authority. A Start still loading does not
+        // hold the gate; the bump makes its registration fail. The guard is
+        // dropped before Stop, which takes the launch turn.
+        drop(crate::api::agent_plane::hold_off(data_dir, Some(&agent_id)).await);
         if !agent_has_live_session(data_dir, &agent_id).await {
             continue;
         }
@@ -1949,7 +2034,7 @@ async fn stop_agent(
     }
     let data = state.data_dir.clone();
     let agent = request.agent_id.clone();
-    let outcome = finish_live_stop(
+    let (ended, _gate) = finish_live_stop(
         &state.data_dir,
         &StopRequest {
             actor: Some(&owner),
@@ -1971,8 +2056,8 @@ async fn stop_agent(
             }
         },
     )
-    .await?
-    .outcome;
+    .await?;
+    let outcome = ended.outcome;
     if outcome.stopped.is_empty() && outcome.stopping.is_empty() && outcome.unknown.is_empty() {
         if outcome.already.as_deref() == Some("ended") {
             return Ok(AgentStopResponse {
@@ -2021,6 +2106,55 @@ pub(crate) mod tests {
     fn the_next_agent_audit_failure_is_named() {
         let name: fn(&std::path::Path) = super::fail_next_agent_audit;
         let _ = name;
+    }
+}
+
+/// One retire is held after Stop and before the tombstone.
+#[cfg(all(test, unix, feature = "prototype-agents"))]
+struct RetireGap {
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix, feature = "prototype-agents"))]
+static RETIRE_GAPS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, RetireGap>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The test waits on `entered` and releases the tombstone write.
+#[cfg(all(test, unix, feature = "prototype-agents"))]
+pub(crate) struct RetireGapPause {
+    pub(crate) entered: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+/// Arm the pause for the next retire of this Home.
+#[cfg(all(test, unix, feature = "prototype-agents"))]
+pub(crate) fn arm_retire_gap(data_dir: &std::path::Path) -> RetireGapPause {
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    RETIRE_GAPS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(
+            data_dir.to_path_buf(),
+            RetireGap {
+                entered: std::sync::Arc::clone(&entered),
+                release: std::sync::Arc::clone(&release),
+            },
+        );
+    RetireGapPause { entered, release }
+}
+
+#[cfg(all(test, unix, feature = "prototype-agents"))]
+async fn pause_retire_gap(data_dir: &std::path::Path) {
+    let gap = RETIRE_GAPS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(data_dir);
+    if let Some(gap) = gap {
+        gap.entered.notify_one();
+        gap.release.notified().await;
     }
 }
 

@@ -191,7 +191,7 @@ impl AgentPlane {
     /// in flight. A caller signs `ok` only from those two facts.
     /// Tests call this directly. The routes hold the gate themselves and call
     /// [`Self::shutdown_held`].
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn shutdown(self) -> Vec<EndedGuest> {
         let _hold = hold_off(&self.data_dir, None).await;
         self.shutdown_held().await
