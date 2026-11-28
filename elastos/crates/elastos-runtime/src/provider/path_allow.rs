@@ -7,6 +7,7 @@
 //! and chain. Chain's resolver files are read-only and are not a storage
 //! root. The single-root `spawn_confined` does not start these helpers.
 
+use super::os_entry::PathAllowProfile;
 use super::rights::AdmittedRights;
 use super::rights_table::RuntimeProviderId;
 use std::os::unix::fs::MetadataExt;
@@ -49,6 +50,15 @@ const OBJECT_ROOTS: &[(&str, &str)] = &[
     ("LibraryIndex", "ElastOS/SystemServices/Library"),
 ];
 
+/// CANDIDATE: Runtime owns sign-in state; object owns user bytes and its index.
+/// Only tests select this profile before the authority cutover.
+#[cfg(any(test, feature = "test-hooks"))]
+const OBJECT_CANDIDATE_ROOTS: &[(&str, &str)] = &[
+    ("Users", "Users"),
+    ("UsersAI", "UsersAI"),
+    ("LibraryIndex", "ElastOS/SystemServices/Library"),
+];
+
 /// macOS localhost deny. Not a Landlock rule: Linux cannot exclude this child.
 /// Seatbelt rejects a `subpath` whose directory does not exist, so the macOS
 /// launch creates this directory before `sandbox-exec` when it is missing.
@@ -66,7 +76,21 @@ const CHAIN_ROOTS: &[&str] = &["chain-provider"];
 /// needs all seven: AppCapsules, ElastOS, Local, MyWebSite, Public, Users,
 /// and UsersAI.
 /// `(seatbelt parameter, directory under the data directory)`.
-fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> {
+fn root_specs(
+    provider: RuntimeProviderId,
+    profile: PathAllowProfile,
+) -> Vec<(&'static str, &'static str)> {
+    match profile {
+        PathAllowProfile::Production => {}
+        #[cfg(any(test, feature = "test-hooks"))]
+        PathAllowProfile::ObjectCandidate => {
+            return if matches!(provider, RuntimeProviderId::Object) {
+                OBJECT_CANDIDATE_ROOTS.to_vec()
+            } else {
+                Vec::new()
+            };
+        }
+    }
     match provider {
         RuntimeProviderId::Localhost => elastos_common::localhost::FILE_BACKED_ROOTS
             .iter()
@@ -207,13 +231,14 @@ fn require_real_root(
 fn resolve_roots(
     provider: RuntimeProviderId,
     data_dir: &Path,
+    profile: PathAllowProfile,
 ) -> Result<Vec<super::landlock_plan::AllowRoot>, String> {
     if !data_dir.is_absolute() {
         return Err(
             "provider start is refused: the data directory path is not absolute".to_string(),
         );
     }
-    let specs = root_specs(provider);
+    let specs = root_specs(provider, profile);
     if specs.is_empty() {
         return Err("provider start is refused: the path allow-list has no file roots".to_string());
     }
@@ -272,6 +297,7 @@ fn ensure_nested_directory(data_dir: &Path, relative: &str) -> Result<(), String
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn render_with_plan(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
@@ -279,10 +305,28 @@ pub(super) fn render_with_plan(
     executable: &Path,
     landlock_abi: u32,
 ) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
+    render_profile_with_plan(
+        provider,
+        admitted,
+        data_dir,
+        executable,
+        landlock_abi,
+        PathAllowProfile::Production,
+    )
+}
+
+pub(super) fn render_profile_with_plan(
+    provider: RuntimeProviderId,
+    admitted: &AdmittedRights,
+    data_dir: &Path,
+    executable: &Path,
+    landlock_abi: u32,
+    profile: PathAllowProfile,
+) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
     let storage = admitted.admits("storage");
     let executable_right = admitted.admits("bound-executable");
     let mut roots = if storage {
-        resolve_roots(provider, data_dir)?
+        resolve_roots(provider, data_dir, profile)?
     } else {
         Vec::new()
     };
@@ -306,8 +350,8 @@ pub(super) fn render_with_plan(
         // The auth-state walk stats `ElastOS` on the way to `ElastOS/System/Auth`.
         // That directory is not a root. A metadata literal lets the walk reject
         // a symlink there. It does not grant the other children of `ElastOS`.
-        // Linux Landlock does not mediate stat, so the Landlock plan stays
-        // `ElastOS/System` and still cannot exclude a child of a granted directory.
+        // Linux Landlock does not mediate stat. This literal adds no Landlock
+        // grant; the selected profile alone supplies the file roots.
         let elast = data_dir.join("ElastOS");
         if !metadata.iter().any(|path| path == &elast) {
             metadata.push(elast);
@@ -411,6 +455,81 @@ mod tests {
 
     fn reaches(granted: &Path, secret: &Path) -> bool {
         !granted.is_absolute() || granted == Path::new("/") || secret.starts_with(granted)
+    }
+
+    #[test]
+    fn object_candidate_exact_grants_and_metadata_exclude_sign_in() {
+        use super::super::rights_table::RuntimeProviderId::Object;
+        let held = real_data_dir();
+        let data = std::fs::canonicalize(held.path()).unwrap();
+        let admitted = super::super::rights::admit_runtime_grant(Object);
+        let (candidate, plan) = super::render_profile_with_plan(
+            Object,
+            &admitted,
+            &data,
+            Path::new(EXE),
+            5,
+            super::PathAllowProfile::ObjectCandidate,
+        )
+        .unwrap();
+        let expected = [
+            ("Users", "Users"),
+            ("UsersAI", "UsersAI"),
+            ("LibraryIndex", "ElastOS/SystemServices/Library"),
+        ];
+        let roots: Vec<_> = candidate
+            .landlock
+            .iter()
+            .filter(|rule| rule.1.starts_with(&data))
+            .map(|rule| (rule.0, rule.1.clone(), rule.2))
+            .collect();
+        assert_eq!(
+            roots,
+            expected.map(|(name, relative)| (name, data.join(relative), 0x41be))
+        );
+        assert_eq!(plan.root_dev.len(), 3);
+        let mut metadata: Vec<_> = data
+            .ancestors()
+            .filter(|p| *p != Path::new("/"))
+            .map(Path::to_path_buf)
+            .collect();
+        metadata.push(data.join("ElastOS"));
+        assert_eq!(candidate.metadata, metadata);
+        let mut seatbelt = String::from(concat!(
+            "(version 1)\n(deny default)\n(deny network*)\n",
+            "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))\n",
+            "(allow file-read* (literal \"/\"))\n(allow sysctl-read)\n",
+        ));
+        for (name, _) in expected {
+            seatbelt.push_str(&format!(
+                "(allow file-read* file-write* (subpath (param \"{name}\")))\n"
+            ));
+        }
+        for index in 0..metadata.len() {
+            seatbelt.push_str(&format!(
+                "(allow file-read-metadata (literal (param \"META_{index}\")))\n"
+            ));
+        }
+        assert_eq!(candidate.seatbelt, seatbelt);
+        let auth = data.join("ElastOS/System/Auth");
+        assert!(candidate
+            .landlock
+            .iter()
+            .all(|rule| !auth.starts_with(&rule.1)));
+        assert!(candidate
+            .metadata
+            .iter()
+            .all(|p| !p.starts_with(data.join("ElastOS/System"))));
+        let production = render("object-provider", &data, Path::new(EXE), 5).unwrap();
+        assert!(production
+            .landlock
+            .iter()
+            .any(|rule| rule.0 == "ElastOS_System"
+                && rule.1 == data.join("ElastOS/System")
+                && rule.2 == 12));
+        assert!(production
+            .seatbelt
+            .contains("(allow file-read* (subpath (param \"ElastOS_System\")))"));
     }
 
     fn quoted<'a>(line: &'a str, marker: &str) -> Option<&'a str> {

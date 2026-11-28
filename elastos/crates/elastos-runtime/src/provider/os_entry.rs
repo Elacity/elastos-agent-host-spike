@@ -18,6 +18,24 @@ use elastos_common::ProviderAuthority;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
+/// Production keeps the current object grant until the authority cutover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathAllowProfile {
+    Production,
+    #[cfg(all(
+        any(test, feature = "test-hooks"),
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    ObjectCandidate,
+}
+
 /// A directory the caller opened, with the device and inode of that open.
 #[derive(Clone, Copy)]
 pub(super) struct CheckedDirectory<'a> {
@@ -134,7 +152,14 @@ pub(crate) fn start_path_allow(
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
     let (provider, admitted) = admit_path_allow(component_key, authority)?;
-    start_path_allow_os(provider, &admitted, executable, data_dir, stdio)
+    start_path_allow_os(
+        provider,
+        &admitted,
+        executable,
+        data_dir,
+        stdio,
+        PathAllowProfile::Production,
+    )
 }
 
 fn start_path_allow_os(
@@ -143,6 +168,7 @@ fn start_path_allow_os(
     executable: &super::CheckedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
+    profile: PathAllowProfile,
 ) -> Result<Launched, String> {
     #[cfg(all(
         not(elastos_unsupported_os_check),
@@ -154,12 +180,13 @@ fn start_path_allow_os(
         let abi = super::landlock_plan::kernel_abi()?;
         let (_confinement, plan) =
             super::landlock_plan::with_interpreter_fd(verified.fd(), || {
-                super::path_allow::render_with_plan(
+                super::path_allow::render_profile_with_plan(
                     provider,
                     admitted,
                     data_dir,
                     executable.path(),
                     abi,
+                    profile,
                 )
             })?;
         let omitted_libraries = plan.omitted_libraries.clone();
@@ -195,12 +222,13 @@ fn start_path_allow_os(
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
     {
-        let (confinement, plan) = super::path_allow::render_with_plan(
+        let (confinement, plan) = super::path_allow::render_profile_with_plan(
             provider,
             admitted,
             data_dir,
             executable.path(),
             5,
+            profile,
         )?;
         launch_macos_path_allow(&confinement, &plan, executable, data_dir, stdio)
     }
@@ -215,9 +243,78 @@ fn start_path_allow_os(
         ))
     ))]
     {
-        let _ = (provider, admitted, executable, data_dir);
+        let _ = (provider, admitted, executable, data_dir, profile);
         let _ = (stdio.stdin, stdio.stdout, stdio.to_child, stdio.from_child);
         Err(UNSUPPORTED_OS.to_string())
+    }
+}
+
+#[cfg(all(
+    feature = "test-hooks",
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+impl super::CheckedExecutable {
+    /// Run a finite test probe through the object candidate's real OS entry.
+    /// The test owns the executable; this call owns its output and reap.
+    pub fn probe_object_candidate(&self, data_dir: &Path) -> Result<String, String> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (parent, child) = UnixStream::pair().map_err(|e| e.to_string())?;
+        parent
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .map_err(|e| e.to_string())?;
+        let stdio = ChildStdio {
+            stdin: child.as_raw_fd(),
+            stdout: child.as_raw_fd(),
+            to_child: parent.try_clone().map_err(|e| e.to_string())?.into(),
+            from_child: parent.into(),
+        };
+        let authority = serde_json::from_str(
+            r#"{"reason":"runtime grant","capabilities":[],"audit_events":[],"rights":[]}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let (provider, admitted) = admit_path_allow("object-provider", &authority)?;
+        let launched = start_path_allow_os(
+            provider,
+            &admitted,
+            self,
+            data_dir,
+            stdio,
+            PathAllowProfile::ObjectCandidate,
+        )?;
+        drop(child);
+        drop(launched.to_child);
+        let mut output = String::new();
+        let read = UnixStream::from(launched.from_child).read_to_string(&mut output);
+        // Reap even a silent or stalled probe. EOF alone is not a verdict.
+        if read.is_err() {
+            unsafe { libc::kill(launched.pid, libc::SIGKILL) };
+        }
+        let mut status = 0;
+        loop {
+            if unsafe { libc::waitpid(launched.pid, &mut status, 0) } >= 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.to_string());
+            }
+        }
+        read.map_err(|e| format!("candidate probe output: {e}"))?;
+        if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+            return Err(format!(
+                "candidate probe failed: wait status {status}; {output}"
+            ));
+        }
+        Ok(output)
     }
 }
 

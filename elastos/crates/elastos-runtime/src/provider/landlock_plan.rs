@@ -1009,7 +1009,8 @@ pub(super) fn build_path_allow_plan(
                     root.name
                 ));
             }
-            // ElastOS/System is read-only. Landlock cannot carve Auth out of it.
+            // The production System root is read-only. The candidate supplies
+            // only user roots and Library; Landlock cannot carve Auth out of System.
             let access = [STORAGE, READ_FILE | 8][usize::from(root.name == "ElastOS_System")];
             rules.push(PathRule(root.name, root.path.clone(), access));
             file_pins.push(None);

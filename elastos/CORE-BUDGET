@@ -70,4 +70,6 @@
 # RequestHandler, CapsuleIoBridge, prepare_fetched_capsule). Measured 27 Nov 2026.
 # Merge of origin/spike/agent-host 75616ff93 (#1871) into the P2-4 fences. Both notes stay. Measured 27 Nov 2026.
 # +7: round 39 shares one close-range step, which close_except calls. Measured 27 Nov 2026.
-13568
+# +114: H2b slice 5 adds an explicit candidate object grant and a test-hooks-only
+# OS probe entry. Production retains its current grant until slice 8.
+13682

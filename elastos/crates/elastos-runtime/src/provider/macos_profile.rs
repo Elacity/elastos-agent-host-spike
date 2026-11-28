@@ -143,7 +143,8 @@ pub(super) fn render_path_allow_profile(
                     "provider start is refused: {name} cannot be a Seatbelt allow-list parameter"
                 ));
             }
-            // ElastOS/System is read-only. The other roots stay writable.
+            // Production supplies the read-only System root. The candidate
+            // omits it; this renderer grants only the supplied root parameters.
             let rights =
                 ["file-read* file-write*", "file-read*"][usize::from(*name == "ElastOS_System")];
             lines.push(format!("(allow {rights} (subpath (param \"{name}\")))"));

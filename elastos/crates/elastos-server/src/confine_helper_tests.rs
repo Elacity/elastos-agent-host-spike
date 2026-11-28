@@ -17,6 +17,119 @@
 ))]
 use std::path::{Path, PathBuf};
 
+/// Existing Auth bytes and writable directories separate an OS denial from ENOENT.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[test]
+fn object_candidate_real_probe_denies_auth_and_writes_user_and_library() {
+    let (_hold, data) = helper_data_root();
+    let auth = data.join("ElastOS/System/Auth");
+    let library = data.join("ElastOS/SystemServices/Library");
+    std::fs::create_dir_all(&auth).unwrap();
+    std::fs::create_dir_all(&library).unwrap();
+    let names = [
+        "auth-state.json",
+        "audit-chain-required.json",
+        "recovery-archive.key",
+        "runtime-did",
+    ];
+    for name in names {
+        std::fs::write(auth.join(name), format!("fixture-{name}")).unwrap();
+    }
+    let build = tempfile::tempdir().unwrap();
+    let source = build.path().join("candidate-probe.rs");
+    let binary = build.path().join("candidate-probe");
+    std::fs::write(&source, r#"
+use std::{fs, io, path::PathBuf};
+fn outcome<T>(result: io::Result<T>) -> String {
+    match result {
+        Ok(_) => "OK".into(),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => "DENIED".into(),
+        Err(e) => format!("OTHER:{e}"),
+    }
+}
+fn main() {
+    let data = PathBuf::from(std::env::var_os("ELASTOS_DATA_DIR").unwrap());
+    for name in ["auth-state.json", "audit-chain-required.json", "recovery-archive.key", "runtime-did"] {
+        println!("read:{name}:{}", outcome(fs::read(data.join("ElastOS/System/Auth").join(name))));
+    }
+    for path in ["ElastOS/System/Auth/new-file", "ElastOS/System/Auth/auth-state.json",
+        "Users/note.txt", "UsersAI/note.txt", "ElastOS/SystemServices/Library/index.json"] {
+        println!("write:{path}:{}", outcome(fs::write(data.join(path), b"probe-write")));
+    }
+}
+"#).unwrap();
+    let compiled = std::process::Command::new("rustc")
+        .args(["--edition=2021", "-C", "panic=abort"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    // The identical executable can read and write every fixture before confinement.
+    let control = std::process::Command::new(&binary)
+        .env("ELASTOS_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(control.status.success());
+    let mut expected = String::new();
+    for name in names {
+        expected.push_str(&format!("read:{name}:OK\n"));
+    }
+    let writes = [
+        "ElastOS/System/Auth/new-file",
+        "ElastOS/System/Auth/auth-state.json",
+        "Users/note.txt",
+        "UsersAI/note.txt",
+        "ElastOS/SystemServices/Library/index.json",
+    ];
+    for path in writes {
+        expected.push_str(&format!("write:{path}:OK\n"));
+        std::fs::remove_file(data.join(path)).unwrap();
+    }
+    assert_eq!(String::from_utf8(control.stdout).unwrap(), expected);
+    for name in names {
+        std::fs::write(auth.join(name), format!("fixture-{name}")).unwrap();
+        assert_eq!(
+            std::fs::read(auth.join(name)).unwrap(),
+            format!("fixture-{name}").as_bytes()
+        );
+    }
+    let output = pinned_helper(&binary, &data)
+        .probe_object_candidate(&data)
+        .unwrap_or_else(|e| panic!("candidate OS probe must run: {e}"));
+    let mut expected = String::new();
+    for name in names {
+        expected.push_str(&format!("read:{name}:DENIED\n"));
+        assert_eq!(
+            std::fs::read(auth.join(name)).unwrap(),
+            format!("fixture-{name}").as_bytes()
+        );
+    }
+    for (index, path) in writes.into_iter().enumerate() {
+        let verdict = if index < 2 { "DENIED" } else { "OK" };
+        expected.push_str(&format!("write:{path}:{verdict}\n"));
+        if index >= 2 {
+            assert_eq!(std::fs::read(data.join(path)).unwrap(), b"probe-write");
+        }
+    }
+    assert!(!auth.join("new-file").exists());
+    assert_eq!(output, expected);
+}
+
 /// The binary Cargo would hand an integration test of this package, or the
 /// binary `just prepare-providers` built. This function does not run Cargo.
 ///
