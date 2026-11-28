@@ -953,3 +953,51 @@ async fn viewer_storage_whitespace_root_cannot_reach_the_agents_area() {
     files.sort();
     assert_eq!(files, vec![planted("journal"), planted("states/journal")]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token() {
+    let home = crate::setup::release_closure_tests::installed_signed_gba_viewer().await;
+    std::fs::write(
+        home.data.join("capsules/object-provider/payload.bin"),
+        b"tampered",
+    )
+    .unwrap();
+    let state = GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+        cache_dir: home.data.clone(),
+        data_dir: home.data.clone(),
+    };
+    let response = gateway_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header(HOST, "localhost:61180")
+                .header("origin", "http://localhost:61180")
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", "http://localhost:61180/home/")
+                .header("x-elastos-home-token", granted_home_app_token(&home.data))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"target":"gba-nonogram"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{text}");
+    assert!(
+        text.contains("object-provider") && text.contains("installed bytes differ"),
+        "{text}"
+    );
+}

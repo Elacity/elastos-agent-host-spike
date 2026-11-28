@@ -58,7 +58,7 @@ pub(crate) use browser_vm_image::verified_seed_identity as verified_browser_vm_s
 mod local_model_engine_receipt;
 mod progress;
 #[cfg(all(test, unix))]
-mod release_closure_tests;
+pub(crate) mod release_closure_tests;
 #[cfg(not(all(test, unix)))]
 use crate::carrier as setup_transport;
 #[cfg(all(test, unix))]
@@ -4441,12 +4441,20 @@ fn signed_archive_requirements(
     row: &crate::capsule_record::AdmittedRow,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let path = crate::release_closure::archive_path(data_dir, row)?;
-    let bytes = fs::read(&path).with_context(|| {
+    let file = fs::File::open(&path).with_context(|| {
         format!(
             "{} is installed without its signed release archive",
             row.name()
         )
     })?;
+    let mut bytes = Vec::new();
+    file.take(
+        crate::bundle_admission::BUNDLE_WALK_BUDGET
+            .max_total_bytes
+            .saturating_add(1),
+    )
+    .read_to_end(&mut bytes)
+    .with_context(|| format!("{} signed release archive is unreadable", row.name()))?;
     verify_release_bytes(row.name(), &bytes, row.info())?;
     let (temp, folder) = crate::release_closure::unpack(&bytes, row)?;
     let manifest = fs::read(folder.join("capsule.json"))
@@ -4492,8 +4500,12 @@ fn kept_dependency_update<'a>(
             resolve_component_capsule_metadata_platform_info(metadata, platform)
         })
     };
+    let metadata_missing =
+        capsule_metadata_install_state_for_name(data_dir, name, component, platform)
+            .is_some_and(|state| !matches!(state, InstallState::Installed));
     let metadata = component.capsule_metadata.is_some()
         && (artifact
+            || metadata_missing
             || component_capsule_metadata_changed(old_component, component, platform)
             || metadata_info(component).is_some_and(|info| {
                 records.changed(name, old_component.and_then(metadata_info), info)
@@ -4658,6 +4670,141 @@ async fn refresh_support(
     Ok(refreshed)
 }
 
+/// Hardlink `source` onto `dest`. The closure walk refuses a symlink, so the
+/// overlay refuses one too. A directory is created and its children are linked.
+#[cfg(unix)]
+fn hardlink_tree(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    anyhow::ensure!(
+        !kind.is_symlink(),
+        "release overlay refuses a link at {}",
+        source.display()
+    );
+    if kind.is_dir() {
+        fs::create_dir(dest)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            hardlink_tree(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    anyhow::ensure!(
+        kind.is_file(),
+        "release overlay refuses a special file at {}",
+        source.display()
+    );
+    fs::hard_link(source, dest)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn discard_overlay_entry(path: &Path) -> anyhow::Result<()> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Stage wins when both trees have the same archive name. The installed cache
+/// keeps every digest the stage does not replace.
+#[cfg(unix)]
+fn merge_hardlinked_files(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        anyhow::ensure!(
+            kind.is_file(),
+            "release archive cache holds a non-file at {}",
+            entry.path().display()
+        );
+        let into = dest.join(entry.file_name());
+        if into.exists() {
+            fs::remove_file(&into)?;
+        }
+        fs::hard_link(entry.path(), &into)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_capsule_layer(source: &Path, dest: &Path, replace: bool) -> anyhow::Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let into = dest.join(&name);
+        if name == ".archives" {
+            merge_hardlinked_files(&entry.path(), &into)?;
+            continue;
+        }
+        if into.exists() {
+            if !replace {
+                continue;
+            }
+            discard_overlay_entry(&into)?;
+        }
+        hardlink_tree(&entry.path(), &into)?;
+    }
+    Ok(())
+}
+
+/// Installed capsules plus the staged tree, on one volume so the links work.
+/// The staged capsule directories replace the installed ones. The archive cache
+/// is the union, and a staged digest replaces the installed file of that name.
+#[cfg(unix)]
+fn overlay_release_capsules(data_dir: &Path, stage: &Path) -> anyhow::Result<tempfile::TempDir> {
+    let overlay = tempfile::tempdir_in(data_dir)?;
+    let dest = overlay.path().join("capsules");
+    fs::create_dir(&dest)?;
+    copy_capsule_layer(&data_dir.join("capsules"), &dest, false)?;
+    copy_capsule_layer(&stage.join("capsules"), &dest, true)?;
+    Ok(overlay)
+}
+
+/// A root the plan leaves in place is judged against the next release before
+/// that release is committed. Planned artifacts were closed when they were
+/// extracted. A name the next release cannot resolve is refused when its
+/// capsule is part of this overlay.
+#[cfg(unix)]
+async fn verify_kept_release_closures(
+    data_dir: &Path,
+    stage: &Path,
+    new: &ComponentsManifest,
+    plan: &[SupportUpdate<'_>],
+    records: &crate::capsule_record::UpdateRecords,
+) -> anyhow::Result<()> {
+    let Some(pins) = records.next.pins.as_deref() else {
+        return Ok(());
+    };
+    let overlay = overlay_release_capsules(data_dir, stage)?;
+    let trust = pins.trust()?;
+    for name in new.external.keys() {
+        if name == browser_vm_image::NAME {
+            continue;
+        }
+        if plan.iter().any(|item| item.artifact && item.name == name) {
+            continue;
+        }
+        let manifest = overlay
+            .path()
+            .join("capsules")
+            .join(name)
+            .join("capsule.json");
+        if !manifest.is_file() {
+            continue;
+        }
+        let row = pins.resolve(name, false)?;
+        judge_installed_closure(overlay.path(), name, &row, pins, &trust).await?;
+    }
+    Ok(())
+}
+
 /// Prepare installed support in an isolated tree. The release transaction owns
 /// publication and rollback; setup owns archive validation and cache metadata.
 #[cfg(unix)]
@@ -4684,14 +4831,11 @@ pub(crate) async fn stage_update_support(
     admit_planned_records(&plan, platform, records)?;
     let stage = tempfile::tempdir_in(data_dir)?;
     let mut paths = std::collections::BTreeMap::new();
-    for item in plan {
-        let SupportUpdate {
-            name,
-            component,
-            info,
-            old: old_component,
-            ..
-        } = item;
+    for item in &plan {
+        let name = item.name;
+        let component = item.component;
+        let info = item.info;
+        let old_component = item.old;
         let mut assets = Vec::new();
         if item.artifact {
             let path = resolve_install_path(component, Some(info))
@@ -4872,6 +5016,7 @@ pub(crate) async fn stage_update_support(
             .iter()
             .any(|root| root != path && path.starts_with(root))
     });
+    verify_kept_release_closures(data_dir, stage.path(), &new, &plan, records).await?;
     Ok((stage, complete.into_iter().collect()))
 }
 
@@ -5369,12 +5514,25 @@ async fn verify_installed_launch_closure(data_dir: &Path, name: &str) -> anyhow:
     let Some(pins) = installed_release_pins(data_dir)? else {
         return Ok(());
     };
-    let Ok(row) = pins.resolve(name, false) else {
-        return Ok(());
-    };
-    let mut session = crate::release_closure::Session::new(data_dir, None);
+    let row = pins.resolve(name, false)?;
+    let trust = release_trust(data_dir)?;
+    judge_installed_closure(data_dir, name, &row, &pins, &trust).await
+}
+
+/// Open one installed capsule and judge its closure. Fetch is absent, so this
+/// publishes nothing. `store` is the data directory whose `capsules/` tree and
+/// archive cache the check reads.
+#[cfg(unix)]
+async fn judge_installed_closure(
+    store: &Path,
+    name: &str,
+    row: &crate::capsule_record::AdmittedRow,
+    pins: &crate::capsule_record::ReleasePins,
+    trust: &elastos_runtime::signature::SignatureVerifier,
+) -> anyhow::Result<()> {
+    let mut session = crate::release_closure::Session::new(store, None);
     let walked = session
-        .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+        .open(row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
         .await?;
     let manifest = walked
         .bundle
@@ -5384,18 +5542,17 @@ async fn verify_installed_launch_closure(data_dir: &Path, name: &str) -> anyhow:
         })?
         .to_vec();
     session.publish()?;
-    let trust = release_trust(data_dir)?;
     crate::bundle_admission::judge_release_closure(
         &walked.bundle.cid().to_string(),
         name,
         &manifest,
-        &trust,
+        trust,
         crate::bundle_admission::budget_after(
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             &walked.report,
         ),
-        data_dir,
-        crate::bundle_admission::RequirementRelease::Pins(&pins),
+        store,
+        crate::bundle_admission::RequirementRelease::Pins(pins),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
 }

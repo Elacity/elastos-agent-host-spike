@@ -55,6 +55,13 @@ fn signed_closure_with_seed(
         if let Some(version) = repo_components["external"][name]["version"].as_str() {
             component["version"] = version.into();
         }
+        // Metadata for a platform this host does not use. resolve fails, and
+        // the signed components hash still matches.
+        if name == "stranger" {
+            component["capsule_metadata"] = serde_json::json!({
+                "platforms": {"unused": {"install_path": format!("capsules/{name}")}}
+            });
+        }
         external.insert(name.clone(), component);
     }
     let kubo = b"fixture external kubo tool";
@@ -404,66 +411,6 @@ fn a_listed_capsule_without_a_manifest_is_refused_before_it_is_written() {
     assert_eq!(tree_snapshot(&home.data), before);
 }
 
-#[tokio::test]
-async fn a_by_cid_member_keeps_its_own_unpinned_refusal() {
-    let temp = tempfile::tempdir().unwrap();
-    let dep = closure_manifest("dep", &["loose"]);
-    fs::write(
-        temp.path().join("capsule.json"),
-        serde_json::to_vec(&dep).unwrap(),
-    )
-    .unwrap();
-    fs::write(temp.path().join("payload.bin"), b"dep").unwrap();
-    let cid = crate::stage_cmd::bundle_cid(temp.path()).unwrap();
-    let mut root = closure_manifest("root", &[]);
-    root["requires"] = serde_json::json!([{"name":"dep","kind":"capsule","cid":cid}]);
-    let bytes = pack_manifest(&root, &[("payload.bin", b"root")]);
-    let loose = pack_manifest(
-        &closure_manifest("loose", &[]),
-        &[("payload.bin", b"loose")],
-    );
-    let (home, admission, served) = signed_closure_fixture(
-        &[("root".into(), bytes.clone()), ("loose".into(), loose)],
-        &[],
-        &[],
-    );
-    let parsed = cid.parse().unwrap();
-    copy_dir_recursive(
-        temp.path(),
-        &crate::bundle_admission::bundle_slot(&home.data, &parsed),
-    )
-    .unwrap();
-    fs::write(
-        crate::bundle_admission::bundle_signature_path(&home.data, &parsed),
-        crate::bundle_admission::tests::signed(&cid, &fixture_key(&home.data)),
-    )
-    .unwrap();
-    let resolved = admission
-        .pins
-        .as_ref()
-        .unwrap()
-        .resolve("root", false)
-        .unwrap();
-    let row = admission.row("root", resolved.info()).unwrap();
-    let before = tree_snapshot(&home.data);
-    let error = extract_release_tarball(
-        &home.data,
-        &home.data,
-        &bytes,
-        &home.data.join("capsules/root"),
-        &row,
-        Some(&fixture_fetch(served)),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("not in the signed release") && error.contains("dep"),
-        "{error}"
-    );
-    assert_eq!(tree_snapshot(&home.data), before);
-}
-
 /// A pre-records Home has a signer and no capsule records. A by-CID dependency
 /// is still a pin, so an unpinned name inside that dependency is refused.
 #[test]
@@ -709,6 +656,21 @@ async fn an_update_closes_over_the_next_release_in_private_staging() {
         .all(|(relative, _)| relative != Path::new("capsules/install-cids.json")));
     drop(stage);
     assert_eq!(tree_snapshot(&home.data), before);
+}
+
+fn bundle_cid_of(archive: &[u8]) -> String {
+    let unpacked = tempfile::tempdir().unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(archive))
+        .unpack(unpacked.path())
+        .unwrap();
+    crate::bundle_admission::walk_folder(
+        &unpacked.path().join("pkg"),
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .unwrap()
+    .bundle
+    .cid()
+    .to_string()
 }
 
 fn explicit_requirement(name: &str, dependency: &str, cid: &str) -> serde_json::Value {
@@ -1042,6 +1004,278 @@ async fn a_missing_dependency_outside_the_home_profile_is_repaired() {
     );
 }
 
+/// A signed release that has capsule records still has to refuse by name when
+/// `resolve` fails. `stranger` is installed from its recorded platform row.
+/// Its metadata names a platform this host does not use, so resolve fails.
+/// A changed `components.json` never reaches this check: the signed components
+/// hash already refuses it.
+#[tokio::test]
+async fn an_installed_name_resolve_cannot_admit_is_refused_by_name() {
+    let root = pack_manifest(&closure_manifest("root", &[]), &[("payload.bin", b"root")]);
+    let stranger = pack_manifest(
+        &closure_manifest("stranger", &[]),
+        &[("payload.bin", b"stranger")],
+    );
+    let (home, admission, _) = signed_closure_fixture(
+        &[("root".into(), root), ("stranger".into(), stranger.clone())],
+        &[],
+        &[],
+    );
+    let manifest: ComponentsManifest =
+        serde_json::from_slice(&fs::read(home.data.join("components.json")).unwrap()).unwrap();
+    let info = resolve_platform_info(
+        manifest.external.get("stranger").unwrap(),
+        &detect_platform(),
+    )
+    .unwrap();
+    let row = admission.row("stranger", info).unwrap();
+    let dest = home.data.join("capsules/stranger");
+    extract_release_tarball(&home.data, &home.data, &stranger, &dest, &row, None)
+        .await
+        .unwrap();
+    write_platform_cache_metadata(row.info(), &dest).unwrap();
+    let error = ensure_capsule_component_for_home_launch(&home.data, "stranger")
+        .await
+        .expect_err("a name resolve could not admit was treated as installed")
+        .to_string();
+    assert!(
+        error.contains("stranger") && error.contains("not in the signed release"),
+        "{error}"
+    );
+}
+
+/// A kept root pins a dependency by bundle CID. The next release changes that
+/// dependency and leaves the root's record alone. Staging must refuse before
+/// the installed dependency changes.
+#[tokio::test]
+async fn a_kept_root_is_refused_when_the_next_release_changes_its_cid_pin() {
+    let dep_v1 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v1")]);
+    let dep_cid = bundle_cid_of(&dep_v1);
+    let root = pack_manifest(
+        &explicit_requirement("root", "dep", &dep_cid),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[
+            ("root".into(), root.clone()),
+            ("dep".into(), dep_v1.clone()),
+        ],
+        &[],
+        &[],
+        None,
+    );
+    install_row(&home, &admission, "dep", &dep_v1, true).await;
+    install_row(&home, &admission, "root", &root, true).await;
+    let seed: [u8; 32] = fs::read(home.data.join("fixture-key.bin"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let dep_v2 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v2")]);
+    let (home_b, admission_b, served_b) = signed_closure_with_seed(
+        &[("root".into(), root), ("dep".into(), dep_v2)],
+        &[],
+        &[],
+        Some(seed),
+    );
+    let old_bytes = fs::read(home.data.join("components.json")).unwrap();
+    let new_bytes = fs::read(home_b.data.join("components.json")).unwrap();
+    let platform = detect_platform();
+    let old_manifest: ComponentsManifest = serde_json::from_slice(&old_bytes).unwrap();
+    let new_manifest: ComponentsManifest = serde_json::from_slice(&new_bytes).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission_b,
+    };
+    assert!(
+        !records.changed(
+            "root",
+            resolve_platform_info(old_manifest.external.get("root").unwrap(), &platform),
+            resolve_platform_info(new_manifest.external.get("root").unwrap(), &platform).unwrap(),
+        ),
+        "the kept root's record changed, so this row does not prove the gap"
+    );
+    let installed = fs::read(home.data.join("capsules/dep/payload.bin")).unwrap();
+    let error = stage_update_support(
+        &home.data,
+        &old_bytes,
+        &new_bytes,
+        &platform,
+        &records,
+        &fixture_fetch(served_b),
+        &mut IdleOwner,
+    )
+    .await
+    .expect_err("a kept root accepted a dependency whose bundle CID changed")
+    .to_string();
+    assert!(error.contains("bundle_cid_mismatch"), "{error}");
+    assert_eq!(
+        fs::read(home.data.join("capsules/dep/payload.bin")).unwrap(),
+        installed
+    );
+}
+
+/// A kept root's dependency grows one more link. The dependency's own closure
+/// stays within depth 4, so installing that dependency alone would pass. The
+/// root's closure is then depth 5 and must be refused before commit.
+#[tokio::test]
+async fn a_kept_root_is_refused_when_the_next_release_makes_its_closure_too_deep() {
+    let c = pack_manifest(&closure_manifest("c", &[]), &[("payload.bin", b"c")]);
+    let b = pack_manifest(&closure_manifest("b", &["c"]), &[("payload.bin", b"b")]);
+    let a = pack_manifest(&closure_manifest("a", &["b"]), &[("payload.bin", b"a")]);
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[
+            ("c".into(), c.clone()),
+            ("b".into(), b.clone()),
+            ("a".into(), a.clone()),
+            ("dep".into(), dep.clone()),
+            ("root".into(), root.clone()),
+        ],
+        &[],
+        &[],
+        None,
+    );
+    install_row(&home, &admission, "c", &c, true).await;
+    install_row(&home, &admission, "b", &b, true).await;
+    install_row(&home, &admission, "a", &a, true).await;
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "root", &root, true).await;
+    let seed: [u8; 32] = fs::read(home.data.join("fixture-key.bin"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let dep_v2 = pack_manifest(&closure_manifest("dep", &["a"]), &[("payload.bin", b"dep")]);
+    let (home_b, admission_b, served_b) = signed_closure_with_seed(
+        &[
+            ("c".into(), c),
+            ("b".into(), b),
+            ("a".into(), a),
+            ("dep".into(), dep_v2),
+            ("root".into(), root),
+        ],
+        &[],
+        &[],
+        Some(seed),
+    );
+    let old_bytes = fs::read(home.data.join("components.json")).unwrap();
+    let new_bytes = fs::read(home_b.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission_b,
+    };
+    let installed = fs::read(home.data.join("capsules/dep/capsule.json")).unwrap();
+    let error = stage_update_support(
+        &home.data,
+        &old_bytes,
+        &new_bytes,
+        &detect_platform(),
+        &records,
+        &fixture_fetch(served_b),
+        &mut IdleOwner,
+    )
+    .await
+    .expect_err("a kept root accepted a dependency chain past depth 4")
+    .to_string();
+    assert!(error.contains("bundle_closure_too_deep"), "{error}");
+    assert_eq!(
+        fs::read(home.data.join("capsules/dep/capsule.json")).unwrap(),
+        installed
+    );
+}
+
+/// A kept root requires a provider whose capsule directory is gone. The
+/// provider binary and the signed archive are still present, so the binary
+/// looks installed. The update must put the capsule directory back.
+#[tokio::test]
+async fn a_kept_root_repairs_a_missing_provider_capsule_directory() {
+    let provider_manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "object-provider",
+        "version": "0.1.0",
+        "description": "Object provider",
+        "author": "elastos",
+        "role": "provider",
+        "type": "microvm",
+        "entrypoint": "rootfs.ext4",
+        "icon": "icons",
+        "provides": "elastos://object/*",
+        "authority": {
+            "reason": "Owns object reads for Library.",
+            "capabilities": [{
+                "resource": "elastos://object/*",
+                "actions": ["read"],
+                "operations": ["read"]
+            }],
+            "audit_events": ["object.provider.requested"]
+        }
+    });
+    let icon = b"png";
+    let provider = pack_manifest(
+        &provider_manifest,
+        &[
+            ("rootfs.ext4", b"root"),
+            ("icons/icon-32.png", icon),
+            ("icons/icon-64.png", icon),
+            ("icons/icon-128.png", icon),
+            ("icons/icon-256.png", icon),
+        ],
+    );
+    let library = pack_manifest(
+        &closure_manifest("library", &["object-provider"]),
+        &[("payload.bin", b"library")],
+    );
+    let (home, admission, served) = signed_closure_fixture(
+        &[
+            ("library".into(), library.clone()),
+            ("object-provider".into(), provider.clone()),
+        ],
+        &["object-provider"],
+        &[],
+    );
+    install_row(&home, &admission, "object-provider", &provider, true).await;
+    install_row(&home, &admission, "library", &library, true).await;
+    let binary = b"fixture native provider object-provider";
+    fs::create_dir_all(home.data.join("bin")).unwrap();
+    fs::write(home.data.join("bin/object-provider"), binary).unwrap();
+    let resolved = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("object-provider", false)
+        .unwrap();
+    let row = admission.row("object-provider", resolved.info()).unwrap();
+    assert!(crate::release_closure::archive_path(&home.data, &row)
+        .unwrap()
+        .is_file());
+    fs::remove_dir_all(home.data.join("capsules/object-provider")).unwrap();
+    let components = fs::read(home.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission,
+    };
+    let (_stage, paths) = stage_update_support(
+        &home.data,
+        &components,
+        &components,
+        &detect_platform(),
+        &records,
+        &fixture_fetch(served),
+        &mut IdleOwner,
+    )
+    .await
+    .unwrap();
+    assert!(
+        paths
+            .iter()
+            .any(|(relative, _)| relative == Path::new("capsules/object-provider")),
+        "a kept root's missing provider capsule was left out of the repair: {paths:?}"
+    );
+}
+
 fn registry_components(capsules: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "schema": "elastos.components/v1",
@@ -1169,6 +1403,55 @@ async fn install_row(
         write_platform_cache_metadata(row.info(), &dest).unwrap();
     }
     row
+}
+
+/// A signed Home whose content capsule opens through gba-emulator. The
+/// emulator requires object-provider. Tests tamper that dependency and launch
+/// the content capsule.
+#[cfg(unix)]
+pub(crate) async fn installed_signed_gba_viewer() -> crate::installed_release::tests::Fixture {
+    let provider = pack_manifest(
+        &closure_manifest("object-provider", &[]),
+        &[("payload.bin", b"object-provider")],
+    );
+    let viewer = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "gba-emulator",
+        "version": "0.1.0",
+        "description": "Play GBA games",
+        "author": "elastos",
+        "role": "viewer",
+        "type": "data",
+        "entrypoint": "index.html",
+        "requires": [{"name": "object-provider", "kind": "capsule"}]
+    });
+    let viewer_archive = pack_manifest(&viewer, &[("index.html", b"<!doctype html>")]);
+    let content = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "gba-nonogram",
+        "version": "0.1.0",
+        "description": "Nonogram Advance",
+        "author": "elastos",
+        "role": "content",
+        "type": "data",
+        "projections": ["content"],
+        "entrypoint": "nonogram.gba",
+        "viewer": "gba-emulator"
+    });
+    let content_archive = pack_manifest(&content, &[("nonogram.gba", b"rom")]);
+    let (home, admission, _) = signed_closure_fixture(
+        &[
+            ("gba-emulator".into(), viewer_archive.clone()),
+            ("object-provider".into(), provider.clone()),
+            ("gba-nonogram".into(), content_archive.clone()),
+        ],
+        &[],
+        &[],
+    );
+    install_row(&home, &admission, "object-provider", &provider, true).await;
+    install_row(&home, &admission, "gba-emulator", &viewer_archive, true).await;
+    install_row(&home, &admission, "gba-nonogram", &content_archive, true).await;
+    home
 }
 
 #[tokio::test]
