@@ -563,14 +563,41 @@ async fn judge_closure_async<
     Ok(())
 }
 
+/// How an unpinned requirement name is resolved for one walk.
+#[derive(Clone, Copy)]
+pub(crate) enum RequirementRelease<'a> {
+    /// This bundle is a capsule of the signed release, so names resolve there.
+    Pins(&'a crate::capsule_record::ReleasePins),
+    /// The release lists no capsule records, and records are not required.
+    RecordsAbsent,
+    /// No release pins apply, so an unpinned name is refused.
+    UnpinnedRefused,
+}
+
+impl<'a> RequirementRelease<'a> {
+    pub(crate) fn from_pins(
+        pins: Option<&'a crate::capsule_record::ReleasePins>,
+        records_absent: bool,
+    ) -> Self {
+        match pins {
+            Some(pins) => Self::Pins(pins),
+            None if records_absent => Self::RecordsAbsent,
+            None => Self::UnpinnedRefused,
+        }
+    }
+}
+
 /// Walks `folder` once. With `store`, [`judge_closure`] follows each pin.
 /// `release` resolves an unpinned name only when this bundle is one of its capsules.
+/// [`RequirementRelease::RecordsAbsent`] is set only when the release lists no
+/// capsule records and records are not required: an unpinned name is then not
+/// a closure member.
 pub(crate) fn verify_bundle_closure(
     folder: &Path,
     trust: &SignatureVerifier,
     budget: Budget,
     store: Option<&Path>,
-    release: Option<&crate::capsule_record::ReleasePins>,
+    release: RequirementRelease<'_>,
 ) -> Result<WalkedBundle, BundleRefusal> {
     futures_lite::future::block_on(verify_bundle_closure_async(
         folder, trust, budget, store, release, None, None,
@@ -582,7 +609,7 @@ pub(crate) async fn verify_bundle_closure_async(
     trust: &SignatureVerifier,
     budget: Budget,
     store: Option<&Path>,
-    release: Option<&crate::capsule_record::ReleasePins>,
+    release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: Option<&Path>,
 ) -> Result<WalkedBundle, BundleRefusal> {
@@ -618,7 +645,7 @@ pub(crate) fn judge_release_closure(
     trust: &SignatureVerifier,
     budget: Budget,
     store: &Path,
-    release: Option<&crate::capsule_record::ReleasePins>,
+    release: RequirementRelease<'_>,
 ) -> Result<(), BundleRefusal> {
     futures_lite::future::block_on(close_release(
         (root_pin, root_name, manifest),
@@ -636,17 +663,20 @@ async fn close_release(
     trust: &SignatureVerifier,
     budget: Budget,
     store: &Path,
-    release: Option<&crate::capsule_record::ReleasePins>,
+    release: RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
     destination: &Path,
 ) -> Result<(), BundleRefusal> {
     let (root_pin, root_name, manifest) = root;
     // A release back-edge names the same archive pin as its root; it must
     // revisit the stored edges, not fetch and walk the root a second time.
-    let release_root = release
-        .map(|pins| pins.resolve(root_name, false))
-        .transpose()
-        .map_err(|error| release_refusal(root_name, &error))?;
+    let release_root = match release {
+        RequirementRelease::Pins(pins) => Some(
+            pins.resolve(root_name, false)
+                .map_err(|error| release_refusal(root_name, &error))?,
+        ),
+        RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
+    };
     let root_pin = release_root
         .as_ref()
         .and_then(|row| row.info().checksum.as_deref())
@@ -688,7 +718,13 @@ async fn close_release(
                     });
                 }
                 check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
-                (walked, None)
+                let member_release = match release {
+                    RequirementRelease::RecordsAbsent => RequirementRelease::RecordsAbsent,
+                    RequirementRelease::Pins(_) | RequirementRelease::UnpinnedRefused => {
+                        RequirementRelease::UnpinnedRefused
+                    }
+                };
+                (walked, member_release)
             };
             *budget = budget_after(*budget, &walked.report);
             if walked.bundle.manifest_name() != name {
@@ -733,7 +769,7 @@ fn plain_requirement(name: &str) -> bool {
 
 fn requirement_pins(
     bytes: &[u8],
-    release: Option<&crate::capsule_record::ReleasePins>,
+    release: RequirementRelease<'_>,
 ) -> Result<Vec<(String, String, Option<crate::capsule_record::AdmittedRow>)>, BundleRefusal> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| walk_refusal(Refusal::ManifestUnparsed(error.to_string())))?;
@@ -760,7 +796,10 @@ fn requirement_pins(
             pins.push((name.to_owned(), pin.to_owned(), None));
             continue;
         }
-        let Some(release) = release else {
+        let RequirementRelease::Pins(release) = release else {
+            if matches!(release, RequirementRelease::RecordsAbsent) {
+                continue;
+            }
             return Err(BundleRefusal::RequirementUnpinned(name.to_owned()));
         };
         let external = requirement.get("kind").and_then(|kind| kind.as_str()) == Some("external");

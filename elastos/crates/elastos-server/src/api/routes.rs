@@ -202,6 +202,12 @@ pub struct LaunchResponse {
     session_id: String,
 }
 
+/// A launch closure is checked on Unix. Elsewhere a requirement is refused
+/// rather than started unchecked.
+#[cfg(any(not(unix), elastos_unsupported_os_check))]
+const AGENT_LAUNCH_REQUIREMENTS_UNCHECKED: &str =
+    "agent launch requirements cannot be checked on this operating system";
+
 pub async fn launch_capsule(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(audit_log): Extension<Arc<AuditLog>>,
@@ -243,10 +249,17 @@ pub async fn launch_capsule(
             // and the loader; nothing reads the folder between them.
             let walked = crate::agent_admission::walk_launch(path)
                 .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-            #[cfg(unix)]
+            #[cfg(all(unix, not(elastos_unsupported_os_check)))]
             if !walked.manifest.requires.is_empty() {
                 crate::agent_admission::close_walked_launch(data_dir, &walked)
                     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+            }
+            #[cfg(any(not(unix), elastos_unsupported_os_check))]
+            if !walked.manifest.requires.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    AGENT_LAUNCH_REQUIREMENTS_UNCHECKED.to_string(),
+                ));
             }
             let host_cid = walked.bundle_cid.clone();
             let (launcher, launch_id, expires_at) =
@@ -468,15 +481,26 @@ fn principal_from_launch_request(
             "principal launch grant unavailable".to_string(),
         ));
     }
-    let capsule_name = crate::agent_admission::walk_launch(capsule_dir)
-        .map_err(|err| {
-            (
+    let walked = crate::agent_admission::walk_launch(capsule_dir).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("launch_name_not_walked: {err}"),
+        )
+    })?;
+    // A grantless start parses the ordinary manifest at the walk. A pin is
+    // refused here, before the launch entry. A granted start keeps the pin
+    // for the grant check and refuses it at that entry's own parse.
+    if launch_grant.is_none() {
+        if let Err(err) =
+            serde_json::from_slice::<elastos_common::CapsuleManifest>(walked.manifest_bytes())
+        {
+            return Err((
                 StatusCode::BAD_REQUEST,
-                format!("launch_name_not_walked: {err}"),
-            )
-        })?
-        .manifest
-        .name;
+                format!("launch_name_not_walked: parse the launching capsule's manifest: {err}"),
+            ));
+        }
+    }
+    let capsule_name = walked.manifest.name;
     let principal = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
     Ok((principal, Some(capsule_name)))
 }
@@ -1074,6 +1098,7 @@ pub(crate) mod tests {
     /// `POST /api/capsules` with a launch grant, for a pinned manifest. The
     /// walk accepts the pin, so the grant is checked against this Home's
     /// gateway identity, and the handler's own manifest parse then refuses it.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_launch_with_a_grant_stops_at_its_manifest_parse_for_a_pinned_requirement() {
         use crate::runtime::tests::{test_runtime, write_fixture_capsule, PINNED_MANIFEST};
@@ -1105,11 +1130,45 @@ pub(crate) mod tests {
         assert!(audit_log.recent_events(2).is_empty());
     }
 
+    /// A grantless folder still walks before launch. The pinned manifest is
+    /// refused at that walk, so the launch entry is never reached.
+    #[tokio::test]
+    async fn a_launch_without_a_grant_stops_at_the_walk_for_a_pinned_requirement() {
+        use crate::runtime::tests::{test_runtime, write_fixture_capsule, PINNED_MANIFEST};
+        let (runtime, temp) = test_runtime().await;
+        runtime
+            .configure_capsule_admission(temp.path(), &[], true)
+            .await
+            .unwrap();
+        let capsule_dir = write_fixture_capsule(temp.path(), PINNED_MANIFEST);
+        let audit_log = std::sync::Arc::new(AuditLog::new());
+        let response = launch_capsule(
+            Extension(std::sync::Arc::new(runtime)),
+            Extension(audit_log.clone()),
+            Extension(None::<std::path::PathBuf>),
+            Json(LaunchRequest {
+                path: capsule_dir.to_string_lossy().into_owned(),
+                principal_id: None,
+                launch_grant: None,
+                agent_id: None,
+            }),
+        )
+        .await;
+        let Err((status, message)) = response else {
+            panic!("a pinned manifest was launched");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let expected =
+            "launch_name_not_walked: parse the launching capsule's manifest: unknown field `cid`";
+        assert!(message.starts_with(expected), "{message}");
+        assert!(audit_log.recent_events(2).is_empty());
+    }
+
     /// A grantless folder walks before launch. The requirement is written the
     /// way the product writes one (`name` and `kind`), so the manifest parses,
     /// the folder walk runs, and the start refuses that requirement by name.
     #[tokio::test]
-    async fn a_launch_without_a_grant_stops_at_the_walk_for_a_pinned_requirement() {
+    async fn a_grantless_launch_of_an_unpinned_requirement_is_refused() {
         use crate::runtime::tests::{quiet_component, test_runtime};
         use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
         let (runtime, temp) = test_runtime().await;
@@ -1153,7 +1212,7 @@ pub(crate) mod tests {
         )
         .await;
         let Err((status, message)) = response else {
-            panic!("a pinned manifest was launched");
+            panic!("an unpinned requirement was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let expected = "Invalid manifest: bundle_requirement_unpinned: viewer";
@@ -9175,6 +9234,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn http_agent_launch_refuses_a_missing_pinned_dependency() {
         if crate::agents::require_build().is_err() {
@@ -9229,6 +9289,72 @@ pub(crate) mod tests {
         .unwrap();
         assert!(
             text.contains("bundle_missing") && text.contains("missing-dep"),
+            "{text}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    /// On a build that cannot walk a launch closure, a requirement is refused
+    /// before the capsule starts. Unix builds check that closure instead.
+    #[cfg(any(not(unix), elastos_unsupported_os_check))]
+    #[tokio::test]
+    async fn an_agent_launch_with_requirements_is_an_os_refusal() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+        let (runtime, temp) = crate::runtime::tests::test_runtime().await;
+        let folder = temp.path().join("host");
+        std::fs::create_dir(&folder).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(
+            &crate::runtime::tests::component_manifest_json("http-closure"),
+        )
+        .unwrap();
+        manifest["requires"] = serde_json::json!([{
+            "name": "missing-dep",
+            "kind": "capsule",
+            "cid": crate::bundle_admission::tests::CID_A
+        }]);
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join(manifest["entrypoint"].as_str().unwrap()),
+            crate::runtime::tests::quiet_component(),
+        )
+        .unwrap();
+        let runtime = Arc::new(runtime);
+        let app = axum::Router::new()
+            .route("/api/capsules", post(launch_capsule))
+            .layer(Extension(Some(temp.path().to_owned())))
+            .layer(Extension(Arc::new(AuditLog::new())))
+            .layer(Extension(runtime.clone()));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/capsules")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "path": folder,
+                    "agent_id": "agent:v2:0123456789abcdef0123456789abcdef"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains(super::AGENT_LAUNCH_REQUIREMENTS_UNCHECKED),
             "{text}"
         );
         assert!(runtime.list_capsules().await.is_empty());

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 
-fn signed_closure_fixture(
+pub(super) fn signed_closure_fixture(
     archives: &[(String, Vec<u8>)],
     provider_names: &[&str],
     selected: &[&str],
@@ -333,7 +333,7 @@ async fn install_and_start_depth(graph: &[(&str, &[&str])]) {
         &release_trust(&home.data).unwrap(),
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
         Some(&home.data),
-        Some(pins),
+        crate::bundle_admission::RequirementRelease::Pins(pins),
     )
     .unwrap_err()
     .to_string();
@@ -500,7 +500,7 @@ async fn a_release_on_demand_install_materializes_its_dependency() {
         &release_trust(&home.data).unwrap(),
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
         Some(&home.data),
-        Some(&pins),
+        crate::bundle_admission::RequirementRelease::Pins(&pins),
     )
     .unwrap_err()
     .to_string();
@@ -822,6 +822,202 @@ async fn a_start_does_not_keep_the_install_reserve() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("not enough free space"), "{error}");
+}
+
+fn core_capsule_archive(name: &str) -> Vec<u8> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../capsules")
+        .join(name);
+    let bytes = fs::read(repo.join("capsule.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        manifest["requires"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "{name} has no requires"
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let folder = scratch.path().join("pkg");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), &bytes).unwrap();
+    for directory in ["browser", "icons"] {
+        let source = repo.join(directory);
+        if source.is_dir() {
+            copy_dir_recursive(&source, &folder.join(directory)).unwrap();
+        }
+    }
+    assert!(folder
+        .join(manifest["entrypoint"].as_str().unwrap())
+        .is_file());
+    pack_tree(&folder, "pkg")
+}
+
+fn pre_records_home(
+    name: &str,
+    archive: &[u8],
+) -> (
+    crate::installed_release::tests::Fixture,
+    HashMap<String, Vec<u8>>,
+    crate::sources::TrustedSource,
+) {
+    if crate::capsule_record::REQUIRED {
+        panic!("a pre-records Home is refused once capsule records are required");
+    }
+    let mut home = crate::installed_release::tests::Fixture::new();
+    let cid = catalog_head_cid(archive).unwrap();
+    let components = serde_json::json!({
+        "schema": "elastos.components/v1",
+        "external": {
+            name: {
+                "platforms": {
+                    (detect_platform()): {
+                        "release_path": format!("{name}.tar.gz"),
+                        "install_path": format!("capsules/{name}"),
+                        "extract_path": "pkg",
+                        "checksum": format!("sha256:{:x}", sha2::Sha256::digest(archive)),
+                        "size": archive.len(),
+                        "cid": cid,
+                    }
+                }
+            }
+        },
+        "capsules": {},
+        "profiles": {"home": {"components": [name]}}
+    });
+    fs::write(
+        home.data.join("components.json"),
+        serde_json::to_vec(&components).unwrap(),
+    )
+    .unwrap();
+    home.bind_components();
+    let release = fs::read(elastos_common::localhost::publisher_release_manifest_path(
+        &home.data,
+    ))
+    .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&release).unwrap();
+    assert!(
+        envelope["payload"].get("capsule_records").is_none(),
+        "a pre-records release listed capsule records"
+    );
+    let source = crate::sources::load_trusted_sources(&home.data)
+        .unwrap()
+        .default_source()
+        .unwrap()
+        .clone();
+    let mut served = HashMap::new();
+    served.insert(cid, archive.to_vec());
+    (home, served, source)
+}
+
+#[tokio::test]
+async fn a_pre_records_home_repairs_a_core_capsule_that_requires() {
+    let archive = core_capsule_archive("library");
+    let (home, served, source) = pre_records_home("library", &archive);
+    transport::FILES
+        .scope(
+            served,
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    let installed = fs::read_to_string(home.data.join("capsules/library/capsule.json")).unwrap();
+    assert!(installed.contains("object-provider"), "{installed}");
+}
+
+#[tokio::test]
+async fn a_pre_records_home_jit_launches_a_core_capsule_that_requires() {
+    let archive = core_capsule_archive("library");
+    let (home, served, _) = pre_records_home("library", &archive);
+    let ensured = transport::FILES
+        .scope(
+            served,
+            ensure_capsule_component_for_home_launch(&home.data, "library"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ensured.status, "materialized");
+    let installed = fs::read_to_string(home.data.join("capsules/library/capsule.json")).unwrap();
+    assert!(installed.contains("object-provider"), "{installed}");
+}
+
+#[tokio::test]
+async fn a_home_with_records_refuses_an_unpinned_requirement() {
+    let bytes = pack_manifest(
+        &closure_manifest("root", &["loose"]),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, served) =
+        signed_closure_fixture(&[("root".into(), bytes.clone())], &[], &[]);
+    assert!(admission.records().is_some());
+    let resolved = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let row = admission.row("root", resolved.info()).unwrap();
+    let dest = home.data.join(row.info().install_path.as_ref().unwrap());
+    let before = tree_snapshot(&home.data);
+    let error = extract_release_tarball(
+        &home.data,
+        &home.data,
+        &bytes,
+        &dest,
+        &row,
+        Some(&fixture_fetch(served)),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("loose")
+            && (error.contains("bundle_requirement_unpinned")
+                || error.contains("not in the signed release")),
+        "{error}"
+    );
+    assert_eq!(tree_snapshot(&home.data), before);
+}
+
+#[tokio::test]
+async fn a_relative_path_and_a_symlinked_data_dir_reach_an_installed_release_capsule() {
+    let bytes = pack_manifest(&closure_manifest("root", &[]), &[("payload.bin", b"root")]);
+    let (home, admission, _) = signed_closure_fixture(&[("root".into(), bytes.clone())], &[], &[]);
+    install_row(&home, &admission, "root", &bytes, false).await;
+    let dest = home.data.join("capsules/root");
+    let relative = home.data.join("capsules/root/../root");
+    let pins = installed_release_pins(&home.data).unwrap().unwrap();
+    assert!(pins.member(&home.data, &relative));
+    verify_installed_release_capsule(&home.data, "root", &relative).unwrap();
+
+    let parent = home.data.parent().unwrap();
+    let link_dir = tempfile::tempdir().unwrap();
+    let parent_link = link_dir.path().join("parent");
+    std::os::unix::fs::symlink(parent, &parent_link).unwrap();
+    let via_link = parent_link.join(home.data.file_name().unwrap());
+    assert_ne!(via_link, home.data);
+    assert!(pins.member(&via_link, &dest));
+    verify_installed_release_capsule(&via_link, "root", &dest).unwrap();
+
+    let canonical = home.data.canonicalize().unwrap();
+    if let Ok(rest) = canonical.strip_prefix("/private") {
+        let via_var = Path::new("/").join(rest);
+        assert_ne!(via_var, canonical);
+        assert!(pins.member(&via_var, &dest));
+        verify_installed_release_capsule(&via_var, "root", &dest).unwrap();
+    }
+
+    let outside = tempfile::tempdir().unwrap();
+    let error = verify_installed_release_capsule(&home.data, "root", outside.path()).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("outside"), "{text}");
+    assert!(!pins.member(&home.data, outside.path()));
 }
 
 // Only transport is replaced. All setup metadata, row, archive and closure

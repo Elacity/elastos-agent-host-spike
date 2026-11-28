@@ -511,11 +511,69 @@ impl ReleasePins {
     }
 
     pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
+        let Ok(dest) = canonical_install_path(dest) else {
+            return false;
+        };
         self.manifest.external.keys().any(|name| {
-            self.resolve(name, false)
-                .is_ok_and(|row| data.join(row.info.install_path.unwrap()) == dest)
+            self.resolve(name, false).is_ok_and(|row| {
+                let Some(path) = row.info.install_path.as_deref() else {
+                    return false;
+                };
+                canonical_install_path(&data.join(path)).is_ok_and(|signed| signed == dest)
+            })
         })
     }
+}
+
+/// The same path after resolving the existing ancestor. A missing final
+/// component stays on that ancestor, so an install destination matches its
+/// signed path before the directory is created. A symlink in the ancestor,
+/// including macOS `/var` and `/private/var`, resolves to one path. Any other
+/// error refuses the path.
+pub(crate) fn canonical_install_path(
+    path: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let mut pending = Vec::new();
+    let mut cursor = path.to_path_buf();
+    let existing = loop {
+        if cursor.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "install path has no existing ancestor",
+            ));
+        }
+        match std::fs::canonicalize(&cursor) {
+            Ok(found) => break found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(error);
+                };
+                pending.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return Err(error);
+                };
+                if parent == cursor {
+                    return Err(error);
+                }
+                cursor = parent.to_path_buf();
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut resolved = existing;
+    for part in pending.iter().rev() {
+        if part == ".." {
+            if !resolved.pop() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "install path leaves its existing ancestor",
+                ));
+            }
+        } else if part != "." {
+            resolved.push(part);
+        }
+    }
+    Ok(resolved)
 }
 
 #[cfg(not(unix))]

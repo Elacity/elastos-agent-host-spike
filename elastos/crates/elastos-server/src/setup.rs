@@ -1967,10 +1967,14 @@ pub(crate) fn verify_installed_release_capsule(
     #[cfg(unix)]
     if let Some(pins) = installed_release_pins(data_dir)? {
         let row = pins.resolve(name, false)?;
-        anyhow::ensure!(
-            data_dir.join(row.info().install_path.as_ref().unwrap()) == dir,
-            "capsule is outside its signed destination"
-        );
+        let signed = data_dir.join(row.info().install_path.as_ref().unwrap());
+        let signed = crate::capsule_record::canonical_install_path(&signed).map_err(|error| {
+            anyhow::anyhow!("capsule is outside its signed destination: {error}")
+        })?;
+        let asked = crate::capsule_record::canonical_install_path(dir).map_err(|error| {
+            anyhow::anyhow!("capsule is outside its signed destination: {error}")
+        })?;
+        anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
         futures_lite::future::block_on(
             crate::release_closure::Session::new(data_dir, None)
                 .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
@@ -5240,6 +5244,7 @@ async fn publish_release_dir(
     pins: Option<&crate::capsule_record::ReleasePins>,
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
+    let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
     let pins = pins.filter(|pins| pins.member(data_dir, dest));
     match fs::symlink_metadata(folder.join("capsule.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -5256,13 +5261,15 @@ async fn publish_release_dir(
                 Some(pins) => pins.trust()?,
                 None => release_trust(store)?,
             };
+            let release =
+                crate::bundle_admission::RequirementRelease::from_pins(pins, records_absent);
             if fetch.is_some() {
                 crate::bundle_admission::verify_bundle_closure_async(
                     folder,
                     &trust,
                     budget,
                     Some(store),
-                    pins,
+                    release,
                     fetch,
                     Some(data_dir),
                 )
@@ -5273,7 +5280,7 @@ async fn publish_release_dir(
                     &trust,
                     budget,
                     Some(store),
-                    pins,
+                    release,
                 )
             }
             .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
@@ -11372,7 +11379,7 @@ pub(crate) mod tests {
             &trust,
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             None,
-            None,
+            crate::bundle_admission::RequirementRelease::UnpinnedRefused,
         )
         .unwrap();
         let cid = walked.bundle.cid().to_string();
@@ -11452,18 +11459,35 @@ pub(crate) mod tests {
 
     #[test]
     fn an_unpinned_requirement_is_refused() {
-        let data = tempfile::tempdir().unwrap();
+        let archive = pack_manifest(
+            &serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "root",
+                "version": "0.1.0",
+                "role": "content",
+                "type": "data",
+                "projections": ["content"],
+                "entrypoint": "payload.bin",
+                "requires": []
+            }),
+            &[("payload.bin", b"root")],
+        );
+        let (home, admission, _) = super::release_closure_tests::signed_closure_fixture(
+            &[("root".into(), archive)],
+            &[],
+            &[],
+        );
+        assert!(admission.records().is_some());
         let mut manifest = home_manifest();
         manifest["requires"] = serde_json::json!([{"name": "loose", "kind": "capsule"}]);
-        let before = tree_snapshot(data.path());
-        let (bytes, dest, row) = install_tree(data.path(), &manifest);
-        let error = extract_from_tarball(data.path(), &bytes, &dest, &row).unwrap_err();
+        let before = tree_snapshot(&home.data);
+        let (bytes, dest, row) = install_tree(&home.data, &manifest);
+        let error = extract_from_tarball(&home.data, &bytes, &dest, &row).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("bundle_requirement_unpinned"), "{text}");
         assert!(text.contains("loose"), "{text}");
         assert!(!dest.exists());
-        assert!(!data.path().join("config.toml").exists());
-        assert_eq!(tree_snapshot(data.path()), before);
+        assert_eq!(tree_snapshot(&home.data), before);
     }
 
     #[test]
@@ -11509,7 +11533,7 @@ pub(crate) mod tests {
             &trust,
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             None,
-            None,
+            crate::bundle_admission::RequirementRelease::UnpinnedRefused,
         )
         .unwrap();
         let budget = elastos_bundle_identity::Budget {
@@ -11523,7 +11547,7 @@ pub(crate) mod tests {
             &trust,
             budget,
             Some(&home.data),
-            None,
+            crate::bundle_admission::RequirementRelease::UnpinnedRefused,
         )
         .unwrap_err();
         let text = refused.to_string();
@@ -11558,7 +11582,7 @@ pub(crate) mod tests {
             &trust,
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             Some(data.path()),
-            None,
+            crate::bundle_admission::RequirementRelease::UnpinnedRefused,
         )
         .unwrap_err();
         let text = refused.to_string();

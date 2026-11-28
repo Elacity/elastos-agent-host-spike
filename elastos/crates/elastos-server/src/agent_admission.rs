@@ -163,6 +163,13 @@ pub(crate) struct WalkedLaunch {
     left: elastos_bundle_identity::Budget,
 }
 
+impl WalkedLaunch {
+    /// The manifest bytes the walk read, pins included.
+    pub(crate) fn manifest_bytes(&self) -> &[u8] {
+        &self.manifest_bytes
+    }
+}
+
 /// The refusal a launch gives for a capsule whose manifest declares no agent.
 pub(crate) const NOT_AN_AGENT: &str =
     "this capsule does not declare an agent, so no stored agent runs it";
@@ -374,6 +381,7 @@ pub(crate) fn manifest_signed_by_release(
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
+    let records_absent = release.is_none() && !crate::capsule_record::REQUIRED;
     crate::bundle_admission::judge_release_closure(
         &walked.bundle_cid,
         &walked.manifest.name,
@@ -381,9 +389,12 @@ pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> any
         &trust,
         walked.left,
         data_dir,
-        release
-            .as_deref()
-            .filter(|pins| pins.member(data_dir, &walked.directory)),
+        crate::bundle_admission::RequirementRelease::from_pins(
+            release
+                .as_deref()
+                .filter(|pins| pins.member(data_dir, &walked.directory)),
+            records_absent,
+        ),
     )
     .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     Ok(())
@@ -452,7 +463,7 @@ pub(crate) fn verify_agent_host(
         &verifier,
         BUNDLE_WALK_BUDGET,
         Some(data_dir),
-        pins.as_deref(),
+        crate::bundle_admission::RequirementRelease::from_pins(pins.as_deref(), false),
     )
     .map_err(|refusal| refuse(&format!("is not closed over its dependencies: {refusal}")))?
     .bundle;
@@ -764,7 +775,7 @@ pub(crate) mod tests {
             &trust,
             BUNDLE_WALK_BUDGET,
             None,
-            None,
+            crate::bundle_admission::RequirementRelease::UnpinnedRefused,
         )
         .unwrap();
         let cid = walked.bundle.cid().to_string();

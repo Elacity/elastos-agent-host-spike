@@ -2360,11 +2360,11 @@ impl Runtime {
 
     /// Configure capsule admission for the Home at `data_dir`.
     ///
-    /// An installed signed release always enforces signatures: its publisher
-    /// keys and `trusted_keys` verify signed capsules, and an unsigned capsule
-    /// is admitted only when setup installed it from that release by CID. Other
-    /// Homes admit unsigned capsules only with `dev_mode = true`, which source
-    /// and CI Homes set explicitly.
+    /// An installed signed release admits a signed capsule only when the
+    /// publisher DID verifies it, and an unsigned capsule only when setup
+    /// installed it from that release by CID. Other Homes admit unsigned
+    /// capsules only with `dev_mode = true`, which source and CI Homes set
+    /// explicitly.
     pub async fn configure_capsule_admission(
         &self,
         data_dir: &Path,
@@ -3785,7 +3785,7 @@ impl Runtime {
                         .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
                     left,
                     data,
-                    Some(&pins),
+                    bundle_admission::RequirementRelease::Pins(&pins),
                 )
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
                 true
@@ -4335,7 +4335,13 @@ impl Runtime {
         // The one walk of the slot, shared with install. The manifest and
         // the component below come from this value; the slot is not read
         // again. A start walks this folder only and admits each pin itself.
-        let walked = bundle_admission::verify_bundle_closure(&slot, trust, *left, None, None)?;
+        let walked = bundle_admission::verify_bundle_closure(
+            &slot,
+            trust,
+            *left,
+            None,
+            bundle_admission::RequirementRelease::UnpinnedRefused,
+        )?;
         let bundle = walked.bundle;
         let report = walked.report;
         after_walk(asked);
