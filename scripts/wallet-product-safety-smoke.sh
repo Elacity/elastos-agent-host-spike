@@ -64,7 +64,6 @@ const assert = (condition, message) => {
 
 const walletIndex = read("capsules/wallet/browser/index.html");
 const walletPreferences = read("capsules/wallet/browser/wallet-preferences.js");
-const walletInventory = read("capsules/wallet/browser/wallet-inventory.js");
 const walletApp = read("capsules/wallet/browser/wallet.js");
 const walletFormat = read("capsules/wallet/browser/wallet-format.js");
 const browserSources = [
@@ -80,8 +79,8 @@ assert(
   "Ledger must stay hidden until a real connector is implemented and tested",
 );
 assert(
-  walletInventory.includes("getApprovalMethods().walletconnect?.available !== true") &&
-    walletApp.includes("currentApprovalMethods.walletconnect?.available !== true"),
+  walletPreferences.includes("approvalMethods.walletconnect?.available === true") &&
+    walletPreferences.includes('target: walletConnectAvailable ? "wallet-walletconnect" : ""'),
   "WalletConnect must stay hidden unless the operator-pinned connector config is available",
 );
 assert(
@@ -89,8 +88,8 @@ assert(
   "Hosted Browser must not advertise UniSat as an injected browser extension path",
 );
 assert(
-  walletInventory.includes("walletOpenMethod") &&
-    walletApp.includes("wallet.account.delete") && walletInventory.includes("removeApps(entry"),
+  walletPreferences.includes("walletOpenMethod") &&
+    walletPreferences.includes("wallet.account.delete") && walletPreferences.includes("walletRemoveAccount"),
   "Wallet approval methods must expose connector-owned add/open actions and Wallet-owned remove actions",
 );
 

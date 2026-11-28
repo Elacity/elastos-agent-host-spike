@@ -8,7 +8,7 @@ import {scriptedPhoneWallet} from './walletconnect-phone-wallet.mjs';
 import {importProductSmokePlaywright, productSmokeLaunchOptions} from '../product-smoke-browser.mjs';
 const captures=new Map();
 export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={}) {
- const fixture=await windowFixture();
+ const fixture=await windowFixture({port:Number(process.env.WALLET_RESTORE_TEST_PORT || 0)});
  const apiGates=new Map(),gateReleases=[];
  t.after(()=>gateReleases.forEach(release=>release()));
  function holdApi(path,method='POST'){let enter,release;const entered=new Promise(resolve=>enter=resolve),wait=new Promise(resolve=>release=resolve);apiGates.set(method+' '+path,{enter,wait});gateReleases.push(release);return {entered,release};}
@@ -80,21 +80,27 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
  await page.goto(fixture.origin);
  frame=page.frames().find(f=>f.url().includes('/apps/wallet-walletconnect/'));
  const wallet=page.frameLocator('#accounts');await wallet.locator('.wallet-shell').waitFor();
- if(!holdWalletRead)try{await wallet.getByRole('button',{name:'Add wallet for apps',exact:true}).waitFor();}catch(error){throw new Error('Wallet boot: '+await wallet.locator('main').innerText()+'; reads='+JSON.stringify(walletReads)+'; failed='+JSON.stringify(walletFailures),{cause:error});}
+ if(!holdWalletRead)try{await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();}catch(error){throw new Error('Wallet boot: '+await wallet.locator('main').innerText()+'; reads='+JSON.stringify(walletReads)+'; failed='+JSON.stringify(walletFailures),{cause:error});}
  async function state(name){try{await frame.locator(`[data-state="${name}"]`).waitFor();}catch(error){throw new Error(`Expected ${name}: ${await frame.locator('main').innerText()}`,{cause:error});}}
  const click=action=>frame.locator(`[data-action="${action}"]`).click();
  async function link(){await state('internet-ready');await click('connect');await state('qr-shown');await pair();await state('linked');}
- async function pair(){await page.evaluate(()=>window.copied='');await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));await peer.pair(await page.evaluate(()=>window.copied));}
+ async function pair(wallet=peer){await page.evaluate(()=>window.copied='');await click('copy-link');await page.waitForFunction(()=>window.copied.startsWith('wc:'));await wallet.pair(await page.evaluate(()=>window.copied));}
  async function refresh(){await frame.evaluate(()=>window.dispatchEvent(new Event('focus')));}
  async function reopen(){await settle(frame);const loaded=page.waitForEvent('framenavigated',f=>f.parentFrame()===page.mainFrame()&&f.url().includes('/apps/wallet-walletconnect/'));await page.locator('#wallet').evaluate((node,src)=>node.src=src,nodeURL());frame=await loaded;await frame.locator('main[data-state]').waitFor();}
  function nodeURL(){return fixture.origin+'/apps/wallet-walletconnect/?home_origin='+encodeURIComponent(fixture.origin)+'#home_token=fixture-wallet';}
- async function openFromWallet(){await settle(frame);const loaded=page.waitForEvent('framenavigated',f=>f.parentFrame()===page.mainFrame()&&f.url().includes('/apps/wallet-walletconnect/'));await wallet.getByRole('button',{name:'Add wallet for apps',exact:true}).click();await wallet.locator('[data-wallet-open-method="wallet-walletconnect"]').click();frame=await loaded;await state('linked');}
+ async function openFromWallet(){await settle(frame);const loaded=page.waitForEvent('framenavigated',f=>f.parentFrame()===page.mainFrame()&&f.url().includes('/apps/wallet-walletconnect/'));await wallet.locator('[data-wallet-open-method="wallet-walletconnect"]').click();frame=await loaded;await state('linked');}
  async function expectWalletAccounts(count){
   const ids=[...new Set(fixture.state.accounts.map(account=>`${account.chain_namespace}:${account.address.toLowerCase()}`))].sort();
   assert.equal(ids.length,count,'the provider keeps the expected network/address records');
-  if(!count)await wallet.getByText('Add a wallet for apps, or create a Home address in Settings.',{exact:true}).waitFor();
-  for(const id of ids)await wallet.locator(`#wallet-inventory .one-wallet[data-wallet="${id}"]`).waitFor();
-  assert.deepEqual(await wallet.locator('#wallet-inventory .one-wallet').evaluateAll(nodes=>nodes.map(node=>node.dataset.wallet).sort()),ids,'the visible Wallet list shows each saved network/address record');
+  if(!count)await wallet.locator('#wallet-create-cta').waitFor();
+  const groups=new Map();
+  for(const account of fixture.state.accounts) {
+    const namespace=account.chain_namespace.startsWith('eip155:')?'eip155':account.chain_namespace;
+    const key=`${account.connector_id}:${namespace}:${account.address.toLowerCase()}`;
+    if(!groups.has(key))groups.set(key,account.account_id);
+  }
+  for(const id of groups.values())await wallet.locator(`[data-wallet-account-detail="${id}"]`).waitFor();
+  assert.deepEqual(await wallet.locator('#wallet-accounts .wallet-account').evaluateAll(nodes=>nodes.map(node=>node.dataset.walletAccountDetail).sort()),[...groups.values()].sort(),'the restored dashboard groups EVM network records and shows every saved address');
  }
  const records=captures.get(engine)||[];captures.set(engine,records);
  async function capture(name){
@@ -116,7 +122,7 @@ export async function linkedWindow(t,engine,{holdWalletRead=false,sourceRef}={})
   if(life.pending||life.fetches||life.bodies||life.providers.some(p=>p.signer.client.engine.relayMessageCache?.length||p.signer.client.engine.requestQueue?.queue?.length)){window.__linkedIdleSince=undefined;return false;}
   window.__linkedIdleSince??=performance.now();return performance.now()-window.__linkedIdleSince>=500;
  });}
- async function reopenWallet(){const navigated=page.waitForEvent('framenavigated',f=>f.url().includes('/apps/wallet/'));await page.getByRole('button',{name:'Reload Wallet',exact:true}).click();await navigated;await wallet.getByRole('button',{name:'Add wallet for apps',exact:true}).waitFor();}
+ async function reopenWallet(){const navigated=page.waitForEvent('framenavigated',f=>f.url().includes('/apps/wallet/'));await page.getByRole('button',{name:'Reload Wallet',exact:true}).click();await navigated;await wallet.locator('#wallet-methods [data-wallet-open-method="wallet-walletconnect"]').waitFor();}
  if(sourceRef?.startsWith('0db7'))await page.evaluate(()=>{const button=document.createElement('button');button.textContent='Reload Wallet';button.style='position:absolute;top:0;right:0';button.onclick=()=>{const wallet=document.querySelector('#accounts');wallet.src=wallet.src;};document.body.append(button);});
  await state('internet-ready');
  return {fixture,peer,page,wallet,expectWalletAccounts,holdApi,waitWalletRead,releaseWalletRead,get frame(){return frame;},state,click,link,pair,refresh,reopen,reopenWallet,openFromWallet,capture,idle,settle:()=>settle(frame)};

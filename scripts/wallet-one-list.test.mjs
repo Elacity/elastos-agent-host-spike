@@ -168,3 +168,20 @@ for (const engine of ['chromium','webkit']) {
     } finally {await f.close();}
   });
 }
+
+for (const engine of ['chromium','webkit']) {
+  test(`System opens the restored signer area for a sign-in-only wallet in ${engine}`, windowTestOptions(engine,30000), async()=>{
+    const f=await setup(engine,390);
+    try {
+      f.fixture.state.connected=f.fixture.state.connected.filter(account=>account.connector_id!=='wallet-walletconnect');
+      await f.system.locator('[data-wallet-method]').filter({hasText:'WalletConnect'}).getByRole('link',{name:'Open Wallet',exact:true}).click();
+      await f.wallet.locator('#wallet-account-state').filter({hasText:'3 addresses'}).waitFor();
+      await f.wallet.locator('#wallet-signin-system').waitFor();
+      const bounds=await f.wallet.locator('#wallet-signers').evaluate(node=>({top:node.getBoundingClientRect().top,bottom:node.getBoundingClientRect().bottom,height:innerHeight}));
+      assert(bounds.top<bounds.height && bounds.bottom>0,'the signer area is in view');
+      assert.equal(await f.wallet.getByRole('switch').count(),0);
+      assert.equal(f.fixture.state.calls.filter(call=>call.path==='/api/auth/wallet-methods/begin').length,0);
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
+}
