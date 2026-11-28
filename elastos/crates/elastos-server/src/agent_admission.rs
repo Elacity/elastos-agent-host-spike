@@ -157,9 +157,9 @@ pub(crate) struct WalkedLaunch {
     pub(crate) manifest: CapsuleManifest,
     pub(crate) entrypoint: Vec<u8>,
     manifest_bytes: Vec<u8>,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     directory: std::path::PathBuf,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     left: elastos_bundle_identity::Budget,
 }
 
@@ -196,18 +196,18 @@ pub(crate) fn walk_launch(capsule_dir: &Path) -> anyhow::Result<WalkedLaunch> {
             )
         })?
         .to_vec();
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     let left = crate::bundle_admission::budget_after(BUNDLE_WALK_BUDGET, &report);
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), elastos_unsupported_os_check))]
     let _ = report;
     Ok(WalkedLaunch {
         bundle_cid: bundle.cid().to_string(),
         manifest,
         entrypoint,
         manifest_bytes: manifest_bytes.to_vec(),
-        #[cfg(unix)]
+        #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         directory: capsule_dir.to_owned(),
-        #[cfg(unix)]
+        #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         left,
     })
 }
@@ -377,7 +377,7 @@ pub(crate) fn manifest_signed_by_release(
 }
 
 /// The install closure, over the bytes [`walk_launch`] already read.
-#[cfg(unix)]
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
 pub(crate) fn close_walked_launch(data_dir: &Path, walked: &WalkedLaunch) -> anyhow::Result<()> {
     let trust = crate::setup::release_trust(data_dir)?;
     let release = crate::setup::installed_release_pins(data_dir)?;
@@ -833,6 +833,7 @@ pub(crate) mod tests {
         assert_eq!(host.package().name, AGENT_HOST);
         let walked = walk_launch(host.directory()).unwrap();
         assert!(!walked.manifest.requires.is_empty());
+        #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         close_walked_launch(&home.data, &walked).unwrap();
         assert_eq!(directory_snapshot(&home.data), before);
         assert_eq!(
@@ -934,6 +935,7 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(dir.join("app.component.wasm"), &wasm).unwrap();
         let walked = walk_launch(&dir).unwrap();
+        #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         close_walked_launch(&home.data, &walked).unwrap();
         assert!(
             crate::runtime::component_folder_requires_refusal(true, &walked.manifest).is_none()

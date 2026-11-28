@@ -9234,7 +9234,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     #[tokio::test]
     async fn http_agent_launch_refuses_a_missing_pinned_dependency() {
         if crate::agents::require_build().is_err() {
