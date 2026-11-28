@@ -57,6 +57,57 @@ pub enum ContentProtection<'a> {
     Protected { data_key: &'a [u8; 32] },
 }
 
+/// `elastos-auth` token bounds. Empty is left to the caller's own check.
+fn principal_id_within_bounds(principal_id: &str) -> bool {
+    if principal_id.len() > 512 {
+        return false;
+    }
+    if principal_id == "." {
+        return false;
+    }
+    if principal_id == ".." {
+        return false;
+    }
+    if principal_id
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_ascii_control() || ch.is_ascii_whitespace())
+    {
+        return false;
+    }
+    true
+}
+
+/// `elastos-auth` localhost root segment: not `self`, `.`, or `..`, at most 256
+/// bytes, and no slash, backslash, ASCII whitespace, or ASCII control.
+fn directory_accepted(directory: &str) -> bool {
+    if directory.is_empty() {
+        return false;
+    }
+    if directory == "self" {
+        return false;
+    }
+    if directory == "." {
+        return false;
+    }
+    if directory == ".." {
+        return false;
+    }
+    if directory.len() > 256 {
+        return false;
+    }
+    if directory
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_ascii_control() || ch.is_ascii_whitespace())
+    {
+        return false;
+    }
+    true
+}
+
+fn is_lowercase_hex(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+}
+
 impl ObjectAuthorityV1 {
     /// Validate a trusted Runtime assertion before the caller enters storage.
     /// Unknown envelope and access fields refuse, including legacy key fields.
@@ -64,12 +115,12 @@ impl ObjectAuthorityV1 {
         let raw = request
             .get(WIRE_FIELD)
             .ok_or_else(|| anyhow!(MISSING_ENVELOPE))?;
-        let wire: ObjectAuthorityWire =
-            serde_json::from_value(raw.clone()).map_err(|_| anyhow!(UNSUPPORTED))?;
+        let wire = ObjectAuthorityWire::deserialize(raw).map_err(|_| anyhow!(UNSUPPORTED))?;
         if wire.schema != SCHEMA || wire.version != VERSION {
             bail!(UNSUPPORTED);
         }
         if wire.principal_id.is_empty()
+            || !principal_id_within_bounds(&wire.principal_id)
             || request.get("principal_id").and_then(Value::as_str)
                 != Some(wire.principal_id.as_str())
         {
@@ -80,18 +131,23 @@ impl ObjectAuthorityV1 {
             .strip_prefix("localhost://Users/")
             .or_else(|| wire.root.strip_prefix("localhost://UsersAI/"))
             .ok_or_else(|| anyhow!(BAD_ROOT))?;
-        if directory.is_empty()
-            || !directory
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
+        if !directory_accepted(directory) {
             bail!(BAD_ROOT);
         }
         if let Access::Protected { data_key_id } = &wire.access {
-            let digest = data_key_id
+            if !data_key_id.starts_with("pdek:") {
+                bail!(KEY_REQUIRED);
+            }
+            if data_key_id
                 .strip_prefix("pdek:")
-                .ok_or_else(|| anyhow!(KEY_REQUIRED))?;
-            if digest.len() != 32 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                .is_some_and(|digest| digest.len() != 32)
+            {
+                bail!(KEY_REQUIRED);
+            }
+            if data_key_id
+                .strip_prefix("pdek:")
+                .is_some_and(|digest| !digest.bytes().all(is_lowercase_hex))
+            {
                 bail!(KEY_REQUIRED);
             }
         }
@@ -170,6 +226,19 @@ mod tests {
 
     fn unprotected_request() -> Value {
         request(json!({"mode": "stored_unprotected"}))
+    }
+
+    fn request_with_principal(principal_id: &str) -> Value {
+        let mut request = unprotected_request();
+        request["principal_id"] = json!(principal_id);
+        request[WIRE_FIELD]["principal_id"] = json!(principal_id);
+        request
+    }
+
+    fn request_with_root(root: &str) -> Value {
+        let mut request = unprotected_request();
+        request[WIRE_FIELD]["root"] = json!(root);
+        request
     }
 
     // This storage stand-in is reached only with a content capability. It
@@ -296,17 +365,112 @@ mod tests {
         request[WIRE_FIELD]["root"] = json!("localhost://UsersAI/stored-agent");
         let authority = ObjectAuthorityV1::from_request(&request).unwrap();
         assert_eq!(authority.root(), "localhost://UsersAI/stored-agent");
+        for root in ["localhost://Users/a%2fb", "localhost://Users/a.b"] {
+            request[WIRE_FIELD]["root"] = json!(root);
+            let authority = ObjectAuthorityV1::from_request(&request).unwrap();
+            assert_eq!(authority.root(), root);
+        }
         for root in [
             "",
             "localhost://Users/",
             "localhost://Users/../Auth",
             "localhost://Users/a/b",
-            "localhost://Users/a%2fb",
             "localhost://Users/a\\b",
             "localhost://ElastOS/System/Auth",
         ] {
             request[WIRE_FIELD]["root"] = json!(root);
             assert_refused_before_storage(&request, None);
         }
+    }
+
+    #[test]
+    fn from_request_refuses_invalid_data_key_id() {
+        let req = request(json!({"mode": "protected", "data_key_id": "invalid"}));
+        assert!(ObjectAuthorityV1::from_request(&req).is_err());
+    }
+
+    #[test]
+    fn from_request_refuses_short_pdek() {
+        let req = request(json!({"mode": "protected", "data_key_id": "pdek:bad"}));
+        assert!(ObjectAuthorityV1::from_request(&req).is_err());
+    }
+
+    #[test]
+    fn from_request_refuses_metadata_unknown_field() {
+        let req = request(json!({"mode": "metadata", "extra": true}));
+        assert!(ObjectAuthorityV1::from_request(&req).is_err());
+    }
+
+    #[test]
+    fn from_request_refuses_empty_principal_id() {
+        let req = request_with_principal("");
+        assert!(ObjectAuthorityV1::from_request(&req).is_err());
+    }
+
+    #[test]
+    fn from_request_refuses_directory_self() {
+        for root in ["localhost://Users/self", "localhost://UsersAI/self"] {
+            assert!(
+                ObjectAuthorityV1::from_request(&request_with_root(root)).is_err(),
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_request_enforces_directory_length_bound() {
+        let accepted = format!("localhost://Users/{}", "a".repeat(256));
+        let authority = ObjectAuthorityV1::from_request(&request_with_root(&accepted)).unwrap();
+        assert_eq!(authority.root(), accepted);
+        let refused = format!("localhost://Users/{}", "a".repeat(257));
+        assert!(ObjectAuthorityV1::from_request(&request_with_root(&refused)).is_err());
+    }
+
+    #[test]
+    fn from_request_enforces_directory_character_bounds() {
+        for directory in ["a/b", "a\\b", "a b", "a\nb", "a\u{0001}b", ".", ".."] {
+            let root = format!("localhost://Users/{directory}");
+            assert!(
+                ObjectAuthorityV1::from_request(&request_with_root(&root)).is_err(),
+                "{directory:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_request_enforces_principal_id_length_bound() {
+        let accepted = "p".repeat(512);
+        let authority =
+            ObjectAuthorityV1::from_request(&request_with_principal(&accepted)).unwrap();
+        assert_eq!(authority.principal_id(), accepted);
+        let refused = "p".repeat(513);
+        assert!(ObjectAuthorityV1::from_request(&request_with_principal(&refused)).is_err());
+    }
+
+    #[test]
+    fn from_request_enforces_principal_id_character_bounds() {
+        for principal_id in [" ", "\t", "\n", "\u{0001}", "a/b", "a\\b", ".", ".."] {
+            assert!(
+                ObjectAuthorityV1::from_request(&request_with_principal(principal_id)).is_err(),
+                "{principal_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_request_requires_lowercase_pdek_hex() {
+        let upper = format!("pdek:{}", "A".repeat(32));
+        let mixed = format!("pdek:{}F", "a".repeat(31));
+        let non_hex = format!("pdek:{}", "g".repeat(32));
+        for data_key_id in [upper, mixed, non_hex] {
+            let req = request(json!({"mode": "protected", "data_key_id": data_key_id}));
+            assert!(ObjectAuthorityV1::from_request(&req).is_err());
+        }
+        let key = [7; 32];
+        let req = request(json!({
+            "mode": "protected",
+            "data_key_id": crate::auth::principal_data_key_id(&key)
+        }));
+        assert!(ObjectAuthorityV1::from_request(&req).is_ok());
     }
 }
