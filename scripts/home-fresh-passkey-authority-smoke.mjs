@@ -67,7 +67,7 @@ const freshOperations = [
   ['capsules/wallet/browser/wallet-send-flow.js', [['"wallet.send"','body']]],
   ['capsules/wallet/browser/wallet-account-actions.js', [['"wallet.account.delete"','body'], ['"wallet.recovery-key.export"','body']]],
   ['capsules/wallet/browser/wallet-create-account-flow.js', [['"wallet.recovery-key.import"','body']]],
-  ['capsules/wallet/browser/wallet.js', [['"wallet.account.delete"','body']]],
+  ['capsules/wallet/browser/wallet-preferences.js', [['"wallet.account.delete"','body']]],
   ['capsules/wallet/browser/wallet-requests.js', [['"wallet.approve"','body']]],
   ['capsules/system/browser/system.js', [
     ['"auth.account.guest-registration"','header'],
