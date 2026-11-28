@@ -7,7 +7,6 @@ export function createWalletFlows({
   heroBackNode = null,
   accountsSectionNode = null,
   accountsBackNode = null,
-  closeDrawers = () => {},
   showStatus,
 }) {
   const FLIP_MS = 420;
@@ -58,10 +57,8 @@ export function createWalletFlows({
   }
 
   function openFlowModal(title, subtitle, nodes, actions = [modalButton("Cancel", closeModal, true)], options = {}) {
-    closeDrawers();
     const useAccounts = shouldUseAccountsFlip(title, options);
     const useHero = !useAccounts && shouldUseHeroFlip(title, options);
-    if (useAccounts || useHero) document.documentElement.dataset.walletFlow = 'true';
     const host = useAccounts ? accountsBackNode : useHero ? heroBackNode : modalNode;
     if (!host) {
       return;
@@ -422,7 +419,6 @@ export function createWalletFlows({
   }
 
   function closeModal() {
-    delete document.documentElement.dataset.walletFlow;
     if (accountsFlowActive) {
       accountsFlowActive = false;
       hideAccountsBack();

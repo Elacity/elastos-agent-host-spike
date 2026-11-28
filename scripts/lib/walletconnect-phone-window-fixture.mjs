@@ -23,7 +23,7 @@ export function observeWindowErrors(page,fixture) {
  });
  return {errors,sdkFences};
 }
-export async function windowFixture() {
+export async function windowFixture({port = 0} = {}) {
  const state={windowLoads:0,permission:'granted',revision:0,keys:{},accounts:[],approvals:[],verified:0,completed:0,calls:[],fencedWrites:0,deleteFails:false,guest:false,expiredLaunch:false};
  const server=http.createServer(async(req,res)=>{
   const path=new URL(req.url,'http://localhost').pathname;res.setHeader('access-control-allow-origin','*');res.setHeader('access-control-allow-headers','content-type,x-elastos-home-token,if-match');res.setHeader('access-control-allow-methods','GET,POST,DELETE,OPTIONS');if(req.method==='OPTIONS'){res.writeHead(204).end();return;}
@@ -67,7 +67,7 @@ export async function windowFixture() {
   socket.windowPeer=request.url.startsWith('/api/apps/');socket.held=[];socket.pendingAcks=new Set();const send=socket.send;
   socket.on('message',raw=>{const reply=JSON.parse(String(raw));if(!reply.method)socket.pendingAcks.delete(reply.id);});
   socket.send=function(...args){if(socket.windowPeer&&!relayAvailable){socket.held.push(args);return;}const message=JSON.parse(String(args[0]));if(socket.windowPeer&&message.method==='irn_subscription')socket.pendingAcks.add(message.id);return send.apply(socket,args);};
- });await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ });await new Promise(r=>server.listen(port,'127.0.0.1',r));
  return {state,methods,pendingDeliveryAcks(){return [...relay.clients].filter(socket=>socket.windowPeer).reduce((count,socket)=>count+socket.pendingAcks.size,0);},setRelayAvailable(value){relayAvailable=value;let dropped=0;for(const socket of relay.clients)if(socket.windowPeer){if(!value){dropped++;socket.terminate();}else for(const args of socket.held.splice(0))socket.send(...args);}return dropped;},setPermission(value){state.permission=value;state.keys={};state.revision++;},origin:`http://127.0.0.1:${server.address().port}`,async stop(){for(const socket of relay.clients)socket.terminate();await new Promise(r=>relay.close(r));server.closeAllConnections();await new Promise(r=>server.close(r));}};
 }
 

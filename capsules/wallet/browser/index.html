@@ -6,13 +6,11 @@
 <title>Wallet · ElastOS</title>
 <script src="./elastos-theme.js"></script>
 <link rel="stylesheet" href="./elastos-ui.css">
-<link rel="stylesheet" href="./style.css?v=wallet-20260819f">
-<link rel="stylesheet" href="./wallet-inventory.css">
+<link rel="stylesheet" href="./style.css?v=wallet-restore-2">
 </head>
-<body class="wallet-one-list">
+<body>
   <main class="wallet-shell" aria-label="Wallet">
     <section class="wallet-page">
-      <div id="wallet-inventory" aria-live="polite"></div>
       <section class="wallet-hero" aria-label="Wallet balance" data-face="front">
         <nav class="wallet-hero-actions" aria-label="Wallet actions">
           <p id="wallet-status" class="wallet-status" hidden role="status" aria-live="polite"></p>
@@ -134,7 +132,16 @@
         </div>
       </section>
 
-
+      <section id="wallet-signers" class="wallet-section" aria-label="Wallets and signers">
+        <div class="wallet-section-heading">
+          <div>
+            <p class="eyebrow">Approval methods</p>
+            <h2>Wallets &amp; signers</h2>
+          </div>
+        </div>
+        <p class="wallet-state">Wallet sign-in is managed in <a id="wallet-signin-system" href="#accounts">System &gt; Accounts</a>.</p>
+        <div id="wallet-methods" class="wallet-methods"></div>
+      </section>
     </section>
 
     <div id="wallet-drawer-backdrop" class="wallet-drawer-backdrop" hidden></div>
@@ -184,6 +191,6 @@
     <div id="wallet-modal-backdrop" class="wallet-modal-backdrop" hidden></div>
     <section id="wallet-modal" class="wallet-modal" hidden aria-live="polite"></section>
   </main>
-  <script type="module" src="./wallet.js?v=wallet-signin-2"></script>
+  <script type="module" src="./wallet.js?v=wallet-restore-2"></script>
 </body>
 </html>

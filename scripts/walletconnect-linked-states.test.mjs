@@ -85,8 +85,8 @@ for(const engine of ['chromium','webkit']) {
   const clearing=r.holdApi('/api/apps/wallet-walletconnect/storage','DELETE');await r.click('disconnect');await clearing.entered;await r.state('disconnecting');await r.capture('disconnecting');clearing.release();await r.state('disconnected');await r.capture('disconnected');
   assert.doesNotMatch(await r.frame.locator('main').innerText(),/Remove account|funds stay unchanged/,'adding another wallet has no unrelated removal instructions');
   const second=await scriptedPhoneWallet({projectId:'fixture-project',relayUrl:r.fixture.origin.replace('http','ws'),chains:['eip155:1','eip155:8453'],name:'Second wallet',emitApprovalEvents:true});t.after(()=>second.stop());
-  await r.click('connect');await r.state('qr-shown');await r.capture('second-wallet-qr');await r.click('copy-link');
-  await second.pair(await r.page.evaluate(()=>window.copied));await r.state('linked');
+  await r.click('connect');await r.state('qr-shown');await r.capture('second-wallet-qr');
+  await r.pair(second);await r.state('linked');
   await r.expectWalletAccounts(2);await r.capture('two-wallets');
   assert.equal(new Set(r.fixture.state.accounts.map(a=>a.address.toLowerCase())).size,2);
  });

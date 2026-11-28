@@ -169,18 +169,18 @@ test("n4_metadata_bounds_and_text_rendering: real Wallet", async t => {
   const account = { account_id: "account:fixture-1", chain_namespace: "eip155:20", address: requestFixture().address,
     connector_id: "wallet-walletconnect", proof_type: "siwe", wallet_display_name: name, wallet_mark: "wallet" };
   const r = await runtimeView(t, "wallet", { accounts: [account] });
-  const label = r.frame.locator('.one-identity strong');await label.filter({hasText:name}).waitFor();
+  const label = r.frame.locator('.wallet-account .wallet-card-name');await label.filter({hasText:name}).waitFor();
   assert.equal(await label.textContent(),name);assert.equal(await label.evaluate(el=>el.dir),'auto');
-  assert.equal(await r.frame.locator('.one-wallet svg[onload]').count(),0);
-  await r.frame.getByRole('button',{name:`Open ${name}`,exact:true}).click();await r.frame.getByRole('switch',{name:'Apps and websites'}).click();
-  const confirmation=r.frame.getByRole('dialog',{name:'Turn off app use?'});await confirmation.waitFor();
-  assert.match(await confirmation.innerText(),/This ends app and website requests for this wallet only/);
-  assert.equal(await confirmation.locator('p bdi').textContent(),name);assert.equal(await confirmation.locator('p bdi').evaluate(el=>el.dir),'auto');
+  assert.equal(await r.frame.locator('.wallet-account svg[onload]').count(),0);
+  await r.frame.locator('#wallet-methods [data-wallet-remove-account="account:fixture-1"]').click();
+  const confirmation=r.frame.locator('#wallet-modal');await confirmation.waitFor();
+  assert.match(await confirmation.innerText(),/Remove this address from Wallet/);
+  assert.equal(await confirmation.locator('h2 bdi').textContent(),name);assert.equal(await confirmation.locator('h2 bdi').evaluate(el=>el.dir),'auto');
   assert.equal(await confirmation.locator('svg[onload]').count(),0);
   await r.capture('wallet-account-remove-confirm-light-window.png');await confirmation.getByRole('button',{name:'Cancel',exact:true}).click();
-  assert.equal(await r.frame.getByRole('switch').getAttribute('aria-checked'),'true');assert.deepEqual(r.errors,[]);
+  assert.equal(await r.frame.locator('#wallet-methods [data-wallet-remove-account="account:fixture-1"]').count(),1);assert.deepEqual(r.errors,[]);
   const builtin=await runtimeView(t,'wallet',{accounts:[{...account,account_id:'managed',proof_type:'managed_evm',connector_id:null,wallet_display_name:null,wallet_mark:null,label:'Home address'}]});
-  await builtin.frame.getByRole('button',{name:'Open Home address',exact:true}).click();await builtin.frame.getByRole('button',{name:'Manage address',exact:true}).click();
+  await builtin.frame.locator('.wallet-account .wallet-more-button').click();
   assert.equal(await builtin.frame.getByRole('button',{name:/recovery key/i}).count(),1);assert.deepEqual(builtin.errors,[]);
 });
 
@@ -188,10 +188,10 @@ test("n4_old_record_and_reopened_window: legacy Wallet fallback", async t => {
   const account = { account_id: "account:fixture-1", chain_namespace: "eip155:20", address: requestFixture().address,
     connector_id: "wallet-metamask", proof_type: "siwe" };
   const r = await runtimeView(t, "wallet", { accounts: [account] });
-  await r.frame.locator(".one-identity strong").filter({ hasText: "MetaMask" }).waitFor();
+  await r.frame.locator(".wallet-account .wallet-card-name").filter({ hasText: "Your wallet" }).waitFor();
   await r.page.reload();
-  await r.frame.locator(".one-identity strong").filter({ hasText: "MetaMask" }).waitFor();
-  assert.match(await r.frame.locator(".one-identity img").getAttribute("src"), /connection-metamask.png$/);
+  await r.frame.locator(".wallet-account .wallet-card-name").filter({ hasText: "Your wallet" }).waitFor();
+  assert.match(await r.frame.locator(".wallet-account .wallet-method-mark img").getAttribute("src"), /icons\/icon-64.png$/);
   await r.capture("wallet-linked-unknown-light-window.png");
   assert.deepEqual(r.errors, []);
 });
