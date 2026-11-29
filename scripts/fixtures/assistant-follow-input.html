@@ -216,6 +216,11 @@
     await native("key", { key: "End" });
     await followingGrowth("native End then growth");
     result.cases["native End events"] = events.slice();
+    // A loaded runner can stall the End animation past the 150 ms quiet gap.
+    await reset(); wheel(-500); s.scrollBy(0, -500); await settle();
+    key(document.body, "End"); s.scrollBy(0, 300); await settle();
+    s.scrollTop = s.scrollHeight;
+    await followingGrowth("End animation stalls past the quiet gap then lands at the end");
 
     await reset();
     events.length = 0;
