@@ -2211,13 +2211,21 @@ pub async fn start_carrier_node_with_registry_bound(
         did,
         data_dir,
         provider_registry,
-        network,
-        bind_addr,
+        CarrierNodeAttach {
+            network,
+            bind_addr,
+            lan_discovery: carrier_mdns_enabled(),
+        },
         community_bootstrap_node_ids,
     )
     .await
 }
 
+/// A test node: Isolated, on a free port, reached only through the tickets
+/// and addresses its test hands out. It runs no mDNS. Test keys are fixed
+/// seeds, so another run of the same test on this LAN (a second machine, or
+/// another process) would publish the same endpoint id and answer dials meant
+/// for this node.
 #[cfg(test)]
 pub(crate) async fn start_isolated_carrier_node_with_registry(
     signing_key: &ed25519_dalek::SigningKey,
@@ -2230,11 +2238,22 @@ pub(crate) async fn start_isolated_carrier_node_with_registry(
         did,
         data_dir,
         provider_registry,
-        CarrierNodeNetwork::Isolated,
-        Some("0.0.0.0:0".parse()?),
+        CarrierNodeAttach {
+            network: CarrierNodeNetwork::Isolated,
+            bind_addr: Some("0.0.0.0:0".parse()?),
+            lan_discovery: false,
+        },
         &[],
     )
     .await
+}
+
+/// How a starting Carrier node attaches to the network.
+struct CarrierNodeAttach {
+    network: CarrierNodeNetwork,
+    bind_addr: Option<std::net::SocketAddr>,
+    /// mDNS LAN discovery: operator nodes follow `ELASTOS_CARRIER_MDNS`.
+    lan_discovery: bool,
 }
 
 async fn start_carrier_node_with_network(
@@ -2242,10 +2261,14 @@ async fn start_carrier_node_with_network(
     did: &str,
     data_dir: PathBuf,
     provider_registry: Option<Weak<ProviderRegistry>>,
-    network: CarrierNodeNetwork,
-    bind_addr: Option<std::net::SocketAddr>,
+    attach: CarrierNodeAttach,
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
+    let CarrierNodeAttach {
+        network,
+        bind_addr,
+        lan_discovery,
+    } = attach;
     let expected_did = crate::crypto::encode_signing_key_did(signing_key);
     let decoded_did =
         decode_did_key(did).context("Carrier DID must be one canonical Ed25519 did:key")?;
@@ -2271,7 +2294,7 @@ async fn start_carrier_node_with_network(
 
     // LAN discovery exchanges IP addresses for direct connections.
     // The endpoint's IP-only policy also filters the published addresses.
-    if carrier_mdns_enabled() {
+    if lan_discovery {
         if let Ok(mdns) = MdnsAddressLookup::builder().build(endpoint.id()) {
             endpoint
                 .address_lookup()
@@ -2279,7 +2302,7 @@ async fn start_carrier_node_with_network(
                 .add(mdns);
         }
     } else {
-        info!("carrier: mDNS discovery disabled by ELASTOS_CARRIER_MDNS");
+        info!("carrier: mDNS LAN discovery off");
     }
 
     // Add MemoryLookup for explicit peer addresses (--connect tickets)
