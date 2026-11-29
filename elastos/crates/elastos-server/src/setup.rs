@@ -1762,14 +1762,21 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         .ok_or_else(|| anyhow::anyhow!("capsule component '{name}' is missing install_path"))?;
     validate_capsule_component_install_path(name, install_path)?;
 
-    // An installed folder whose archive is already kept needs no writer.
-    // A launch while an update holds the installation lock can open it.
+    // An installed folder needs no writer. A launch while an update holds the
+    // installation lock can open it. A kept archive judges its closure. An
+    // archive never kept is not cached, not untrusted: the install state
+    // judges the folder, as before archives were kept, and repair keeps the
+    // archive when it can fetch.
     let install_state =
         component_install_state_for_name(&manifest, data_dir, name, component, Some(platform_info));
-    if matches!(install_state, InstallState::Installed)
-        && !release_archive_missing_readonly(data_dir, name)?
-    {
-        verify_installed_launch_closure(data_dir, name).await?;
+    let archive = match install_state {
+        InstallState::Installed => kept_release_archive(data_dir, name)?,
+        _ => KeptArchive::Write,
+    };
+    if archive != KeptArchive::Write {
+        if archive == KeptArchive::Judge {
+            verify_installed_launch_closure(data_dir, name).await?;
+        }
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -2020,6 +2027,22 @@ pub(crate) fn verify_installed_release_capsule(
             anyhow::anyhow!("capsule is outside its signed destination: {error}")
         })?;
         anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
+        // An archive never kept is not cached, not untrusted: the signed
+        // records judge the folder, as before archives were kept.
+        if release_archive_absent(data_dir, &row) {
+            let release = admit_installed_components(data_dir, FirstPartyCarrierContext::Setup)?
+                .ok_or_else(missing_trusted_source_error)?;
+            let component = release.manifest.external.get(name).ok_or_else(|| {
+                anyhow::anyhow!("'{name}' is not a capsule of the installed signed release")
+            })?;
+            return installed_as_signed(
+                &release.manifest,
+                data_dir,
+                name,
+                component,
+                Some(row.info()),
+            );
+        }
         futures_lite::future::block_on(
             crate::release_closure::Session::new(data_dir, None)
                 .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
@@ -2043,7 +2066,19 @@ pub(crate) fn verify_installed_release_capsule(
             && fs::canonicalize(data_dir.join(install_path))? == fs::canonicalize(dir)?,
         "capsule '{name}' is not at its signed release install path"
     );
-    match component_install_state_for_name(&manifest, data_dir, name, component, platform_info) {
+    installed_as_signed(&manifest, data_dir, name, component, platform_info)
+}
+
+/// Whether the folder setup installed for `name` is the signed release's, by
+/// its receipts and manifest.
+fn installed_as_signed(
+    manifest: &ComponentsManifest,
+    data_dir: &Path,
+    name: &str,
+    component: &Component,
+    platform_info: Option<&PlatformInfo>,
+) -> anyhow::Result<()> {
+    match component_install_state_for_name(manifest, data_dir, name, component, platform_info) {
         InstallState::Installed => Ok(()),
         InstallState::Missing => anyhow::bail!("capsule '{name}' is not installed"),
         InstallState::Stale(reason) => {
@@ -5762,20 +5797,44 @@ fn component_space_fits(
     Ok(elastos_common::require_free_space(dest.1, unpacked)?)
 }
 
-fn release_archive_missing_readonly(data: &Path, name: &str) -> anyhow::Result<bool> {
+/// What a launch of an installed capsule does with its release archive.
+#[derive(PartialEq)]
+enum KeptArchive {
+    /// The archive is a file, or no release row names one: judge the closure.
+    Judge,
+    /// Nothing was ever kept, as on a Home from before archives: the signed
+    /// records admit the folder.
+    Absent,
+    /// Something else is at its path: the writer installs the capsule.
+    Write,
+}
+
+fn kept_release_archive(data: &Path, name: &str) -> anyhow::Result<KeptArchive> {
     #[cfg(unix)]
-    {
-        Ok(installed_release_pins(data)?
-            .and_then(|pins| pins.resolve(name, false).ok())
-            .is_some_and(|row| {
-                crate::release_closure::archive_path(data, &row).is_ok_and(|path| !path.is_file())
-            }))
-    }
+    let row = installed_release_pins(data)?.and_then(|pins| pins.resolve(name, false).ok());
     #[cfg(not(unix))]
-    {
-        let _ = (data, name);
-        Ok(false)
-    }
+    let row = {
+        let _ = name;
+        None::<crate::capsule_record::AdmittedRow>
+    };
+    Ok(match row {
+        Some(row) if release_archive_absent(data, &row) => KeptArchive::Absent,
+        Some(row)
+            if crate::release_closure::archive_path(data, &row)
+                .is_ok_and(|path| !path.is_file()) =>
+        {
+            KeptArchive::Write
+        }
+        _ => KeptArchive::Judge,
+    })
+}
+
+/// Whether nothing at all is at `row`'s archive path. A link, a folder or a
+/// wrong file there is present, and is judged as now.
+fn release_archive_absent(data: &Path, row: &crate::capsule_record::AdmittedRow) -> bool {
+    crate::release_closure::archive_path(data, row).is_ok_and(|path| {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 fn release_archive_missing(

@@ -595,6 +595,123 @@ async fn an_installed_launch_does_not_take_the_installation_writer() {
     );
 }
 
+/// A Home upgraded from before archives were kept: a root and its dependency
+/// installed from the signed records, with no `capsules/.archives` at all.
+async fn installed_without_archives() -> (
+    crate::installed_release::tests::Fixture,
+    crate::capsule_record::Admission,
+    HashMap<String, Vec<u8>>,
+) {
+    let (home, admission, served) = installed_root_and_dep().await;
+    let archives = home.data.join("capsules/.archives");
+    assert!(archives.is_dir());
+    fs::remove_dir_all(&archives).unwrap();
+    (home, admission, served)
+}
+
+/// An archive never kept is not cached, not untrusted. The installed capsule
+/// launches on its signed records offline: no fetch, and no writer while an
+/// update holds the installation lock.
+#[tokio::test]
+async fn an_installed_capsule_with_no_kept_archive_launches_offline() {
+    let (home, _, _) = installed_without_archives().await;
+    let _held = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    for name in ["root", "dep"] {
+        let ensured = transport::FILES
+            .scope(
+                HashMap::new(),
+                ensure_capsule_component_for_home_launch(&home.data, name),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ensured.status, "installed");
+    }
+    assert!(!home.data.join("capsules/.archives").exists());
+}
+
+/// The release check admits that capsule on the same signed records, and
+/// still refuses a folder those records refuse.
+#[tokio::test]
+async fn the_release_check_admits_an_installed_capsule_with_no_kept_archive() {
+    let (home, _, _) = installed_without_archives().await;
+    for name in ["root", "dep"] {
+        verify_installed_release_capsule(&home.data, name, &home.data.join("capsules").join(name))
+            .unwrap();
+    }
+    let dep = home.data.join("capsules/dep");
+    fs::write(dep.join(CACHED_CID_FILE), "bafy-not-the-signed-cid").unwrap();
+    let error = verify_installed_release_capsule(&home.data, "dep", &dep).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("differs from the signed release"), "{text}");
+}
+
+/// A kept archive whose digest is not the signed one is refused by the launch
+/// and by the release check, as before. So is a folder in the archive's place.
+#[tokio::test]
+async fn a_kept_archive_with_the_wrong_digest_is_still_refused() {
+    let (home, admission, _) = installed_root_and_dep().await;
+    let row = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("dep", false)
+        .unwrap();
+    let archive = crate::release_closure::archive_path(&home.data, &row).unwrap();
+    let mut wrong = fs::read(&archive).unwrap();
+    wrong[0] ^= 1;
+    fs::write(&archive, wrong).unwrap();
+    let dep = home.data.join("capsules/dep");
+    for name in ["dep", "root"] {
+        let error = transport::FILES
+            .scope(
+                HashMap::new(),
+                ensure_capsule_component_for_home_launch(&home.data, name),
+            )
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("Checksum mismatch for dep"), "{name}: {text}");
+    }
+    let error = verify_installed_release_capsule(&home.data, "dep", &dep).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("Checksum mismatch for dep"), "{text}");
+    fs::remove_file(&archive).unwrap();
+    fs::create_dir(&archive).unwrap();
+    verify_installed_release_capsule(&home.data, "dep", &dep).unwrap_err();
+}
+
+/// Repair with Carrier available keeps the archives that Home never had, and
+/// a launch then judges the closure from them.
+#[tokio::test]
+async fn a_repair_keeps_the_archives_a_home_never_had() {
+    let (home, admission, served) = installed_without_archives().await;
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    transport::FILES
+        .scope(
+            served,
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    let pins = admission.pins.as_ref().unwrap();
+    for name in ["root", "dep"] {
+        let row = pins.resolve(name, false).unwrap();
+        assert!(crate::release_closure::archive_path(&home.data, &row)
+            .unwrap()
+            .is_file());
+    }
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn an_update_closes_over_the_next_release_in_private_staging() {
     struct Owner;
