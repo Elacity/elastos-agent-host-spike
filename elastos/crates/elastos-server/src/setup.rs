@@ -110,10 +110,23 @@ pub struct ComponentsManifest {
         Option<crate::collaboration_release_network::CollaborationNetworkPin>,
 }
 
+/// The Home's signed bundle store, `capsules/by-cid`.
+pub(crate) const BUNDLE_STORE: &str = "by-cid";
+/// The Home's install-CID ledger, `capsules/install-cids.json`.
+pub(crate) const INSTALL_CID_LEDGER: &str = "install-cids.json";
+
+/// A name the Runtime itself keeps directly under `capsules/` or `bin/`: the
+/// bundle store, the install-CID ledger, and every dot name (the install lock,
+/// the update journal, the release archive cache, the ledger's lock).
+fn runtime_owned_name(name: &str) -> bool {
+    name.starts_with('.') || [BUNDLE_STORE, INSTALL_CID_LEDGER].contains(&name)
+}
+
 /// A release list's component and capsule names become file and folder names
 /// (`bin/<name>`, `capsules/<name>`), so each is one plain path part: never
-/// empty, `.` or `..`, and without a separator. Every parse of a release list
-/// refuses another name by name, before any writer joins it.
+/// empty, `.` or `..`, without a separator or NUL, and never a name the
+/// Runtime owns. Every parse of a release list refuses another name by name,
+/// before any writer joins it.
 fn release_names<'de, D, T>(deserializer: D) -> Result<HashMap<String, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -122,12 +135,13 @@ where
     let names = HashMap::<String, T>::deserialize(deserializer)?;
     if let Some(name) = names.keys().find(|name| {
         let mut parts = Path::new(name.as_str()).components();
-        name.contains(['/', '\\'])
+        name.contains(['/', '\\', '\0'])
+            || runtime_owned_name(name)
             || !matches!(parts.next(), Some(std::path::Component::Normal(_)))
             || parts.next().is_some()
     }) {
         return Err(serde::de::Error::custom(format!(
-            "release name {name:?} is refused: a name is one plain path part"
+            "release name {name:?} is refused: a name is one plain path part the Runtime does not own"
         )));
     }
     Ok(names)
@@ -3058,7 +3072,7 @@ fn folder_name(dir: &Path) -> Option<std::ffi::OsString> {
 /// cannot name an install.
 #[cfg(unix)]
 fn install_cid_ledger(data_dir: &Path) -> PathBuf {
-    data_dir.join("capsules").join("install-cids.json")
+    data_dir.join("capsules").join(INSTALL_CID_LEDGER)
 }
 
 /// The canonical path of `dir`, whether or not it exists yet: a path whose
@@ -4720,19 +4734,29 @@ async fn refresh_support(
 /// release list's install path: setup, the supervisor's download, an update
 /// plan and stage, and the Browser host rows run it before their first write.
 /// An artifact lies inside a support folder: never a whole folder such as
-/// `capsules` or `bin`, nor the model catalogue. The Browser image keeps its
-/// pinned folder.
+/// `capsules` or `bin`, nor the model catalogue, nor a name the Runtime owns
+/// directly under `capsules/` or `bin/`. The Browser image keeps its pinned
+/// folder.
 pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyhow::Result<()> {
     if name == browser_vm_image::NAME && install_path == browser_vm_image::INSTALL_PATH {
         return Ok(());
     }
     let path = Path::new(install_path);
+    let mut parts = path.components().map(|part| part.as_os_str());
+    let runtime_owned = parts
+        .next()
+        .is_some_and(|folder| folder == "capsules" || folder == "bin")
+        && parts
+            .next()
+            .and_then(|part| part.to_str())
+            .is_some_and(runtime_owned_name);
     crate::install_transaction::validate_support_path(path)
         .and_then(|()| {
             anyhow::ensure!(
                 path.components().count() >= 2,
                 "unsafe release support path"
             );
+            anyhow::ensure!(!runtime_owned, "the Runtime owns that name");
             Ok(())
         })
         .with_context(|| format!("{name} install path {install_path} is refused"))
@@ -10922,6 +10946,110 @@ pub(crate) mod tests {
             assert!(format!("{error:#}").contains(&refused), "{error:#}");
             assert_eq!(tree_snapshot(temp.path()), before, "{name}");
             assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        // The old or the new release names a capsule after a store the
+        // Runtime owns under capsules/. The update refuses the name before
+        // the stage exists: the changed provider is not fetched, and the
+        // stores are neither scheduled for removal nor replaced.
+        for (path, bytes) in [
+            ("capsules/by-cid/bundle.sig.json", "signed"),
+            ("capsules/install-cids.json", "{}"),
+            ("capsules/.archives/release", "archive"),
+        ] {
+            fs::create_dir_all(temp.path().join(path).parent().unwrap()).unwrap();
+            fs::write(temp.path().join(path), bytes).unwrap();
+        }
+        let with_capsule = |bytes: Vec<u8>, name: &str| {
+            let mut release: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            release["capsules"] = serde_json::json!({name: {"cid": "c", "sha256": "a"}});
+            serde_json::to_vec(&release).unwrap()
+        };
+        for name in [
+            ".elastos.install.lock",
+            ".archives",
+            "by-cid",
+            "install-cids.json",
+        ] {
+            for (old_release, new_release) in [
+                (manifest(&current), with_capsule(manifest(&next), name)),
+                (with_capsule(manifest(&current), name), manifest(&next)),
+            ] {
+                let before = tree_snapshot(temp.path());
+                let error = stage_update_support(
+                    temp.path(),
+                    &old_release,
+                    &new_release,
+                    "darwin-arm64",
+                    &update_next,
+                    &fetch,
+                    &mut Owner,
+                )
+                .await
+                .expect_err("the stage admitted a name the Runtime owns");
+                let refused = format!("release name {name:?} is refused");
+                assert!(format!("{error:#}").contains(&refused), "{error:#}");
+                assert_eq!(tree_snapshot(temp.path()), before, "{name}");
+                assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    /// A release list never names a component or capsule after a name the
+    /// Runtime owns under `capsules/` or `bin/`: the install lock, the update
+    /// journal, the archive cache, the bundle store, the install-CID ledger
+    /// and its lock, any other dot name, or a name with NUL. Each is refused
+    /// by name when the list is parsed. An install path whose part under
+    /// `capsules/` or `bin/` is such a name is refused by the component's
+    /// name, so a capsule component named `by-cid` at `capsules/by-cid` is
+    /// refused even when its records are signed.
+    #[test]
+    fn a_name_the_runtime_owns_is_refused_by_name() {
+        for name in [
+            ".elastos.install.lock",
+            ".elastos.update-journal.json",
+            ".archives",
+            ".install-cids.lock",
+            "by-cid",
+            "install-cids.json",
+            ".hidden",
+            "a\0b",
+        ] {
+            let refused = format!("release name {name:?} is refused");
+            let release =
+                serde_json::json!({"external": {name: {"platforms": {}}}, "profiles": {}});
+            let Err(error) = serde_json::from_value::<ComponentsManifest>(release) else {
+                panic!("external name {name:?} was admitted");
+            };
+            assert!(error.to_string().contains(&refused), "{error}");
+            let release = serde_json::json!({"external": {}, "profiles": {},
+                "capsules": {name: {"cid": "c", "sha256": "a"}}});
+            let Err(error) = serde_json::from_value::<ComponentsManifest>(release) else {
+                panic!("capsule key {name:?} was admitted");
+            };
+            assert!(error.to_string().contains(&refused), "{error}");
+        }
+        for install_path in [
+            "capsules/by-cid",
+            "capsules/by-cid/bundle",
+            "capsules/install-cids.json",
+            "capsules/.archives",
+            "capsules/.install-cids.lock",
+            "bin/by-cid",
+            "bin/.archives",
+        ] {
+            let error = refuse_unsafe_install_path("store", install_path).unwrap_err();
+            let refused = format!("store install path {install_path} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+        }
+        let error = validate_capsule_component_install_path("by-cid", "capsules/by-cid")
+            .expect_err("a capsule component took the bundle store");
+        assert!(
+            format!("{error:#}").contains("by-cid install path capsules/by-cid is refused"),
+            "{error:#}"
+        );
+        for install_path in ["capsules/kept", "bin/tool", "libexec/by-cid/1"] {
+            refuse_unsafe_install_path("tool", install_path).unwrap();
         }
     }
 

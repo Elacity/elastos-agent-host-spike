@@ -281,7 +281,7 @@ pub fn bundle_signature_path(data_dir: &Path, cid: &LabCid) -> PathBuf {
 }
 
 fn by_cid(data_dir: &Path) -> PathBuf {
-    data_dir.join("capsules").join("by-cid")
+    data_dir.join("capsules").join(crate::setup::BUNDLE_STORE)
 }
 
 /// Read a signature file of at most [`MAX_SIGNATURE_FILE_BYTES`]. The read

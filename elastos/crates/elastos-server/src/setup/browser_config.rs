@@ -1179,6 +1179,87 @@ mod tests {
         }
     }
 
+    /// A release names a store the Runtime owns under `capsules/` or `bin/`:
+    /// a helper installed at the bundle store, the install-CID ledger or the
+    /// archive cache, or a helper named after the install lock or the update
+    /// journal (retirement unlinks `bin/<name>`). Retirement, read from the
+    /// release bytes as the Home reads them, refuses by name, and the host
+    /// rows and open/setup refuse the install path: nothing is written or
+    /// deleted.
+    #[tokio::test]
+    async fn browser_host_refuses_a_name_the_runtime_owns() {
+        let temp = tempfile::tempdir().unwrap();
+        // Retirement keeps a path under a linked folder, so the data folder is
+        // the canonical one: a removal would happen.
+        let data = &temp.path().canonicalize().unwrap();
+        for (path, bytes) in [
+            ("capsules/browser/capsule.json", "{}"),
+            ("capsules/by-cid/bundle.sig.json", "signed"),
+            ("capsules/install-cids.json", "{}"),
+            ("capsules/.archives/release", "archive"),
+            ("bin/.elastos.install.lock", ""),
+            ("bin/.elastos.update-journal.json", "{}"),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        let release = |name: &str, install_path: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1", "capsules": {},
+                "profiles": {"browser-host": {"components": [name]}},
+                "external": {name: {"install_path": install_path, "platforms": {
+                    "linux-amd64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": "helper-linux-amd64", "install_path": install_path,
+                        "binary_path": "h"}
+                }}}
+            }))
+            .unwrap()
+        };
+        let retire = |bytes: &[u8]| {
+            serde_json::from_slice::<super::super::ComponentsManifest>(bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|manifest| retire_host(data, &manifest))
+        };
+        let before = crate::setup::tests::tree_snapshot(data);
+        for name in [".elastos.install.lock", ".elastos.update-journal.json"] {
+            let error = retire(&release(name, "libexec/h/1"))
+                .expect_err("retirement unlinked a file the Runtime owns");
+            let refused = format!("release name {name:?} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(crate::setup::tests::tree_snapshot(data), before, "{name}");
+        }
+        for install_path in [
+            "capsules/by-cid",
+            "capsules/install-cids.json",
+            "capsules/.archives",
+        ] {
+            let bytes = release("helper", install_path);
+            let refused = format!("helper install path {install_path} is refused");
+            let error = retire(&bytes).expect_err("retirement removed a Runtime store");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_slice(&bytes).unwrap();
+            let Err(error) = host_rows(&manifest, "linux-amd64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "linux-amd64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup took a Runtime store");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn enabled_linux_home_refreshes_changed_helpers_on_setup() {
         check_enabled_linux_helper_refresh(super::super::FirstPartyCarrierContext::Setup).await;
