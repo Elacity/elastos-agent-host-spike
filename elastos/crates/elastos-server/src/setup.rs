@@ -12153,6 +12153,10 @@ pub(crate) mod tests {
 
     /// A release without capsule records skips the closure stage, so the plan
     /// check is what refuses an artifact path outside the support folders.
+    /// Components the refresh would replace come with it: the whole plan is
+    /// checked before the first write, so none of them is written either. The
+    /// plan follows the release map's hash order, so each case runs a few
+    /// times to place a kept component before the refused one.
     #[tokio::test]
     async fn a_release_without_records_refuses_an_unsafe_install_path_before_it_writes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -12161,23 +12165,33 @@ pub(crate) mod tests {
         let source = root.join("new-binary");
         fs::write(&source, b"new-binary").unwrap();
         fs::create_dir_all(data_dir.join("bin")).unwrap();
-        fs::write(data_dir.join("bin/tool"), b"old-binary").unwrap();
+        let kept = ["first", "second", "third"];
+        for name in kept.iter().chain(&["tool"]) {
+            fs::write(data_dir.join("bin").join(name), b"old-binary").unwrap();
+        }
         let absolute = root.join("absolute-escape");
-        for install_path in ["../escape", absolute.to_str().unwrap()] {
-            let old = serde_json::json!({"external": {
-                "tool": unpinned_component(&source, "bin/tool", "0.1.0")
-            }, "capsules": {}, "profiles": {}});
-            let new = serde_json::json!({"external": {
-                "tool": unpinned_component(&source, install_path, "0.2.0")
-            }, "capsules": {}, "profiles": {}});
-            let text = refused_unpinned_refresh(&data_dir, old, new).await;
-            assert!(
-                text.contains(&format!("tool install path {install_path} is refused"))
-                    && text.contains("unsafe release support path"),
-                "{text}"
-            );
-            assert!(!root.join("escape").exists(), "{install_path}");
-            assert!(!absolute.exists(), "{install_path}");
+        for _ in 0..3 {
+            for install_path in ["../escape", absolute.to_str().unwrap()] {
+                let release = |version: &str, tool: &str| {
+                    let mut external = serde_json::Map::new();
+                    for name in kept {
+                        let path = format!("bin/{name}");
+                        external.insert(name.into(), unpinned_component(&source, &path, version));
+                    }
+                    external.insert("tool".into(), unpinned_component(&source, tool, version));
+                    serde_json::json!({"external": external, "capsules": {}, "profiles": {}})
+                };
+                let old = release("0.1.0", "bin/tool");
+                let new = release("0.2.0", install_path);
+                let text = refused_unpinned_refresh(&data_dir, old, new).await;
+                assert!(
+                    text.contains(&format!("tool install path {install_path} is refused"))
+                        && text.contains("unsafe release support path"),
+                    "{text}"
+                );
+                assert!(!root.join("escape").exists(), "{install_path}");
+                assert!(!absolute.exists(), "{install_path}");
+            }
         }
     }
 
