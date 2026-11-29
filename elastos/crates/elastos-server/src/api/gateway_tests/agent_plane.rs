@@ -5712,7 +5712,10 @@ async fn a_demotion_while_the_approval_waits_on_its_gate_refuses_it_by_name() {
 }
 
 /// A grant that reaches the plane for an agent whose owner is no longer an
-/// admin is refused by name, and no grant is made.
+/// admin is refused by name, and no grant is made. The row holds the window
+/// after the demotion commits and before the owner's agents stop: the stop
+/// is held off, so the asker stays live and only the owner check can answer.
+/// Once the stop ends the session, the plane refuses as a dead asker instead.
 #[tokio::test]
 async fn the_plane_refuses_a_grant_when_the_owner_is_not_an_admin() {
     let home = Home::open();
@@ -5721,8 +5724,12 @@ async fn the_plane_refuses_a_grant_when_the_owner_is_not_an_admin() {
     let gateway = Gateway::start(&home.data).await;
     register_live(&home, "capsule:plane-demote", &agent).await;
     let request_id = plant_pending(&home, "capsule:plane-demote", &agent).await;
-    let now = crate::auth::now_ts();
-    crate::agents::demote_passkey_and_stop_owner(&home.data, &owner.proof_binding_id, now).unwrap();
+    {
+        let _hold = crate::agents::OwnerDemotedHold::suppress();
+        let now = crate::auth::now_ts();
+        crate::agents::demote_passkey_and_stop_owner(&home.data, &owner.proof_binding_id, now)
+            .unwrap();
+    }
     let shell = shell_token(&gateway.agent_url, &gateway.secret).await;
     let response = reqwest::Client::new()
         .post(format!("{}/api/capability/grant", gateway.agent_url))
@@ -5735,6 +5742,14 @@ async fn the_plane_refuses_a_grant_when_the_owner_is_not_an_admin() {
     let text = response.text().await.unwrap();
     assert_eq!(status, 403, "{text}");
     assert_eq!(text, crate::agents::OWNER_NOT_ADMIN);
+    let asker = crate::api::agent_plane::plane_runtime(&home.data)
+        .expect("plane")
+        .get_capsule("capsule:plane-demote")
+        .await;
+    assert!(
+        asker.is_some_and(|info| info.ended_at.is_none()),
+        "the asker ended, so the owner check was not the one that answered"
+    );
     assert!(!usable_grant(&home.data, &request_id).await);
     gateway.shutdown().await;
 }
