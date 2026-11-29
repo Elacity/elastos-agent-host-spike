@@ -540,16 +540,20 @@ impl Provider for ObjectProvider {
                 if_revision,
                 protection,
             } => {
+                let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                    Ok(context) => context,
+                    Err(err) => return Ok(provider_error_from("library_error", &err)),
+                };
                 let Some(registry) = self.registry.upgrade() else {
                     return Ok(provider_error(
                         "library_error",
                         "object provider registry unavailable",
                     ));
                 };
-                library_publish(
+                library_publish_in_context(
                     &data_dir,
                     registry,
-                    &principal_id,
+                    &context,
                     &uri,
                     if_revision.as_deref(),
                     protection,
@@ -562,29 +566,37 @@ impl Provider for ObjectProvider {
                 uri,
                 if_revision,
             } => {
+                let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                    Ok(context) => context,
+                    Err(err) => return Ok(provider_error_from("library_error", &err)),
+                };
                 let Some(registry) = self.registry.upgrade() else {
                     return Ok(provider_error(
                         "library_error",
                         "object provider registry unavailable",
                     ));
                 };
-                library_unpublish(
+                library_unpublish_in_context(
                     &data_dir,
                     registry,
-                    &principal_id,
+                    &context,
                     &uri,
                     if_revision.as_deref(),
                 )
                 .await
             }
             ObjectProviderRequest::Repair { principal_id, uri } => {
+                let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                    Ok(context) => context,
+                    Err(err) => return Ok(provider_error_from("library_error", &err)),
+                };
                 let Some(registry) = self.registry.upgrade() else {
                     return Ok(provider_error(
                         "library_error",
                         "object provider registry unavailable",
                     ));
                 };
-                library_repair(&data_dir, registry, &principal_id, &uri).await
+                library_repair_in_context(&data_dir, registry, &context, &uri).await
             }
             request @ (ObjectProviderRequest::Status { .. }
             | ObjectProviderRequest::Share { .. }
@@ -835,10 +847,14 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             if_revision,
             protection,
         } => {
-            library_publish(
+            let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                Ok(context) => context,
+                Err(err) => return provider_error_from("library_error", &err),
+            };
+            library_publish_in_context(
                 &data_dir,
                 registry,
-                &principal_id,
+                &context,
                 &uri,
                 if_revision.as_deref(),
                 protection,
@@ -851,17 +867,25 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             uri,
             if_revision,
         } => {
-            library_unpublish(
+            let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                Ok(context) => context,
+                Err(err) => return provider_error_from("library_error", &err),
+            };
+            library_unpublish_in_context(
                 &data_dir,
                 registry,
-                &principal_id,
+                &context,
                 &uri,
                 if_revision.as_deref(),
             )
             .await
         }
         ObjectProviderRequest::Repair { principal_id, uri } => {
-            library_repair(&data_dir, registry, &principal_id, &uri).await
+            let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                Ok(context) => context,
+                Err(err) => return provider_error_from("library_error", &err),
+            };
+            library_repair_in_context(&data_dir, registry, &context, &uri).await
         }
         request @ (ObjectProviderRequest::ListRuntimeCustody { .. }
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
@@ -1371,10 +1395,10 @@ fn handle_library_request(
     handle_library_request_in_context(data_dir, &context, request)
 }
 
-/// Every arm uses this admitted context except those marked "slice 4a",
-/// which still resolve Auth through their wrappers: the five archive ops, a
-/// directory download, Status, Share and SharedAccess. Every arm that can
-/// change storage asks the store's mutation guard before touching anything.
+/// Every arm uses this admitted context except those marked "slice 4a-2",
+/// which still resolve Auth through their wrappers: the five archive ops and
+/// a directory download. Every arm that can change storage asks the store's
+/// mutation guard before touching anything.
 fn handle_library_request_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -1461,7 +1485,7 @@ fn handle_library_request_in_context(
             uri,
             if_revision,
         } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
@@ -1483,7 +1507,7 @@ fn handle_library_request_in_context(
             }))
         }
         ObjectProviderRequest::ArchiveEntries { principal_id, uri } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             Ok(library_archive_entries(data_dir, &principal_id, &target)?)
         }
@@ -1493,7 +1517,7 @@ fn handle_library_request_in_context(
             entry,
             if_revision,
         } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             archive_preview_entry(data_dir, &principal_id, &target, &entry)
@@ -1507,7 +1531,7 @@ fn handle_library_request_in_context(
             if_revision,
             cancel,
         } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
@@ -1527,7 +1551,7 @@ fn handle_library_request_in_context(
             uris,
             if_revision,
         } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
             let object = compress_library_archive(
                 data_dir,
@@ -1878,10 +1902,12 @@ fn handle_library_request_in_context(
             )?;
             Ok(json!({ "deleted_count": deleted_count }))
         }
-        ObjectProviderRequest::Status { principal_id, uri } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let record = read_publish_record(data_dir, &principal_id, &uri).ok();
+        ObjectProviderRequest::Status {
+            principal_id: _,
+            uri,
+        } => {
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let record = read_publish_record_in_context(data_dir, context, &uri).ok();
             Ok(json!({
                 "object": object,
                 "published": record,
@@ -1901,16 +1927,15 @@ fn handle_library_request_in_context(
             "events": library_events_in_context(data_dir, context, uri.as_deref(), since, limit)?,
         })),
         ObjectProviderRequest::Share {
-            principal_id,
+            principal_id: _,
             uri,
             recipients,
             policy,
             key_release_policy,
         } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let mut record = read_publish_record(data_dir, &principal_id, &uri)
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let mut record = read_publish_record_in_context(data_dir, context, &uri)
                 .context("library share requires a published object")?;
             if !record_is_published(&record) {
                 bail!("library share requires an actively published object");
@@ -1941,10 +1966,10 @@ fn handle_library_request_in_context(
                     )
                 })
                 .collect();
-            write_publish_record(data_dir, &principal_id, &record)?;
-            append_library_event(
+            write_publish_record_in_context(data_dir, context, &record)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "share",
                 &uri,
                 json!({
@@ -1958,7 +1983,7 @@ fn handle_library_request_in_context(
             )?;
             Ok(json!({
                 "schema": "elastos.library.share/v1",
-                "object": library_object(data_dir, &principal_id, &uri)?,
+                "object": library_object_in_context(data_dir, context, &uri)?,
                 "uri": format!("elastos://{}", record.cid),
                 "cid": record.cid,
                 "policy": record.share_policy,
@@ -1973,15 +1998,14 @@ fn handle_library_request_in_context(
             }))
         }
         ObjectProviderRequest::SharedAccess {
-            principal_id,
+            principal_id: _,
             uri,
             recipient,
             recipient_proof,
         } => {
-            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let record = read_publish_record(data_dir, &principal_id, &uri)
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let record = read_publish_record_in_context(data_dir, context, &uri)
                 .context("library shared_access requires a published object")?;
             if !record_is_published(&record) || record.shared_at.is_none() {
                 bail!("library shared_access requires an actively shared object");
@@ -1993,9 +2017,9 @@ fn handle_library_request_in_context(
             {
                 Ok(access) => access,
                 Err(err) => {
-                    append_library_event(
+                    append_library_event_in_context(
                         data_dir,
-                        &principal_id,
+                        context,
                         "shared_access",
                         &uri,
                         json!({
@@ -2009,9 +2033,9 @@ fn handle_library_request_in_context(
                     return Err(err);
                 }
             };
-            append_library_event(
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "shared_access",
                 &uri,
                 json!({
@@ -2042,6 +2066,8 @@ fn handle_library_request_in_context(
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => {
+            // Publish, Unpublish and Repair are admitted by the coordinator
+            // entries (`library_*_in_context`), never routed here.
             unreachable!("runtime custody library operations are handled asynchronously")
         }
     }
@@ -2167,10 +2193,14 @@ async fn handle_runtime_custody_library_request(
     }
 }
 
-async fn library_publish(
+/// The caller admits `context` once, before the registry, the publications
+/// lock and any content call. Library reads no Auth below; the store
+/// reauthorizes its own reads and writes. Records use the admitted root, so a
+/// root change while waiting is the store's to refuse, as before this slice.
+async fn library_publish_in_context(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
     protection: Option<LibraryPublishProtectionRequest>,
@@ -2179,16 +2209,18 @@ async fn library_publish(
         &crate::api::gateway::RuntimeWalletAuthority,
     )>,
 ) -> anyhow::Result<Value> {
-    let target = library_target(data_dir, principal_id, uri)?;
+    context.guard_mutation()?;
+    let principal_id = context.principal_id();
+    let target = library_target_in_context(data_dir, context, uri)?;
     if let Some(protection) = protection {
-        check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+        check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
         anyhow::ensure!(
             crate::protected_content_runtime::protected_content_enabled(data_dir),
             "protected content is not available in this release"
         );
         let loaded =
-            validate_runtime_custody_publish_input(data_dir, principal_id, &target, protection)?;
-        let source_storage = published_source_storage(data_dir, principal_id, &target)?.to_string();
+            validate_runtime_custody_publish_input(data_dir, context, &target, protection)?;
+        let source_storage = published_source_storage(data_dir, context)?.to_string();
         let Some((state, authority)) = gateway_authority else {
             anyhow::bail!(
                 "Runtime custody creator mint requires verified gateway Wallet authority"
@@ -2237,11 +2269,11 @@ async fn library_publish(
             publication_id: None,
             size_bytes: None,
         };
-        write_publish_record(data_dir, principal_id, &record)?;
-        let object = library_object(data_dir, principal_id, &target.uri)?;
-        append_library_event(
+        write_publish_record_in_context(data_dir, context, &record)?;
+        let object = library_object_in_context(data_dir, context, &target.uri)?;
+        append_library_event_in_context(
             data_dir,
-            principal_id,
+            context,
             "publish",
             &target.uri,
             json!({
@@ -2265,7 +2297,7 @@ async fn library_publish(
         }));
     }
     Ok(
-        publish_plain_library_file(data_dir, &registry, principal_id, &target, if_revision)
+        publish_plain_library_file(data_dir, &registry, context, &target, if_revision)
             .await?
             .data,
     )
@@ -2311,7 +2343,7 @@ static PUBLICATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn publish_library_uri_locked(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
     publication_id: Option<String>,
@@ -2322,11 +2354,11 @@ async fn publish_library_uri_locked(
             PUBLISH_NOT_ALLOWED_HERE,
         ));
     }
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     publish_plain_locked(
         data_dir,
         registry,
-        principal_id,
+        context,
         &target,
         if_revision,
         publication_id,
@@ -2337,23 +2369,23 @@ async fn publish_library_uri_locked(
 async fn publish_plain_library_file(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
 ) -> anyhow::Result<LibraryFilePublication> {
     let _serialized = PUBLICATIONS.lock().await;
-    publish_plain_locked(data_dir, registry, principal_id, target, if_revision, None).await
+    publish_plain_locked(data_dir, registry, context, target, if_revision, None).await
 }
 
 async fn publish_plain_locked(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
     publication_id: Option<String>,
 ) -> anyhow::Result<LibraryFilePublication> {
-    let (bytes, revision) = read_publish_source(data_dir, principal_id, target, if_revision)?;
+    let (bytes, revision) = read_publish_source(data_dir, context, target, if_revision)?;
     let name = target
         .uri
         .rsplit('/')
@@ -2362,7 +2394,7 @@ async fn publish_plain_locked(
         .unwrap_or("object.bin")
         .to_string();
     let size_bytes = bytes.len() as u64;
-    if let Some(record) = read_publish_record(data_dir, principal_id, &target.uri)
+    if let Some(record) = read_publish_record_in_context(data_dir, context, &target.uri)
         .ok()
         .filter(record_is_published)
     {
@@ -2378,7 +2410,7 @@ async fn publish_plain_locked(
                 PUBLISH_CHANGED_SINCE_PUBLISH,
             ));
         }
-        let object = library_object(data_dir, principal_id, &target.uri)?;
+        let object = library_object_in_context(data_dir, context, &target.uri)?;
         return Ok(LibraryFilePublication {
             data: publication_response(&record, object),
             publication_id: record_publication_id(&record),
@@ -2399,7 +2431,7 @@ async fn publish_plain_locked(
         "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
         "pin": true,
         "availability_policy": crate::content::LOCAL_PIN_AVAILABILITY_POLICY,
-        "publisher_did": principal_id,
+        "publisher_did": context.principal_id(),
     });
     drop(bytes);
     let response = registry.send_raw("content", &publish_request).await;
@@ -2435,7 +2467,7 @@ async fn publish_plain_locked(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "unknown"}));
-    let content_security = published_content_security(data_dir, principal_id, target)?;
+    let content_security = published_content_security(data_dir, context, target)?;
     let record = LibraryPublishRecord {
         schema: "elastos.library.publish-record/v1".to_string(),
         object_uri: target.uri.clone(),
@@ -2453,11 +2485,11 @@ async fn publish_plain_locked(
         publication_id: Some(publication_id.clone()),
         size_bytes: Some(size_bytes),
     };
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "publish",
         &target.uri,
         json!({
@@ -2503,7 +2535,7 @@ fn is_publishable_place(localhost_root: &str, uri: &str) -> bool {
 /// before any oversized read, and when its revision is stale.
 fn read_publish_source(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
 ) -> anyhow::Result<(Vec<u8>, String)> {
@@ -2544,7 +2576,7 @@ fn read_publish_source(
             "This file is too large to publish.",
         ));
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
     if if_revision.is_some_and(|expected| !expected.trim().is_empty() && expected != revision) {
         return Err(library_refusal(
@@ -2587,6 +2619,7 @@ fn remove_runtime_file(data_dir: &Path, uri: &str) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(all(test, unix))]
 fn write_runtime_json(
     data_dir: &Path,
     principal_id: &str,
@@ -2619,6 +2652,7 @@ fn write_runtime_json_with_root_in_context(
     )
 }
 
+#[cfg(all(test, unix))]
 fn read_runtime_json<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     principal_id: &str,
@@ -2708,18 +2742,10 @@ struct ChatAttachBinding {
     size_bytes: Option<u64>,
 }
 
-fn chat_attach_binding_uri(
-    data_dir: &Path,
-    principal_id: &str,
-    request_id: &str,
-) -> anyhow::Result<String> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+fn chat_attach_binding_uri(context: &LibraryContext<'_>, request_id: &str) -> String {
+    let root = context.root();
     let digest = hex::encode(Sha256::digest(request_id.as_bytes()));
-    Ok(format!(
-        "{root}/{LIBRARY_RUNTIME_DIR}/ChatAttach/{digest}.json"
-    ))
+    format!("{root}/{LIBRARY_RUNTIME_DIR}/ChatAttach/{digest}.json")
 }
 
 /// The publication for one Chat attach request, under the publications lock
@@ -2732,19 +2758,28 @@ fn chat_attach_binding_uri(
 ///   wherever the file is now, and one withdrawn since answers `withdrawn`
 ///   and is never published again;
 /// - a new request passes `check_send_allowed` (the send rate limit) first.
+///
+/// The caller admits `context` before the lock; the store's mutation guard
+/// runs before any binding, record or index changes.
 pub(crate) async fn chat_attach_publication(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     request_id: &str,
     uri: &str,
     if_revision: Option<&str>,
     check_send_allowed: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<LibraryFilePublication> {
+    context.guard_mutation()?;
     let _serialized = PUBLICATIONS.lock().await;
     let uri = uri.trim();
-    let binding_uri = chat_attach_binding_uri(data_dir, principal_id, request_id)?;
-    let saved = read_runtime_json::<ChatAttachBinding>(data_dir, principal_id, &binding_uri).ok();
+    let binding_uri = chat_attach_binding_uri(context, request_id);
+    let saved = read_runtime_json_with_root_in_context::<ChatAttachBinding>(
+        data_dir,
+        context,
+        &binding_uri,
+    )
+    .ok();
     if let Some(mut binding) = saved {
         if binding.uri != uri || binding.if_revision.as_deref() != if_revision {
             return Err(library_refusal(
@@ -2752,14 +2787,14 @@ pub(crate) async fn chat_attach_publication(
                 "This request was already used for another file.",
             ));
         }
-        let by_id = plain_publish_records(data_dir, principal_id)
+        let by_id = plain_publish_records_in_context(data_dir, context)
             .into_iter()
             .find(|record| record_publication_id(record) == binding.publication_id);
         // Interrupted after reusing the file's existing publication, before
         // its id was saved here: that publication is the one for this file
         // and revision, withdrawn since this request began or still active.
         let reused = || {
-            read_publish_record(data_dir, principal_id, &binding.uri)
+            read_publish_record_in_context(data_dir, context, &binding.uri)
                 .ok()
                 .filter(|record| !record_is_runtime_custody(record))
                 .filter(|record| {
@@ -2781,9 +2816,14 @@ pub(crate) async fn chat_attach_publication(
                         .name
                         .or_else(|| binding.uri.rsplit('/').next().map(str::to_string));
                     binding.size_bytes = binding.size_bytes.or(record.size_bytes);
-                    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+                    write_runtime_json_with_root_in_context(
+                        data_dir,
+                        context,
+                        &binding_uri,
+                        &binding,
+                    )?;
                 }
-                let object = library_object(data_dir, principal_id, &record.object_uri)?;
+                let object = library_object_in_context(data_dir, context, &record.object_uri)?;
                 return Ok(LibraryFilePublication {
                     data: publication_response(&record, object),
                     name: binding.name.unwrap_or_default(),
@@ -2808,11 +2848,11 @@ pub(crate) async fn chat_attach_publication(
         name: None,
         size_bytes: None,
     };
-    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+    write_runtime_json_with_root_in_context(data_dir, context, &binding_uri, &binding)?;
     let publication = match publish_library_uri_locked(
         data_dir,
         registry,
-        principal_id,
+        context,
         uri,
         if_revision,
         Some(binding.publication_id.clone()),
@@ -2823,7 +2863,7 @@ pub(crate) async fn chat_attach_publication(
         Err(err) => {
             // A record this request wrote keeps its binding; otherwise
             // nothing was published and nothing stays bound to this id.
-            let recorded = plain_publish_records(data_dir, principal_id)
+            let recorded = plain_publish_records_in_context(data_dir, context)
                 .iter()
                 .any(|record| record_publication_id(record) == binding.publication_id);
             if !recorded {
@@ -2837,7 +2877,7 @@ pub(crate) async fn chat_attach_publication(
     binding.publication_id = publication.publication_id.clone();
     binding.name = Some(publication.name.clone());
     binding.size_bytes = Some(publication.size_bytes);
-    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+    write_runtime_json_with_root_in_context(data_dir, context, &binding_uri, &binding)?;
     Ok(publication)
 }
 
@@ -2900,17 +2940,19 @@ pub(crate) fn find_library_refusal(error: &anyhow::Error) -> Option<&LibraryRefu
         .find_map(|cause| cause.downcast_ref::<LibraryRefusal>())
 }
 
-async fn library_unpublish(
+/// Admitted like `library_publish_in_context`.
+async fn library_unpublish_in_context(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
 ) -> anyhow::Result<Value> {
+    context.guard_mutation()?;
     let _serialized = PUBLICATIONS.lock().await;
-    let target = library_target(data_dir, principal_id, uri)?;
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
-    let mut record = read_publish_record(data_dir, principal_id, &target.uri)
+    let target = library_target_in_context(data_dir, context, uri)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
+    let mut record = read_publish_record_in_context(data_dir, context, &target.uri)
         .context("library unpublish requires a published object")?;
     if !record_is_published(&record) {
         bail!("library object is not actively published");
@@ -2929,7 +2971,7 @@ async fn library_unpublish(
                     "op": "unpublish",
                     "cid": record.cid,
                     "object_did": target.uri,
-                    "publisher_did": principal_id,
+                    "publisher_did": context.principal_id(),
                 }),
             )
             .await
@@ -2963,11 +3005,11 @@ async fn library_unpublish(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "local_unpinned"}));
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "unpublish",
         &target.uri,
         json!({
@@ -2986,21 +3028,23 @@ async fn library_unpublish(
     }))
 }
 
-async fn library_repair(
+/// Admitted like `library_publish_in_context`.
+async fn library_repair_in_context(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<Value> {
+    context.guard_mutation()?;
     let _serialized = PUBLICATIONS.lock().await;
-    let target = library_target(data_dir, principal_id, uri)?;
-    let mut record = read_publish_record(data_dir, principal_id, &target.uri)
+    let target = library_target_in_context(data_dir, context, uri)?;
+    let mut record = read_publish_record_in_context(data_dir, context, &target.uri)
         .context("library repair requires a published object")?;
     let mut request = json!({
         "op": "repair",
         "cid": record.cid,
         "object_did": target.uri,
-        "publisher_did": principal_id,
+        "publisher_did": context.principal_id(),
     });
     if !record_is_runtime_custody(&record) {
         // A plain publication stays on this Home: Repair pins it here again.
@@ -3031,11 +3075,11 @@ async fn library_repair(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "unknown"}));
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "repair",
         &target.uri,
         json!({
@@ -4026,7 +4070,11 @@ fn inferred_webspace_target_uri(uri: &str) -> Option<String> {
     }
 }
 
-// Slice 4 callers retain these admission adapters. Local operations pass their context.
+// Slice 4a-2: the archive ops and directory/selection download still use
+// these admission adapters, and upload still uses `write_library_file_bytes`.
+// Slice 4b: the WebSpace/local mixed arm keeps `library_target`,
+// `read_library_file_bytes` and `check_revision`. Every other operation
+// passes its admitted context.
 fn library_target(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryTarget> {
     library_target_in_context(
         data_dir,
@@ -4172,6 +4220,7 @@ fn remove_trash_record(data_dir: &Path, principal_id: &str, trash_uri: &str) -> 
     )
 }
 
+#[cfg(all(test, unix))]
 fn read_publish_record(
     data_dir: &Path,
     principal_id: &str,
@@ -4184,6 +4233,7 @@ fn read_publish_record(
     )
 }
 
+#[cfg(all(test, unix))]
 fn write_publish_record(
     data_dir: &Path,
     principal_id: &str,
@@ -4224,6 +4274,7 @@ fn move_publish_record(
     )
 }
 
+#[cfg(all(test, unix))]
 fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
     publish_records(data_dir, principal_id)
         .into_iter()
@@ -4231,6 +4282,7 @@ fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPubl
         .collect()
 }
 
+/// Start-up reconciliation admits each stored principal here, one context each.
 fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
     let context = match LibraryContext::existing(data_dir, principal_id) {
         Ok(context) => context,
@@ -4242,6 +4294,7 @@ fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRec
     publish_records_in_context(data_dir, &context)
 }
 
+#[cfg(all(test, unix))]
 fn write_runtime_json_with_root(
     data_dir: &Path,
     principal_id: &str,
@@ -4256,6 +4309,7 @@ fn write_runtime_json_with_root(
     write_runtime_json_with_root_in_context(data_dir, &context, uri, value)
 }
 
+#[cfg(all(test, unix))]
 fn read_runtime_json_with_root<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     principal_id: &str,
@@ -7796,14 +7850,13 @@ async fn protected_content_provider_runtime_status(
     }
 }
 
+/// The admitted store says whether the root is protected; Library never
+/// reads the protection record itself.
 fn published_source_storage(
     data_dir: &Path,
-    principal_id: &str,
-    target: &LibraryTarget,
+    context: &LibraryContext<'_>,
 ) -> anyhow::Result<&'static str> {
-    if crate::auth::load_principal_root_protection(data_dir, principal_id, &target.localhost_root)?
-        .is_some()
-    {
+    if context.protection_key_id(data_dir)?.is_some() {
         Ok("protected_principal_root")
     } else {
         Ok("plain_localhost_root")
@@ -7832,13 +7885,13 @@ fn runtime_custody_library_identity_metadata(record: &LibraryPublishRecord) -> O
 
 fn published_content_security(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Value> {
     Ok(json!({
         "schema": "elastos.library.published-content-security/v1",
         "object_uri": target.uri,
-        "source_storage": published_source_storage(data_dir, principal_id, target)?,
+        "source_storage": published_source_storage(data_dir, context)?,
         "published_payload": "plain_content",
         "key_release_required": false,
         "status": "not_required_for_plain_published_content",
@@ -7849,7 +7902,7 @@ fn published_content_security(
 
 fn validate_runtime_custody_publish_input(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     protection: LibraryPublishProtectionRequest,
 ) -> anyhow::Result<LoadedRuntimeCustodyPublishInput> {
@@ -7859,7 +7912,7 @@ fn validate_runtime_custody_publish_input(
     if target_metadata.file_type().is_symlink() || !target_metadata.is_file() {
         bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
     }
-    let _ = (data_dir, principal_id);
+    let _ = (data_dir, context);
     Ok(LoadedRuntimeCustodyPublishInput { copies, price })
 }
 
@@ -11139,7 +11192,7 @@ mod publish_tests {
         let refused = publish_library_uri_locked(
             home.dir.path(),
             &home.registry,
-            home.principal,
+            &LibraryContext::existing(home.dir.path(), home.principal).unwrap(),
             "file:///etc/passwd",
             None,
             None,
@@ -11194,7 +11247,7 @@ mod publish_tests {
             let refused = publish_library_uri_locked(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &LibraryContext::existing(home.dir.path(), home.principal).unwrap(),
                 &home.uri(hidden),
                 None,
                 None,
@@ -11390,11 +11443,12 @@ mod publish_tests {
         let home = home("did:key:z6MkAttachInterrupted").await;
         home.write("Documents/post.txt", b"post me").await;
         let uri = home.uri("Documents/post.txt");
+        let library = LibraryContext::existing(home.dir.path(), home.principal).unwrap();
         let bind = |request_id: &str, publication_id: &str| {
             write_runtime_json(
                 home.dir.path(),
                 home.principal,
-                &chat_attach_binding_uri(home.dir.path(), home.principal, request_id).unwrap(),
+                &chat_attach_binding_uri(&library, request_id),
                 &ChatAttachBinding {
                     schema: "elastos.library.chat-attach/v1".to_string(),
                     request_id: request_id.to_string(),
@@ -11412,7 +11466,7 @@ mod publish_tests {
             chat_attach_publication(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &library,
                 request_id,
                 &uri,
                 None,
@@ -11426,7 +11480,7 @@ mod publish_tests {
             publish_library_uri_locked(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &library,
                 &uri,
                 None,
                 Some("intended-id".to_string()),
@@ -12543,8 +12597,8 @@ mod r5a_tests {
             (PrincipalKind::Human, r4_fixture::HUMAN_ROOT),
         ] {
             let dir = home(kind);
-            let result =
-                chat_attach_binding_uri(dir.path(), r4_fixture::principal_id(kind), "r5b-attach");
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .map(|context| chat_attach_binding_uri(&context, "r5b-attach"));
             assert!(
                 result.as_ref().is_ok_and(|uri| uri.starts_with(&format!(
                     "{root}/.AppData/LocalHost/.Runtime/Library/ChatAttach/"
@@ -12558,7 +12612,8 @@ mod r5a_tests {
             "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.AppData/LocalHost/.Runtime/Library/ChatAttach/8fef004934571f09cf782aad202bffc7b697cb5556927323270becfd7073c080.json",
             b"id-rule attach",
         );
-        let result = chat_attach_binding_uri(dir.path(), r4_fixture::ID, "r5b-attach");
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .map(|context| chat_attach_binding_uri(&context, "r5b-attach"));
         assert!(
             result
                 .as_ref()
@@ -12689,29 +12744,31 @@ mod r5a_tests {
         let file = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/Documents/p.txt";
         let trash = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.Trash/p.txt";
         let parent = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/Pictures";
+        // The coordinator entries admit first, as their callers do.
+        let admitted = || LibraryContext::existing(dir, r4_fixture::ID);
         match op {
-            "publish" => block(library_publish(
+            "publish" => block(library_publish_in_context(
                 dir,
                 Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
+                &admitted()?,
                 file,
                 None,
                 None,
                 None,
             ))
             .map(|_| ()),
-            "unpublish" => block(library_unpublish(
+            "unpublish" => block(library_unpublish_in_context(
                 dir,
                 Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
+                &admitted()?,
                 file,
                 None,
             ))
             .map(|_| ()),
-            "repair" => block(library_repair(
+            "repair" => block(library_repair_in_context(
                 dir,
                 Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
+                &admitted()?,
                 file,
             ))
             .map(|_| ()),
@@ -12720,7 +12777,7 @@ mod r5a_tests {
                 block(chat_attach_publication(
                     dir,
                     &registry,
-                    r4_fixture::ID,
+                    &admitted()?,
                     "r5b-unstored",
                     file,
                     None,

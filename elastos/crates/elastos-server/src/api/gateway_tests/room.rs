@@ -3538,7 +3538,8 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     let published = crate::library::chat_attach_publication(
         home.dir.path(),
         &home.registry,
-        &home.principal_id,
+        &crate::object_store::LibraryContext::existing(home.dir.path(), &home.principal_id)
+            .unwrap(),
         "chat-attach:report",
         &home.uri("Documents/report.txt"),
         None,

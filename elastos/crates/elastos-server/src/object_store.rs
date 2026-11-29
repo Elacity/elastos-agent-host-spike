@@ -13,7 +13,9 @@ pub(crate) struct LibraryContext<'a> {
     pub store: &'a dyn LibraryObjectStore,
 }
 
-pub(crate) trait LibraryObjectStore {
+/// `Send + Sync` so an admitted context can be held across a coordinator's
+/// awaits (publish, unpublish, repair, Chat attach).
+pub(crate) trait LibraryObjectStore: Send + Sync {
     fn guard_target(
         &self,
         data_dir: &Path,
@@ -47,6 +49,12 @@ pub(crate) trait LibraryObjectStore {
         bytes: &[u8],
         create_only: bool,
     ) -> anyhow::Result<()>;
+    /// The root's protection key id, or none when the root is unprotected.
+    fn protection_key_id(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<Option<String>>;
 }
 
 impl LibraryContext<'_> {
@@ -92,6 +100,9 @@ impl LibraryContext<'_> {
     ) -> anyhow::Result<()> {
         self.store
             .write(data_dir, &self.authority, uri, path, bytes, create_only)
+    }
+    pub(crate) fn protection_key_id(&self, data_dir: &Path) -> anyhow::Result<Option<String>> {
+        self.store.protection_key_id(data_dir, &self.authority)
     }
 }
 
@@ -180,6 +191,18 @@ impl LibraryObjectStore for ExistingLibraryStore {
             path,
             bytes,
         )
+    }
+    fn protection_key_id(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(auth::load_principal_root_protection(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+        )?
+        .map(|protection| protection.data_key_id))
     }
 }
 
@@ -327,6 +350,15 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         } else {
             write.replace()
         }
+    }
+
+    /// No key is bound until slice 8a: protected content fails closed above.
+    fn protection_key_id(
+        &self,
+        _data_dir: &Path,
+        _authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
 }
 

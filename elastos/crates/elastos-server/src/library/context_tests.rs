@@ -72,6 +72,10 @@ impl LibraryObjectStore for ExplicitStore {
             write.replace()
         }
     }
+
+    fn protection_key_id(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// Refuses the target guard and all content, so only a path that runs
@@ -111,6 +115,10 @@ impl LibraryObjectStore for GuardRefusingStore {
         _: bool,
     ) -> anyhow::Result<()> {
         bail!("content was written")
+    }
+
+    fn protection_key_id(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
+        bail!("protection was read")
     }
 }
 
