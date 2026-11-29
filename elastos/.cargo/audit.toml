@@ -30,4 +30,17 @@ ignore = [
   # Remove when RustSec records the unaffected 36 line, or we upgrade past the affected
   # ranges. Re-review before entering an affected release line; use its patched version.
   "RUSTSEC-2026-0573",
+  # Reviewed 2026-11-29 against RUSTSEC-2026-0620 and all 32 tracked lockfiles:
+  # https://rustsec.org/advisories/RUSTSEC-2026-0620
+  # curve25519-dalek 4.1.3 and/or 5.0.0 appear in elastos, eight provider locks
+  # (chain, custody, did, media, object, protected-content-decrypt,
+  # protected-content-protect, wallet), and vendor/iroh-{gossip,relay}.
+  # Upstream affects only the x86_64 AVX-512 backend: 4.1.3 enables AVX-512 only
+  # on nightly (and has no 4.x patch), and 5.0.0 enables it only with
+  # --cfg curve25519_dalek_backend="avx512", +avx512ifma,+avx512vl, or
+  # -C target-cpu=native. ElastOS builds exclusively with stable rustc 1.91.0
+  # and passes none of those flags, so the affected backend is never compiled.
+  # Remove once curve25519-dalek 4.x leaves every lock and 5.0.0 upgrades to
+  # >=5.1.0; re-review by 2026-12-29.
+  "RUSTSEC-2026-0620",
 ]

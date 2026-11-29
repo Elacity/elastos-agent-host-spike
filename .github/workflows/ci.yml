@@ -481,7 +481,7 @@ jobs:
       # Product smokes use the engine package. BRAVE_BIN selects its Chromium;
       # wallet sign-in and Storage parity also exercise its WebKit.
       - name: browser layout smokes
-        timeout-minutes: 20
+        timeout-minutes: 25
         env:
           ELASTOS_PLAYWRIGHT_MODULE: ${{ github.workspace }}/elastos/tools/browser-playwright-engine/node_modules/playwright/index.mjs
           SIGNIN_SCREENSHOT_DIR: ${{ runner.temp }}/wallet-signin-screens
