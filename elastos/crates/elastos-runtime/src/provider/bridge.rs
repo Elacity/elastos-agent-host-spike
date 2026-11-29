@@ -765,6 +765,22 @@ impl Drop for BrokerTasks {
     }
 }
 
+/// A provisioning provider that exited with a failure code. A provider that
+/// exits before the launcher's check gets this same line, so the outcome does
+/// not depend on which side of that check the exit lands.
+fn provision_exit_failure(code: i32) -> String {
+    format!("custody provider state provisioning failed: the provider exited with status {code}")
+}
+
+/// A refused provisioning start. Exit 0 before the check stays the empty
+/// report refusal: output from an unchecked child is never accepted.
+fn provision_start_refusal(refusal: super::os_entry::StartRefusal) -> String {
+    match refusal.exited {
+        Some(code) if code != 0 => provision_exit_failure(code),
+        _ => format!("custody-provider provisioning refused: {}", refusal.reason),
+    }
+}
+
 /// A forked provider the Runtime owns. The background task and `force_kill`
 /// share `reap`: the group is signalled only while the leader is unreaped,
 /// then one of them reaps it.
@@ -2262,7 +2278,7 @@ impl ProviderBridge {
                 &issuer,
             ],
         )
-        .map_err(|err| format!("custody-provider provisioning refused: {err}"))?;
+        .map_err(provision_start_refusal)?;
         drop(stdin_read);
         drop(stdout_write);
         let mut child = ForkChild::start(launched.pid).map_err(|err| err.to_string())?;
@@ -2281,8 +2297,11 @@ impl ProviderBridge {
             }
             let status = (&mut child.status).await.map_err(|_| failed())?;
             child.reaped = true;
-            if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+            if !libc::WIFEXITED(status) {
                 return Err(failed());
+            }
+            if libc::WEXITSTATUS(status) != 0 {
+                return Err(provision_exit_failure(libc::WEXITSTATUS(status)));
             }
             Ok(stdout)
         })
@@ -7885,5 +7904,45 @@ int main(void) {
             .unwrap();
         let body = &function[..function.find("\nfn ").unwrap_or(function.len())];
         assert!(!body.contains("tracing") && !body.contains("eprintln") && !body.contains("log::"));
+    }
+
+    /// A provider that exits 61 gets one provisioning line on either side of
+    /// the launcher's check: the wait status after it, or the code the
+    /// launcher's refusal carries before it. Exit 0 before the check, 127,
+    /// and a signal stay the empty-report refusal. The statuses are real.
+    #[test]
+    fn provision_exit_line_is_the_same_on_both_sides_of_the_check() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .status()
+                .unwrap()
+                .into_raw()
+        };
+        let empty =
+            "seccomp install report refused: the child reported 0 bytes and one record is 12";
+        let refused = |raw| {
+            provision_start_refusal(super::super::os_entry::StartRefusal {
+                reason: empty.to_string(),
+                exited: super::super::os_entry::exit_code_after_exec(raw),
+            })
+        };
+        let failed = status("exit 61");
+        assert!(libc::WIFEXITED(failed));
+        assert_eq!(
+            refused(failed),
+            provision_exit_failure(libc::WEXITSTATUS(failed))
+        );
+        assert_eq!(
+            refused(failed),
+            "custody provider state provisioning failed: the provider exited with status 61"
+        );
+        for raw in [status("exit 0"), status("exit 127"), status("kill -9 $$")] {
+            assert_eq!(
+                refused(raw),
+                format!("custody-provider provisioning refused: {empty}")
+            );
+        }
     }
 }

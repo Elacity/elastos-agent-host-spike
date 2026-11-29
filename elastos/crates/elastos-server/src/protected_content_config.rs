@@ -1686,9 +1686,10 @@ pub(crate) mod tests {
         )
         .await
         .unwrap_err();
+        // One line whether the probe exits after the launcher's check or before it.
         assert_eq!(
             exit_error.to_string(),
-            "custody provider state provisioning failed"
+            "custody provider state provisioning failed: the provider exited with status 61"
         );
 
         install_provision_probe(&data_dir, r#"println!("{{\"status\":\"ok\"}}");"#);

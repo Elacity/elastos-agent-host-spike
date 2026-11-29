@@ -67,7 +67,38 @@ const NORMAL_TEST_HOOK: TestHook = ();
 #[derive(Debug)]
 pub(super) enum LaunchError {
     BeforeFork(String),
-    ChildFailed { pid: libc::pid_t, reason: String },
+    ChildFailed {
+        pid: libc::pid_t,
+        reason: String,
+    },
+    /// The report closed empty and the reaped child had exited by itself with
+    /// `code`, a code no launcher step before exec uses. Still refused.
+    ExitedBeforeCheck {
+        pid: libc::pid_t,
+        code: i32,
+    },
+}
+
+/// The refusal text for `LaunchError::ExitedBeforeCheck`. It keeps the empty
+/// report refusal and adds the child's own exit code.
+pub(super) fn exited_before_check_reason(code: i32) -> String {
+    format!("seccomp install report refused: the child reported 0 bytes and one record is {RECORD_LEN}, and it exited with status {code} before its executable could be checked")
+}
+
+/// An empty report refuses the start. `status` is the reaped wait status, or
+/// `None` when the reap failed. The code only picks the refusal text.
+fn empty_report_refusal(
+    pid: libc::pid_t,
+    status: Option<libc::c_int>,
+    prepared: &preexec_installer::Prepared,
+) -> LaunchError {
+    match status.and_then(super::exit_code_after_exec) {
+        Some(code) => LaunchError::ExitedBeforeCheck { pid, code },
+        None => LaunchError::ChildFailed {
+            pid,
+            reason: decode(&[], Some(prepared)),
+        },
+    }
 }
 
 /// The successful PID belongs to the caller. Failed children belong to this function.
@@ -457,6 +488,7 @@ fn launch(
     if length == 0 && read_failure.is_none() {
         // CLOEXEC also closes an exec'd child's writer. An exited child may
         // have closed it without ever reporting a failed install or exec.
+        hold_check_until_exit(pid);
         let mut status = 0;
         loop {
             let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
@@ -501,27 +533,25 @@ fn launch(
                 break;
             }
             if waited == pid {
-                return Err(LaunchError::ChildFailed {
-                    pid,
-                    reason: decode(&[], Some(prepared)),
-                });
+                return Err(empty_report_refusal(pid, Some(status), prepared));
             }
             if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                return Err(LaunchError::ChildFailed {
-                    pid,
-                    reason: decode(&[], Some(prepared)),
-                });
+                return Err(empty_report_refusal(pid, None, prepared));
             }
         }
-        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        // A child that exited by itself before the SIGKILL keeps its own code.
+        let mut reaped = None;
+        loop {
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if waited == pid {
+                reaped = Some(status);
+                break;
+            }
             if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 break;
             }
         }
-        return Err(LaunchError::ChildFailed {
-            pid,
-            reason: decode(&[], Some(prepared)),
-        });
+        return Err(empty_report_refusal(pid, reaped, prepared));
     }
     let reason = match read_failure {
         Some(ref error) => {
@@ -545,7 +575,41 @@ fn launch(
 thread_local! {
     static ARMED_GRANDCHILD: std::cell::Cell<[u8; 1024]> = const { std::cell::Cell::new([0; 1024]) };
     static FAIL_AFTER_GRANDCHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HOLD_CHECK_UNTIL_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// The next `launch` on this thread whose report closes empty waits until
+/// the child has exited, without reaping it, before the executable check.
+/// That forces the order the Linux suite hit by chance under load.
+#[cfg(test)]
+fn arm_hold_check_until_exit() {
+    HOLD_CHECK_UNTIL_EXIT.with(|cell| cell.set(true));
+}
+
+#[cfg(test)]
+fn hold_check_until_exit(pid: libc::pid_t) {
+    if !HOLD_CHECK_UNTIL_EXIT.with(|cell| cell.replace(false)) {
+        return;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    while unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    } < 0
+    {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn hold_check_until_exit(_: libc::pid_t) {}
 
 /// The next armed `launch` on this thread fails after its grandchild forks:
 /// the provider child exits before exec, so the grandchild is orphaned.
@@ -1085,6 +1149,57 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
+    }
+
+    /// The Linux suite once saw a provider exit before its check. This row
+    /// forces that order: the refusal keeps the empty report and names the
+    /// provider's own code, and an exit 0 that was never checked still refuses.
+    #[test]
+    fn provider_that_exits_before_its_check_is_refused_with_its_own_code() {
+        for (program, expected) in [("/bin/false", 1), ("/bin/true", 0)] {
+            let root = tempfile::tempdir().unwrap();
+            let rows = did_rows();
+            let prepared = preexec_installer::prepare(
+                RuntimeProviderId::Did,
+                &rows,
+                &bindings_for(root.path(), Path::new(program)),
+            )
+            .unwrap();
+            arm_hold_check_until_exit();
+            let (pid, code) = match launch(
+                &prepared,
+                &CheckedExecutable::for_test(Path::new(program)),
+                &[],
+                TestReport::Normal,
+                None,
+                None,
+                None,
+            ) {
+                Err(LaunchError::ExitedBeforeCheck { pid, code }) => (pid, code),
+                Ok(pid) => {
+                    let mut status = 0;
+                    unsafe { libc::waitpid(pid, &mut status, 0) };
+                    panic!("{program} exited before its check and must be refused");
+                }
+                other => panic!("{program} must carry its own exit code: {other:?}"),
+            };
+            assert_eq!(code, expected, "{program}");
+            assert!(
+                exited_before_check_reason(code)
+                    .starts_with("seccomp install report refused: the child reported 0 bytes"),
+                "the refusal keeps the empty report"
+            );
+            let mut status = 0;
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+                -1,
+                "{program} must already be reaped"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
     }
 
     #[test]

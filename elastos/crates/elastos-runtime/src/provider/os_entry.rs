@@ -154,6 +154,48 @@ pub fn start_path_allow(
     stdio: ChildStdio,
 ) -> Result<Launched, String> {
     start_path_allow_args(component_key, authority, executable, data_dir, stdio, &[])
+        .map_err(|refusal| refusal.reason)
+}
+
+/// A path-allow start that handed out no child. `exited` is set only when the
+/// child's report closed empty and the reaped child had exited by itself with
+/// that code (`exit_code_after_exec`). The start is refused either way.
+#[derive(Debug)]
+pub(super) struct StartRefusal {
+    pub reason: String,
+    pub exited: Option<i32>,
+}
+
+impl From<String> for StartRefusal {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            exited: None,
+        }
+    }
+}
+
+impl From<&str> for StartRefusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
+/// The exit code of a child that ended by itself, when no Linux launcher step
+/// before exec could have produced it. Every launcher exit before exec is
+/// `_exit(127)` or a signal, so another code came from the started executable.
+/// A signal or 127 gives `None`. The code only picks a refusal's text.
+#[cfg(any(
+    test,
+    all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn exit_code_after_exec(status: libc::c_int) -> Option<i32> {
+    let code = libc::WEXITSTATUS(status);
+    (libc::WIFEXITED(status) && code != 127).then_some(code)
 }
 
 /// Provisioning uses the same rights, roots, and OS launch as a protocol session.
@@ -164,7 +206,7 @@ pub(super) fn start_path_allow_args(
     data_dir: &Path,
     stdio: ChildStdio,
     args: &[&std::ffi::CStr],
-) -> Result<Launched, String> {
+) -> Result<Launched, StartRefusal> {
     let (provider, admitted) = admit_path_allow(component_key, authority)?;
     start_path_allow_os(provider, &admitted, executable, data_dir, stdio, args)
 }
@@ -176,7 +218,7 @@ fn start_path_allow_os(
     data_dir: &Path,
     stdio: ChildStdio,
     args: &[&std::ffi::CStr],
-) -> Result<Launched, String> {
+) -> Result<Launched, StartRefusal> {
     #[cfg(all(
         not(elastos_unsupported_os_check),
         target_os = "linux",
@@ -214,10 +256,14 @@ fn start_path_allow_os(
                 Some(&env),
             )
         })
-        .map_err(|error| match error {
-            failure_record::LaunchError::BeforeFork(reason) => reason,
-            failure_record::LaunchError::ChildFailed { pid, reason } => {
-                format!("{reason} (child pid {pid})")
+        .map_err(|error| {
+            let exited = match error {
+                failure_record::LaunchError::ExitedBeforeCheck { code, .. } => Some(code),
+                _ => None,
+            };
+            StartRefusal {
+                reason: launch_refusal(error),
+                exited,
             }
         })?;
         Ok(Launched {
@@ -237,6 +283,7 @@ fn start_path_allow_os(
             5,
         )?;
         launch_macos_path_allow(&confinement, &plan, executable, data_dir, stdio, args)
+            .map_err(StartRefusal::from)
     }
     #[cfg(any(
         elastos_unsupported_os_check,
@@ -251,7 +298,7 @@ fn start_path_allow_os(
     {
         let _ = (provider, admitted, executable, data_dir, args);
         let _ = (stdio.stdin, stdio.stdout, stdio.to_child, stdio.from_child);
-        Err(UNSUPPORTED_OS.to_string())
+        Err(UNSUPPORTED_OS.into())
     }
 }
 
@@ -356,6 +403,25 @@ fn launch_macos_path_allow(
     macos_launch(command, stdio, prepared, omitted_libraries)
 }
 
+/// One refusal line for a Linux launch that handed out no child.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn launch_refusal(error: failure_record::LaunchError) -> String {
+    match error {
+        failure_record::LaunchError::BeforeFork(reason) => reason,
+        failure_record::LaunchError::ChildFailed { pid, reason } => {
+            format!("{reason} (child pid {pid})")
+        }
+        failure_record::LaunchError::ExitedBeforeCheck { pid, code } => format!(
+            "{} (child pid {pid})",
+            failure_record::exited_before_check_reason(code)
+        ),
+    }
+}
+
 fn require_grant(admitted: &AdmittedRights) -> Result<(), String> {
     if admitted.rows().is_empty() {
         return Err("provider start is refused: the Runtime grant has no rights".to_string());
@@ -389,12 +455,7 @@ fn dispatch(
         Some(stdio.stdin),
         Some(stdio.stdout),
     )
-    .map_err(|error| match error {
-        failure_record::LaunchError::BeforeFork(reason) => reason,
-        failure_record::LaunchError::ChildFailed { pid, reason } => {
-            format!("{reason} (child pid {pid})")
-        }
-    })?;
+    .map_err(launch_refusal)?;
     Ok(Launched {
         pid,
         to_child: stdio.to_child,
