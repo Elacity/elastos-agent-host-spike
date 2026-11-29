@@ -15,6 +15,7 @@ import shlex
 import sys
 import tempfile
 import unittest
+import urllib.error
 import subprocess
 import shutil
 from types import SimpleNamespace
@@ -2213,6 +2214,51 @@ class CliFixtureTests(unittest.TestCase):
         # Only the signed release metadata was cached, and the second fetch read it from the cache.
         self.assertEqual([path.name for path in cache.iterdir()], [pin["release_sha256"]])
         self.assertEqual(reads, [release, "/ipfs/Qmbinary", "/ipfs/Qmbinary"])
+
+    def test_previous_release_fetch_falls_back_to_artifacts_on_ipfs_404_for_binary_only(self):
+        runtime = self.root / "runtime"
+        runtime.write_bytes(b"published Runtime")
+        previous, _ = self.previous_release(runtime)
+        pin = observer.cli_previous_pin()
+        release_path = "/ipfs/" + pin["release_cid"]
+        served = {
+            release_path: (previous / "release.json").read_bytes(),
+            "/ipfs/Qmcomponents": (previous / "components.json").read_bytes(),
+            "/artifacts/elastos-aarch64-darwin": runtime.read_bytes(),
+        }
+        # Re-hash the test components bytes in the signed envelope if needed; read actual file hashes from release.json.
+        release_payload = observer.cli_json(previous / "release.json")["payload"]
+        comp_path = "/ipfs/" + release_payload["platforms"]["aarch64-darwin"]["components"]["cid"]
+        bin_cid = release_payload["platforms"]["aarch64-darwin"]["binary"]["cid"]
+        bin_ipfs = "/ipfs/" + bin_cid
+        served[comp_path] = (previous / "components.json").read_bytes()
+        for desc in observer.cli_json(previous / "components.json")["external"].values():
+            sel = desc["platforms"]["darwin-arm64"]
+            served["/ipfs/" + sel["cid"]] = (previous / "support" / "bin" / sel["release_path"].split("-")[0]).read_bytes() if (previous / "support" / "bin" / sel["release_path"].split("-")[0]).exists() else b""
+        reads = []
+
+        def origin(path, limit):
+            reads.append(path)
+            if path == bin_ipfs:
+                raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+            return served[path]
+
+        cache = self.root / "cache"
+        with patch.object(observer, "cli_origin_bytes", side_effect=origin), patch.object(observer.sys, "platform", "darwin"), \
+             patch.object(observer.platform, "machine", return_value="arm64"), \
+             patch.object(observer, "cli_previous_layout", return_value={"ok": True}):
+            out = self.root / "fetched"
+            res = observer.cli_fetch_previous_release(cache, out)
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual((out / "elastos").read_bytes(), b"published Runtime")
+        self.assertIn(bin_ipfs, reads)
+        self.assertIn("/artifacts/elastos-aarch64-darwin", reads)
+        # Wrong bytes on /artifacts fallback must still be refused by the signed SHA-256 check.
+        served["/artifacts/elastos-aarch64-darwin"] = b"tampered fallback"
+        with patch.object(observer, "cli_origin_bytes", side_effect=origin), patch.object(observer.sys, "platform", "darwin"), \
+             patch.object(observer.platform, "machine", return_value="arm64"):
+            with self.assertRaisesRegex(ValueError, "elastos differs from its signed hash"):
+                observer.cli_fetch_previous_release(self.root / "cache-tampered", self.root / "fetched-tampered")
 
     def test_check_result_requires_the_system_updates_refusals_no_new_provider_warnings_and_undo(self):
         installer_status = ("ElastOS 0.8.0-alpha.10 needs the install command once; this Home cannot apply it itself. "

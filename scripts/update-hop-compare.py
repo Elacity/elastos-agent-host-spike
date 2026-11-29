@@ -164,6 +164,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 import zlib
@@ -1934,13 +1935,19 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     release_platform = cli_host_platform()
     receipt = {"schema": "elastos.update-hop.previous-release-fetch/v1", "pin": pin, "downloaded": [], "cached": []}
 
-    def fetch(cid, sha256, size, name):
+    def fetch(cid, sha256, size, name, fallback_path=None):
         # The release metadata is bound by its pinned hash; signed artifacts also by size.
         cached = cache / sha256
         if cached.is_file() and not cached.is_symlink() and digest(cached) == sha256:
             receipt["cached"].append(name)
         else:
-            raw = cli_origin_bytes("/ipfs/" + cid, size or 1024 * 1024)
+            try:
+                raw = cli_origin_bytes("/ipfs/" + cid, size or 1024 * 1024)
+            except urllib.error.HTTPError as error:
+                # /ipfs/ enforces MAX_GATEWAY_FILE_SIZE (100 MiB); binaries above that are served at /artifacts/.
+                if error.code != 404 or not fallback_path:
+                    raise
+                raw = cli_origin_bytes(fallback_path, size or 1024 * 1024)
             need(size in (None, len(raw)) and hashlib.sha256(raw).hexdigest() == sha256, name + " differs from its signed hash")
             partial = cache / (sha256 + ".partial")
             partial.write_bytes(raw)
@@ -1962,8 +1969,10 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     release = cli_previous_release(fetch(pin["release_cid"], pin["release_sha256"], None, "release.json"), pin)
     need(release_platform in release["platforms"], "previous release has no build for this host")
     artifacts = release["platforms"][release_platform]
-    for key, name in (("binary", "elastos"), ("components", "components.json")):
-        fetch(artifacts[key]["cid"], artifacts[key]["sha256"], artifacts[key]["size"], name)
+    fetch(artifacts["binary"]["cid"], artifacts["binary"]["sha256"], artifacts["binary"]["size"],
+          "elastos", fallback_path="/artifacts/elastos-" + release_platform)
+    fetch(artifacts["components"]["cid"], artifacts["components"]["sha256"], artifacts["components"]["size"],
+          "components.json")
     return cli_previous_layout(output, release, cli_component_platform(release_platform), artifact, executable, receipt)
 
 
