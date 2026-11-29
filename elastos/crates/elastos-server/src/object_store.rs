@@ -19,6 +19,11 @@ pub(crate) trait LibraryObjectStore {
         data_dir: &Path,
         authority: &crate::object_authority::ObjectAuthorityV1,
     ) -> anyhow::Result<()>;
+    /// Runs before a Library operation changes any file, folder or record.
+    fn guard_mutation(
+        &self,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<()>;
     fn read_file(
         &self,
         data_dir: &Path,
@@ -71,6 +76,9 @@ impl LibraryContext<'_> {
     pub(crate) fn principal_id(&self) -> &str {
         self.authority.principal_id()
     }
+    pub(crate) fn guard_mutation(&self) -> anyhow::Result<()> {
+        self.store.guard_mutation(&self.authority)
+    }
     pub(crate) fn read(&self, data_dir: &Path, uri: &str, path: &Path) -> anyhow::Result<Vec<u8>> {
         self.store.read(data_dir, &self.authority, uri, path)
     }
@@ -100,6 +108,14 @@ impl LibraryObjectStore for ExistingLibraryStore {
             authority.principal_id(),
             authority.root(),
         )
+    }
+    // Each content write reauthorizes under the existing lock; nothing extra
+    // is checked before a mutation, so behaviour is unchanged.
+    fn guard_mutation(
+        &self,
+        _authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
     fn read_file(
         &self,
@@ -242,6 +258,15 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         _authority: &crate::object_authority::ObjectAuthorityV1,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Metadata and protected authority refuse before any file changes,
+    /// rather than at the first content write after folders already moved.
+    fn guard_mutation(
+        &self,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+    ) -> anyhow::Result<()> {
+        self.admit_content(authority).map(|_| ())
     }
 
     fn read_file(

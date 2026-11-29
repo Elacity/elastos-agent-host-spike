@@ -1373,7 +1373,8 @@ fn handle_library_request(
 
 /// Every arm uses this admitted context except those marked "slice 4a",
 /// which still resolve Auth through their wrappers: the five archive ops, a
-/// directory download, Status, Share and SharedAccess.
+/// directory download, Status, Share and SharedAccess. Every arm that can
+/// change storage asks the store's mutation guard before touching anything.
 fn handle_library_request_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -1461,6 +1462,7 @@ fn handle_library_request_in_context(
             if_revision,
         } => {
             // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             let extracted_uri = extract_library_archive(data_dir, &principal_id, &target)?;
@@ -1506,6 +1508,7 @@ fn handle_library_request_in_context(
             cancel,
         } => {
             // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             extract_library_archive_entries(
@@ -1525,6 +1528,7 @@ fn handle_library_request_in_context(
             if_revision,
         } => {
             // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let object = compress_library_archive(
                 data_dir,
                 &principal_id,
@@ -1542,6 +1546,7 @@ fn handle_library_request_in_context(
             if_revision,
             create_only,
         } => {
+            context.guard_mutation()?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data.trim())
                 .context("library write data must be base64")?;
@@ -1565,6 +1570,7 @@ fn handle_library_request_in_context(
             parent_uri,
             name,
         } => {
+            context.guard_mutation()?;
             let parent = library_target_in_context(data_dir, context, &parent_uri)?;
             if parent.path.exists() && !parent.path.is_dir() {
                 bail!("library mkdir parent must be a directory");
@@ -1594,6 +1600,7 @@ fn handle_library_request_in_context(
             name,
             if_revision,
         } => {
+            context.guard_mutation()?;
             let target = library_target_in_context(data_dir, context, &uri)?;
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
@@ -1625,6 +1632,7 @@ fn handle_library_request_in_context(
             target_parent_uri,
             if_revision,
         } => {
+            context.guard_mutation()?;
             let target = library_target_in_context(data_dir, context, &uri)?;
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
@@ -1667,6 +1675,7 @@ fn handle_library_request_in_context(
             target_parent_uri,
             if_revision,
         } => {
+            context.guard_mutation()?;
             let target = library_target_in_context(data_dir, context, &uri)?;
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
@@ -1708,6 +1717,7 @@ fn handle_library_request_in_context(
             uri,
             if_revision,
         } => {
+            context.guard_mutation()?;
             let target = library_target_in_context(data_dir, context, &uri)?;
             check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
@@ -1759,6 +1769,7 @@ fn handle_library_request_in_context(
             target_uri,
             if_revision,
         } => {
+            context.guard_mutation()?;
             let target = library_target_in_context(data_dir, context, &uri)?;
             if !is_trash_child_uri(&target.localhost_root, &target.uri) {
                 bail!("library restore target must be in Trash");
@@ -1804,6 +1815,7 @@ fn handle_library_request_in_context(
             uri,
             if_revision,
         } => {
+            context.guard_mutation()?;
             let target = library_target_in_context(data_dir, context, &uri)?;
             if !is_trash_child_uri(&target.localhost_root, &target.uri) {
                 bail!("library delete_permanently target must be in Trash");
@@ -1826,6 +1838,7 @@ fn handle_library_request_in_context(
             Ok(json!({ "deleted_uri": target.uri }))
         }
         ObjectProviderRequest::EmptyTrash { principal_id: _ } => {
+            context.guard_mutation()?;
             let root = context.root().to_string();
             let trash_root = format!("{root}/.Trash");
             let target = library_target_from_root(data_dir, &root, &trash_root)
@@ -1866,6 +1879,7 @@ fn handle_library_request_in_context(
             Ok(json!({ "deleted_count": deleted_count }))
         }
         ObjectProviderRequest::Status { principal_id, uri } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let object = library_object(data_dir, &principal_id, &uri)?;
             let record = read_publish_record(data_dir, &principal_id, &uri).ok();
             Ok(json!({
@@ -1893,6 +1907,8 @@ fn handle_library_request_in_context(
             policy,
             key_release_policy,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let object = library_object(data_dir, &principal_id, &uri)?;
             let mut record = read_publish_record(data_dir, &principal_id, &uri)
                 .context("library share requires a published object")?;
@@ -1962,6 +1978,8 @@ fn handle_library_request_in_context(
             recipient,
             recipient_proof,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let object = library_object(data_dir, &principal_id, &uri)?;
             let record = read_publish_record(data_dir, &principal_id, &uri)
                 .context("library shared_access requires a published object")?;
@@ -4334,8 +4352,9 @@ pub(crate) fn refuse_linked_library_object(
     refuse_linked_library_object_in_context(data_dir, &context, uri)
 }
 
-/// Link inspection reads no content, so it skips the store's target guard
-/// (which may create a recovery key in the object helper).
+/// Link inspection reads no content and needs no recovery key, so it skips
+/// the store's target guard (which refuses recovery-key creation in the
+/// object helper).
 fn refuse_linked_library_object_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -8989,6 +9008,11 @@ fn refuse_deleting_published_in_context(
     context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<()> {
+    // A store that refuses this authority would read no records and so treat
+    // published files as unpublished: its refusal stops the delete here. The
+    // existing store refuses nothing, so a missing records folder still means
+    // nothing is published.
+    context.guard_mutation()?;
     refuse_published_records(uri, &plain_publish_records_in_context(data_dir, context))
 }
 
