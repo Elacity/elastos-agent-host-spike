@@ -96,4 +96,7 @@
 # path-allow start returns that code beside its text (StartRefusal), and
 # provisioning gives one line for a nonzero exit on either side of the check.
 # Measured 29 Nov 2026.
-13964
+# +1: custody provisioning passes --launcher-handshake, so the provider waits
+# for stdin to close before it works or exits and cannot lose the Linux launch
+# check (Gemini custody race finding on round 13). Measured 30 Nov 2026.
+13965

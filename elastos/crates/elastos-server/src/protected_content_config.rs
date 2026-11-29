@@ -1249,7 +1249,9 @@ pub(crate) mod tests {
     /// executable check, so a probe that exits at once can lose that race.
     /// The launcher holds the write end of the child's stdin until the check
     /// passes, and provisioning closes it right after. The probe reads stdin
-    /// to its end first, so it cannot exit before the check.
+    /// to its end first, as the real custody binary does under the
+    /// `--launcher-handshake` flag provisioning passes, so it cannot exit
+    /// before the check.
     #[cfg(unix)]
     fn install_checked_provision_probe(data_dir: &Path, body: &str) -> PathBuf {
         install_provision_probe(
@@ -1340,9 +1342,9 @@ pub(crate) mod tests {
         let mut body = format!(
             "use std::os::unix::fs::{{DirBuilderExt, OpenOptionsExt}}; use std::io::Write; \
              let args: Vec<_> = std::env::args().collect(); \
-             assert_eq!(args.len(), 6); assert_eq!(args[1], \"provision\"); \
+             assert_eq!(args.len(), 7); assert_eq!(args[1], \"provision\"); \
              assert_eq!(args[2], \"--base-path\"); assert_eq!(args[4], \"--trusted-runtime-issuer\"); \
-             assert_eq!(args[5], {issuer_hex:?}); \
+             assert_eq!(args[5], {issuer_hex:?}); assert_eq!(args[6], \"--launcher-handshake\"); \
              let root = std::path::Path::new(&args[3]); \
              if !root.exists() {{ std::fs::DirBuilder::new().mode(0o700).create(root).unwrap(); }} \
              if !root.join(\"data\").exists() {{ std::fs::DirBuilder::new().mode(0o700).create(root.join(\"data\")).unwrap(); }}"

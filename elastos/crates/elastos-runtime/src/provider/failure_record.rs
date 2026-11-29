@@ -580,30 +580,45 @@ thread_local! {
 
 /// The next `launch` on this thread whose report closes empty waits until
 /// the child has exited, without reaping it, before the executable check.
-/// That forces the order the Linux suite hit by chance under load.
+/// That forces the order the Linux suite hit by chance under load. A child
+/// that is still running after `HOLD_CHECK_LIMIT` (one that waits for the
+/// launcher, such as custody provisioning with its handshake) is checked
+/// then, so the hold makes the parent slow without hanging it.
 #[cfg(test)]
-fn arm_hold_check_until_exit() {
+pub(super) fn arm_hold_check_until_exit() {
     HOLD_CHECK_UNTIL_EXIT.with(|cell| cell.set(true));
 }
+
+#[cfg(test)]
+pub(super) const HOLD_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[cfg(test)]
 fn hold_check_until_exit(pid: libc::pid_t) {
     if !HOLD_CHECK_UNTIL_EXIT.with(|cell| cell.replace(false)) {
         return;
     }
-    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-    while unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOWAIT,
-        )
-    } < 0
-    {
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break;
+    let started = std::time::Instant::now();
+    while started.elapsed() < HOLD_CHECK_LIMIT {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if waited < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return;
         }
+        // WNOHANG leaves si_pid zero while the child is still running.
+        if unsafe { info.assume_init_ref().si_pid() } != 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 

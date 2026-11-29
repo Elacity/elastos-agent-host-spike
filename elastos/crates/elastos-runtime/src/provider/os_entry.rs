@@ -2919,6 +2919,69 @@ fn main() {
         assert_eq!(std::fs::read(&device_key).unwrap(), b"device-key-sentinel");
     }
 
+    /// The Linux launcher refuses a provisioning child that exits before its
+    /// executable check, even with status 0. The hold keeps the parent away
+    /// from that check until the child exits or `HOLD_CHECK_LIMIT` passes. The
+    /// real custody binary, started with `--launcher-handshake`, waits for the
+    /// launcher, so a first provision and an instant re-provision on cached
+    /// files are both still running at the check and are accepted. Without the
+    /// handshake the child exits inside the hold and the start is refused.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn custody_provision_waits_for_the_launch_check_even_when_its_work_is_instant() {
+        if let Err(reason) = super::super::landlock_plan::kernel_abi() {
+            panic!("custody-provider real-binary proof did not run: {reason}");
+        }
+        let bin = custody_provider_binary();
+        let temp = tempfile::tempdir().unwrap();
+        owner_only(temp.path());
+        let data = std::fs::canonicalize(temp.path()).unwrap();
+        let parent = data.join("protected-content/custody-provider");
+        std::fs::create_dir_all(parent.join("inactive")).unwrap();
+        for dir in ["protected-content", "protected-content/custody-provider"] {
+            owner_only(&data.join(dir));
+        }
+        owner_only(&parent.join("inactive"));
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x12; 32]);
+        let issuer: String = signing
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let issuer = format!("0x{issuer}");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut receipts = Vec::new();
+        for run in ["first provision", "re-provision on cached files"] {
+            super::failure_record::arm_hold_check_until_exit();
+            let started = std::time::Instant::now();
+            let provisioned = runtime
+                .block_on(super::super::ProviderBridge::spawn_custody_provision(
+                    &super::super::CheckedExecutable::for_test(&bin),
+                    &data,
+                    &issuer,
+                    8 * 1024,
+                    std::time::Duration::from_secs(5),
+                ))
+                .unwrap_or_else(|err| panic!("{run} was refused under the held check: {err}"));
+            assert!(
+                started.elapsed() >= super::failure_record::HOLD_CHECK_LIMIT,
+                "{run}: the provider was not still running when the hold ended"
+            );
+            let receipt: serde_json::Value = serde_json::from_slice(&provisioned).unwrap();
+            assert_eq!(receipt["status"], "ok", "{run}: {receipt}");
+            receipts.push(receipt);
+        }
+        assert_eq!(receipts[0]["data"], receipts[1]["data"]);
+    }
+
     /// A custody root swapped after render and before the re-check is refused.
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]

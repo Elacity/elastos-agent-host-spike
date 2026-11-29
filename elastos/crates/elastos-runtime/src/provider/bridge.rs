@@ -2240,6 +2240,12 @@ impl ProviderBridge {
     /// rights are identical to `spawn_path_allow`. Dropping this future kills
     /// the child's process group and reaps the child before its verified
     /// executable copy is released.
+    ///
+    /// `--launcher-handshake` makes the provider read stdin to its end before
+    /// it provisions. `to_child` stays open through the launcher's check and
+    /// is dropped right after it, so a provider whose work is instant still
+    /// cannot exit before that check. Every refused start kills or reaps the
+    /// child before `to_child` is dropped.
     pub async fn spawn_custody_provision(
         binary_path: &CheckedExecutable,
         data_dir: &Path,
@@ -2276,6 +2282,7 @@ impl ProviderBridge {
                 &state,
                 c"--trusted-runtime-issuer",
                 &issuer,
+                c"--launcher-handshake",
             ],
         )
         .map_err(provision_start_refusal)?;
