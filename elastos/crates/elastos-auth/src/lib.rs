@@ -731,7 +731,7 @@ fn validate_principal_root_common(
     validate_principal_localhost_root(localhost_root)
 }
 
-fn validate_principal_localhost_root(localhost_root: &str) -> Result<(), String> {
+pub fn validate_principal_localhost_root(localhost_root: &str) -> Result<(), String> {
     let Some(root_segment) = localhost_root
         .strip_prefix("localhost://Users/")
         .or_else(|| localhost_root.strip_prefix("localhost://UsersAI/"))
@@ -752,7 +752,7 @@ fn validate_principal_localhost_root(localhost_root: &str) -> Result<(), String>
     Ok(())
 }
 
-fn validate_auth_token_like_id(value: &str, field: &str) -> Result<(), String> {
+pub fn validate_auth_token_like_id(value: &str, field: &str) -> Result<(), String> {
     if value.trim().is_empty()
         || value.len() > 512
         || value == "."
