@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use base64::Engine as _;
@@ -10044,9 +10044,62 @@ impl Provider for AllowingProcessChainEvidenceProvider {
 struct LibraryProcessCustodyDispatcher {
     expected_issuer: RuntimeOperationIssuerKeyV1,
     nodes: Vec<(NodePublicKey, Arc<ProviderRegistry>)>,
+    /// Release contributions still to answer with the selected node's bound
+    /// refusal instead of reaching the node.
+    node_refusals: Arc<AtomicUsize>,
 }
 
 impl LibraryProcessCustodyDispatcher {
+    /// The bound `Failure` a node answers when its own clock or share check
+    /// refuses a release for now, while refusals remain.
+    fn take_node_refusal(&self, request: &Value) -> Result<Option<Value>, ProviderError> {
+        let inner = Self::strip_envelope(request)?;
+        if inner.get("op").and_then(Value::as_str) != Some("release_contribution")
+            || self
+                .node_refusals
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(&inner)
+            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        let now = crate::auth::now_ts();
+        let validated = self
+            .nodes
+            .iter()
+            .find_map(|(node, _)| {
+                ValidatedCustodyProviderRequestV1::decode_and_validate_at(
+                    &bytes,
+                    self.expected_issuer,
+                    *node,
+                    now,
+                )
+                .ok()
+            })
+            .ok_or_else(|| {
+                ProviderError::Provider("node refusal did not match a selected node".to_string())
+            })?;
+        let failure = validated
+            .release_contribution()
+            .and_then(|release| {
+                CustodyProviderResponseV1::new_failure(
+                    release,
+                    ProviderFailureCodeV1::BackendUnavailable,
+                )
+            })
+            .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        let data: Value = serde_json::from_slice(
+            &failure
+                .to_json_vec()
+                .map_err(|error| ProviderError::Provider(error.to_string()))?,
+        )
+        .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        Ok(Some(json!({ "status": "ok", "data": data })))
+    }
+
     fn strip_envelope(request: &Value) -> Result<Value, ProviderError> {
         let mut inner = request.clone();
         if let Some(object) = inner.as_object_mut() {
@@ -10131,6 +10184,9 @@ impl Provider for LibraryProcessCustodyDispatcher {
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        if let Some(refusal) = self.take_node_refusal(request)? {
+            return Ok(refusal);
+        }
         let registry = self.node_registry(request)?;
         registry
             .send_runtime_provider_target_raw(CUSTODY_PROVIDER_ID, request)
@@ -13219,6 +13275,20 @@ pub(crate) struct RuntimeCustodyProcessProviderFixture {
     _nodes_temp: tempfile::TempDir,
     nodes: Vec<(NodePublicKey, Arc<ProviderRegistry>)>,
     composition: RuntimeCustodyCompositionConfigFile,
+    node_refusals: Arc<AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl RuntimeCustodyProcessProviderFixture {
+    /// The next `count` release contributions get a node's bound refusal.
+    pub(crate) fn refuse_next_contributions(&self, count: usize) {
+        self.node_refusals.store(count, Ordering::SeqCst);
+    }
+
+    /// Refusals armed but not yet answered.
+    pub(crate) fn unanswered_refusals(&self) -> usize {
+        self.node_refusals.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(unix)]
@@ -13352,6 +13422,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
         })
         .collect::<Vec<_>>();
 
+    let node_refusals = Arc::new(AtomicUsize::new(0));
     register_protect_provider(registry, &protect_binary)
         .await
         .unwrap();
@@ -13361,6 +13432,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
             Arc::new(LibraryProcessCustodyDispatcher {
                 expected_issuer: runtime_issuer,
                 nodes: nodes.clone(),
+                node_refusals: node_refusals.clone(),
             }),
         )
         .await
@@ -13375,6 +13447,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
         _nodes_temp: nodes_temp,
         nodes,
         composition,
+        node_refusals,
     }
 }
 
@@ -13395,6 +13468,7 @@ pub(crate) async fn attach_runtime_custody_process_providers_for_buyer_runtime(
             Arc::new(LibraryProcessCustodyDispatcher {
                 expected_issuer: runtime_issuer,
                 nodes: fixture.nodes.clone(),
+                node_refusals: fixture.node_refusals.clone(),
             }),
         )
         .await

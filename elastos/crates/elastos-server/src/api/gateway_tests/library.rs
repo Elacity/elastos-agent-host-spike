@@ -10816,7 +10816,7 @@ mod route_17_two_person_purchases {
 
     struct Route17Fixture {
         dir: tempfile::TempDir,
-        _process_fixture:
+        process_fixture:
             crate::protected_content_runtime::tests::RuntimeCustodyProcessProviderFixture,
         app: axum::Router,
         p: TestPasskeyAuthority,
@@ -11291,7 +11291,7 @@ mod route_17_two_person_purchases {
 
         Route17Fixture {
             dir,
-            _process_fixture: process_fixture,
+            process_fixture,
             app,
             p,
             q,
@@ -11810,6 +11810,54 @@ mod route_17_two_person_purchases {
         let (opened, _) = route_17_open_on(&fixture, &[wall, wall]).await;
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
+    }
+
+    /// A custody node refuses the approved open's first contribution (its own
+    /// clock or share check). The refusal leaves the release uncertain, not
+    /// failed: the pending open and its approval are kept, the exact resume
+    /// asks again, and the same approved open completes without a second
+    /// Wallet approval.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_17_a_node_refusal_resumes_the_approved_open() {
+        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
+        fixture.wallet.hold_rights_signatures();
+        let wall = crate::auth::now_ts();
+        let (pending, _) = route_17_open_on(&fixture, &[wall, wall]).await;
+        fixture
+            .wallet
+            .approve_rights_signature(&route_17_approval_id(&pending));
+        fixture.wallet.clear_requests().await;
+        let record_path = runtime_custody_viewer_record_path_for_test(
+            fixture.dir.path(),
+            &fixture.p.principal_id,
+            fixture.mint_a,
+        );
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["lifecycle_status"], "open_pending", "{record}");
+        assert!(!record["pending_release"].is_null(), "{record}");
+
+        fixture.process_fixture.refuse_next_contributions(1);
+        let (opened, _) = route_17_open_on(&fixture, &[wall, wall]).await;
+        assert_eq!(
+            fixture.process_fixture.unanswered_refusals(),
+            0,
+            "the node refusal must have been answered"
+        );
+        assert_eq!(opened["status"], "ok", "{opened}");
+        assert_eq!(
+            route_17_rights_requests(&fixture).await,
+            1,
+            "the approval must survive the refusal"
+        );
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["lifecycle_status"], "active", "{record}");
+        crate::protected_content_runtime::tests::assert_no_unresolved_runtime_custody_release_for_test(
+            fixture.dir.path(),
+        );
     }
 
     /// The same 2 s delay on a first open, with an approving Wallet.
