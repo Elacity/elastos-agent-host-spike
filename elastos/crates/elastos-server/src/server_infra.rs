@@ -7640,7 +7640,7 @@ fn main() {
         let err = localhost_provider_bridge_config(root, &device_key).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Users/cross.bin could not be written: it is on another volume than identity/localhost-file-migration, and a rewrite cannot cross volumes. Move what is in Users into a plain folder with the same name on the Home folder's volume, then restart."
+            "Users/cross.bin could not be written: it and identity/localhost-file-migration are on different volumes, and a rewrite cannot cross volumes. Put both on the Home folder's volume: move the folder or file that is on another volume into a plain folder on the Home folder's volume, then restart."
         );
         assert_eq!(hits.load(Ordering::Relaxed), 1);
         assert_eq!(fs::read(&cross).unwrap(), planted);
@@ -7728,7 +7728,7 @@ fn main() {
         let err = localhost_provider_bridge_config(root.path(), &device_key).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Users/note.bin could not be written: it is on another volume than identity/localhost-file-migration, and a rewrite cannot cross volumes. Put Users/note.bin and identity/localhost-file-migration on one volume, then restart."
+            "Users/note.bin could not be written: it and identity/localhost-file-migration are on different volumes, and a rewrite cannot cross volumes. Put both on the Home folder's volume: move the folder or file that is on another volume into a plain folder on the Home folder's volume, then restart."
         );
         assert_eq!(fs::read(&note).unwrap(), planted);
         let private = root.path().join("identity/localhost-file-migration");
