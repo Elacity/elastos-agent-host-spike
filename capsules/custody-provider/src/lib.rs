@@ -207,7 +207,7 @@ pub fn provision_state_root(
     let root = normalize_root_path(root)?;
     let paths = CustodyProviderStatePaths::derive(root.clone());
     if paths.root.exists() {
-        return provision_existing_root(&paths, expected_runtime_issuer);
+        return provision_existing_root(&paths, expected_runtime_issuer, write_state_files);
     }
 
     let parent = paths
@@ -277,10 +277,21 @@ fn provision_state_root_in_stage(
 /// right). The data directory is published last: load_state_from_root accepts
 /// the identity only after all three key files and that directory are present.
 /// A partial existing identity retains the existing refusal rule.
+///
+/// Inside the Linux Custody fence this path makes no call the profile lacks:
+/// no pid in the stage name (no `getpid`), and a failed stage is removed by
+/// name with `unlink` and `unlinkat(AT_REMOVEDIR)`, never by a directory walk
+/// (`fdopendir` needs `fcntl(F_GETFL)`) or x86_64 `rmdir`. A transient write
+/// error then leaves the root empty, so the next provision can succeed.
+/// `write` is `write_state_files`; a unit row passes one that fails part way.
 #[cfg(unix)]
 fn provision_existing_root(
     paths: &CustodyProviderStatePaths,
     issuer: RuntimeOperationIssuerKeyV1,
+    write: fn(
+        &CustodyProviderStatePaths,
+        RuntimeOperationIssuerKeyV1,
+    ) -> Result<(), CustodyProviderStateRootError>,
 ) -> Result<ProvisionedCustodyProviderPublicKeys, CustodyProviderStateRootError> {
     use std::os::fd::AsRawFd;
     validate_state_root_path(&paths.root)?;
@@ -317,7 +328,7 @@ fn provision_existing_root(
             (&stage.node_signing_key, &paths.node_signing_key),
         ];
         let result = (|| {
-            write_state_files(&stage, issuer)?;
+            write(&stage, issuer)?;
             for (from, to) in files {
                 rename_without_replacement(from, to)?;
             }
@@ -325,14 +336,11 @@ fn provision_existing_root(
             sync_directory(&paths.root)
         })();
         for (from, _) in files {
-            match fs::remove_file(from) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(CustodyProviderStateRootError::ProvisioningFailed),
-            }
+            remove_file_if_present(from)?;
         }
         if stage.data_root.exists() {
-            remove_created_stage_root(&stage.data_root)?;
+            check_stage_directory(&stage.data_root)?;
+            remove_empty_directory(&stage.data_root)?;
         }
         result?;
     }
@@ -375,8 +383,7 @@ fn create_stage_root(parent: &Path) -> Result<PathBuf, CustodyProviderStateRootE
         getrandom::getrandom(&mut nonce)
             .map_err(|_| CustodyProviderStateRootError::ProvisioningFailed)?;
         let stage_root = parent.join(format!(
-            "{STAGING_ROOT_PREFIX}{}-{}",
-            std::process::id(),
+            "{STAGING_ROOT_PREFIX}{}",
             nonce
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
@@ -393,8 +400,28 @@ fn create_stage_root(parent: &Path) -> Result<PathBuf, CustodyProviderStateRootE
     Err(CustodyProviderStateRootError::ProvisioningFailed)
 }
 
+/// Removes a stage this call created by name: its three key files, its empty
+/// data directory, then the stage. Anything else left inside makes the last
+/// step fail, so the stage is kept and provisioning fails closed.
 #[cfg(unix)]
 fn remove_created_stage_root(path: &Path) -> Result<(), CustodyProviderStateRootError> {
+    check_stage_directory(path)?;
+    let stage = CustodyProviderStatePaths::derive(path.to_path_buf());
+    for file in [
+        &stage.trusted_runtime_issuer,
+        &stage.node_custody_secret,
+        &stage.node_signing_key,
+    ] {
+        remove_file_if_present(file)?;
+    }
+    if stage.data_root.exists() {
+        remove_empty_directory(&stage.data_root)?;
+    }
+    remove_empty_directory(path)
+}
+
+#[cfg(unix)]
+fn check_stage_directory(path: &Path) -> Result<(), CustodyProviderStateRootError> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -403,8 +430,23 @@ fn remove_created_stage_root(path: &Path) -> Result<(), CustodyProviderStateRoot
         return Err(CustodyProviderStateRootError::ProvisioningFailed);
     }
     validate_owner_only_directory(path)
-        .map_err(|_| CustodyProviderStateRootError::ProvisioningFailed)?;
-    fs::remove_dir_all(path).map_err(|_| CustodyProviderStateRootError::ProvisioningFailed)
+        .map_err(|_| CustodyProviderStateRootError::ProvisioningFailed)
+}
+
+#[cfg(unix)]
+fn remove_file_if_present(path: &Path) -> Result<(), CustodyProviderStateRootError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(CustodyProviderStateRootError::ProvisioningFailed),
+    }
+}
+
+/// `unlinkat(AT_REMOVEDIR)` is on the storage row; `rmdir` is not.
+#[cfg(unix)]
+fn remove_empty_directory(path: &Path) -> Result<(), CustodyProviderStateRootError> {
+    nix::unistd::unlinkat(None, path, nix::unistd::UnlinkatFlags::RemoveDir)
+        .map_err(|_| CustodyProviderStateRootError::ProvisioningFailed)
 }
 
 #[cfg(target_os = "linux")]
@@ -1039,6 +1081,60 @@ mod tests {
             provision_state_root(&root, runtime_issuer(0x55)),
             Err(CustodyProviderStateRootError::Conflict)
         ));
+    }
+
+    /// A write that fails part way (disk full, quota, I/O error) leaves the
+    /// fenced root empty, and the next provision succeeds. The stage name holds
+    /// no pid: the Linux Custody profile has no `getpid`.
+    #[cfg(unix)]
+    #[test]
+    fn a_transient_write_failure_leaves_the_root_empty_and_a_retry_succeeds() {
+        fn fail_after_two_files(
+            stage: &CustodyProviderStatePaths,
+            issuer: RuntimeOperationIssuerKeyV1,
+        ) -> Result<(), CustodyProviderStateRootError> {
+            let name = stage.data_root.file_name().unwrap().to_str().unwrap();
+            let suffix = name.strip_prefix(STAGING_ROOT_PREFIX).unwrap();
+            assert!(
+                suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "stage name is the prefix and a 64-bit nonce only: {name}"
+            );
+            write_owner_only_hex32_file(&stage.trusted_runtime_issuer, issuer.as_bytes())?;
+            write_owner_only_hex32_file(&stage.node_custody_secret, &[0x44; 32])?;
+            Err(CustodyProviderStateRootError::ProvisioningFailed)
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap().join("inactive");
+        owner_only_dir(&root);
+        let issuer = runtime_issuer(0x42);
+        let paths = CustodyProviderStatePaths::derive(root.clone());
+        assert!(matches!(
+            provision_existing_root(&paths, issuer, fail_after_two_files),
+            Err(CustodyProviderStateRootError::ProvisioningFailed)
+        ));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "root is empty");
+        let provisioned = provision_state_root(&root, issuer).unwrap();
+        let loaded = load_state_from_root(&root).unwrap();
+        assert_eq!(loaded.node_public_key, provisioned.node_public_key);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+
+        // The outer stage (a root that did not exist) is removed the same way.
+        let parent = fs::canonicalize(temp.path()).unwrap().join("parent");
+        owner_only_dir(&parent);
+        let stage = create_stage_root(&parent).unwrap();
+        let stage_paths = CustodyProviderStatePaths::derive(stage.clone());
+        create_owner_only_directory(&stage_paths.data_root).unwrap();
+        write_state_files(&stage_paths, issuer).unwrap();
+        remove_created_stage_root(&stage).unwrap();
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "stage removed");
+        // Unknown content is not walked: the stage stays and removal fails.
+        let stage = create_stage_root(&parent).unwrap();
+        fs::write(stage.join("unknown"), b"x").unwrap();
+        assert!(matches!(
+            remove_created_stage_root(&stage),
+            Err(CustodyProviderStateRootError::ProvisioningFailed)
+        ));
+        assert!(stage.join("unknown").exists());
     }
 
     #[cfg(unix)]
