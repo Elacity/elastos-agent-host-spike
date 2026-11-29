@@ -830,7 +830,8 @@ fn owe_reported(
 /// steps leaves the owed record. Restart signs that record once.
 /// Agents Off and one agent Off stop and revoke first. The record write and
 /// the owed stop run after that, and a failure there is reported with the
-/// guest already down.
+/// guest already down. A stop after the owner lost admin also stops before
+/// a failed owed write can end it: that write needs the sign-in file.
 async fn finish_live_stop<B, F, Fut>(
     data_dir: &std::path::Path,
     request: &StopRequest<'_>,
@@ -845,6 +846,7 @@ where
     let lock = home_async_lock(data_dir, "finish");
     let _held = lock.lock().await;
     let stop_first = matches!(request.cause, "agents off" | "agent off");
+    let owe_after = stop_first || matches!(request.cause, "owner demoted" | "passkey revoked");
     // The hold refuses new Starts and is not a lock, so `stop` may wait on a
     // launch turn (lock order at `StartEpoch`). Retire keeps it until the
     // tombstone is stored. Off writes its flag inside `stop`.
@@ -858,7 +860,7 @@ where
     } else {
         None
     };
-    if stop_first {
+    if owe_after {
         if let Err(error) = owe_for_stop(data_dir, request).await {
             tracing::warn!("the owed stop was not stored before the guest stopped: {error:#}");
         }
@@ -889,7 +891,7 @@ where
     };
     // A failed owed-row write must not skip the signature. The route still
     // reports that write after the signature is stored.
-    let owed_after_stop = if stop_first {
+    let owed_after_stop = if owe_after {
         owe_reported(data_dir, request, &report).err()
     } else {
         None
@@ -1830,6 +1832,25 @@ pub(super) fn schedule_demoted_owner_stop(data_dir: &std::path::Path, owner_id: 
     });
 }
 
+/// Agents with a live session whose start record names this owner, in every
+/// watched Runtime. The sign-in file is not read.
+async fn live_agents_owned_by(data_dir: &std::path::Path, owner_id: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for runtime in crate::api::agent_plane::watched_runtimes(data_dir) {
+        for info in runtime.list_capsules().await {
+            if info.ended_at.is_some() {
+                continue;
+            }
+            if let Some(record) = runtime.agent_session(&info.id).await {
+                if record.owner == owner_id && !found.contains(&record.agent_id) {
+                    found.push(record.agent_id);
+                }
+            }
+        }
+    }
+    found
+}
+
 async fn agent_has_live_session(data_dir: &std::path::Path, agent_id: &str) -> bool {
     for runtime in crate::api::agent_plane::watched_runtimes(data_dir) {
         if !runtime.live_sessions_for_agent(agent_id).await.is_empty() {
@@ -1845,6 +1866,8 @@ async fn agent_has_live_session(data_dir: &std::path::Path, agent_id: &str) -> b
 /// session, so a Start that is still loading re-checks the owner's authority
 /// when it registers. The hold is dropped before Stop. Stop then runs when a
 /// session is already live, or when no runtime is watched in this process.
+/// The owner's agents are found without the sign-in file: the agent file and
+/// the watched Runtimes' start records.
 /// A build without agents has nothing to do.
 pub(in crate::api) async fn stop_agents_after_admin_lost(
     data_dir: &std::path::Path,
@@ -1861,7 +1884,13 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
         principal: principal.clone(),
     };
     let mut failed: Option<anyhow::Error> = None;
-    for agent_id in crate::agents::ids_owned_by(data_dir, owner_id) {
+    let mut owned = crate::agents::ids_owned_by(data_dir, owner_id);
+    for agent_id in live_agents_owned_by(data_dir, owner_id).await {
+        if !owned.contains(&agent_id) {
+            owned.push(agent_id);
+        }
+    }
+    for agent_id in owned {
         // Plans close before Stop. Denying the ask here lets a parked guest
         // finish and leave Stop with no session, so the denial is inside Stop.
         let _ = crate::api::gateway::close_owner_open_plans(data_dir, &agent_id, cause);

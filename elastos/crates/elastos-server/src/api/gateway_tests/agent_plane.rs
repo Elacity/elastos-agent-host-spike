@@ -4287,6 +4287,76 @@ async fn the_last_passkey_revocation_stops_the_agent_and_one_of_two_does_not() {
     gateway.shutdown().await;
 }
 
+/// From the failed owner-role read on, the sign-in file cannot be read.
+fn lose_sign_in(data: &Path) {
+    let path = crate::auth::auth_state_path(data).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    crate::auth::invalidate_verified_auth_state_cache_for_test(data);
+}
+
+/// The revoke's owner-role read fails and the sign-in file cannot be read
+/// when the stop looks for the owner's agents. The revoke answers with an
+/// error, the revoked owner's agent still stops, and another owner's agent
+/// stays live.
+#[tokio::test]
+async fn a_revoke_whose_sign_in_file_cannot_be_read_still_stops_the_owners_agent() {
+    let home = Home::open();
+    let owner = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Owner"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "r13-unread-owner",
+    );
+    let other = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "r13-unread-other",
+    );
+    let dir = home._temp.path().join("probe");
+    let cid = sign_probe(&dir);
+    let agent = create_owned_agent(&home.data, &owner, &cid);
+    let kept = create_owned_agent(&home.data, &other, &cid);
+    let gateway = Gateway::start(&home.data).await;
+    let mut sessions = Vec::new();
+    for (id, auth) in [(&agent, &owner), (&kept, &other)] {
+        let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+            &home.data,
+            id,
+            HOST,
+            &passkey_context(auth),
+        )
+        .unwrap();
+        let launched =
+            super::super::gateway_home_runtime::launch_runtime_agent(&home.data, &dir, id, &grant)
+                .await
+                .unwrap();
+        sessions.push(launched.session_id);
+    }
+    crate::agents::fail_owner_admin_read(&home.data);
+    crate::agents::after_failed_owner_admin_read(&home.data, lose_sign_in);
+    let (status, body) = home_http(
+        &gateway.addr,
+        &other.system_token,
+        reqwest::Method::POST,
+        &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
+    )
+    .await;
+    let path = crate::auth::auth_state_path(&home.data).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::auth::invalidate_verified_auth_state_cache_for_test(&home.data);
+    assert_ne!(status, 200, "{body}");
+    assert!(
+        !capsule_live(&gateway.agent_url, &gateway.secret, &sessions[0]).await,
+        "the revoked owner's agent kept running"
+    );
+    assert!(
+        capsule_live(&gateway.agent_url, &gateway.secret, &sessions[1]).await,
+        "another owner's agent was stopped"
+    );
+    gateway.shutdown().await;
+}
+
 async fn http_deny(addr: &str, token: &str, request_id: &str) -> (u16, String) {
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/apps/inbox/actions"))

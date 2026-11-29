@@ -2393,6 +2393,22 @@ pub(crate) fn fail_owner_admin_read(data_dir: &Path) {
         .insert(data_dir.to_path_buf());
 }
 
+/// What a test runs when this Home's planted owner-role read fails.
+#[cfg(test)]
+static AFTER_FAILED_ADMIN_READ: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, fn(&Path)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// When the planted read fails, `then` runs once, for example to make the
+/// sign-in file unreadable from that point on.
+#[cfg(all(test, unix))]
+pub(crate) fn after_failed_owner_admin_read(data_dir: &Path, then: fn(&Path)) {
+    AFTER_FAILED_ADMIN_READ
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(data_dir.to_path_buf(), then);
+}
+
 /// The owner is an admin now: Admin role, and a live passkey when they have one.
 /// A Guest, and an admin whose every passkey is revoked, is not. A failed read
 /// is an error. It is not a Guest.
@@ -2403,6 +2419,13 @@ pub(crate) fn owner_is_admin_now(data_dir: &Path, owner_id: &str) -> anyhow::Res
         .unwrap_or_else(|err| err.into_inner())
         .remove(data_dir)
     {
+        let then = AFTER_FAILED_ADMIN_READ
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(data_dir);
+        if let Some(then) = then {
+            then(data_dir);
+        }
         anyhow::bail!("the owner's role could not be read");
     }
     let records = match crate::auth::load_owner_principals(data_dir) {
@@ -2491,17 +2514,31 @@ pub(crate) fn notify_owner_demoted(data_dir: &Path, owner_id: &str) {
 }
 
 /// Agent ids this person owns, retired records included, so their open plans close.
+/// When the sign-in file cannot be read, the agent file is read on its own, so
+/// a revoked or demoted owner's agents are still found and stopped.
 pub(crate) fn ids_owned_by(data_dir: &Path, owner_id: &str) -> Vec<String> {
-    let Ok(opened) = open(data_dir, false) else {
-        return Vec::new();
+    let agents = match open(data_dir, false) {
+        Ok(opened) => opened.file.agents,
+        Err(_) => agents_without_sign_in(data_dir),
     };
-    opened
-        .file
-        .agents
+    agents
         .into_iter()
         .filter(|agent| agent.record.owner.as_deref() == Some(owner_id))
         .map(|agent| agent.record.principal_id)
         .collect()
+}
+
+/// The agent file's records, parsed but not compared with the sign-in file.
+/// Only the stop after an owner loses admin reads this. A stop can end an
+/// agent. It cannot start or charge one.
+fn agents_without_sign_in(data_dir: &Path) -> Vec<StoredAgent> {
+    let Ok(path) = agent_file_path(data_dir) else {
+        return Vec::new();
+    };
+    match read_agent_file(data_dir, &path) {
+        Ok(Some(bytes)) => parse_strict(&bytes).map_or_else(|_| Vec::new(), |file| file.agents),
+        _ => Vec::new(),
+    }
 }
 
 /// The stored owner of one agent, when the file holds that id.

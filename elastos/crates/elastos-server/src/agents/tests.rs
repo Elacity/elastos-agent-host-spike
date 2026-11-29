@@ -5219,6 +5219,24 @@ fn a_lock_wait_on_a_home_without_agents_leaves_no_lock_file() {
     );
 }
 
+/// With the sign-in file unreadable, the stop after an owner loses admin still
+/// finds that owner's agents in the agent file, and no other owner's.
+#[test]
+fn an_unreadable_sign_in_file_still_names_the_owners_agents_for_the_stop() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, owner, agent) = fresh_agent_home();
+    let path = crate::auth::auth_state_path(dir.path()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    crate::auth::invalidate_verified_auth_state_cache_for_test(dir.path());
+    assert!(
+        open(dir.path(), false).is_err(),
+        "the sign-in file was read"
+    );
+    assert_eq!(ids_owned_by(dir.path(), &owner), vec![agent]);
+    assert!(ids_owned_by(dir.path(), "person:local:someone-else").is_empty());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 /// An unreadable sign-in file is named at the open, with no message-text test.
 #[test]
 fn an_unreadable_sign_in_file_is_named_where_the_agents_file_opens() {
