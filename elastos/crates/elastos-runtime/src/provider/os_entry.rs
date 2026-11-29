@@ -175,12 +175,6 @@ impl From<String> for StartRefusal {
     }
 }
 
-impl From<&str> for StartRefusal {
-    fn from(reason: &str) -> Self {
-        reason.to_string().into()
-    }
-}
-
 /// The exit code of a child that ended by itself, when no Linux launcher step
 /// before exec could have produced it. Every launcher exit before exec is
 /// `_exit(127)` or a signal, so another code came from the started executable.
@@ -240,9 +234,9 @@ fn start_path_allow_os(
         let omitted_libraries = plan.omitted_libraries.clone();
         let _ = super::landlock_plan::take_omitted_libraries();
         let prepared = preexec_installer::prepare_path_allow(provider, admitted, plan)?;
-        let data = data_dir
-            .to_str()
-            .ok_or("provider start is refused: the data directory path is not Unicode")?;
+        let data = data_dir.to_str().ok_or_else(|| {
+            "provider start is refused: the data directory path is not Unicode".to_string()
+        })?;
         let env = std::ffi::CString::new(format!("ELASTOS_DATA_DIR={data}")).map_err(|_| {
             "provider start is refused: the data directory path contains NUL".to_string()
         })?;
@@ -256,16 +250,7 @@ fn start_path_allow_os(
                 Some(&env),
             )
         })
-        .map_err(|error| {
-            let exited = match error {
-                failure_record::LaunchError::ExitedBeforeCheck { code, .. } => Some(code),
-                _ => None,
-            };
-            StartRefusal {
-                reason: launch_refusal(error),
-                exited,
-            }
-        })?;
+        .map_err(launch_refusal)?;
         Ok(Launched {
             pid,
             to_child: stdio.to_child,
@@ -298,7 +283,7 @@ fn start_path_allow_os(
     {
         let _ = (provider, admitted, executable, data_dir, args);
         let _ = (stdio.stdin, stdio.stdout, stdio.to_child, stdio.from_child);
-        Err(UNSUPPORTED_OS.into())
+        Err(UNSUPPORTED_OS.to_string().into())
     }
 }
 
@@ -403,22 +388,25 @@ fn launch_macos_path_allow(
     macos_launch(command, stdio, prepared, omitted_libraries)
 }
 
-/// One refusal line for a Linux launch that handed out no child.
+/// The refusal for a Linux launch that handed out no child.
 #[cfg(all(
     not(elastos_unsupported_os_check),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn launch_refusal(error: failure_record::LaunchError) -> String {
+fn launch_refusal(error: failure_record::LaunchError) -> StartRefusal {
     match error {
-        failure_record::LaunchError::BeforeFork(reason) => reason,
+        failure_record::LaunchError::BeforeFork(reason) => reason.into(),
         failure_record::LaunchError::ChildFailed { pid, reason } => {
-            format!("{reason} (child pid {pid})")
+            format!("{reason} (child pid {pid})").into()
         }
-        failure_record::LaunchError::ExitedBeforeCheck { pid, code } => format!(
-            "{} (child pid {pid})",
-            failure_record::exited_before_check_reason(code)
-        ),
+        failure_record::LaunchError::ExitedBeforeCheck { pid, code } => StartRefusal {
+            reason: format!(
+                "{} (child pid {pid})",
+                failure_record::exited_before_check_reason(code)
+            ),
+            exited: Some(code),
+        },
     }
 }
 
@@ -455,7 +443,7 @@ fn dispatch(
         Some(stdio.stdin),
         Some(stdio.stdout),
     )
-    .map_err(launch_refusal)?;
+    .map_err(|error| launch_refusal(error).reason)?;
     Ok(Launched {
         pid,
         to_child: stdio.to_child,

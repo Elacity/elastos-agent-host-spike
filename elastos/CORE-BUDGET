@@ -90,4 +90,10 @@
 # +5: round 11 kills and reaps a ForkChild on drop when its reaper never ran,
 # and the macOS launch converts the child pid with try_from, ending and reaping
 # a child whose pid does not fit. Measured 29 Nov 2026.
-13891
+# +73: P2-4 P1 round 13 makes a provisioning provider that exits before the
+# Linux launch check deterministic. The launcher keeps the reaped child's own exit
+# code on an empty report (ExitedBeforeCheck; the start is still refused), the
+# path-allow start returns that code beside its text (StartRefusal), and
+# provisioning gives one line for a nonzero exit on either side of the check.
+# Measured 29 Nov 2026.
+13964

@@ -7912,13 +7912,22 @@ int main(void) {
     /// and a signal stay the empty-report refusal. The statuses are real.
     #[test]
     fn provision_exit_line_is_the_same_on_both_sides_of_the_check() {
-        use std::os::unix::process::ExitStatusExt;
-        let status = |script: &str| {
-            std::process::Command::new("/bin/sh")
-                .args(["-c", script])
-                .status()
-                .unwrap()
-                .into_raw()
+        // A forked child that only exits or kills itself: async-signal-safe calls.
+        let status = |exit: Option<i32>| {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    if let Some(code) = exit {
+                        libc::_exit(code);
+                    }
+                    libc::raise(libc::SIGKILL);
+                    libc::_exit(1);
+                }
+            }
+            let mut raw = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+            raw
         };
         let empty =
             "seccomp install report refused: the child reported 0 bytes and one record is 12";
@@ -7928,7 +7937,7 @@ int main(void) {
                 exited: super::super::os_entry::exit_code_after_exec(raw),
             })
         };
-        let failed = status("exit 61");
+        let failed = status(Some(61));
         assert!(libc::WIFEXITED(failed));
         assert_eq!(
             refused(failed),
@@ -7938,7 +7947,7 @@ int main(void) {
             refused(failed),
             "custody provider state provisioning failed: the provider exited with status 61"
         );
-        for raw in [status("exit 0"), status("exit 127"), status("kill -9 $$")] {
+        for raw in [status(Some(0)), status(Some(127)), status(None)] {
             assert_eq!(
                 refused(raw),
                 format!("custody-provider provisioning refused: {empty}")
