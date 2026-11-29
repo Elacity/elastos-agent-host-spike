@@ -2,6 +2,7 @@
 //! acquisition, protection activation, parent policy and the mutation lock.
 use crate::auth::{self, PrincipalRootObjectExpectation, PrincipalRootObjectFileClass};
 use anyhow::{anyhow, Context};
+use elastos_common::localhost::rooted_localhost_fs_path;
 use rand::RngCore;
 use std::{fs::File, io::Read, path::Path};
 
@@ -45,22 +46,22 @@ impl ObjectStore<'_> {
         auth::ensure_no_symlink_components(self.data_dir, self.path)
     }
 
-    /// Reads keep the pre-move rule. The old reader opened the path it was
-    /// given and did not compare it with `rooted_localhost_fs_path`. A recovery
-    /// backup and a media source are not that lexical file. When the path is
-    /// that file, symlink components are still refused before the open.
+    /// The old reader opened the path it was given, so a recovery backup or a
+    /// media source that is not the URI's lexical file still opens. The URI
+    /// must still name a canonical file: a `..` segment is refused here. Under
+    /// the data root no parent may be a symlink; the leaf stays with the
+    /// `O_NOFOLLOW` open, which keeps the old "failed to read" error.
     fn guard_read(&self) -> anyhow::Result<()> {
         self.guard_uri()?;
-        if auth::validate_principal_root_object_path(
-            self.data_dir,
-            self.expected.object_uri,
-            self.path,
-        )
-        .is_ok()
-        {
-            auth::ensure_no_symlink_components(self.data_dir, self.path)?;
+        if rooted_localhost_fs_path(self.data_dir, self.expected.object_uri).is_none() {
+            anyhow::bail!("principal-root object URI has no canonical filesystem path");
         }
-        Ok(())
+        match self.path.parent() {
+            Some(parent) if self.path.starts_with(self.data_dir) => {
+                auth::ensure_no_symlink_components(self.data_dir, parent)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn read_plaintext(&self) -> anyhow::Result<Vec<u8>> {

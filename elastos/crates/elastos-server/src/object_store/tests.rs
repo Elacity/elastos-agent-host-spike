@@ -194,7 +194,6 @@ fn row_b_wrong_key_bytes_preserve_file() {
     fixture.assert_auth_blocked();
 }
 
-#[cfg(unix)]
 #[test]
 fn row_b_symlinks_and_noncanonical_paths_preserve_bytes() {
     use std::os::unix::fs::symlink;
@@ -264,7 +263,6 @@ fn row_c_two_creates_keep_the_first_file() {
         store.open_protected().unwrap().read(&fixture.key).unwrap(),
         b"first"
     );
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
@@ -381,7 +379,6 @@ fn refuse_each_read(store: &ObjectStore<'_>, marker: &str) {
 
 /// The leaf is a directory, so an open that runs first returns "must be a
 /// regular file". A symlinked parent must be refused before that open.
-#[cfg(unix)]
 #[test]
 fn row_reads_refuse_symlink_parent_before_open() {
     use std::os::unix::fs::symlink;
@@ -411,7 +408,6 @@ fn row_reads_refuse_symlink_parent_before_open() {
 /// The old reader opened the path it was given. A recovery backup and a media
 /// source are regular files that are not the URI's lexical path. Writes still
 /// require that path. This row goes red if reads start refusing the mismatch.
-#[cfg(unix)]
 #[test]
 fn row_reads_open_a_noncanonical_file_and_writes_refuse_it() {
     let fixture = Fixture::new();
@@ -446,6 +442,76 @@ fn row_reads_open_a_noncanonical_file_and_writes_refuse_it() {
         "principal-root object path does not match its canonical URI path",
     );
     assert_eq!(fs::read(&outside).unwrap(), bytes);
+    fixture.assert_auth_blocked();
+}
+
+/// `object_uri_is_under_root` accepts a `..` segment. The read must still
+/// refuse that URI by the canonical-path error, before any open.
+#[test]
+fn row_reads_refuse_dotdot_uri_before_open() {
+    let fixture = Fixture::new();
+    let traversal = format!("{}/../other/secret.txt", fixture.protection.localhost_root);
+    let secret = fixture.home.path().join("other-secret.txt");
+    let bytes = b"traversal-secret".to_vec();
+    fs::write(&secret, &bytes).unwrap();
+    let mut expected = fixture.store().expected;
+    expected.object_uri = &traversal;
+    let store = ObjectStore {
+        data_dir: fixture.home.path(),
+        path: &secret,
+        expected,
+    };
+    assert!(auth::object_uri_is_under_root(
+        store.expected.localhost_root,
+        store.expected.object_uri
+    ));
+    assert!(elastos_common::localhost::rooted_localhost_fs_path(
+        store.data_dir,
+        store.expected.object_uri
+    )
+    .is_none());
+    refuse_each_read(
+        &store,
+        "principal-root object URI has no canonical filesystem path",
+    );
+    assert_eq!(fs::read(&secret).unwrap(), bytes);
+    fixture.assert_auth_blocked();
+}
+
+/// The path is under `data_dir` but is not the URI's lexical file, and its
+/// parent is a symlink. The mismatch must not skip the parent check, and
+/// nothing at the link target is read.
+#[test]
+fn row_reads_refuse_noncanonical_symlink_parent_before_open() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let bytes = b"symlink-parent-secret".to_vec();
+    let real_dir = fixture.home.path().join("real-dir");
+    fs::create_dir(&real_dir).unwrap();
+    let secret = real_dir.join("secret.txt");
+    fs::write(&secret, &bytes).unwrap();
+    let link_parent = fixture.home.path().join("link-parent");
+    symlink(&real_dir, &link_parent).unwrap();
+    let path = link_parent.join("secret.txt");
+    assert!(path.starts_with(fixture.home.path()));
+    assert_ne!(path, fixture.path);
+    assert!(
+        auth::validate_principal_root_object_path(fixture.home.path(), &fixture.uri, &path)
+            .is_err()
+    );
+    let store = ObjectStore {
+        path: &path,
+        ..fixture.store()
+    };
+    refuse_each_read(
+        &store,
+        "principal-root object path rejects symlink components",
+    );
+    assert_eq!(fs::read(&secret).unwrap(), bytes);
+    assert!(fs::symlink_metadata(&link_parent)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     fixture.assert_auth_blocked();
 }
 
