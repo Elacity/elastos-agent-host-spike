@@ -449,20 +449,21 @@ async fn run_with_data_dir(
     for name in &components {
         let comp = &manifest.external[name];
         let platform_info = resolve_platform_info(comp, &platform);
-        let binary_install_state =
-            component_install_state_for_name(&manifest, &data_dir, name, comp, platform_info);
+        let (binary_install_state, metadata_install_state, reinstall) =
+            selected_install_states(&manifest, admission, &data_dir, name, &platform).await;
         if !skipped_before_install(comp, platform_info, &binary_install_state)
-            && !matches!(
-                effective_component_install_state_for_name(
-                    &manifest,
-                    &data_dir,
-                    name,
-                    comp,
-                    platform_info,
-                    &platform,
-                ),
-                InstallState::Installed
-            )
+            && (reinstall
+                || !matches!(
+                    effective_component_install_state_for_name(
+                        &manifest,
+                        &data_dir,
+                        name,
+                        comp,
+                        platform_info,
+                        &platform,
+                    ),
+                    InstallState::Installed
+                ))
         {
             pending_count += 1;
             pending_bytes = pending_bytes.saturating_add(
@@ -470,8 +471,7 @@ async fn run_with_data_dir(
                     comp,
                     platform_info,
                     &binary_install_state,
-                    capsule_metadata_install_state_for_name(&data_dir, name, comp, &platform)
-                        .as_ref(),
+                    metadata_install_state.as_ref(),
                     &platform,
                 )
                 .unwrap_or(0),
@@ -509,25 +509,8 @@ async fn run_with_data_dir(
     for (index, name) in components.iter().enumerate() {
         let comp = &manifest.external[name];
         let platform_info = resolve_platform_info(comp, &platform);
-        let needs_archive = release_archive_missing(admission, &data_dir, name);
-        let differs = !needs_archive && installed_closure_differs(admission, &data_dir, name).await;
-
-        let mut binary_install_state =
-            component_install_state_for_name(&manifest, &data_dir, name, comp, platform_info);
-        let mut metadata_install_state =
-            capsule_metadata_install_state_for_name(&data_dir, name, comp, &platform);
-        if needs_archive || differs {
-            let state = InstallState::Stale(if needs_archive {
-                "signed archive verification data is missing".into()
-            } else {
-                "installed bytes or closure differ from the signed release".into()
-            });
-            if comp.capsule_metadata.is_some() {
-                metadata_install_state = Some(state);
-            } else {
-                binary_install_state = state;
-            }
-        }
+        let (binary_install_state, metadata_install_state, reinstall) =
+            selected_install_states(&manifest, admission, &data_dir, name, &platform).await;
         let line = progress::ComponentProgress::new(
             mode,
             index + 1,
@@ -550,7 +533,7 @@ async fn run_with_data_dir(
             platform_info,
             &platform,
         ) {
-            InstallState::Installed if !needs_archive && !differs => {
+            InstallState::Installed if !reinstall => {
                 if let Some(platform_info) = platform_info {
                     if let Err(error) =
                         ensure_bundle_executable_link(&data_dir, name, platform_info)
@@ -5685,6 +5668,39 @@ fn installed_archived_row(
     (data.join(install).join("capsule.json").is_file()
         && crate::release_closure::archive_path(data, &row).is_ok_and(|path| path.is_file()))
     .then_some(row)
+}
+
+/// Setup's install states for one selected component, the artifact's and its
+/// capsule metadata's. A missing signed archive, or installed bytes or a
+/// closure that fail the check, mark it stale; the flag then says it is
+/// installed again. The summary and the install loop both read this.
+async fn selected_install_states(
+    manifest: &ComponentsManifest,
+    admission: &crate::capsule_record::Admission,
+    data_dir: &Path,
+    name: &str,
+    platform: &str,
+) -> (InstallState, Option<InstallState>, bool) {
+    let comp = &manifest.external[name];
+    let platform_info = resolve_platform_info(comp, platform);
+    let mut binary =
+        component_install_state_for_name(manifest, data_dir, name, comp, platform_info);
+    let mut metadata = capsule_metadata_install_state_for_name(data_dir, name, comp, platform);
+    let needs_archive = release_archive_missing(admission, data_dir, name);
+    let differs = !needs_archive && installed_closure_differs(admission, data_dir, name).await;
+    if needs_archive || differs {
+        let state = InstallState::Stale(if needs_archive {
+            "signed archive verification data is missing".into()
+        } else {
+            "installed bytes or closure differ from the signed release".into()
+        });
+        if comp.capsule_metadata.is_some() {
+            metadata = Some(state);
+        } else {
+            binary = state;
+        }
+    }
+    (binary, metadata, needs_archive || differs)
 }
 
 /// Setup calls a capsule installed only when the kept-closure check passes on

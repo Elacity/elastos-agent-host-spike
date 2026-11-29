@@ -1141,6 +1141,18 @@ async fn setup_replaces_a_changed_dependency_it_did_not_select() {
     install_row(&home, &admission, "root", &root, true).await;
     fs::write(home.data.join("capsules/dep/payload.bin"), b"changed").unwrap();
     assert!(!installed_bytes_differ(&admission, &home.data, "root"));
+    // The summary reads the same states, so it counts the root to install.
+    let manifest: ComponentsManifest =
+        serde_json::from_slice(&fs::read(home.data.join("components.json")).unwrap()).unwrap();
+    let (_, _, reinstall) = selected_install_states(
+        &manifest,
+        &admission,
+        &home.data,
+        "root",
+        &detect_platform(),
+    )
+    .await;
+    assert!(reinstall, "setup's summary counts the root as installed");
     transport::FILES
         .scope(
             served,
