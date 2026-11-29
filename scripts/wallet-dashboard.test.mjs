@@ -264,6 +264,45 @@ for (const engine of ['chromium','webkit']) {
       assert.deepEqual(f.errors,[]);
     } finally {await f.close();}
   });
+  test(`Wallet Remove targets the inventory entry network in ${engine}`, windowTestOptions(engine,45000), async()=>{
+    const f=await setup(engine,1440,{empty:true});
+    try {
+      f.fixture.state.connected=[
+        {account_id:'esc', address:evmAddress, chain_namespace:'eip155:20', proof_type:'siwe', connector_id:'wallet-metamask', wallet_display_name:'MetaMask'},
+      ];
+      f.fixture.state.methods=[{...sampleMethod('metamask'),address:evmAddress,chain_id:8453,proof_binding_id:'wallet:metamask-base'}];
+      await f.refresh();
+      await f.show('wallet');
+      const escId=`eip155:20:${evmAddress}`;
+      const baseId=`eip155:8453:${evmAddress}`;
+      const escRow=f.wallet.locator(`#wallet-methods [data-wallet-inventory-id="${escId}"]`);
+      const baseRow=f.wallet.locator(`#wallet-methods [data-wallet-inventory-id="${baseId}"]`);
+      await escRow.getByText(paymentOnlyLine,{exact:true}).waitFor();
+      await baseRow.getByText(signinOnlyLine,{exact:true}).waitFor();
+      assert.equal(await escRow.locator('[data-wallet-remove-account="esc"]').count(),1);
+      assert.equal(await baseRow.getByRole('button',{name:'Remove',exact:true}).count(),0);
+      f.fixture.state.connected=[
+        {account_id:'esc', address:evmAddress, chain_namespace:'eip155:20', proof_type:'siwe', connector_id:'wallet-metamask', wallet_display_name:'MetaMask'},
+        {account_id:'base', address:evmAddress, chain_namespace:'eip155:8453', proof_type:'siwe', connector_id:'wallet-metamask', wallet_display_name:'MetaMask'},
+      ];
+      f.fixture.state.methods=[];
+      await f.refresh();
+      const escPayment=f.wallet.locator('#wallet-methods [data-wallet-remove-account="esc"]');
+      const basePayment=f.wallet.locator('#wallet-methods [data-wallet-remove-account="base"]');
+      await escPayment.waitFor();
+      await basePayment.waitFor();
+      await basePayment.click();
+      await f.wallet.locator('#wallet-modal').getByRole('button',{name:'Remove',exact:true}).click();
+      await basePayment.waitFor({state:'detached'});
+      assert(f.fixture.state.connected.some(account=>account.account_id==='esc'));
+      assert.equal(f.fixture.state.connected.some(account=>account.account_id==='base'), false);
+      await escPayment.click();
+      await f.wallet.locator('#wallet-modal').getByRole('button',{name:'Remove',exact:true}).click();
+      await escPayment.waitFor({state:'detached'});
+      assert.equal(f.fixture.state.connected.some(account=>account.account_id==='esc'), false);
+      assert.deepEqual(f.errors,[]);
+    } finally {await f.close();}
+  });
 }
 
 for (const width of [1440, 390]) {

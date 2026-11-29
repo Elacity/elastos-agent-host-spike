@@ -19,6 +19,7 @@ async function fixture(run, engine = "chromium") {
   let methods = [];
   let inventoryEntries = null;
   let inventoryUnavailable = false;
+  let inventoryAppsAvailable = true;
   let inventoryPrincipal = null;
   let listReads = 0;
   const writes = [];
@@ -38,8 +39,11 @@ async function fixture(run, engine = "chromium") {
           return true;
         }
         const principal = inventoryPrincipal || passkeys.find(key=>key.current)?.principal_id||owner.principal_id;
-        const entries = inventoryEntries || methods.map(method=>({inventory_id:`eip155:${method.chain_id}:${method.address}`,address:method.address,chain_namespace:`eip155:${method.chain_id}`,accounts:[],sign_in:method}));
-        jsonResponse(response, {schema:'elastos.wallet.inventory/v1',principal_id:principal,apps_available:true,entries});
+        let entries = inventoryEntries || methods.map(method=>({inventory_id:`eip155:${method.chain_id}:${method.address}`,address:method.address,chain_namespace:`eip155:${method.chain_id}`,accounts:[],sign_in:method}));
+        if (inventoryAppsAvailable === false) {
+          entries = entries.filter(entry => entry.sign_in).map(entry => ({...entry, accounts:[]}));
+        }
+        jsonResponse(response, {schema:'elastos.wallet.inventory/v1',principal_id:principal,apps_available:inventoryAppsAvailable,entries});
         return true;
       }
       if (url.pathname === "/api/auth/passkeys") {
@@ -78,6 +82,7 @@ async function fixture(run, engine = "chromium") {
       methods = options.methods || [];
       inventoryEntries = options.inventoryEntries || null;
       inventoryUnavailable = Boolean(options.inventoryUnavailable);
+      inventoryAppsAvailable = options.inventoryAppsAvailable !== false;
       inventoryPrincipal = options.inventoryPrincipal || null;
       theme = options.theme || "light";
       failure = options.failure || null;
@@ -89,7 +94,13 @@ async function fixture(run, engine = "chromium") {
       await frame.evaluate(() => document.fonts.ready);
       return frame;
     };
-    await run({ page, open, writes, consoleErrors, listReads: () => listReads });
+    const setInventory = (options = {}) => {
+      if ("inventoryEntries" in options) inventoryEntries = options.inventoryEntries;
+      if ("inventoryUnavailable" in options) inventoryUnavailable = Boolean(options.inventoryUnavailable);
+      if ("inventoryAppsAvailable" in options) inventoryAppsAvailable = options.inventoryAppsAvailable !== false;
+      if ("inventoryPrincipal" in options) inventoryPrincipal = options.inventoryPrincipal;
+    };
+    await run({ page, open, setInventory, writes, consoleErrors, listReads: () => listReads });
     assert.deepEqual(errors, []);
     assert.deepEqual(server.requestFailures, []);
   } finally {
@@ -100,6 +111,7 @@ async function fixture(run, engine = "chromium") {
 
 async function waitForRemoveFocus(frame, remove) {
   const proofBindingId = await remove.getAttribute("data-passkey-revoke");
+  // Refreshes replace the controls. Resolve the same passkey on every poll.
   await frame.waitForFunction(id => {
     const button = [...document.querySelectorAll(".passkey-remove")]
       .find(node => node.dataset.passkeyRevoke === id);
@@ -127,11 +139,13 @@ test("System protects the last admin with or without guests, in both themes and 
         assert.equal(await remove.getAttribute("aria-describedby"), await note.getAttribute("id"));
         const bounds = await note.boundingBox();
         assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width);
+        // A synthetic click on a disabled control also has no effect.
         await remove.dispatchEvent("click");
         assert.equal(writes.length, 0);
         frame = await open([owner, guestBackup, guest], { theme });
         assert.equal(await frame.locator(".account-row").first().locator(".passkey-remove").isDisabled(), true);
         assert.equal(await frame.locator(".account-row").last().locator(".passkey-remove").isEnabled(), true);
+        // A retained revoked admin cannot enable Remove.
         frame = await open([owner, { ...guest, role: "admin", revoked_at: 123 }], { theme });
         assert.equal(await frame.locator(".account-row").count(), 1);
         assert.equal(await frame.locator(".passkey-remove").isDisabled(), true);
@@ -182,6 +196,7 @@ test("every allowed removal asks first and returns focus after Cancel or Escape"
         assert.equal(writes.length, before + 1);
       }
     }
+    // The same confirmation protects a guest leaving and an owner replacing a key.
     for (const role of ["guest", "admin"]) {
       const current = { ...owner, role };
       const keys = [current, { ...current, proof_binding_id: "proof:passkey:replacement", current: false }];
@@ -207,6 +222,8 @@ test("removal focus assertion follows a refreshed control and rejects lost focus
     const dialog = frame.getByRole("dialog");
     await dialog.waitFor();
     const original = await remove.elementHandle();
+    // Start polling while Cancel has focus, then replace the opener through
+    // the real focus-triggered refresh before closing the dialog.
     const restoredFocus = waitForRemoveFocus(frame, remove);
     await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
     await frame.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -219,6 +236,8 @@ test("removal focus assertion follows a refreshed control and rejects lost focus
       /Timeout 100ms exceeded/,
     );
     await original.dispose();
+
+    // A present, enabled Remove is insufficient: it must have actual focus.
 
     await remove.evaluate(node => node.blur());
     page.setDefaultTimeout(100);
@@ -331,10 +350,12 @@ test("System distinguishes two passkeys and identifies this window at desktop an
         assert.equal(await label.evaluate(node => node.scrollWidth <= node.clientWidth), true);
       }
       await screenshot(page, `passkey-names-${width}`);
+      // Two additions from the same browser within a minute remain distinct.
       frame = await open([{ ...owner, created_at: created, added_from: "Apple Passwords (added from Safari on Mac or iPad)" },
         { ...second, created_at: created + 1, added_from: "Apple Passwords (added from Safari on Mac or iPad)" }]);
       const labels = await frame.locator(".passkey-name").allTextContents();
       assert.notEqual(labels[0], labels[1]);
+      // Old credentials retain their creation date, and the marker follows the session.
       frame = await open([{ ...owner, created_at: created, current: false }, { ...second, current: true }]);
       assert.match(await frame.locator(".passkey-added").first().textContent(), /^Added /);
       assert.doesNotMatch(await frame.locator(".passkey-added").first().textContent(), / in /);
@@ -502,5 +523,48 @@ for (const engine of ["chromium", "webkit"]) test(`Accounts ignores inventory fo
     assert.equal(await frame.getByText("Foreign wallet", { exact: true }).count(), 0);
     assert.equal(await frame.locator("[data-wallet-method]").count(), 0);
     assert.equal(await frame.locator(".account-row").count(), 1);
+  }, engine);
+});
+
+for (const engine of ["chromium", "webkit"]) test(`Accounts keeps payment rows when apps_available is false in ${engine}`, windowTestOptions(engine, 30000), async () => {
+  await fixture(async ({ open, setInventory }) => {
+    const payment = {
+      inventory_id: "eip155:20:0x1234567890123456789012345678901234567890",
+      address: "0x1234567890123456789012345678901234567890",
+      chain_namespace: "eip155:20",
+      wallet_display_name: "MetaMask",
+      accounts: [{account_id:"pay:mm",address:"0x1234567890123456789012345678901234567890",chain_namespace:"eip155:20",connector_id:"wallet-metamask",proof_type:"siwe",wallet_display_name:"MetaMask"}],
+      sign_in: null,
+    };
+    const builtIn = {
+      inventory_id: "eip155:20:0x42e8a1b23597c9d48605f162ab30cd84e9123a71",
+      address: "0x42e8a1b23597c9d48605f162ab30cd84e9123a71",
+      chain_namespace: "eip155:20",
+      accounts: [{account_id:"home-address",address:"0x42e8a1b23597c9d48605f162ab30cd84e9123a71",chain_namespace:"eip155:20",proof_type:"managed_evm",label:"Home address"}],
+      sign_in: null,
+    };
+    const signIn = {
+      inventory_id: "eip155:8453:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      chain_namespace: "eip155:8453",
+      wallet_display_name: "Rainbow",
+      accounts: [],
+      sign_in: {proof_binding_id:"wallet:rainbow",connector:"wallet-walletconnect",address:"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",chain_id:8453,network:"",sign_in_enabled:true},
+    };
+    const frame = await open([owner], { inventoryEntries: [payment, builtIn, signIn] });
+    await frame.getByText("Sign-in can be added through Add wallet", { exact: true }).waitFor();
+    await frame.getByText("Payment address with passkey ownership", { exact: true }).waitFor();
+    await frame.getByRole("button", { name: "Remove from sign-in", exact: true }).waitFor();
+    setInventory({ inventoryAppsAvailable: false });
+    await frame.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await frame.getByText("Home could not load payment wallets.", { exact: true }).waitFor();
+    await frame.getByText("Sign-in can be added through Add wallet", { exact: true }).waitFor();
+    await frame.getByText("Payment address with passkey ownership", { exact: true }).waitFor();
+    await frame.getByRole("button", { name: "Remove from sign-in", exact: true }).waitFor();
+    const initial = await open([owner], { inventoryEntries: [payment, builtIn, signIn], inventoryAppsAvailable: false });
+    await initial.getByText("Home could not load payment wallets.", { exact: true }).waitFor();
+    await initial.getByRole("button", { name: "Remove from sign-in", exact: true }).waitFor();
+    assert.equal(await initial.getByText("Sign-in can be added through Add wallet", { exact: true }).count(), 0);
+    assert.equal(await initial.getByText("Payment address with passkey ownership", { exact: true }).count(), 0);
   }, engine);
 });

@@ -94,6 +94,8 @@ let currentDefaults = [];
 let currentBalanceRows = [];
 let currentPrices = {};
 let currentApprovalMethods = {};
+// Home preloads the Wallet rail out of sight. Ask for market prices only
+// after the person opens it, as in the window presentation.
 let walletShownToUser = readQueryParam("preload") !== "1";
 let pricesStale = false;
 let pricesUnavailable = false;
@@ -366,6 +368,7 @@ function configureWalletWindowSelection() {
       && typeof data.query.wallet_request === "string" && /^[a-zA-Z0-9:._-]{1,256}$/.test(data.query.wallet_request)) {
       busy = true;
       try {
+        // Read without repainting: the person can start a review while this waits.
         const summary = await fetchJson("/api/apps/wallet/wallet/summary", { headers: shellHeaders() });
         if (current() && !walletSelectionBlocked()) {
           currentRequests = Array.isArray(summary?.wallet_approvals?.approval_requests)
@@ -480,6 +483,7 @@ function onWalletRefreshMessage(event) {
   if (message.type !== "elastos:wallet-refresh") {
     return;
   }
+  // Home sends this refresh when the user opens the Wallet rail.
   walletShownToUser = true;
   refreshWalletState().catch((error) =>
     showStatus(String(error.message || error), "error"),
@@ -541,6 +545,8 @@ async function refreshWalletState() {
       refreshWalletStateInFlight = null;
     }
   })();
+  // Market reads serve the committed list even when its requests are unavailable
+  // or a later account fetch fails. Preserve the account error for the caller.
   return refreshWalletStateInFlight.finally(refreshWalletMarketState);
 }
 
@@ -606,7 +612,9 @@ async function loadWalletState() {
   }
   if (!requestsUnavailable) currentRequests = requestsWithDecisions(Array.isArray(walletApprovals && walletApprovals.approval_requests)
     ? walletApprovals.approval_requests : []);
+  // Only a committed account read can supersede an in-flight market result.
   walletStateRevision += 1;
+  // Saved addresses are ready before market reads.
   renderAll();
   if (walletEntryToOpen) {
     const entry = walletEntryToOpen;
@@ -631,6 +639,7 @@ async function refreshWalletMarketState() {
           loadPrices({ requestAccess: walletShownToUser }),
           loadBalanceRows(currentAccounts),
         ]);
+        // A newer account read owns the view. Coalesce its market refresh too.
         if (revision !== walletStateRevision) continue;
         currentPrices = prices.prices || {};
         pricesStale = Boolean(prices.stale);

@@ -40,7 +40,7 @@ const uiSoundsInput = document.querySelector("#ui-sounds");
 const passkeyStatusNode = document.querySelector('[data-field="passkey-status"]');
 const accountListNode = document.querySelector("#account-list");
 let walletSigninListVersion = 0;
-let walletSigninMethods = {principal_id:"", entries:[], apps_available:false, unavailable:false};
+let walletSigninMethods = {principal_id:"", entries:[], apps_available:false, unavailable:false, paymentUnavailable:false};
 let walletSigninNotice = "";
 let waitForAccountListRelease = async () => {};
 const walletAddButton = document.querySelector("#wallet-signin-add");
@@ -2575,6 +2575,37 @@ function walletSigninEntries() {
   return Array.isArray(walletSigninMethods.entries) ? walletSigninMethods.entries : [];
 }
 
+function emptyWalletSignin(principal = "") {
+  return {principal_id: principal, entries: [], apps_available: false, unavailable: false, paymentUnavailable: false};
+}
+
+function mergePaymentUnknownEntries(previous, incoming) {
+  const incomingList = Array.isArray(incoming) ? incoming : [];
+  const previousById = new Map();
+  for (const entry of previous) {
+    if (entry?.inventory_id) previousById.set(entry.inventory_id, entry);
+  }
+  const merged = incomingList.map((entry) => {
+    const prior = previousById.get(entry.inventory_id);
+    if (prior) previousById.delete(entry.inventory_id);
+    const priorUses = prior ? inventoryEntryUses(prior) : {payments: false, builtIn: false};
+    if (prior && (priorUses.payments || priorUses.builtIn) && !(entry.accounts || []).length) {
+      return {
+        ...entry,
+        accounts: prior.accounts,
+        wallet_display_name: entry.wallet_display_name || prior.wallet_display_name,
+        payment_unavailable: true,
+      };
+    }
+    return {...entry, payment_unavailable: true};
+  });
+  for (const prior of previousById.values()) {
+    const uses = inventoryEntryUses(prior);
+    if (uses.payments || uses.builtIn) merged.push({...prior, payment_unavailable: true});
+  }
+  return merged;
+}
+
 async function changeWalletSignin(action, methodId = "") {
   const previousMethods = new Set(walletSigninEntries().map(entry => entry.sign_in?.proof_binding_id).filter(Boolean));
   setWalletSigninNotice("");
@@ -2644,36 +2675,48 @@ async function refreshAccountList() {
     if (inventory && currentPrincipal && inventory.principal_id !== currentPrincipal) {
       if (walletSigninMethods.principal_id !== currentPrincipal) {
         walletSigninNotice = "";
-        walletSigninMethods = {principal_id: currentPrincipal, entries: [], apps_available: false, unavailable: false};
+        walletSigninMethods = emptyWalletSignin(currentPrincipal);
       }
       renderAccounts(passkeys);
       return;
     }
     if (inventory) {
-      if (walletSigninMethods.principal_id !== inventory.principal_id) walletSigninNotice = "";
+      if (walletSigninMethods.principal_id !== inventory.principal_id) {
+        walletSigninNotice = "";
+        walletSigninMethods = emptyWalletSignin(inventory.principal_id);
+      }
+      const incoming = Array.isArray(inventory.entries) ? inventory.entries : [];
+      const appsAvailable = inventory.apps_available !== false;
       walletSigninMethods = {
         principal_id: inventory.principal_id,
-        entries: Array.isArray(inventory.entries) ? inventory.entries : [],
-        apps_available: inventory.apps_available !== false,
+        entries: appsAvailable ? incoming : mergePaymentUnknownEntries(walletSigninEntries(), incoming),
+        apps_available: appsAvailable,
         unavailable: false,
+        paymentUnavailable: !appsAvailable,
       };
     } else {
-      if (currentPrincipal && walletSigninMethods.principal_id !== currentPrincipal) walletSigninNotice = "";
+      if (currentPrincipal && walletSigninMethods.principal_id !== currentPrincipal) {
+        walletSigninNotice = "";
+        walletSigninMethods = emptyWalletSignin(currentPrincipal);
+      }
       walletSigninMethods = {
         principal_id: currentPrincipal || walletSigninMethods.principal_id,
         entries: [],
         apps_available: false,
         unavailable: inventoryUnavailable,
+        paymentUnavailable: false,
       };
     }
     renderAccounts(passkeys);
     if (walletSigninMethods.unavailable) {
       showSigninListFailure("Home could not load your wallets.");
+    } else if (walletSigninMethods.paymentUnavailable) {
+      showSigninListFailure("Home could not load payment wallets.");
     }
   } catch {
     await waitForAccountListRelease();
     if (version !== walletSigninListVersion) return;
-    walletSigninMethods = {principal_id: currentPrincipal, entries: [], apps_available: false, unavailable: true};
+    walletSigninMethods = {principal_id: currentPrincipal, entries: [], apps_available: false, unavailable: true, paymentUnavailable: false};
     renderAccounts(passkeys);
     showSigninListFailure("Home could not load your wallets.");
   }
@@ -2694,6 +2737,7 @@ function renderAccounts(accounts) {
     accountListNode.append(empty);
     return;
   }
+  // Roles belong to accounts; one account may have several passkeys.
   const adminPasskeyCount = activeAccounts.filter((account) => readText(account.role) === "admin").length;
   const adminAccountCount = new Set(activeAccounts
     .filter((account) => readText(account.role) === "admin")
@@ -2957,6 +3001,7 @@ async function onAccountListClick(event) {
   const revokingCurrent = button.dataset.current === "true" || removeAccount && button.dataset.ownAccount === "true";
   try {
     if (!promote && !demote && !await confirmPasskeyRemoval(button)) {
+      // A summary refresh can replace the opener while its dialog is open.
       const key = removeAccount ? "passkeyAccountRemove" : "passkeyRevoke";
       [...accountListNode.querySelectorAll("button")]
         .find(control => control.dataset[key] === proofBindingId)?.focus({preventScroll:true});
@@ -3058,6 +3103,7 @@ function requestHomePasskeyAdd(homeToken, parentOrigin) {
   const requestId = window.crypto?.randomUUID?.()
     || `passkey-add-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return new Promise((resolve, reject) => {
+    // Two passkey prompts, each up to two minutes.
     const timeout = window.setTimeout(() => {
       window.removeEventListener("message", onResult);
       reject(new Error("Adding the passkey timed out. Select Add passkey to try again."));
@@ -3965,6 +4011,7 @@ function setAccessPolicy(access) {
   };
   setGuestRegistrationControlState();
   if (walletAddButton) walletAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
+  // Only an owner (admin) adds passkeys; the server refuses anyone else.
   if (passkeyAddButton) {
     passkeyAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
   }

@@ -1,4 +1,5 @@
 import {walletConnectorKind} from './wallet-signin-options.mjs?v=wallet-signin-2';
+// Home ends management before the requesting capsule stops waiting.
 export const walletSigninRequestTimeoutMs=420000;
 export function requestWalletSigninChange({action,methodId='',token,origin}) {
   if(window.top===window || !token || !origin)return Promise.reject(new Error('Open this app from Home to change wallet sign-in.'));
@@ -33,6 +34,7 @@ export function watchWalletSigninMethods(refresh,origin) {
   });
 }
 
+// Runtime owns the identity join. Clients select a view of that projection.
 export async function readWalletInventory(token) {
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
   try {
