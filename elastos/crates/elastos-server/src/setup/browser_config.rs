@@ -156,12 +156,7 @@ fn host_rows<'a>(
             anyhow::anyhow!("Browser host component '{name}' has no install path")
         })?;
         super::refuse_unsafe_install_path(name, relative)?;
-        anyhow::ensure!(
-            info.release_path
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty()),
-            "Browser host component '{name}' must come from the signed release"
-        );
+        super::required_release_path(name, info)?;
         rows.push(HostRow {
             name,
             component,
@@ -843,6 +838,29 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    }
+
+    /// A Browser host row's release path passes the one release path check.
+    #[test]
+    fn host_rows_refuse_a_release_path_of_parts_that_are_not_plain() {
+        for path in ["a/./b", "a/", "A/b", "a\\b"] {
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "elastos.components/v1", "capsules": {},
+                    "profiles": {"browser-host": {"components": ["helper"]}},
+                    "external": {"helper": {"platforms": {"darwin-arm64": {
+                        "checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": path, "install_path": "bin/helper"}}}}
+                }))
+                .unwrap();
+            let Err(error) = host_rows(&manifest, "darwin-arm64") else {
+                panic!("host_rows admitted release path {path:?}");
+            };
+            assert!(
+                format!("{error:#}").contains("component 'helper' release_path"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]

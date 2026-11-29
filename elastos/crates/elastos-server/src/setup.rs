@@ -4180,7 +4180,9 @@ fn resolve_cid_display_url(cid: &str) -> String {
 }
 
 /// Every installed component comes from the signed release over Carrier, by
-/// a relative release path of plain parts: never absolute or with `..`.
+/// a relative release path whose `/`-separated parts are each a plain name:
+/// never absolute, empty, `.`, `..`, a dot name, a capital or a `\`. The one
+/// release path check: admission, staging and every fetch run it.
 pub(crate) fn required_release_path<'a>(
     name: &str,
     platform_info: &'a PlatformInfo,
@@ -4195,10 +4197,7 @@ pub(crate) fn required_release_path<'a>(
             )
         })?;
     anyhow::ensure!(
-        !Path::new(path).is_absolute()
-            && Path::new(path)
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        !path.is_empty() && path.split('/').all(plain_name),
         "component '{name}' release_path {path:?} is refused: it is relative, with plain parts"
     );
     Ok(path)
@@ -5341,19 +5340,7 @@ async fn fetch_admitted_row(
         cid::Cid::try_from(cid.as_str())?;
         cid.clone()
     } else {
-        let path = asset
-            .release_path
-            .as_ref()
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("signed support source missing"))?;
-        anyhow::ensure!(
-            !Path::new(path).is_absolute()
-                && Path::new(path)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_))),
-            "unsafe signed support release path"
-        );
-        format!("release-path:{path}")
+        format!("release-path:{}", required_release_path(name, asset)?)
     };
     owner.progress("downloading", &crate::update::download_message(asset.size))?;
     let bytes = fetch(key).await?;
@@ -11316,6 +11303,80 @@ pub(crate) mod tests {
         for path in ["helper-linux-amd64", "dir/file.tar.gz"] {
             assert_eq!(required_release_path("tool", &info(path)).unwrap(), path);
         }
+    }
+
+    /// A release path is one or more `/`-separated plain names, checked by
+    /// the one release path check that every fetch runs: an update's fetch of
+    /// an admitted row refuses another before its fetcher is asked. Every
+    /// release path the checkout ships passes it.
+    #[tokio::test]
+    async fn every_release_path_part_is_plain_and_every_fetch_checks_it() {
+        struct Owner;
+        impl crate::update::RestartOwner for Owner {
+            fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn plan(
+                &self,
+                _: String,
+                _: &str,
+                _: &str,
+            ) -> anyhow::Result<crate::install_transaction::RestartPlan> {
+                unreachable!()
+            }
+            fn start<'a>(
+                &'a mut self,
+                _: &'a crate::install_transaction::InstallTransaction,
+                _: crate::install_transaction::RestartRecord,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+            {
+                unreachable!()
+            }
+            fn stop<'a>(
+                &'a mut self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+            {
+                unreachable!()
+            }
+        }
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = fetches.clone();
+        let fetch: crate::update::FetchFn = Box::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { anyhow::bail!("fetched") })
+        });
+        for path in ["a/./b", "a/", "A/b", "a\\b"] {
+            let info: PlatformInfo = serde_json::from_value(serde_json::json!({
+                "release_path": path, "checksum": format!("sha256:{}", "a".repeat(64))
+            }))
+            .unwrap();
+            let refused = format!("component 'tool' release_path {path:?} is refused");
+            let error = required_release_path("tool", &info).unwrap_err();
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let row = crate::capsule_record::AdmittedRow::for_test("tool", &info);
+            let error = fetch_admitted_row(&fetch, &row, &mut Owner)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+        }
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../components.json");
+        let manifest = load_manifest_from_path(&path).unwrap();
+        let mut checked = 0;
+        for (name, component) in &manifest.external {
+            for info in component.platforms.values().chain(
+                component
+                    .capsule_metadata
+                    .iter()
+                    .flat_map(|metadata| metadata.platforms.values()),
+            ) {
+                if info.release_path.is_some() {
+                    required_release_path(name, info).unwrap();
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]
