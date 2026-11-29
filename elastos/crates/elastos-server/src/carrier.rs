@@ -12573,7 +12573,7 @@ pub(crate) mod tests {
                     "platforms": {
                     "*": {"release_path": "artifact", "checksum": good_checksum}
                 }},
-                "bad-fixture": {"install_path": "bad-fixture", "platforms": {
+                "bad-fixture": {"install_path": "bin/bad-fixture", "platforms": {
                     "*": {"release_path": "artifact", "checksum": format!("sha256:{}", "0".repeat(64))}
                 }}
             },
@@ -12710,7 +12710,7 @@ pub(crate) mod tests {
                 );
             } else {
                 assert!(response.error.unwrap().contains("Checksum mismatch"));
-                assert!(!dir.path().join(name).exists());
+                assert!(!dir.path().join("bin").join(name).exists());
             }
             assert!(!runtime.is_closed());
             assert_eq!(runtime.bound_sockets(), vec![bind_addr]);
