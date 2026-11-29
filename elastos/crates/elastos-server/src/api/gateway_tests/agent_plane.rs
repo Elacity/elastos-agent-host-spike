@@ -4357,6 +4357,62 @@ async fn a_revoke_whose_sign_in_file_cannot_be_read_still_stops_the_owners_agent
     gateway.shutdown().await;
 }
 
+/// No Runtime is watched here and no coordinates name one, so the revoked
+/// owner's agent cannot be running. The stop writes no stop-requested row.
+#[tokio::test]
+async fn a_revoke_with_no_runtime_anywhere_writes_no_stop_request() {
+    let home = Home::open();
+    let owner = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Owner"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "r13-idle-owner",
+    );
+    let other = super::passkey_authority_with_name_role_credential(
+        &home.data,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "r13-idle-other",
+    );
+    let dir = home._temp.path().join("probe");
+    let agent = create_owned_agent(&home.data, &owner, &sign_probe(&dir));
+    assert!(crate::api::agent_plane::watched_runtimes(&home.data).is_empty());
+    assert!(crate::api::agent_plane::live_coords(&home.data)
+        .await
+        .is_none());
+    let signer = crate::auth::stored_principal_record(&home.data, &other.principal_id)
+        .unwrap()
+        .unwrap();
+    let root =
+        crate::auth::ResolvedPrincipalRoot::resolve(&home.data, &home.data, &signer.principal_id)
+            .unwrap();
+    let context = super::super::gateway_home_token::agent_stop_signer_context(
+        root,
+        &signer.principal_id,
+        Some(signer.proof_binding_id.clone()),
+        "revoke",
+    );
+    crate::api::gateway::stop_agents_after_admin_lost(
+        &home.data,
+        &context,
+        &signer,
+        &owner.principal_id,
+        "passkey revoked",
+    )
+    .await
+    .expect("the revoke stop finished");
+    let requested = crate::auth::load_auth_state(&home.data)
+        .unwrap()
+        .audit
+        .into_iter()
+        .filter(|event| {
+            event.event_type == "agent.stop.requested"
+                && event.capsule_id.as_deref() == Some(agent.as_str())
+        })
+        .count();
+    assert_eq!(requested, 0, "an idle agent got a stop-requested row");
+}
+
 async fn http_deny(addr: &str, token: &str, request_id: &str) -> (u16, String) {
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/api/apps/inbox/actions"))

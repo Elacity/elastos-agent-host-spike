@@ -1865,9 +1865,9 @@ async fn agent_has_live_session(data_dir: &std::path::Path, agent_id: &str) -> b
 /// Every agent of this owner is bumped first, including one with no live
 /// session, so a Start that is still loading re-checks the owner's authority
 /// when it registers. The hold is dropped before Stop. Stop then runs when a
-/// session is already live, or when no runtime is watched in this process.
-/// The owner's agents are found without the sign-in file: the agent file and
-/// the watched Runtimes' start records.
+/// session is already live, or when no runtime is watched in this process
+/// and the coordinates name a Runtime. The owner's agents are found without
+/// the sign-in file: the agent file and the watched Runtimes' start records.
 /// A build without agents has nothing to do.
 pub(in crate::api) async fn stop_agents_after_admin_lost(
     data_dir: &std::path::Path,
@@ -1903,6 +1903,15 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
         // asks the Runtime.
         let watched = !crate::api::agent_plane::watched_runtimes(data_dir).is_empty();
         if watched && !agent_has_live_session(data_dir, &agent_id).await {
+            continue;
+        }
+        // No Runtime anywhere: no stop row for an agent that cannot be running.
+        if !watched
+            && crate::api::agent_plane::task_fault(data_dir).is_none()
+            && crate::api::agent_plane::live_coords(data_dir)
+                .await
+                .is_none()
+        {
             continue;
         }
         let reason = serde_json::json!({ "agent_id": agent_id, "cause": cause });
