@@ -1048,6 +1048,16 @@ fn open(data_dir: &Path, for_write: bool) -> anyhow::Result<Opened> {
 }
 
 fn open_for(data_dir: &Path, for_write: bool, wait: Option<Duration>) -> anyhow::Result<Opened> {
+    open_or_unreadable(data_dir, for_write, wait)?.map_err(|reason| Named(reason).into())
+}
+
+/// As `open_for`, but a sign-in file or agent file that cannot be read, or
+/// that fails a rule, is `Ok(Err(reason))`. Any other failure is an error.
+fn open_or_unreadable(
+    data_dir: &Path,
+    for_write: bool,
+    wait: Option<Duration>,
+) -> anyhow::Result<Result<Opened, &'static str>> {
     let lock = match for_write {
         true => Some(lock_for_write(data_dir, wait)?),
         false => None,
@@ -1055,8 +1065,10 @@ fn open_for(data_dir: &Path, for_write: bool, wait: Option<Duration>) -> anyhow:
     // The sign-in loader hands agents through too. The sign-in file itself
     // holds none, and every rule below compares this file with the records
     // that file holds, so agent records are left out here.
-    let owner_file: Vec<PrincipalRecord> = crate::auth::load_owner_principals(data_dir)
-        .map_err(|_| Named(SIGN_IN_CANNOT_READ))?
+    let Ok(owner_file) = crate::auth::load_owner_principals(data_dir) else {
+        return Ok(Err(SIGN_IN_CANNOT_READ));
+    };
+    let owner_file: Vec<PrincipalRecord> = owner_file
         .into_iter()
         .filter(|record| {
             record.kind != PrincipalKind::Agent
@@ -1066,7 +1078,7 @@ fn open_for(data_dir: &Path, for_write: bool, wait: Option<Duration>) -> anyhow:
     let mut file = match load(data_dir, &owner_file)? {
         AgentFile::Missing => AgentRecordsFile::unwritten(),
         AgentFile::Loaded(file) => *file,
-        AgentFile::Unavailable(reason) => return Err(Named(reason).into()),
+        AgentFile::Unavailable(reason) => return Ok(Err(reason)),
     };
     if for_write {
         if let Some(pending) = file.last_audit.clone().filter(|audit| {
@@ -1091,11 +1103,11 @@ fn open_for(data_dir: &Path, for_write: bool, wait: Option<Duration>) -> anyhow:
             crate::auth::atomic_write(&agent_file_path(data_dir)?, &updated)?;
         }
     }
-    Ok(Opened {
+    Ok(Ok(Opened {
         lock,
         owner_file,
         file,
-    })
+    }))
 }
 
 #[derive(Debug)]
@@ -2566,16 +2578,12 @@ pub(crate) fn note_stop_rows(data_dir: &Path, rows: &[RuntimeAuditEventV1]) -> a
     if !rows.iter().any(is_stop_row) {
         return Ok(());
     }
-    let opened = match open(data_dir, true) {
-        Ok(opened) => opened,
-        Err(error) if reason_of(&error) == SIGN_IN_CANNOT_READ => {
-            return keep_owed_aside(data_dir, rows);
-        }
-        Err(error) => return Err(error),
+    let Ok(opened) = open_or_unreadable(data_dir, true, None)? else {
+        return keep_owed_aside(data_dir, rows);
     };
-    let aside = owed_aside(data_dir);
+    let aside = owed_aside(data_dir)?;
     let mut after = opened.file.clone();
-    for row in aside.iter().chain(rows) {
+    for row in aside.iter().flatten().chain(rows) {
         fold_stop_row(&mut after.owed_stops, row);
     }
     if after.owed_stops != opened.file.owed_stops {
@@ -2583,29 +2591,33 @@ pub(crate) fn note_stop_rows(data_dir: &Path, rows: &[RuntimeAuditEventV1]) -> a
         let caller = Caller::default();
         write(data_dir, &opened, Operation::Heal, &after, &caller, "", 0)?;
     }
-    if !aside.is_empty() {
+    if aside.is_some() {
         std::fs::remove_file(owed_aside_path(data_dir)?)?;
     }
     Ok(())
 }
 
-/// The agent file is the owed stops' home, and its write needs the sign-in
-/// file. While that file cannot be read, the rows fold over the rows already
-/// kept aside, under the agent lock. The next fold that can write the agent
-/// file moves them in, so a stop is not lost while the sign-in file is out.
+/// The agent file is the owed stops' home, and its write needs both files.
+/// While the sign-in file or the agent file cannot be read, the rows fold
+/// over the rows already kept aside, under the agent lock. The next fold that
+/// can write the agent file moves them in, so a stop is not lost meanwhile.
+/// A side file that cannot be read is refused by name and left as it is.
 fn keep_owed_aside(data_dir: &Path, rows: &[RuntimeAuditEventV1]) -> anyhow::Result<()> {
     let _lock = lock_for_write(data_dir, None)?;
-    let before = owed_aside(data_dir);
-    let mut owed = before.clone();
+    let before = owed_aside(data_dir)?;
+    let mut owed = before.clone().unwrap_or_default();
     for row in rows {
         fold_stop_row(&mut owed, row);
     }
-    if owed == before {
-        return Ok(());
-    }
     let path = owed_aside_path(data_dir)?;
     if owed.is_empty() {
-        return Ok(std::fs::remove_file(path)?);
+        if before.is_some() {
+            std::fs::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    if before.as_ref() == Some(&owed) {
+        return Ok(());
     }
     crate::auth::atomic_write(&path, &serde_json::to_vec_pretty(&owed)?)
 }
@@ -2615,26 +2627,45 @@ fn owed_aside_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// The rows kept aside, read as the agent file is read: a regular file only
-/// its owner may read or write. Only open stops are kept.
-fn owed_aside(data_dir: &Path) -> Vec<RuntimeAuditEventV1> {
-    let Ok(path) = owed_aside_path(data_dir) else {
-        return Vec::new();
+/// its owner may read or write, at most `MAX_AGENT_FILE_BYTES`. Only open
+/// stops are kept. `None` is no side file. A side file that cannot be read,
+/// or does not parse, is refused by name.
+fn owed_aside(data_dir: &Path) -> anyhow::Result<Option<Vec<RuntimeAuditEventV1>>> {
+    let path = owed_aside_path(data_dir)?;
+    let bytes = match read_agent_file_capped(data_dir, &path, Some(MAX_AGENT_FILE_BYTES)) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(reason) => return Err(Named(reason).into()),
     };
-    let Ok(Some(bytes)) = read_agent_file(data_dir, &path) else {
-        return Vec::new();
-    };
-    let rows: Vec<RuntimeAuditEventV1> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let rows: Vec<RuntimeAuditEventV1> =
+        serde_json::from_slice(&bytes).map_err(|_| Named(DOES_NOT_PARSE))?;
     let mut owed = Vec::new();
     for row in &rows {
         fold_stop_row(&mut owed, row);
     }
-    owed
+    Ok(Some(owed))
 }
 
-/// The owed stops: the agent file's, then the rows kept aside folded over them.
+/// The owed stops: the agent file's, then the rows kept aside folded over
+/// them. A side file that cannot be read adds nothing to this view. The
+/// folds that write refuse it by name, and so does `owed_stop_rows_or_refusal`.
 pub(crate) fn owed_stop_rows(data_dir: &Path) -> Vec<RuntimeAuditEventV1> {
+    owed_over_agent_file(data_dir, owed_aside(data_dir).ok().flatten())
+}
+
+/// The owed stops, refused by name when the side file cannot be read.
+pub(crate) fn owed_stop_rows_or_refusal(
+    data_dir: &Path,
+) -> anyhow::Result<Vec<RuntimeAuditEventV1>> {
+    Ok(owed_over_agent_file(data_dir, owed_aside(data_dir)?))
+}
+
+fn owed_over_agent_file(
+    data_dir: &Path,
+    aside: Option<Vec<RuntimeAuditEventV1>>,
+) -> Vec<RuntimeAuditEventV1> {
     let mut owed = open(data_dir, false).map_or(vec![], |f| f.file.owed_stops);
-    for row in owed_aside(data_dir) {
+    for row in aside.into_iter().flatten() {
         fold_stop_row(&mut owed, &row);
     }
     owed

@@ -4395,6 +4395,49 @@ async fn a_revoke_whose_files_cannot_be_read_stops_every_agent_and_signs_each_st
     gateway.shutdown().await;
 }
 
+/// From the failed owner-role read on, the agent file cannot be read. The
+/// sign-in file still reads. The stop then crashes before it signs, so only
+/// an owed row can bring the signed stop later.
+fn lose_agent_file(data: &Path) {
+    let path = crate::agents::agent_file_path(data).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    super::seams::arm_grant_kind(data, "after-stop");
+}
+
+/// The revoke's owner-role read fails, and from then on only the agent file
+/// cannot be read. No owner can be looked up, so every live agent stops, and
+/// the stop crashes before it signs. Each stop's owed row is kept aside while
+/// the agent file is out: once it reads again, the signed `agent.stopped` row
+/// follows for every stopped session.
+#[tokio::test]
+async fn a_revoke_whose_agent_file_cannot_be_read_keeps_each_owed_stop_and_signs_it_later() {
+    let (home, gateway, sessions, status, body) =
+        revoke_with_failed_admin_read(Some(lose_agent_file)).await;
+    let path = crate::agents::agent_file_path(&home.data).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_ne!(status, 200, "{body}");
+    for session in &sessions {
+        assert!(
+            !capsule_live(&gateway.agent_url, &gateway.secret, session).await,
+            "live agent session {session} kept running with no owner to look up"
+        );
+    }
+    super::super::gateway_agents::confirm_stopping_rows(&home.data)
+        .await
+        .expect("the owed stops were signed");
+    let audit = crate::auth::load_auth_state(&home.data).unwrap().audit;
+    for session in &sessions {
+        assert!(
+            audit.iter().any(|event| event.event_type == "agent.stopped"
+                && event.result == "ok"
+                && event.session_id.as_deref() == Some(session.as_str())),
+            "no signed agent.stopped row for session {session}: the owed stop was lost"
+        );
+    }
+    assert!(crate::agents::owed_stop_rows(&home.data).is_empty());
+    gateway.shutdown().await;
+}
+
 /// The revoke's owner-role read fails, but both files still read. The owner
 /// is looked up as before: the revoke answers with an error, the revoked
 /// owner's agent stops, and another owner's agent stays live.

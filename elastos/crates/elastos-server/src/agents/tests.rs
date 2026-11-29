@@ -5289,6 +5289,96 @@ fn an_owed_stop_is_kept_aside_while_the_sign_in_file_cannot_be_read() {
     assert!(crate::agents::owed_stop_rows(home.path()).is_empty());
 }
 
+fn set_side_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The side file's mode and bytes, read without leaving its mode changed.
+fn side_file_state(path: &Path) -> (u32, Vec<u8>) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    set_side_mode(path, 0o600);
+    let bytes = std::fs::read(path).unwrap();
+    set_side_mode(path, mode);
+    (mode, bytes)
+}
+
+/// An owed stop is kept aside while the sign-in file is out, then `spoil`
+/// breaks the side file. Each fold that would read it refuses by that file's
+/// `reason`: a fold that writes the agent file, a fold that keeps rows aside,
+/// and the reconcile at start. The side file and its rows are left as they are.
+fn a_spoiled_side_file_is_refused_by_name(spoil: fn(&Path, &[u8]), reason: &'static str) {
+    let home = Home::new();
+    let stopping = stop_plant(&home, "aside", "agent.stopped", "stopping");
+    let sign_in = crate::auth::auth_state_path(home.path()).unwrap();
+    set_side_mode(&sign_in, 0o000);
+    crate::auth::invalidate_verified_auth_state_cache_for_test(home.path());
+    crate::agents::note_stop_rows(home.path(), std::slice::from_ref(&stopping))
+        .expect("the owed stop was kept aside");
+    set_side_mode(&sign_in, 0o600);
+    crate::auth::invalidate_verified_auth_state_cache_for_test(home.path());
+    let side = owed_aside_path(home.path()).unwrap();
+    let kept = std::fs::read(&side).expect("nothing was kept aside");
+    spoil(&side, &kept);
+    let spoiled = side_file_state(&side);
+    let mut later = stop_plant(&home, "later", "agent.stopped", "stopping");
+    later.session_id = Some("session-later".to_string());
+    let name = Named(reason).to_string();
+    let rows = std::slice::from_ref(&later);
+    assert_eq!(refusal_of(note_stop_rows(home.path(), rows)), name);
+    set_side_mode(&sign_in, 0o000);
+    crate::auth::invalidate_verified_auth_state_cache_for_test(home.path());
+    let aside = refusal_of(note_stop_rows(home.path(), rows));
+    set_side_mode(&sign_in, 0o600);
+    crate::auth::invalidate_verified_auth_state_cache_for_test(home.path());
+    assert_eq!(aside, name);
+    let reconciled = crate::agent_record_audit::reconcile_owed_stops(home.path());
+    assert_eq!(refusal_of(reconciled), name);
+    assert_eq!(
+        side_file_state(&side),
+        spoiled,
+        "the side file was overwritten or removed"
+    );
+    assert_eq!(
+        signed_rows(&home, "stopping"),
+        0,
+        "a row was signed past the refusal"
+    );
+}
+
+#[test]
+fn a_side_file_with_a_wide_mode_is_refused_by_name() {
+    a_spoiled_side_file_is_refused_by_name(|side, _| set_side_mode(side, 0o644), MODE_TOO_WIDE);
+}
+
+/// The open itself fails, which the agent-file reader names as not regular.
+#[test]
+fn a_side_file_that_cannot_be_read_is_refused_by_name() {
+    a_spoiled_side_file_is_refused_by_name(|side, _| set_side_mode(side, 0o000), NOT_REGULAR);
+}
+
+/// Valid JSON padded past `MAX_AGENT_FILE_BYTES`: only the cap refuses it.
+#[test]
+fn an_oversized_side_file_is_refused_by_name() {
+    a_spoiled_side_file_is_refused_by_name(
+        |side, kept| {
+            let mut bytes = kept.to_vec();
+            bytes.resize(MAX_AGENT_FILE_BYTES as usize + 1, b' ');
+            std::fs::write(side, bytes).unwrap();
+        },
+        CANNOT_READ,
+    );
+}
+
+#[test]
+fn a_side_file_that_does_not_parse_is_refused_by_name() {
+    a_spoiled_side_file_is_refused_by_name(
+        |side, _| std::fs::write(side, b"[{\"not\": json").unwrap(),
+        DOES_NOT_PARSE,
+    );
+}
+
 /// An unreadable sign-in file is named at the open, with no message-text test.
 #[test]
 fn an_unreadable_sign_in_file_is_named_where_the_agents_file_opens() {

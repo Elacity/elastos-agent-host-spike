@@ -162,7 +162,7 @@ pub(crate) fn reconcile_owed_stops(data_dir: &Path) -> anyhow::Result<()> {
     let state = crate::auth::load_auth_state(data_dir)?;
     let oldest = state.audit.first().map(|event| event.occurred_at);
     let mut clear = Vec::new();
-    for owed in crate::agents::owed_stop_rows(data_dir) {
+    for owed in crate::agents::owed_stop_rows_or_refusal(data_dir)? {
         if stopping_already_landed(&state, &owed) {
             if !landed_stop_kept(&state, &owed) {
                 let mut row = owed.clone();
