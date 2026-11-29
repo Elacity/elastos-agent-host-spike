@@ -2265,3 +2265,59 @@ async fn agents_audit_restart_shows_requested_without_completed() {
         "the crash stop is not this path: the guest is still the one this Start made"
     );
 }
+
+/// The agent Runtime here is reached only through its coordinates file, and
+/// no runtime is watched in this process, as when the plane runs in another
+/// process. This process sees no capsule. After a demotion the stop is still
+/// sent to the Runtime for each of the owner's agents, with the cause.
+#[tokio::test]
+async fn a_demoted_owners_agents_are_stopped_when_no_runtime_is_watched_here() {
+    let world = world().await;
+    let data = world.home.data.clone();
+    let stub = serve_stub_runtime(
+        &data,
+        (StatusCode::OK, json!({})),
+        (StatusCode::OK, json!({ "stopped": [] })),
+    )
+    .await;
+    assert!(
+        crate::api::agent_plane::watched_runtimes(&data).is_empty(),
+        "this row needs a Runtime that this process does not watch"
+    );
+    let demoted = crate::auth::demote_passkey_to_guest(
+        &data,
+        &world.admin.proof_binding_id,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    assert_eq!(demoted.principal_id, world.admin.principal_id);
+    let signer = crate::auth::stored_principal_record(&data, &world.other.principal_id)
+        .unwrap()
+        .unwrap();
+    let root =
+        crate::auth::ResolvedPrincipalRoot::resolve(&data, &data, &signer.principal_id).unwrap();
+    let context = super::super::gateway_home_token::agent_stop_signer_context(
+        root,
+        &signer.principal_id,
+        Some(signer.proof_binding_id.clone()),
+        "demote",
+    );
+    crate::api::gateway::stop_agents_after_admin_lost(
+        &data,
+        &context,
+        &signer,
+        &world.admin.principal_id,
+        "owner demoted",
+    )
+    .await
+    .expect("the demote stop finished");
+    let posted = stub.stops.lock().expect("recorded stub stops").clone();
+    for agent in [&world.agent_a, &world.agent_b] {
+        assert!(
+            posted
+                .iter()
+                .any(|body| body["agent_id"] == *agent && body["cause"] == "owner demoted"),
+            "the demote stop of {agent} was not sent to the Runtime: {posted:?}"
+        );
+    }
+}

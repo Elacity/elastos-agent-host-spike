@@ -1154,8 +1154,9 @@ async fn passkey_revoke_inner(
         .find(|credential| passkey_proof_binding_id(credential) == proof_binding_id)
         .map(|credential| credential.credential_id);
     drop(manager);
+    // An owner whose standing cannot be read is treated as no longer admin.
     let still_admin = crate::agents::owner_is_admin_now(&state.data_dir, &revoked.principal_id);
-    let stopped = if matches!(still_admin, Ok(false)) {
+    let stopped = if !matches!(still_admin, Ok(true)) {
         super::gateway::stop_agents_after_admin_lost(
             &state.data_dir,
             &context,

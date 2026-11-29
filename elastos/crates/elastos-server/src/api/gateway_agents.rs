@@ -1843,8 +1843,9 @@ async fn agent_has_live_session(data_dir: &std::path::Path, agent_id: &str) -> b
 /// the admin who demoted or revoked. Open asks and plans close as `cause`.
 /// Every agent of this owner is bumped first, including one with no live
 /// session, so a Start that is still loading re-checks the owner's authority
-/// when it registers. The hold is dropped before Stop. Stop then runs only
-/// when a session is already live. A build without agents has nothing to do.
+/// when it registers. The hold is dropped before Stop. Stop then runs when a
+/// session is already live, or when no runtime is watched in this process.
+/// A build without agents has nothing to do.
 pub(in crate::api) async fn stop_agents_after_admin_lost(
     data_dir: &std::path::Path,
     actor: &HomeLaunchTokenContext,
@@ -1868,7 +1869,11 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
         // check has read the owner's authority. A Start still loading reads
         // it again at registration. The hold ends here, before Stop.
         drop(crate::api::agent_plane::hold_off(data_dir, Some(&agent_id)).await);
-        if !agent_has_live_session(data_dir, &agent_id).await {
+        // No capsule: nothing to stop. With no watched runtime this process
+        // sees no capsule, and the plane may run in another process, so Stop
+        // asks the Runtime.
+        let watched = !crate::api::agent_plane::watched_runtimes(data_dir).is_empty();
+        if watched && !agent_has_live_session(data_dir, &agent_id).await {
             continue;
         }
         let reason = serde_json::json!({ "agent_id": agent_id, "cause": cause });
