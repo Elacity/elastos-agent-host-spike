@@ -12740,50 +12740,47 @@ mod r5a_tests {
     }
 
     #[cfg(unix)]
+    fn provider_reply(reply: Value) -> anyhow::Result<()> {
+        match reply["status"].as_str() {
+            Some("ok") => Ok(()),
+            _ => Err(anyhow!("{}", reply["message"].as_str().unwrap_or_default())),
+        }
+    }
+
+    #[cfg(unix)]
+    /// The router the gateway calls for Publish, Unpublish and Repair.
+    fn unstored_runtime_op(op: &str, dir: &Path, uri: &str) -> anyhow::Result<()> {
+        let request = json!({ "op": op, "principal_id": principal(), "uri": uri });
+        provider_reply(block(handle_object_provider_runtime_request(
+            dir,
+            Arc::new(ProviderRegistry::new()),
+            &request,
+        )))
+    }
+
+    #[cfg(unix)]
+    /// The in-process object provider with its registry already dropped. It
+    /// admits the principal before it needs the registry, so the refusal
+    /// names the principal, not "object provider registry unavailable".
+    fn unstored_send_raw_op(op: &str, dir: &Path, uri: &str) -> anyhow::Result<()> {
+        let registry = Arc::new(ProviderRegistry::new());
+        let provider = ObjectProvider::new(dir.to_path_buf(), Arc::downgrade(&registry));
+        drop(registry);
+        let request = json!({ "op": op, "principal_id": principal(), "uri": uri });
+        provider_reply(block(provider.send_raw(&request)).unwrap())
+    }
+
+    #[cfg(unix)]
     fn unstored_publish_op(op: &str, dir: &Path) -> anyhow::Result<()> {
         let file = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/Documents/p.txt";
         let trash = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.Trash/p.txt";
         let parent = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/Pictures";
-        // The coordinator entries admit first, as their callers do.
-        let admitted = || LibraryContext::existing(dir, r4_fixture::ID);
         match op {
-            "publish" => block(library_publish_in_context(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                &admitted()?,
-                file,
-                None,
-                None,
-                None,
-            ))
-            .map(|_| ()),
-            "unpublish" => block(library_unpublish_in_context(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                &admitted()?,
-                file,
-                None,
-            ))
-            .map(|_| ()),
-            "repair" => block(library_repair_in_context(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                &admitted()?,
-                file,
-            ))
-            .map(|_| ()),
-            "chat_attach" => {
-                let registry = ProviderRegistry::new();
-                block(chat_attach_publication(
-                    dir,
-                    &registry,
-                    &admitted()?,
-                    "r5b-unstored",
-                    file,
-                    None,
-                    || Ok(()),
-                ))
-                .map(|_| ())
+            // Publish, Unpublish and Repair through the runtime router the
+            // gateway calls, and through the in-process object provider.
+            "publish" | "unpublish" | "repair" => unstored_runtime_op(op, dir, file),
+            "send_raw_publish" | "send_raw_unpublish" | "send_raw_repair" => {
+                unstored_send_raw_op(op.trim_start_matches("send_raw_"), dir, file)
             }
             "share" => handle_library_request(
                 dir,
@@ -12881,8 +12878,18 @@ mod r5a_tests {
     }
     #[cfg(unix)]
     #[test]
-    fn chat_attach_of_an_unstored_principal_keeps_the_shared_index() {
-        unstored_publish_row("chat_attach");
+    fn send_raw_publish_of_an_unstored_principal_refuses_before_the_registry() {
+        unstored_publish_row("send_raw_publish");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn send_raw_unpublish_of_an_unstored_principal_refuses_before_the_registry() {
+        unstored_publish_row("send_raw_unpublish");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn send_raw_repair_of_an_unstored_principal_refuses_before_the_registry() {
+        unstored_publish_row("send_raw_repair");
     }
     #[cfg(unix)]
     #[test]
