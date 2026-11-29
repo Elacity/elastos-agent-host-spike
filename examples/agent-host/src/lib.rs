@@ -4044,17 +4044,6 @@ fn document_in_own_root(path: &str) -> bool {
     }
 }
 
-/// Submit only a one-step plan through the granted Bus invoke. The Runtime
-/// owns the pending record, the owner, and the later approval decision.
-/// A document outside this agent's root is refused before any Bus call.
-#[cfg(any(test, target_arch = "wasm32"))]
-fn submit_document_plan(
-    bus: &mut impl ResourceBus,
-    plan: &serde_json::Value,
-) -> Result<serde_json::Value, &'static str> {
-    submit_document_plan_with_grant(bus, plan).map(|(result, _grant)| result)
-}
-
 #[cfg(any(test, target_arch = "wasm32"))]
 fn submit_document_plan_with_grant(
     bus: &mut impl ResourceBus,
@@ -8497,6 +8486,17 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
 
 #[cfg(target_arch = "wasm32")]
 export!(AgentHost);
+
+/// Submit only a one-step plan through the granted Bus invoke. The Runtime
+/// owns the pending record, the owner, and the later approval decision.
+/// A document outside this agent's root is refused before any Bus call.
+#[cfg(test)]
+fn submit_document_plan(
+    bus: &mut impl ResourceBus,
+    plan: &serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    submit_document_plan_with_grant(bus, plan).map(|(result, _grant)| result)
+}
 
 /// The format the rendering table belongs to. A test fails when this is not
 /// `JOURNAL_FORMAT`.
