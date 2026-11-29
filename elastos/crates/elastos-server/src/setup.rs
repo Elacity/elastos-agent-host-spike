@@ -114,15 +114,17 @@ pub struct ComponentsManifest {
 pub(crate) const BUNDLE_STORE: &str = "by-cid";
 /// The Home's install-CID ledger, `capsules/install-cids.json`.
 pub(crate) const INSTALL_CID_LEDGER: &str = "install-cids.json";
+/// The Runtime's own binary, `bin/elastos` on a source or live Home.
+pub(crate) const RUNTIME_BINARY: &str = "elastos";
 
 /// A name the Runtime itself keeps directly under `capsules/` or `bin/`: the
-/// bundle store, the install-CID ledger, and every dot name (the install lock,
-/// the update journal, the release archive cache, the ledger's lock). A Mac or
-/// Windows Home ignores case, so `BY-CID` is the bundle store: the store names
-/// match ASCII case-insensitively.
+/// bundle store, the install-CID ledger, the Runtime binary, and every dot
+/// name (the install lock, the update journal, the release archive cache, the
+/// ledger's lock). A Mac or Windows Home ignores case, so `BY-CID` is the
+/// bundle store: the owned names match ASCII case-insensitively.
 fn runtime_owned_name(name: &str) -> bool {
     name.starts_with('.')
-        || [BUNDLE_STORE, INSTALL_CID_LEDGER]
+        || [BUNDLE_STORE, INSTALL_CID_LEDGER, RUNTIME_BINARY]
             .iter()
             .any(|owned| name.eq_ignore_ascii_case(owned))
 }
@@ -7197,6 +7199,76 @@ pub(crate) mod tests {
                 "{text}"
             );
             assert_eq!(kept(), before, "{install_path}");
+        }
+        match original {
+            Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
+            None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
+        }
+    }
+
+    /// The Runtime binary lives at `bin/elastos` on a source or live Home. A
+    /// release names a component `elastos`, or installs one at `bin/elastos`
+    /// in any case. Setup refuses it by name before its first write: the
+    /// running Runtime binary is not replaced.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn setup_never_replaces_the_runtime_binary() {
+        let _guard = ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"tool").unwrap();
+        let platform = detect_platform();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::write(data_dir.join("bin/elastos"), b"runtime").unwrap();
+        let kept = || {
+            tree_snapshot(&data_dir)
+                .into_iter()
+                .filter(|entry| !entry.starts_with(".elastos.install.lock"))
+                .collect::<Vec<_>>()
+        };
+        let manifest_path = root.join("components.json");
+        let original = std::env::var_os(COMPONENTS_MANIFEST_ENV);
+        std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
+        for (name, install_path, refused) in [
+            (
+                "elastos",
+                "bin/tool",
+                r#"release name "elastos" is refused"#,
+            ),
+            (
+                "tool",
+                "bin/elastos",
+                "tool install path bin/elastos is refused",
+            ),
+            (
+                "tool",
+                "bin/ELASTOS",
+                "tool install path bin/ELASTOS is refused",
+            ),
+        ] {
+            let row = serde_json::json!({"install_path": install_path, "platforms": {
+                platform.clone(): {"strategy": "local-copy", "source": source,
+                    "install_path": install_path, "binary_path": "tool"}}});
+            let release = serde_json::json!({"external": {name: row},
+                "profiles": {"folder": {"components": [name]}}});
+            fs::write(&manifest_path, serde_json::to_vec(&release).unwrap()).unwrap();
+            let before = kept();
+            let error = run_with_data_dir(
+                data_dir.clone(),
+                Some("folder".to_string()),
+                vec![],
+                vec![],
+                false,
+                false,
+                None,
+            )
+            .await
+            .expect_err("setup replaced the Runtime binary");
+            assert!(format!("{error:#}").contains(refused), "{error:#}");
+            assert_eq!(kept(), before, "{name} {install_path}");
+            assert_eq!(fs::read(data_dir.join("bin/elastos")).unwrap(), b"runtime");
         }
         match original {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),

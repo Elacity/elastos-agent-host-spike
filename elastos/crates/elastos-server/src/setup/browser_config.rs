@@ -1260,6 +1260,75 @@ mod tests {
         }
     }
 
+    /// The Runtime binary lives at `bin/elastos` on a source or live Home. A
+    /// release names a Browser host helper `elastos` (retirement unlinks
+    /// `bin/<name>`), or installs one at `bin/elastos` in any case.
+    /// Retirement refuses by name, the host rows and open/setup refuse the
+    /// install path, and the Runtime binary is neither replaced nor unlinked.
+    #[tokio::test]
+    async fn browser_host_never_touches_the_runtime_binary() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = &temp.path().canonicalize().unwrap();
+        for (path, bytes) in [
+            ("capsules/browser/capsule.json", "{}"),
+            ("bin/elastos", "runtime"),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        let release = |name: &str, install_path: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1", "capsules": {},
+                "profiles": {"browser-host": {"components": [name]}},
+                "external": {name: {"install_path": install_path, "platforms": {
+                    "linux-amd64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": "helper-linux-amd64", "install_path": install_path,
+                        "binary_path": "h"}
+                }}}
+            }))
+            .unwrap()
+        };
+        let retire = |bytes: &[u8]| {
+            serde_json::from_slice::<super::super::ComponentsManifest>(bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|manifest| retire_host(data, &manifest))
+        };
+        let before = crate::setup::tests::tree_snapshot(data);
+        let error = retire(&release("elastos", "libexec/h/1"))
+            .expect_err("retirement unlinked the Runtime binary");
+        assert!(
+            format!("{error:#}").contains(r#"release name "elastos" is refused"#),
+            "{error:#}"
+        );
+        assert_eq!(crate::setup::tests::tree_snapshot(data), before);
+        for install_path in ["bin/elastos", "bin/Elastos"] {
+            let bytes = release("helper", install_path);
+            let refused = format!("helper install path {install_path} is refused");
+            let error = retire(&bytes).expect_err("retirement removed the Runtime binary");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_slice(&bytes).unwrap();
+            let Err(error) = host_rows(&manifest, "linux-amd64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "linux-amd64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup replaced the Runtime binary");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn enabled_linux_home_refreshes_changed_helpers_on_setup() {
         check_enabled_linux_helper_refresh(super::super::FirstPartyCarrierContext::Setup).await;
