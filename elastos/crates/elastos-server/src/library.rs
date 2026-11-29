@@ -751,8 +751,9 @@ pub(crate) fn handle_library_download_bytes_with_format(
     uri: &str,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
     let (object, filename, bytes) =
-        library_download_object(data_dir, principal_id, uri, archive_format)?;
+        library_download_object_in_context(data_dir, &context, uri, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: object.mime,
@@ -766,8 +767,8 @@ pub(crate) fn handle_library_download_selection_bytes_with_format(
     uris: &[String],
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
-    let (filename, bytes) =
-        archive_library_selection(data_dir, principal_id, uris, archive_format)?;
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let (filename, bytes) = archive_library_selection(data_dir, &context, uris, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: archive_format.mime().to_string(),
@@ -1395,10 +1396,8 @@ fn handle_library_request(
     handle_library_request_in_context(data_dir, &context, request)
 }
 
-/// Every arm uses this admitted context except those marked "slice 4a-2",
-/// which still resolve Auth through their wrappers: the five archive ops and
-/// a directory download. Every arm that can change storage asks the store's
-/// mutation guard before touching anything.
+/// Every arm uses this admitted context. Every arm that can change storage
+/// asks the store's mutation guard before touching anything.
 fn handle_library_request_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -1481,19 +1480,18 @@ fn handle_library_request_in_context(
             }))
         }
         ObjectProviderRequest::ExtractArchive {
-            principal_id,
+            principal_id: _,
             uri,
             if_revision,
         } => {
-            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let extracted_uri = extract_library_archive(data_dir, &principal_id, &target)?;
-            let object = library_object(data_dir, &principal_id, &extracted_uri)?;
-            append_library_event(
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let extracted_uri = extract_library_archive(data_dir, context, &target)?;
+            let object = library_object_in_context(data_dir, context, &extracted_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "extract_archive",
                 &extracted_uri,
                 json!({
@@ -1506,24 +1504,25 @@ fn handle_library_request_in_context(
                 "source_uri": target.uri,
             }))
         }
-        ObjectProviderRequest::ArchiveEntries { principal_id, uri } => {
-            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            Ok(library_archive_entries(data_dir, &principal_id, &target)?)
+        ObjectProviderRequest::ArchiveEntries {
+            principal_id: _,
+            uri,
+        } => {
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            library_archive_entries(data_dir, context, &target)
         }
         ObjectProviderRequest::ArchivePreviewEntry {
-            principal_id,
+            principal_id: _,
             uri,
             entry,
             if_revision,
         } => {
-            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            archive_preview_entry(data_dir, &principal_id, &target, &entry)
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            archive_preview_entry(data_dir, context, &target, &entry)
         }
         ObjectProviderRequest::ArchiveExtractEntries {
-            principal_id,
+            principal_id: _,
             uri,
             destination_uri,
             entries,
@@ -1531,13 +1530,12 @@ fn handle_library_request_in_context(
             if_revision,
             cancel,
         } => {
-            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             extract_library_archive_entries(
                 data_dir,
-                &principal_id,
+                context,
                 &target,
                 &destination_uri,
                 &entries,
@@ -1546,16 +1544,15 @@ fn handle_library_request_in_context(
             )
         }
         ObjectProviderRequest::CompressArchive {
-            principal_id,
+            principal_id: _,
             uri,
             uris,
             if_revision,
         } => {
-            // Slice 4a-2: still resolves Auth through the wrappers, not `context`.
             context.guard_mutation()?;
             let object = compress_library_archive(
                 data_dir,
-                &principal_id,
+                context,
                 uri.as_deref(),
                 &uris,
                 if_revision.as_deref(),
@@ -4070,21 +4067,13 @@ fn inferred_webspace_target_uri(uri: &str) -> Option<String> {
     }
 }
 
-// Slice 4a-2: the archive ops and directory/selection download still use
-// these admission adapters, and upload still uses `write_library_file_bytes`.
-// Slice 4b: the WebSpace/local mixed arm keeps `library_target`,
-// `read_library_file_bytes` and `check_revision`. Every other operation
+// Upload still uses `write_library_file_bytes`. Slice 4b: the WebSpace/local
+// mixed arm keeps `library_target`, `read_library_file_bytes`,
+// `check_revision`, `append_library_event` and
+// `extract_archive_entries_to_local_destination`. Every other operation
 // passes its admitted context.
 fn library_target(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryTarget> {
     library_target_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-    )
-}
-
-fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryObject> {
-    library_object_in_context(
         data_dir,
         &LibraryContext::existing(data_dir, principal_id)?,
         uri,
@@ -4168,20 +4157,6 @@ fn check_revision(
         &LibraryContext::existing(data_dir, principal_id)?,
         uri,
         expected,
-    )
-}
-
-fn unique_child_uri(
-    data_dir: &Path,
-    principal_id: &str,
-    parent_uri: &str,
-    name: &str,
-) -> anyhow::Result<String> {
-    unique_child_uri_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        parent_uri,
-        name,
     )
 }
 
@@ -4983,20 +4958,6 @@ fn write_library_file_bytes_in_context(
     Ok(object)
 }
 
-fn library_download_object(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-    archive_format: LibraryArchiveFormat,
-) -> anyhow::Result<(LibraryObject, String, Vec<u8>)> {
-    library_download_object_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-        archive_format,
-    )
-}
-
 fn library_download_object_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -5013,10 +4974,7 @@ fn library_download_object_in_context(
     if !target.path.is_dir() {
         bail!("library download target must be a file or directory");
     }
-    // Slice 4a-2: a directory download still resolves Auth through the
-    // archive wrappers (budget, protection, per-file reads), not `context`.
-    let bytes =
-        archive_library_directory(data_dir, context.principal_id(), &target, archive_format)?;
+    let bytes = archive_library_directory(data_dir, context, &target, archive_format)?;
     let filename = format!(
         "{}.{}",
         safe_archive_name(&object.name),
@@ -5030,7 +4988,7 @@ fn library_download_object_in_context(
 
 fn compress_library_archive(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: Option<&str>,
     uris: &[String],
     if_revision: Option<&str>,
@@ -5042,29 +5000,23 @@ fn compress_library_archive(
         if if_revision.is_some() {
             bail!("library selected compress_archive does not accept if_revision");
         }
-        let (parent_uri, targets) =
-            library_selection_archive_targets(data_dir, principal_id, uris)?;
-        ensure_library_archive_budget(
-            data_dir,
-            principal_id,
-            &targets,
-            LibraryArchiveBudget::Compress,
-        )?;
-        let bytes = archive_library_selection_zip(data_dir, principal_id, &targets)?;
+        let (parent_uri, targets) = library_selection_archive_targets(data_dir, context, uris)?;
+        ensure_library_archive_budget(data_dir, context, &targets, LibraryArchiveBudget::Compress)?;
+        let bytes = archive_library_selection_zip(data_dir, context, &targets)?;
         let filename = library_selection_archive_filename(&parent_uri, LibraryArchiveFormat::Zip);
-        let archive_uri = unique_child_uri(data_dir, principal_id, &parent_uri, &filename)?;
-        let object = write_library_file_bytes(
+        let archive_uri = unique_child_uri_in_context(data_dir, context, &parent_uri, &filename)?;
+        let object = write_library_file_bytes_in_context(
             data_dir,
-            principal_id,
+            context,
             &archive_uri,
             Some(LibraryArchiveFormat::Zip.mime()),
             None,
             false,
             &bytes,
         )?;
-        append_library_event(
+        append_library_event_in_context(
             data_dir,
-            principal_id,
+            context,
             "compress_archive",
             &archive_uri,
             json!({
@@ -5076,7 +5028,7 @@ fn compress_library_archive(
     }
 
     let uri = uri.ok_or_else(|| anyhow!("library compress_archive requires uri or uris"))?;
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     if target.uri == target.localhost_root {
         bail!("library root compress is not supported; use Recovery Kit for full backups");
     }
@@ -5089,11 +5041,11 @@ fn compress_library_archive(
     // Before the revision check, which reads the whole object.
     ensure_library_archive_budget(
         data_dir,
-        principal_id,
+        context,
         std::slice::from_ref(&target),
         LibraryArchiveBudget::Compress,
     )?;
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
     let parent_uri = target
         .uri
         .rsplit_once('/')
@@ -5106,20 +5058,20 @@ fn compress_library_archive(
         .filter(|name| !name.is_empty())
         .unwrap_or("Library");
     let filename = format!("{}.zip", safe_archive_name(name));
-    let bytes = archive_library_single_zip(data_dir, principal_id, &target)?;
-    let archive_uri = unique_child_uri(data_dir, principal_id, &parent_uri, &filename)?;
-    let object = write_library_file_bytes(
+    let bytes = archive_library_single_zip(data_dir, context, &target)?;
+    let archive_uri = unique_child_uri_in_context(data_dir, context, &parent_uri, &filename)?;
+    let object = write_library_file_bytes_in_context(
         data_dir,
-        principal_id,
+        context,
         &archive_uri,
         Some(LibraryArchiveFormat::Zip.mime()),
         None,
         false,
         &bytes,
     )?;
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "compress_archive",
         &archive_uri,
         json!({
@@ -5132,7 +5084,7 @@ fn compress_library_archive(
 
 fn archive_library_directory(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<Vec<u8>> {
@@ -5144,15 +5096,13 @@ fn archive_library_directory(
     }
     ensure_library_archive_budget(
         data_dir,
-        principal_id,
+        context,
         std::slice::from_ref(target),
         LibraryArchiveBudget::Download,
     )?;
     match archive_format {
-        LibraryArchiveFormat::TarGz => {
-            archive_library_directory_tar_gz(data_dir, principal_id, target)
-        }
-        LibraryArchiveFormat::Zip => archive_library_directory_zip(data_dir, principal_id, target),
+        LibraryArchiveFormat::TarGz => archive_library_directory_tar_gz(data_dir, context, target),
+        LibraryArchiveFormat::Zip => archive_library_directory_zip(data_dir, context, target),
     }
 }
 
@@ -5203,27 +5153,24 @@ impl std::fmt::Display for LibraryArchiveTooLarge {
 impl std::error::Error for LibraryArchiveTooLarge {}
 
 /// Reads no content: each file counts the most a read of it can return,
-/// judged from its head and tail (`principal_root_object_content_bound`).
+/// judged from its head and tail (the store's `content_bound`). The root's
+/// protection key comes from the store once, never from Auth per child.
 fn ensure_library_archive_budget(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
     budget: LibraryArchiveBudget,
 ) -> anyhow::Result<()> {
-    let Some(localhost_root) = targets.first().map(|target| target.localhost_root.as_str()) else {
+    if targets.is_empty() {
         return Ok(());
-    };
-    let protection =
-        crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?;
-    let data_key_id = protection
-        .as_ref()
-        .map(|protection| protection.data_key_id.as_str());
+    }
+    let data_key_id = context.protection_key_id(data_dir)?;
     let (mut total, mut largest) = (0u64, 0u64);
     for target in targets {
         add_library_archive_source_bytes(
             data_dir,
-            principal_id,
-            data_key_id,
+            context,
+            data_key_id.as_deref(),
             target,
             &mut total,
             &mut largest,
@@ -5237,43 +5184,30 @@ fn ensure_library_archive_budget(
 
 fn add_library_archive_source_bytes(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     data_key_id: Option<&str>,
     target: &LibraryTarget,
     total: &mut u64,
     largest: &mut u64,
 ) -> anyhow::Result<()> {
     if !fs::metadata(&target.path)?.is_dir() {
-        let content = crate::auth::principal_root_object_content_bound(
-            data_dir,
-            principal_id,
-            &target.localhost_root,
-            &target.uri,
-            &target.path,
-            data_key_id,
-        )?;
+        let content = context.content_bound(data_dir, &target.uri, &target.path, data_key_id)?;
         *total = total.saturating_add(content);
         *largest = (*largest).max(content);
         return Ok(());
     }
     for entry in fs::read_dir(&target.path)? {
         let name = entry?.file_name().to_string_lossy().to_string();
-        let child = library_target(data_dir, principal_id, &format!("{}/{}", target.uri, name))?;
-        add_library_archive_source_bytes(
-            data_dir,
-            principal_id,
-            data_key_id,
-            &child,
-            total,
-            largest,
-        )?;
+        let child_uri = format!("{}/{}", target.uri, name);
+        let child = library_target_from_root(data_dir, context.root(), &child_uri)?;
+        add_library_archive_source_bytes(data_dir, context, data_key_id, &child, total, largest)?;
     }
     Ok(())
 }
 
 fn archive_library_directory_tar_gz(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -5286,7 +5220,7 @@ fn archive_library_directory_tar_gz(
             .filter(|name| !name.is_empty())
             .unwrap_or("Library"),
     ));
-    append_library_archive_entry(&mut builder, data_dir, principal_id, target, &archive_root)?;
+    append_library_archive_entry(&mut builder, data_dir, context, target, &archive_root)?;
     let encoder = builder.into_inner()?;
     let bytes = encoder.finish()?;
     Ok(bytes)
@@ -5294,7 +5228,7 @@ fn archive_library_directory_tar_gz(
 
 fn archive_library_directory_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5306,30 +5240,23 @@ fn archive_library_directory_zip(
             .filter(|name| !name.is_empty())
             .unwrap_or("Library"),
     ));
-    append_library_zip_entry(&mut writer, data_dir, principal_id, target, &archive_root)?;
+    append_library_zip_entry(&mut writer, data_dir, context, target, &archive_root)?;
     Ok(writer.finish()?.into_inner())
 }
 
 fn archive_library_selection(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uris: &[String],
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<(String, Vec<u8>)> {
-    let (parent_uri, targets) = library_selection_archive_targets(data_dir, principal_id, uris)?;
-    ensure_library_archive_budget(
-        data_dir,
-        principal_id,
-        &targets,
-        LibraryArchiveBudget::Download,
-    )?;
+    let (parent_uri, targets) = library_selection_archive_targets(data_dir, context, uris)?;
+    ensure_library_archive_budget(data_dir, context, &targets, LibraryArchiveBudget::Download)?;
     let bytes = match archive_format {
         LibraryArchiveFormat::TarGz => {
-            archive_library_selection_tar_gz(data_dir, principal_id, &targets)?
+            archive_library_selection_tar_gz(data_dir, context, &targets)?
         }
-        LibraryArchiveFormat::Zip => {
-            archive_library_selection_zip(data_dir, principal_id, &targets)?
-        }
+        LibraryArchiveFormat::Zip => archive_library_selection_zip(data_dir, context, &targets)?,
     };
     Ok((
         library_selection_archive_filename(&parent_uri, archive_format),
@@ -5339,7 +5266,7 @@ fn archive_library_selection(
 
 fn library_selection_archive_targets(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uris: &[String],
 ) -> anyhow::Result<(String, Vec<LibraryTarget>)> {
     if uris.len() < 2 {
@@ -5349,7 +5276,7 @@ fn library_selection_archive_targets(
     let mut parent_uri: Option<String> = None;
     let mut targets = Vec::new();
     for uri in uris {
-        let target = library_target(data_dir, principal_id, uri)?;
+        let target = library_target_in_context(data_dir, context, uri)?;
         if !seen.insert(target.uri.clone()) {
             continue;
         }
@@ -5401,7 +5328,7 @@ fn library_selection_archive_filename(
 
 fn archive_library_selection_tar_gz(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
 ) -> anyhow::Result<Vec<u8>> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -5416,7 +5343,7 @@ fn archive_library_selection_tar_gz(
         append_library_archive_entry(
             &mut builder,
             data_dir,
-            principal_id,
+            context,
             target,
             &PathBuf::from(safe_archive_name(name)),
         )?;
@@ -5427,7 +5354,7 @@ fn archive_library_selection_tar_gz(
 
 fn archive_library_selection_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5441,7 +5368,7 @@ fn archive_library_selection_zip(
         append_library_zip_entry(
             &mut writer,
             data_dir,
-            principal_id,
+            context,
             target,
             &PathBuf::from(safe_archive_name(name)),
         )?;
@@ -5451,7 +5378,7 @@ fn archive_library_selection_zip(
 
 fn archive_library_single_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5464,7 +5391,7 @@ fn archive_library_single_zip(
     append_library_zip_entry(
         &mut writer,
         data_dir,
-        principal_id,
+        context,
         target,
         &PathBuf::from(safe_archive_name(name)),
     )?;
@@ -5473,7 +5400,7 @@ fn archive_library_single_zip(
 
 fn library_archive_entries(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Value> {
     if !target.path.is_file() {
@@ -5486,9 +5413,9 @@ fn library_archive_entries(
     if !is_extractable_archive_name(&name) {
         bail!("library archive listing only supports .tar, .tar.gz, .tgz, and .zip archives");
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     archive_entries_for_object(
-        library_object(data_dir, principal_id, &target.uri)?,
+        library_object_in_context(data_dir, context, &target.uri)?,
         &target.uri,
         &name,
         bytes,
@@ -5497,7 +5424,7 @@ fn library_archive_entries(
 
 fn archive_preview_entry(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     entry: &str,
 ) -> anyhow::Result<Value> {
@@ -5511,10 +5438,10 @@ fn archive_preview_entry(
     if !is_extractable_archive_name(&name) {
         bail!("library archive preview only supports .tar, .tar.gz, .tgz, and .zip archives");
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     archive_preview_entry_for_object(
         data_dir,
-        library_object(data_dir, principal_id, &target.uri)?,
+        library_object_in_context(data_dir, context, &target.uri)?,
         &target.uri,
         &name,
         bytes,
@@ -6129,7 +6056,7 @@ struct ArchiveExtractResponseInput<'a> {
 
 fn extract_library_archive_entries(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     destination_uri: &str,
     entries: &[String],
@@ -6148,7 +6075,7 @@ fn extract_library_archive_entries(
             "library archive selected extraction only supports .tar, .tar.gz, .tgz, and .zip archives"
         );
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let request = ArchiveExtractRequest {
         source_uri: &target.uri,
         archive_name: &name,
@@ -6157,12 +6084,27 @@ fn extract_library_archive_entries(
         conflict_policy,
         cancel,
     };
-    extract_archive_entries_to_local_destination(data_dir, principal_id, bytes, request)
+    extract_archive_entries_to_local_destination_in_context(data_dir, context, bytes, request)
 }
 
+// Slice 4b: only the WebSpace/local mixed arm still admits here.
 fn extract_archive_entries_to_local_destination(
     data_dir: &Path,
     principal_id: &str,
+    bytes: Vec<u8>,
+    request: ArchiveExtractRequest<'_>,
+) -> anyhow::Result<Value> {
+    extract_archive_entries_to_local_destination_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        bytes,
+        request,
+    )
+}
+
+fn extract_archive_entries_to_local_destination_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
     bytes: Vec<u8>,
     request: ArchiveExtractRequest<'_>,
 ) -> anyhow::Result<Value> {
@@ -6171,7 +6113,7 @@ fn extract_archive_entries_to_local_destination(
             "library archive selected extraction only supports .tar, .tar.gz, .tgz, and .zip archives"
         );
     }
-    let destination = library_target(data_dir, principal_id, request.destination_uri)?;
+    let destination = library_target_in_context(data_dir, context, request.destination_uri)?;
     if destination.path.exists() && !destination.path.is_dir() {
         bail!("library archive selected extraction destination must be a directory");
     }
@@ -6179,7 +6121,7 @@ fn extract_archive_entries_to_local_destination(
     let selected_entries = selected_archive_entries(request.entries)?;
     let mut outcome = ArchiveExtractOutcome::new(selected_entries);
     if request.cancel {
-        let destination_object = library_object(data_dir, principal_id, &destination.uri)?;
+        let destination_object = library_object_in_context(data_dir, context, &destination.uri)?;
         return Ok(archive_extract_entries_response(
             ArchiveExtractResponseInput {
                 destination_object,
@@ -6206,7 +6148,7 @@ fn extract_archive_entries_to_local_destination(
         &mut |write, outcome| {
             apply_selected_archive_write_to_local(
                 data_dir,
-                principal_id,
+                context,
                 &destination,
                 &rule,
                 write,
@@ -6221,7 +6163,7 @@ fn extract_archive_entries_to_local_destination(
     } else {
         "completed_with_blocked_entries"
     };
-    let destination_object = library_object(data_dir, principal_id, &destination.uri)?;
+    let destination_object = library_object_in_context(data_dir, context, &destination.uri)?;
     let response = archive_extract_entries_response(ArchiveExtractResponseInput {
         destination_object,
         source_uri: request.source_uri,
@@ -6232,9 +6174,9 @@ fn extract_archive_entries_to_local_destination(
         outcome,
         cancel_requested: false,
     });
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "archive_extract_entries",
         &destination.uri,
         json!({
@@ -6447,7 +6389,7 @@ fn read_selected_zip_entries(
 /// is listed as blocked, with its path, and nothing is written for it.
 fn apply_selected_archive_write_to_local(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     rule: &StartWalkRule,
     write: ArchiveExtractWrite,
@@ -6473,7 +6415,7 @@ fn apply_selected_archive_write_to_local(
     }
     match write {
         ArchiveExtractWrite::Directory { path } => {
-            create_selected_archive_directory(data_dir, principal_id, destination, &path)?;
+            create_selected_archive_directory(data_dir, context, destination, &path)?;
             outcome.written.push(json!({
                 "path": path,
                 "uri": uri,
@@ -6483,7 +6425,7 @@ fn apply_selected_archive_write_to_local(
         ArchiveExtractWrite::File { path, bytes } => {
             write_selected_archive_file(
                 data_dir,
-                principal_id,
+                context,
                 destination,
                 &path,
                 &bytes,
@@ -6694,19 +6636,19 @@ async fn ensure_webspace_archive_parent_dirs(
 
 fn create_selected_archive_directory(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     normalized_path: &str,
 ) -> anyhow::Result<()> {
     let uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
-    let target = library_target(data_dir, principal_id, &uri)?;
+    let target = library_target_from_root(data_dir, context.root(), &uri)?;
     fs::create_dir_all(&target.path)?;
     Ok(())
 }
 
 fn write_selected_archive_file(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     normalized_path: &str,
     bytes: &[u8],
@@ -6716,7 +6658,7 @@ fn write_selected_archive_file(
     let candidate_uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
     let target_uri = selected_archive_conflict_uri(
         data_dir,
-        principal_id,
+        context,
         &candidate_uri,
         normalized_path,
         policy,
@@ -6725,18 +6667,11 @@ fn write_selected_archive_file(
     let Some(target_uri) = target_uri else {
         return Ok(());
     };
-    let target = library_target(data_dir, principal_id, &target_uri)?;
+    let target = library_target_from_root(data_dir, context.root(), &target_uri)?;
     if let Some(parent) = target.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &target.localhost_root,
-        &target.uri,
-        &target.path,
-        bytes,
-    )?;
+    context.write(data_dir, &target.uri, &target.path, bytes, false)?;
     outcome.written.push(json!({
         "path": normalized_path,
         "uri": target.uri,
@@ -6748,13 +6683,13 @@ fn write_selected_archive_file(
 
 fn selected_archive_conflict_uri(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     candidate_uri: &str,
     normalized_path: &str,
     policy: ArchiveConflictPolicy,
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<Option<String>> {
-    let target = library_target(data_dir, principal_id, candidate_uri)?;
+    let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
     if !target.path.exists() {
         return Ok(Some(candidate_uri.to_string()));
     }
@@ -6779,7 +6714,7 @@ fn selected_archive_conflict_uri(
             let (parent_uri, name) = candidate_uri
                 .rsplit_once('/')
                 .ok_or_else(|| anyhow!("archive selected extraction target has no parent"))?;
-            unique_child_uri(data_dir, principal_id, parent_uri, name).map(Some)
+            unique_child_uri_in_context(data_dir, context, parent_uri, name).map(Some)
         }
     }
 }
@@ -6831,7 +6766,7 @@ fn archive_extract_entries_response(input: ArchiveExtractResponseInput<'_>) -> V
 
 fn extract_library_archive(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<String> {
     if !target.path.is_file() {
@@ -6855,17 +6790,18 @@ fn extract_library_archive(
         .map(|(parent, _)| parent)
         .ok_or_else(|| anyhow!("library archive extraction target has no parent"))?;
     let destination_name = archive_extract_folder_name(name);
-    let destination_uri = unique_child_uri(data_dir, principal_id, parent_uri, &destination_name)?;
-    let destination = library_target(data_dir, principal_id, &destination_uri)?;
+    let destination_uri =
+        unique_child_uri_in_context(data_dir, context, parent_uri, &destination_name)?;
+    let destination = library_target_in_context(data_dir, context, &destination_uri)?;
     let rule = StartWalkRule::new(data_dir, &destination.localhost_root);
     rule.folder(&destination.uri)?;
 
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let archive_display =
         crate::auth::principal_root_home_relative_path(&destination.localhost_root, &target.uri);
     let archive = WholeArchiveExtract {
         data_dir,
-        principal_id,
+        context,
         archive: &archive_display,
         destination: &destination,
         rule: &rule,
@@ -6928,7 +6864,7 @@ thread_local! {
 /// or the archive.
 struct WholeArchiveExtract<'a> {
     data_dir: &'a Path,
-    principal_id: &'a str,
+    context: &'a LibraryContext<'a>,
     /// Printable, for refusals.
     archive: &'a str,
     destination: &'a LibraryTarget,
@@ -7023,13 +6959,12 @@ impl WholeArchiveExtract<'_> {
                 if let Some(parent) = entry_target.path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                crate::auth::write_principal_root_object(
+                self.context.write(
                     self.data_dir,
-                    self.principal_id,
-                    &entry_target.localhost_root,
                     &entry_target.uri,
                     &entry_target.path,
                     &entry_bytes,
+                    false,
                 )?;
             }
         }
@@ -7055,7 +6990,7 @@ impl WholeArchiveExtract<'_> {
                 bail!("library archive extraction rejects non-file archive entries")
             }
         }
-        library_target(self.data_dir, self.principal_id, &entry_uri).map(Some)
+        library_target_from_root(self.data_dir, self.context.root(), &entry_uri).map(Some)
     }
 }
 
@@ -7440,7 +7375,7 @@ fn archive_extract_folder_name(name: &str) -> String {
 fn append_library_archive_entry(
     builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
@@ -7451,19 +7386,19 @@ fn append_library_archive_entry(
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             let child_uri = format!("{}/{}", target.uri, name);
-            let child_target = library_target(data_dir, principal_id, &child_uri)?;
+            let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
             append_library_archive_entry(
                 builder,
                 data_dir,
-                principal_id,
+                context,
                 &child_target,
                 &child_archive_path,
             )?;
         }
         return Ok(());
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
     header.set_mode(0o644);
@@ -7479,7 +7414,7 @@ fn append_library_archive_entry(
 fn append_library_zip_entry(
     writer: &mut ZipWriter<Cursor<Vec<u8>>>,
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
@@ -7492,19 +7427,19 @@ fn append_library_zip_entry(
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             let child_uri = format!("{}/{}", target.uri, name);
-            let child_target = library_target(data_dir, principal_id, &child_uri)?;
+            let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
             append_library_zip_entry(
                 writer,
                 data_dir,
-                principal_id,
+                context,
                 &child_target,
                 &child_archive_path,
             )?;
         }
         return Ok(());
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let options = zip_file_options_for_entry(archive_path, bytes.len());
     writer.start_file(zip_archive_entry_name(archive_path, false)?, options)?;
     writer.write_all(&bytes)?;
@@ -9966,7 +9901,8 @@ mod tests {
         )
         .unwrap();
         let target = library_target(dir.path(), principal_id, &archive_uri).unwrap();
-        let whole = extract_library_archive(dir.path(), principal_id, &target);
+        let context = LibraryContext::existing(dir.path(), principal_id).unwrap();
+        let whole = extract_library_archive(dir.path(), &context, &target);
         assert_eq!(
             whole.unwrap_err().to_string(),
             "Documents/Pax.tar holds a sparse file entry; Library does not open archives like \
@@ -10088,7 +10024,8 @@ mod tests {
                 fs::write(destination.join("ok.txt"), b"theirs").unwrap();
             }));
         });
-        let message = extract_library_archive(dir.path(), principal_id, &target)
+        let context = LibraryContext::existing(dir.path(), principal_id).unwrap();
+        let message = extract_library_archive(dir.path(), &context, &target)
             .unwrap_err()
             .to_string();
         assert_eq!(

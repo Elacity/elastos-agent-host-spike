@@ -76,6 +76,28 @@ impl LibraryObjectStore for ExplicitStore {
     fn protection_key_id(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
+
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+        data_key_id: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let access = authority.content_access(None)?;
+        ObjectStore {
+            data_dir,
+            path,
+            expected: PrincipalRootObjectExpectation {
+                principal_id: access.authority().principal_id(),
+                localhost_root: access.authority().root(),
+                object_uri: uri,
+                data_key_id,
+            },
+        }
+        .content_bound()
+    }
 }
 
 /// Refuses the target guard and all content, so only a path that runs
@@ -119,6 +141,17 @@ impl LibraryObjectStore for GuardRefusingStore {
 
     fn protection_key_id(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
         bail!("protection was read")
+    }
+
+    fn content_bound(
+        &self,
+        _: &Path,
+        _: &ObjectAuthorityV1,
+        _: &str,
+        _: &Path,
+        _: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        bail!("content was measured")
     }
 }
 
@@ -525,7 +558,7 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     assert_eq!(std::fs::read(&created_path).unwrap(), b"new");
     assert_eq!(
         crate::object_store::EnvelopeLibraryStore
-            .content_bound(dir.path(), &context.authority, &uri, &path)
+            .content_bound(dir.path(), &context.authority, &uri, &path, None)
             .unwrap(),
         3
     );
@@ -579,7 +612,7 @@ fn content_errors(
             .write(data_dir, &context.authority, uri, path, b"changed", false)
             .unwrap_err(),
         store
-            .content_bound(data_dir, &context.authority, uri, path)
+            .content_bound(data_dir, &context.authority, uri, path, None)
             .map(|_| ())
             .unwrap_err(),
     ]
