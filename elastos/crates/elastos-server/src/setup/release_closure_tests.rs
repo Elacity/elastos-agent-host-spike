@@ -1277,8 +1277,9 @@ async fn a_kept_root_is_refused_when_the_next_release_changes_its_cid_pin() {
 
 /// The CLI update refreshes support in place. A kept root pins a dependency by
 /// bundle CID and the next release changes only that dependency. The refresh
-/// must run the same kept-closure check the staged update runs, so the update
-/// is refused by the root's name before its release is committed.
+/// must run the same kept-closure check the staged update runs, before its
+/// first write: the update is refused by the root's name, the data directory
+/// is byte for byte as it was, and the root still passes the launch check.
 #[tokio::test]
 async fn a_cli_update_refuses_a_kept_root_whose_cid_pin_changed() {
     let dep_v1 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v1")]);
@@ -1314,6 +1315,7 @@ async fn a_cli_update_refuses_a_kept_root_whose_cid_pin_changed() {
         installed: admission.records().cloned(),
         next: admission_b,
     };
+    let before = tree_snapshot(&home.data);
     let error = transport::FILES
         .scope(
             served_b,
@@ -1332,6 +1334,14 @@ async fn a_cli_update_refuses_a_kept_root_whose_cid_pin_changed() {
         text.contains("root") && text.contains("bundle_cid_mismatch"),
         "{text}"
     );
+    assert_eq!(
+        tree_snapshot(&home.data),
+        before,
+        "the refused CLI update changed the data directory"
+    );
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
 }
 
 /// A kept root's dependency grows one more link. The dependency's own closure

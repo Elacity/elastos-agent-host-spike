@@ -4634,6 +4634,18 @@ async fn refresh_support(
         records,
     )?;
     admit_planned_records(&plan, platform, records)?;
+    // A refresh writes in place, so the kept roots are judged before the first
+    // write. A refusal leaves the data directory as it was.
+    #[cfg(unix)]
+    verify_kept_closures_before_refresh(
+        data_dir,
+        new_manifest,
+        platform,
+        &plan,
+        records,
+        carrier_context,
+    )
+    .await?;
     for item in &plan {
         let SupportUpdate {
             name,
@@ -4681,11 +4693,6 @@ async fn refresh_support(
             refreshed.push(name.to_string());
         }
     }
-
-    // A refresh writes in place, so the kept roots are judged on the data
-    // directory before the caller commits the release.
-    #[cfg(unix)]
-    verify_kept_release_closures(data_dir, None, new_manifest, &plan, records).await?;
     refreshed.sort();
     refreshed.dedup();
     Ok(refreshed)
@@ -4806,17 +4813,16 @@ fn overlay_release_capsules(
     Ok(overlay)
 }
 
-/// The one kept-closure check every update path runs before its release is
-/// committed: a staged update, a CLI update and a repair. A root the plan
-/// leaves in place is judged against the next release. Planned artifacts were
-/// closed when they were extracted. With `stage`, the check reads the installed
-/// capsules overlaid by the staged tree; without it, the data directory a
-/// refresh has already written. A name the next release cannot resolve is
+/// The one kept-closure check every update path runs before it writes support
+/// or commits its release: a staged update, a CLI update and a repair. A root
+/// the plan leaves in place is judged against the next release, on the
+/// installed capsules overlaid by the staged tree. Planned artifacts were
+/// closed when they were extracted. A name the next release cannot resolve is
 /// refused when its capsule is part of the checked tree.
 #[cfg(unix)]
 async fn verify_kept_release_closures(
     data_dir: &Path,
-    stage: Option<&Path>,
+    stage: &Path,
     new: &ComponentsManifest,
     plan: &[SupportUpdate<'_>],
     records: &crate::capsule_record::UpdateRecords,
@@ -4824,10 +4830,8 @@ async fn verify_kept_release_closures(
     let Some(pins) = records.next.pins.as_deref() else {
         return Ok(());
     };
-    let overlay = stage
-        .map(|stage| overlay_release_capsules(data_dir, stage, new))
-        .transpose()?;
-    let store = overlay.as_ref().map_or(data_dir, |overlay| overlay.path());
+    let overlay = overlay_release_capsules(data_dir, stage, new)?;
+    let store = overlay.path();
     let trust = pins.trust()?;
     for name in new.external.keys() {
         if name == browser_vm_image::NAME {
@@ -4846,6 +4850,107 @@ async fn verify_kept_release_closures(
             .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))?;
     }
     Ok(())
+}
+
+/// A CLI update and a repair write support in place. Before the first write,
+/// the support the refresh would write is fetched into a private stage, and
+/// the kept roots are judged on the installed capsules overlaid by it, as a
+/// staged update judges them. The stage is removed on return, so a refusal
+/// leaves the data directory unchanged.
+#[cfg(unix)]
+async fn verify_kept_closures_before_refresh(
+    data_dir: &Path,
+    new: &ComponentsManifest,
+    platform: &str,
+    plan: &[SupportUpdate<'_>],
+    records: &crate::capsule_record::UpdateRecords,
+    context: FirstPartyCarrierContext,
+) -> anyhow::Result<()> {
+    if records.next.pins.is_none() {
+        return Ok(());
+    }
+    let stage = tempfile::tempdir_in(data_dir)?;
+    let fetch = carrier_fetch_by_cid(data_dir, records.next.pins.clone(), context);
+    for item in plan {
+        let (name, component, info) = (item.name, item.component, item.info);
+        // An item the in-place refresh skips is skipped here as well.
+        if item.artifact {
+            if info.strategy.as_deref() == Some("source-build") {
+                continue;
+            }
+            let Some(install_path) = resolve_install_path(component, Some(info)) else {
+                continue;
+            };
+            let dest = stage.path().join(install_path);
+            if info.strategy.as_deref() == Some("local-copy") {
+                let Some(source) = info.source.as_deref().map(Path::new) else {
+                    continue;
+                };
+                if !source.is_file() {
+                    continue;
+                }
+                atomic_copy_file(source, &dest)?;
+            } else {
+                let row = records.next.row(name, info)?;
+                stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
+                write_cache_metadata(new, Some(info), platform, name, &dest)?;
+            }
+        }
+        let Some(metadata) = component
+            .capsule_metadata
+            .as_ref()
+            .filter(|_| item.metadata)
+        else {
+            continue;
+        };
+        // The in-place refresh refuses these strategies before it writes them.
+        let Some(info) = resolve_component_capsule_metadata_platform_info(metadata, platform)
+            .filter(|info| {
+                !matches!(
+                    info.strategy.as_deref(),
+                    Some("source-build" | "local-copy")
+                )
+            })
+        else {
+            continue;
+        };
+        let Some(path) = resolve_component_capsule_metadata_install_path(metadata, Some(info))
+        else {
+            continue;
+        };
+        validate_capsule_component_install_path(name, path)?;
+        let dest = stage.path().join(path);
+        let row = records.next.row(name, info)?;
+        stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
+        write_platform_cache_metadata(info, &dest)?;
+        write_archive_executable_receipt(component, platform, info, &dest)?;
+    }
+    verify_kept_release_closures(data_dir, stage.path(), new, plan, records).await
+}
+
+/// One admitted row fetched over Carrier and written under `stage` as the
+/// in-place install writes it under the data directory. Dependencies the
+/// closure fetches are published in the stage too.
+#[cfg(unix)]
+async fn stage_release_row(
+    data_dir: &Path,
+    stage: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+    fetch: &crate::update::FetchFn,
+    context: FirstPartyCarrierContext,
+) -> anyhow::Result<()> {
+    require_component_not_model(row.name(), dest)?;
+    let release_path = required_release_path(row.name(), row.info())?;
+    let bytes = Box::pin(fetch_first_party_component_via_carrier(
+        data_dir, row, context,
+    ))
+    .await?;
+    if is_release_tarball(release_path, row.info()) {
+        extract_release_tarball(stage, data_dir, &bytes, dest, row, Some(fetch)).await
+    } else {
+        atomic_write_file(dest, &bytes)
+    }
 }
 
 /// Prepare installed support in an isolated tree. The release transaction owns
@@ -5059,7 +5164,7 @@ pub(crate) async fn stage_update_support(
             .iter()
             .any(|root| root != path && path.starts_with(root))
     });
-    verify_kept_release_closures(data_dir, Some(stage.path()), &new, &plan, records).await?;
+    verify_kept_release_closures(data_dir, stage.path(), &new, &plan, records).await?;
     Ok((stage, complete.into_iter().collect()))
 }
 
@@ -5303,24 +5408,11 @@ pub(crate) async fn install_first_party_component_via_carrier(
     .await?;
 
     let is_model = dest.extension().map(|e| e == "gguf").unwrap_or(false);
-    let is_tarball = release_path.ends_with(".tar.gz")
-        || release_path.ends_with(".tgz")
-        || platform_info.extract_path.is_some();
+    let is_tarball = is_release_tarball(release_path, platform_info);
 
     require_component_space(dest, &bytes, is_tarball)?;
     if is_tarball {
-        let data = data_dir.to_owned();
-        let pins = row.pins.clone();
-        let fetch: crate::update::FetchFn = Box::new(move |cid| {
-            let data = data.clone();
-            let pins = pins.clone();
-            Box::pin(async move {
-                let row = pins
-                    .ok_or_else(|| anyhow::anyhow!("no signed release pins"))?
-                    .by_cid(&cid)?;
-                fetch_first_party_component_via_carrier(&data, &row, context).await
-            })
-        });
+        let fetch = carrier_fetch_by_cid(data_dir, row.pins.clone(), context);
         extract_release_tarball(data_dir, data_dir, &bytes, dest, row, Some(&fetch)).await?;
     } else {
         atomic_write_file(dest, &bytes)?;
@@ -5333,6 +5425,34 @@ pub(crate) async fn install_first_party_component_via_carrier(
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+fn is_release_tarball(release_path: &str, info: &PlatformInfo) -> bool {
+    release_path.ends_with(".tar.gz")
+        || release_path.ends_with(".tgz")
+        || info.extract_path.is_some()
+}
+
+/// A dependency fetcher over Carrier: a CID is admitted only as a member of
+/// the signed release pins.
+#[cfg(unix)]
+fn carrier_fetch_by_cid(
+    data_dir: &Path,
+    pins: Option<std::sync::Arc<crate::capsule_record::ReleasePins>>,
+    context: FirstPartyCarrierContext,
+) -> crate::update::FetchFn {
+    let data = data_dir.to_owned();
+    Box::new(move |cid| {
+        let data = data.clone();
+        let pins = pins.clone();
+        Box::pin(async move {
+            let row = pins
+                .ok_or_else(|| anyhow::anyhow!("no signed release pins"))?
+                .by_cid(&cid)?;
+            fetch_first_party_component_via_carrier(&data, &row, context).await
+        })
+    })
 }
 
 #[cfg(windows)]
