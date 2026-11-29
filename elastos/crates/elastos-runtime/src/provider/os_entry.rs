@@ -538,7 +538,7 @@ fn macos_launch(
         });
     }
     command.process_group(0);
-    let child = command
+    let mut child = command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
         .stderr(Stdio::null())
@@ -546,7 +546,12 @@ fn macos_launch(
         .map_err(|error| {
             format!("provider start is refused: cannot start sandbox-exec: {error}")
         })?;
-    let pid = child.id() as libc::pid_t;
+    let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+        // Not a pid ForkChild could own: end and reap it here instead.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("provider start is refused: the child pid is out of range".into());
+    };
     drop(child); // ForkChild owns waitpid from this point.
     Ok(Launched {
         pid,

@@ -87,4 +87,7 @@
 # +23: P2-4 P1 round 11 still kills the group of a macOS provider whose leader
 # exited by itself: macOS getpgid fails for that unreaped leader, so waitid
 # confirms it is still our child before the group signal. Measured 29 Nov 2026.
-13886
+# +5: round 11 kills and reaps a ForkChild on drop when its reaper never ran,
+# and the macOS launch converts the child pid with try_from, ending and reaping
+# a child whose pid does not fit. Measured 29 Nov 2026.
+13891

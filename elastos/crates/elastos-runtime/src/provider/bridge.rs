@@ -1252,6 +1252,10 @@ impl Drop for ForkChild {
                 false
             }
             Err(oneshot::error::TryRecvError::Closed) => {
+                // The reaper ended without sending. One that never ran (a
+                // runtime shutting down drops it) left the leader unreaped;
+                // `force_kill` ends and reaps it, and does nothing otherwise.
+                self.force_kill();
                 self.reaped = true;
                 false
             }
@@ -5754,6 +5758,44 @@ int main(void) {
             assert!(ForkChild::start(pid).is_err(), "pid {pid}");
         }
         assert_eq!(take_sigkills(), Vec::<libc::pid_t>::new());
+    }
+
+    /// A runtime shutting down can drop the reaper task before it runs. Drop
+    /// then finds the status channel closed and must still kill and reap the
+    /// leader.
+    #[cfg(unix)]
+    #[test]
+    fn fork_child_drop_kills_leader_whose_reaper_never_ran() {
+        let leader = unsafe { libc::fork() };
+        if leader == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        assert!(leader > 0, "fork");
+        let pid = ProviderPid::new(leader).expect("a forked child is a provider pid");
+        let fork_child = ForkChild {
+            pid,
+            reap: std::sync::Arc::new(std::sync::Mutex::new(ForkReap {
+                reaped: false,
+                status: 0,
+            })),
+            #[cfg(target_os = "linux")]
+            pidfd: open_pidfd(leader).expect("open the leader's pidfd"),
+            status: fresh_status(),
+            reaped: false,
+            #[cfg(target_os = "macos")]
+            exited: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        drop(fork_child);
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(leader, &mut status, libc::WNOHANG) };
+        if waited == 0 {
+            unsafe { libc::kill(leader, libc::SIGKILL) };
+            let _ = unsafe { libc::waitpid(leader, &mut status, 0) };
+            panic!("drop left the leader running");
+        }
+        assert_eq!(waited, -1, "drop must already have reaped the leader");
     }
 
     /// Stops the stand-in when the row ends, red or green.
