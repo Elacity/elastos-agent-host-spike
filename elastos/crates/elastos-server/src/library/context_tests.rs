@@ -230,6 +230,8 @@ fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
+// Regression guard, green before slice 3 too: the raw entry already refused an
+// unstored principal. The red half of this row is row_g.
 #[test]
 fn row_b_unstored_principal_refuses_before_files_or_shared_index_change() {
     let principal = r4_fixture::ID;
@@ -298,4 +300,260 @@ fn row_c_link_inspection_needs_no_recovery_key_and_rejects_links() {
     .is_err());
     assert!(!key.exists(), "link inspection created a recovery key");
     assert_eq!(std::fs::read(path).unwrap(), b"metadata only");
+}
+
+fn envelope_request(principal_id: &str, root: &str, access: Value) -> Value {
+    json!({
+        "principal_id": principal_id,
+        "_runtime_object_authority": {
+            "schema": "elastos.object-authority/v1", "version": 1,
+            "principal_id": principal_id, "root": root, "access": access
+        }
+    })
+}
+
+/// Replaces the Auth folder with a regular file, so any Auth lookup fails.
+fn make_auth_unreadable(data_dir: &Path) -> PathBuf {
+    let auth = data_dir.join("ElastOS/System/Auth");
+    std::fs::remove_dir_all(&auth).unwrap();
+    std::fs::write(&auth, b"Auth unavailable to Library").unwrap();
+    auth
+}
+
+fn decoded(value: &Value) -> Vec<u8> {
+    base64::engine::general_purpose::STANDARD
+        .decode(value["data"].as_str().unwrap())
+        .unwrap()
+}
+
+#[test]
+fn row_g_admitted_context_is_the_only_principal_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let principal = r4_fixture::ID;
+    let other = "person:local:unstored-other";
+    r4_fixture::store(dir.path(), PrincipalKind::Human);
+    let admitted = LibraryContext::existing(dir.path(), principal).unwrap();
+    let context = supplied(principal, admitted.root());
+    seed(
+        dir.path(),
+        &format!("{}/.Trash/kept.txt", context.root()),
+        b"admitted trash",
+    );
+    let other_root = crate::auth::principal_localhost_root(other);
+    seed(
+        dir.path(),
+        &format!("{other_root}/Documents/kept.txt"),
+        b"ID-derived decoy",
+    );
+    seed(
+        dir.path(),
+        &format!("{other_root}/.Trash/kept.txt"),
+        b"decoy trash",
+    );
+    let index = published_index_path(dir.path());
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, b"shared index sentinel").unwrap();
+    make_auth_unreadable(dir.path());
+    let before = snapshot(dir.path());
+    for mut request in [
+        json!({"op":"mkdir", "parent_uri":format!("{other_root}/Documents"), "name":"new"}),
+        json!({"op":"write", "uri":format!("{other_root}/Documents/new.txt"), "data":"bmV3"}),
+        json!({"op":"trash", "uri":format!("{other_root}/Documents/kept.txt")}),
+        json!({"op":"empty_trash"}),
+    ] {
+        request["principal_id"] = json!(other);
+        let error = handle_library_request_in_context(
+            dir.path(),
+            &context,
+            serde_json::from_value(request.clone()).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Library context principal does not match the request"),
+            "{request}: {error:#}"
+        );
+        assert_eq!(snapshot(dir.path()), before, "{request} changed storage");
+    }
+    let documents = format!("{}/Documents", context.root());
+    let made = run(
+        dir.path(),
+        &context,
+        json!({"op":"mkdir", "parent_uri":documents, "name":"still-admitted"}),
+    );
+    assert_eq!(made["object"]["uri"], format!("{documents}/still-admitted"));
+}
+
+#[test]
+fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let principal = "person:local:envelope-reader";
+    let protection = crate::auth::store_test_principal_root_protection(dir.path(), principal);
+    let root = protection.localhost_root.clone();
+    let documents = format!("{root}/Documents");
+    let uri = format!("{documents}/plain.txt");
+    let path = seed(dir.path(), &uri, b"plain bytes");
+    let auth = make_auth_unreadable(dir.path());
+    let context = LibraryContext::from_envelope(&envelope_request(
+        principal,
+        &root,
+        json!({"mode":"stored_unprotected"}),
+    ))
+    .unwrap();
+    assert!(!crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    let revision = format!("rev:{}", hex::encode(Sha256::digest(b"plain bytes")));
+    let list = run(dir.path(), &context, json!({"op":"list", "uri":documents}));
+    assert_eq!(list["objects"][0]["uri"], uri);
+    assert_eq!(list["objects"][0]["size"], 11);
+    assert_eq!(list["objects"][0]["revision"], revision);
+    let stat = run(dir.path(), &context, json!({"op":"stat", "uri":uri}));
+    assert_eq!(stat["object"]["revision"], revision);
+    for op in ["read", "download"] {
+        let read = run(dir.path(), &context, json!({"op":op, "uri":uri}));
+        assert_eq!(decoded(&read), b"plain bytes", "{op}");
+    }
+    let written = run(
+        dir.path(),
+        &context,
+        json!({"op":"write", "uri":uri, "data":"bmV3", "if_revision":revision}),
+    );
+    assert_eq!(
+        written["object"]["revision"],
+        format!("rev:{}", hex::encode(Sha256::digest(b"new")))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    let read = run(dir.path(), &context, json!({"op":"read", "uri":uri}));
+    assert_eq!(decoded(&read), b"new");
+    assert_eq!(
+        crate::object_store::EnvelopeLibraryStore
+            .content_bound(dir.path(), &context.authority, &uri, &path)
+            .unwrap(),
+        3
+    );
+    // An encrypted object under a plaintext authority is refused, never served.
+    let sealed_uri = format!("{documents}/sealed.txt");
+    let sealed = seed(dir.path(), &sealed_uri, b"");
+    let key = [7u8; 32];
+    let key_id = crate::auth::principal_data_key_id(&key);
+    ObjectStore {
+        data_dir: dir.path(),
+        path: &sealed,
+        expected: PrincipalRootObjectExpectation {
+            principal_id: principal,
+            localhost_root: &root,
+            object_uri: &sealed_uri,
+            data_key_id: Some(&key_id),
+        },
+    }
+    .prepare_write(Some(&key), b"secret")
+    .unwrap()
+    .replace()
+    .unwrap();
+    // Without a key binding the label classifies as damaged (no key), so the
+    // canonical damaged notice refuses it.
+    let refused = context.read(dir.path(), &sealed_uri, &sealed).unwrap_err();
+    assert!(
+        is_damaged_principal_root_object(&refused),
+        "envelope under stored_unprotected was not refused as damaged: {refused:#}"
+    );
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+/// Every content entry of the envelope store for one authority and target.
+fn content_errors(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+    path: &Path,
+) -> [String; 4] {
+    let store = crate::object_store::EnvelopeLibraryStore;
+    [
+        store
+            .read(data_dir, &context.authority, uri, path)
+            .map(|_| ())
+            .unwrap_err(),
+        store
+            .read_file(data_dir, &context.authority, uri, path)
+            .map(|_| ())
+            .unwrap_err(),
+        store
+            .write(data_dir, &context.authority, uri, path, b"changed", false)
+            .unwrap_err(),
+        store
+            .content_bound(data_dir, &context.authority, uri, path)
+            .map(|_| ())
+            .unwrap_err(),
+    ]
+    .map(|error| format!("{error:#}"))
+}
+
+#[test]
+fn row_e_metadata_authority_refuses_content_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let root = "localhost://Users/stored-root";
+    let uri = format!("{root}/Documents/kept.txt");
+    let path = seed(dir.path(), &uri, b"kept");
+    let new_uri = format!("{root}/Documents/new.txt");
+    let new_path = rooted_localhost_fs_path(dir.path(), &new_uri).unwrap();
+    let context = LibraryContext::from_envelope(&envelope_request(
+        principal,
+        root,
+        json!({"mode":"metadata"}),
+    ))
+    .unwrap();
+    assert!(!crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    let before = snapshot(dir.path());
+    for (target_uri, target_path) in [(&uri, &path), (&new_uri, &new_path)] {
+        for error in content_errors(dir.path(), &context, target_uri, target_path) {
+            assert!(
+                error.contains("metadata authority cannot access object content"),
+                "{target_uri}: {error}"
+            );
+        }
+    }
+    assert!(context
+        .store
+        .write(
+            dir.path(),
+            &context.authority,
+            &new_uri,
+            &new_path,
+            b"x",
+            true
+        )
+        .is_err());
+    assert_eq!(snapshot(dir.path()), before);
+    assert!(!new_path.exists());
+}
+
+#[test]
+fn row_f_protected_authority_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let principal = "person:local:ada";
+    let root = "localhost://Users/stored-root";
+    let uri = format!("{root}/Documents/kept.txt");
+    let path = seed(dir.path(), &uri, b"kept");
+    let new_uri = format!("{root}/Documents/new.txt");
+    let new_path = rooted_localhost_fs_path(dir.path(), &new_uri).unwrap();
+    let context = LibraryContext::from_envelope(&envelope_request(
+        principal,
+        root,
+        json!({"mode":"protected", "data_key_id":format!("pdek:{}", "0a".repeat(16))}),
+    ))
+    .unwrap();
+    assert!(crate::object_store::EnvelopeLibraryStore.is_protected(&context.authority));
+    let before = snapshot(dir.path());
+    for (target_uri, target_path) in [(&uri, &path), (&new_uri, &new_path)] {
+        for error in content_errors(dir.path(), &context, target_uri, target_path) {
+            assert_eq!(
+                error,
+                crate::object_store::PROTECTED_STORE_UNAVAILABLE,
+                "{target_uri}"
+            );
+        }
+    }
+    assert_eq!(snapshot(dir.path()), before);
+    assert!(!new_path.exists());
 }
