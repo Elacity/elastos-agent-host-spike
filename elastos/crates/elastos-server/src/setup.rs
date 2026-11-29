@@ -3982,6 +3982,17 @@ fn resolve_components(
             .profiles
             .get(&profile_name)
             .ok_or_else(|| anyhow::anyhow!("Unknown profile: {}", profile_name))?;
+        // Setup reads each selected name from `external`, whose keys passed
+        // the release name rule, so a profile names only those keys.
+        if let Some(name) = profile
+            .components
+            .iter()
+            .find(|name| !manifest.external.contains_key(*name))
+        {
+            anyhow::bail!(
+                "profile {profile_name} names component {name:?}, which the release does not list"
+            );
+        }
         profile.components.clone()
     };
 
@@ -7177,6 +7188,66 @@ pub(crate) mod tests {
                 "{text}"
             );
             assert_eq!(kept(), before, "{install_path}");
+        }
+        match original {
+            Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
+            None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
+        }
+    }
+
+    /// A profile names a component the release does not list under
+    /// `external`: an absent name, a capsule-only key, or a name the Runtime
+    /// owns. Setup refuses the profile by that name, with no panic, and
+    /// writes nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_profile_naming_an_unlisted_component_is_refused_by_name() {
+        let _guard = ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"tool").unwrap();
+        let platform = detect_platform();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        let kept = || {
+            tree_snapshot(&root)
+                .into_iter()
+                .filter(|entry| !entry.contains(".elastos.install.lock"))
+                .collect::<Vec<_>>()
+        };
+        let manifest_path = root.join("components.json");
+        let original = std::env::var_os(COMPONENTS_MANIFEST_ENV);
+        std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
+        for name in [
+            "missing",
+            "registry-only",
+            ".elastos.install.lock",
+            "by-cid",
+        ] {
+            let row = serde_json::json!({"install_path": "bin/x", "platforms": {platform.clone(): {
+                "strategy": "local-copy", "source": source, "install_path": "bin/x",
+                "binary_path": "x"
+            }}});
+            let release = serde_json::json!({"external": {"x": row},
+                "capsules": {"registry-only": {"cid": "c", "sha256": "a"}},
+                "profiles": {"folder": {"components": ["x", name]}}});
+            fs::write(&manifest_path, serde_json::to_vec(&release).unwrap()).unwrap();
+            let before = kept();
+            let error = run_with_data_dir(
+                data_dir.clone(),
+                Some("folder".to_string()),
+                vec![],
+                vec![],
+                false,
+                false,
+                None,
+            )
+            .await
+            .expect_err("setup admitted a profile naming an unlisted component");
+            let refused = format!("profile folder names component {name:?}");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(kept(), before, "{name}");
         }
         match original {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
