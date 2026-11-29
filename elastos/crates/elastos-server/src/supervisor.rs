@@ -3144,6 +3144,52 @@ mod tests {
         }
     }
 
+    /// A registry names a whole support folder or the model catalogue as an
+    /// external tool's install path. The download refuses it by name: the
+    /// catalogue is not taken as the installed tool, and the catalogue, the
+    /// capsules folder and the binaries are kept.
+    #[tokio::test]
+    async fn download_external_refuses_a_support_folder_or_the_catalogue_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir_all(data.join("capsules")).unwrap();
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::write(data.join("model-catalog.json"), b"catalog").unwrap();
+        std::fs::write(data.join("capsules/install-cids.json"), b"{}").unwrap();
+        std::fs::write(data.join("bin/kept"), b"kept").unwrap();
+        let kept = || {
+            (
+                std::fs::read(data.join("model-catalog.json")).unwrap(),
+                std::fs::read(data.join("capsules/install-cids.json")).unwrap(),
+                std::fs::read(data.join("bin/kept")).unwrap(),
+                std::fs::read_dir(&data).unwrap().count(),
+            )
+        };
+        let before = kept();
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let registry: ComponentsManifest = serde_json::from_value(serde_json::json!({
+                "external": {"tool": {"platforms": {"*": {
+                    "release_path": "tool", "install_path": install_path,
+                    "checksum": format!("sha256:{}", "a".repeat(64))
+                }}}},
+                "capsules": {}, "profiles": {}
+            }))
+            .unwrap();
+            let supervisor = Supervisor::new(data.clone(), registry);
+            let error = supervisor
+                .download_external("tool", "linux-amd64")
+                .await
+                .expect_err("the supervisor took a whole support folder or the catalogue");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert_eq!(kept(), before, "{install_path}");
+        }
+    }
+
     #[tokio::test]
     async fn a_legacy_registry_install_refuses_an_explicit_cid_with_no_store_slot() {
         use sha2::Digest;

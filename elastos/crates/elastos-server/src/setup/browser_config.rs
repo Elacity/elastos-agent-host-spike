@@ -154,7 +154,7 @@ fn host_rows<'a>(
         let relative = super::resolve_install_path(component, Some(info)).ok_or_else(|| {
             anyhow::anyhow!("Browser host component '{name}' has no install path")
         })?;
-        crate::install_transaction::validate_support_path(Path::new(relative))?;
+        super::refuse_unsafe_install_path(name, relative)?;
         anyhow::ensure!(
             info.release_path
                 .as_deref()
@@ -531,7 +531,7 @@ fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Res
             // Every platform's path: an earlier release may have used another.
             for info in component.platforms.values() {
                 if let Some(relative) = super::resolve_install_path(component, Some(info)) {
-                    crate::install_transaction::validate_support_path(Path::new(relative))?;
+                    super::refuse_unsafe_install_path(name, relative)?;
                     paths.push(PathBuf::from(relative));
                 }
                 if info.binary_path.is_some() {

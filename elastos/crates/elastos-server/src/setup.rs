@@ -4686,13 +4686,24 @@ async fn refresh_support(
 
 /// Refuses, by the artifact's name, a destination outside the release support
 /// folders before a stage or the data directory joins it. The one check for a
-/// release list's install path: setup, the supervisor's download and an update
-/// plan run it before their first write. The Browser image keeps its pinned folder.
+/// release list's install path: setup, the supervisor's download, an update
+/// plan and stage, and the Browser host rows run it before their first write.
+/// An artifact lies inside a support folder: never a whole folder such as
+/// `capsules` or `bin`, nor the model catalogue. The Browser image keeps its
+/// pinned folder.
 pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyhow::Result<()> {
     if name == browser_vm_image::NAME && install_path == browser_vm_image::INSTALL_PATH {
         return Ok(());
     }
-    crate::install_transaction::validate_support_path(Path::new(install_path))
+    let path = Path::new(install_path);
+    crate::install_transaction::validate_support_path(path)
+        .and_then(|()| {
+            anyhow::ensure!(
+                path.components().count() >= 2,
+                "unsafe release support path"
+            );
+            Ok(())
+        })
         .with_context(|| format!("{name} install path {install_path} is refused"))
 }
 
@@ -5011,7 +5022,7 @@ pub(crate) async fn stage_update_support(
             assets.push((PathBuf::from(path), info, true));
         }
         for (relative, asset, metadata) in assets {
-            crate::install_transaction::validate_support_path(&relative)?;
+            refuse_unsafe_install_path(name, &relative.to_string_lossy())?;
             let row = records.next.row(name, asset)?;
             // One line per fetched asset; unchanged support is never named here.
             println!(
@@ -7022,6 +7033,76 @@ pub(crate) mod tests {
             );
             assert!(!root.join("escape").exists(), "{install_path}");
             assert!(!absolute.exists(), "{install_path}");
+        }
+        match original {
+            Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
+            None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
+        }
+    }
+
+    /// A release list names a whole support folder or the model catalogue as a
+    /// component's install path. Setup refuses it by name before its first
+    /// write: the catalogue, the capsules folder and the binaries are kept, and
+    /// the component listed before it is not installed.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn setup_refuses_a_support_folder_or_the_catalogue_as_an_install_path() {
+        let _guard = ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"tool").unwrap();
+        let platform = detect_platform();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("capsules")).unwrap();
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::write(data_dir.join("model-catalog.json"), b"catalog").unwrap();
+        fs::write(data_dir.join("capsules/install-cids.json"), b"{}").unwrap();
+        fs::write(data_dir.join("bin/kept"), b"kept").unwrap();
+        // Setup's writer lock is the one file it takes before its checks.
+        let kept = || {
+            tree_snapshot(&data_dir)
+                .into_iter()
+                .filter(|entry| !entry.starts_with(".elastos.install.lock"))
+                .collect::<Vec<_>>()
+        };
+        let manifest_path = root.join("components.json");
+        let original = std::env::var_os(COMPONENTS_MANIFEST_ENV);
+        std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let row = |path: &str| {
+                serde_json::json!({"install_path": path, "platforms": {platform.clone(): {
+                    "strategy": "local-copy", "source": source, "install_path": path
+                }}})
+            };
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "external": {"first": row("bin/first"), "tool": row(install_path)},
+                    "profiles": {"folder": {"components": ["first", "tool"]}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let before = kept();
+            let result = run_with_data_dir(
+                data_dir.clone(),
+                Some("folder".to_string()),
+                vec![],
+                vec![],
+                false,
+                false,
+                None,
+            )
+            .await;
+            let error = result.expect_err("setup replaced a whole support folder or the catalogue");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert_eq!(kept(), before, "{install_path}");
         }
         match original {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
@@ -10472,6 +10553,44 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("capsule registry must be empty"));
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A whole support folder or the model catalogue is never one row's
+        // destination: the stage and the CLI refresh refuse it by name before
+        // a fetch, and nothing in the data directory changes.
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let mut moved = next.clone();
+            moved["install_path"] = serde_json::json!(install_path);
+            let update = UpdateRecords {
+                installed: records(&current, None),
+                next: crate::capsule_record::Admission::listing(records(&moved, None)),
+            };
+            let before = tree_snapshot(temp.path());
+            let error = stage_update_support(
+                temp.path(),
+                &manifest(&current),
+                &manifest(&moved),
+                "darwin-arm64",
+                &update,
+                &fetch,
+                &mut Owner,
+            )
+            .await
+            .expect_err("the stage took a whole support folder or the catalogue");
+            let refused = format!("fixture-provider install path {install_path} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = refresh_installed_components_for_update(
+                temp.path(),
+                Some(&manifest(&current)),
+                &manifest(&moved),
+                "darwin-arm64",
+                &update,
+            )
+            .await
+            .expect_err("the refresh took a whole support folder or the catalogue");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(tree_snapshot(temp.path()), before, "{install_path}");
+        }
+        assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -11888,6 +12007,38 @@ pub(crate) mod tests {
             );
             assert!(!root.join("escape").exists(), "{install_path}");
             assert!(!absolute.exists(), "{install_path}");
+        }
+    }
+
+    /// A release without capsule records names a whole support folder or the
+    /// model catalogue as an artifact's install path. The plan check refuses it
+    /// by name before the first write: the catalogue, the capsules folder and
+    /// the binaries are kept.
+    #[tokio::test]
+    async fn a_release_without_records_refuses_a_support_folder_or_the_catalogue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let data_dir = root.join("data");
+        let source = root.join("new-binary");
+        fs::write(&source, b"new-binary").unwrap();
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::create_dir_all(data_dir.join("capsules")).unwrap();
+        fs::write(data_dir.join("bin/tool"), b"old-binary").unwrap();
+        fs::write(data_dir.join("model-catalog.json"), b"catalog").unwrap();
+        fs::write(data_dir.join("capsules/install-cids.json"), b"{}").unwrap();
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let old = serde_json::json!({"external": {
+                "tool": unpinned_component(&source, "bin/tool", "0.1.0")
+            }, "capsules": {}, "profiles": {}});
+            let new = serde_json::json!({"external": {
+                "tool": unpinned_component(&source, install_path, "0.2.0")
+            }, "capsules": {}, "profiles": {}});
+            let text = refused_unpinned_refresh(&data_dir, old, new).await;
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
         }
     }
 
