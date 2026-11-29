@@ -9461,8 +9461,43 @@ pub(crate) mod tests {
     /// A v1 bridge future runs on the `spawn_blocking` thread that called it.
     /// That thread has a runtime handle entered, so a choice made by
     /// `Handle::try_current` would add a thread for the call.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+    ///
+    /// The thread count is for the whole process, and other tests start
+    /// threads at any time. So the measurement runs in a fresh process of
+    /// this test binary with only this test selected: every thread there
+    /// belongs to this test, and any thread the bridge starts is counted.
+    #[test]
+    fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+        const CHILD: &str = "ELASTOS_TEST_V1_BRIDGE_THREAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let qualified = concat!(
+                module_path!(),
+                "::v1_bridge_on_a_blocking_thread_adds_no_thread"
+            );
+            let name = qualified.split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--color", "never"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "the measuring process failed or did not run the test\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(v1_bridge_on_a_blocking_thread_measured());
+    }
+
+    async fn v1_bridge_on_a_blocking_thread_measured() {
         let handle = tokio::runtime::Handle::current();
         let joined = tokio::task::spawn_blocking(move || {
             assert!(
