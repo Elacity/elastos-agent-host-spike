@@ -845,9 +845,10 @@ where
     let lock = home_async_lock(data_dir, "finish");
     let _held = lock.lock().await;
     let stop_first = matches!(request.cause, "agents off" | "agent off");
-    // Retire keeps this guard until the tombstone is stored. Off writes its
-    // flag inside `stop` before the guard returns to the caller.
-    let gate = if stop_first || request.cause == "retire" {
+    // The hold refuses new Starts and is not a lock, so `stop` may wait on a
+    // launch turn (lock order at `StartEpoch`). Retire keeps it until the
+    // tombstone is stored. Off writes its flag inside `stop`.
+    let hold = if stop_first || request.cause == "retire" {
         let agent = if request.cause == "agents off" {
             None
         } else {
@@ -870,7 +871,7 @@ where
         Err(error) if stop_is_a_refusal(&error) => {
             if request.idle_ok {
                 settle_idle_stop(data_dir, request);
-                return Ok((empty_end(), gate));
+                return Ok((empty_end(), hold));
             }
             return Err(error);
         }
@@ -939,7 +940,7 @@ where
     if let Some(error) = plan_close {
         recorded_plan_close(Err::<usize, _>(error))?;
     }
-    Ok((report, gate))
+    Ok((report, hold))
 }
 
 /// The listener task panicked. Owe each live session, end it, and sign the
@@ -1053,7 +1054,9 @@ pub(super) async fn agents_disable(
         },
     )
     .await;
-    let (ended, _gate) = match ended {
+    // The off flag is written, so the hold ends here, before the confirm
+    // lock below.
+    let (ended, _) = match ended {
         Ok(ended) => ended,
         Err(error) => {
             crate::resource_bridge::notify_plan_waiters();
@@ -1142,17 +1145,18 @@ pub(super) async fn agents_retire(
         // sequence without its audit event and appends the retire row once.
         // This route still answers "agent is already retired" on that call.
         //
-        // The start gate is held from the stop through that tombstone. A
-        // Start cannot register in the gap. The gate is not one of the three
-        // locks above, and it is dropped when the guest is still stopping.
+        // A hold from before the stop through that tombstone refuses new
+        // Starts, and a Start already loading fails at registration. The hold
+        // is not a lock (lock order at `StartEpoch`), and it is dropped when
+        // the guest is still stopping.
         crate::agents::list(&state.data_dir, &owner.caller())?;
         crate::agents::stored_agent_for_stop(
             &state.data_dir,
             &owner.principal.principal_id,
             &request.agent_id,
         )?;
-        let (ended, gate) = end_live_agent(&state.data_dir, &request.agent_id).await?;
-        let _gate = gate;
+        let (ended, hold) = end_live_agent(&state.data_dir, &request.agent_id).await?;
+        let _hold = hold;
         if ended.iter().any(|(_, result)| *result == "stopping") {
             return Err(Refused("this agent is still stopping; wait".to_string()).into());
         }
@@ -1164,8 +1168,8 @@ pub(super) async fn agents_retire(
         crate::resource_bridge::notify_plan_waiters();
         // A test holds the route after Stop and before the tombstone. The
         // product path does not wait.
-        #[cfg(all(test, unix, feature = "prototype-agents"))]
-        pause_retire_gap(&state.data_dir).await;
+        #[cfg(all(test, unix))]
+        pause_route(&state.data_dir, "retire-gap").await;
         crate::agents::retire(
             &state.data_dir,
             &owner.caller(),
@@ -1191,7 +1195,7 @@ pub(super) async fn end_live_agent(
     let owner = owner_signer(data_dir, agent_id, "retire")?;
     let data = data_dir.to_path_buf();
     let agent = agent_id.to_string();
-    let (report, gate) = finish_live_stop(
+    let (report, hold) = finish_live_stop(
         data_dir,
         &StopRequest {
             actor: Some(&owner),
@@ -1207,10 +1211,12 @@ pub(super) async fn end_live_agent(
             let data = data.clone();
             let agent = agent.clone();
             async move {
-                // No capsule yet: a loading Start holds the launch turn and
-                // needs this gate to register. Stop takes that turn, so it
-                // runs only when a session is already live.
-                if !agent_has_live_session(&data, &agent).await {
+                // No capsule: nothing to stop. A Start still loading fails
+                // at registration under the hold, so Stop need not wait for
+                // its launch turn. With no watched runtime this process sees
+                // no capsule, so Stop asks the Runtime.
+                let watched = !crate::api::agent_plane::watched_runtimes(&data).is_empty();
+                if watched && !agent_has_live_session(&data, &agent).await {
                     let open = open_plan_sessions(&data, &agent);
                     if open.is_empty() {
                         return plain_end(empty_end());
@@ -1232,7 +1238,7 @@ pub(super) async fn end_live_agent(
             .into_iter()
             .map(|run| (run.session_id, run.result))
             .collect(),
-        gate,
+        hold,
     ))
 }
 
@@ -1290,15 +1296,16 @@ async fn stop_one_agent_for_off(
 ) -> anyhow::Result<LiveEnd> {
     let data = data_dir.to_path_buf();
     let agent = agent_id.to_string();
-    let prior = match crate::api::agent_plane::plane_runtime(&data) {
+    let plane = crate::api::agent_plane::plane_runtime(&data);
+    let prior = match plane.as_ref() {
         Some(runtime) => runtime.live_sessions_for_agent(&agent).await,
         None => Vec::new(),
     };
     crate::api::agent_plane::revoke_agent_grants(&data, &agent).await;
-    // The Off gate is already held. A loading Start has no capsule, holds the
-    // launch turn, and takes the gate at registration. Stopping here would
-    // wait on that turn while the Start waits on the gate.
-    if prior.is_empty() {
+    // No capsule: nothing to stop. A Start still loading fails at
+    // registration under the Off hold, so Stop need not wait for its turn.
+    // With no plane this process sees no capsule, so Stop asks the Runtime.
+    if prior.is_empty() && plane.is_some() {
         let open = open_plan_sessions(&data, &agent);
         if open.is_empty() {
             return Ok(empty_end());
@@ -1316,7 +1323,7 @@ async fn stop_one_agent_for_off(
     if !outcome.stopped.is_empty() || !outcome.stopping.is_empty() {
         return Ok(live_end(&agent, outcome));
     }
-    let Some(runtime) = crate::api::agent_plane::plane_runtime(&data) else {
+    let Some(runtime) = plane else {
         return Ok(empty_end());
     };
     let mut built = super::gateway_home_runtime::RuntimeAgentStop::default();
@@ -1836,7 +1843,7 @@ async fn agent_has_live_session(data_dir: &std::path::Path, agent_id: &str) -> b
 /// the admin who demoted or revoked. Open asks and plans close as `cause`.
 /// Every agent of this owner is bumped first, including one with no live
 /// session, so a Start that is still loading re-checks the owner's authority
-/// when it registers. The bump is dropped before Stop. Stop then runs only
+/// when it registers. The hold is dropped before Stop. Stop then runs only
 /// when a session is already live. A build without agents has nothing to do.
 pub(in crate::api) async fn stop_agents_after_admin_lost(
     data_dir: &std::path::Path,
@@ -1858,9 +1865,8 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
         // finish and leave Stop with no session, so the denial is inside Stop.
         let _ = crate::api::gateway::close_owner_open_plans(data_dir, &agent_id, cause);
         // A Start inside registration holds the gate, so this waits until that
-        // check has read the owner's authority. A Start still loading does not
-        // hold the gate; the bump makes its registration fail. The guard is
-        // dropped before Stop, which takes the launch turn.
+        // check has read the owner's authority. A Start still loading reads
+        // it again at registration. The hold ends here, before Stop.
         drop(crate::api::agent_plane::hold_off(data_dir, Some(&agent_id)).await);
         if !agent_has_live_session(data_dir, &agent_id).await {
             continue;
@@ -2034,7 +2040,7 @@ async fn stop_agent(
     }
     let data = state.data_dir.clone();
     let agent = request.agent_id.clone();
-    let (ended, _gate) = finish_live_stop(
+    let (ended, _) = finish_live_stop(
         &state.data_dir,
         &StopRequest {
             actor: Some(&owner),
@@ -2107,54 +2113,58 @@ pub(crate) mod tests {
         let name: fn(&std::path::Path) = super::fail_next_agent_audit;
         let _ = name;
     }
+
+    #[test]
+    fn the_route_pause_is_named() {
+        let arm: fn(&std::path::Path, &'static str) -> super::RoutePause = super::arm_route_pause;
+        let _ = arm;
+    }
 }
 
-/// One retire is held after Stop and before the tombstone.
-#[cfg(all(test, unix, feature = "prototype-agents"))]
-struct RetireGap {
-    entered: std::sync::Arc<tokio::sync::Notify>,
-    release: std::sync::Arc<tokio::sync::Notify>,
-}
+/// One route of this Home held at a named point: `retire-gap` is after
+/// Retire's Stop and before its tombstone, `runtime-stop` is before the
+/// Runtime stop hop.
+#[cfg(all(test, unix))]
+type RoutePauses = std::collections::HashMap<(std::path::PathBuf, &'static str), RoutePause>;
 
-#[cfg(all(test, unix, feature = "prototype-agents"))]
-static RETIRE_GAPS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, RetireGap>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+#[cfg(all(test, unix))]
+static ROUTE_PAUSES: std::sync::LazyLock<std::sync::Mutex<RoutePauses>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(RoutePauses::new()));
 
-/// The test waits on `entered` and releases the tombstone write.
-#[cfg(all(test, unix, feature = "prototype-agents"))]
-pub(crate) struct RetireGapPause {
+/// The test waits on `entered` and then releases the route.
+#[cfg(all(test, unix))]
+pub(crate) struct RoutePause {
     pub(crate) entered: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) release: std::sync::Arc<tokio::sync::Notify>,
 }
 
-/// Arm the pause for the next retire of this Home.
-#[cfg(all(test, unix, feature = "prototype-agents"))]
-pub(crate) fn arm_retire_gap(data_dir: &std::path::Path) -> RetireGapPause {
+/// Arm the pause for the next route of this Home that reaches `point`.
+#[cfg(all(test, unix))]
+pub(crate) fn arm_route_pause(data_dir: &std::path::Path, point: &'static str) -> RoutePause {
     let entered = std::sync::Arc::new(tokio::sync::Notify::new());
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
-    RETIRE_GAPS
+    ROUTE_PAUSES
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .insert(
-            data_dir.to_path_buf(),
-            RetireGap {
+            (data_dir.to_path_buf(), point),
+            RoutePause {
                 entered: std::sync::Arc::clone(&entered),
                 release: std::sync::Arc::clone(&release),
             },
         );
-    RetireGapPause { entered, release }
+    RoutePause { entered, release }
 }
 
-#[cfg(all(test, unix, feature = "prototype-agents"))]
-async fn pause_retire_gap(data_dir: &std::path::Path) {
-    let gap = RETIRE_GAPS
+#[cfg(all(test, unix))]
+pub(super) async fn pause_route(data_dir: &std::path::Path, point: &'static str) {
+    let pause = ROUTE_PAUSES
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .remove(data_dir);
-    if let Some(gap) = gap {
-        gap.entered.notify_one();
-        gap.release.notified().await;
+        .remove(&(data_dir.to_path_buf(), point));
+    if let Some(pause) = pause {
+        pause.entered.notify_one();
+        pause.release.notified().await;
     }
 }
 

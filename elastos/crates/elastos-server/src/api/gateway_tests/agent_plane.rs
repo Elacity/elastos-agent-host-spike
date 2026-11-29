@@ -3642,8 +3642,7 @@ async fn a_start_during_retire_is_not_running_when_retire_returns() {
     let agent = home.create_agent("Retiring", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
     let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
-    let load = runtime.arm_live_run_await("load");
-    let gap = super::super::gateway_agents::arm_retire_gap(&home.data);
+    let gap = super::super::gateway_agents::arm_route_pause(&home.data, "retire-gap");
     let addr = gateway.addr.clone();
     let token = system_token(&home);
     let retire_agent = agent.clone();
@@ -3666,57 +3665,69 @@ async fn a_start_during_retire_is_not_running_when_retire_returns() {
         &home.context,
     )
     .unwrap();
-    let launch_url = gateway.agent_url.clone();
-    let launch_secret = gateway.secret.clone();
-    let launch_dir = dir.clone();
-    let launch_agent = agent.clone();
-    let mut launch = tokio::spawn(async move {
-        post_launch(
-            &launch_url,
-            &launch_secret,
-            &launch_dir,
-            &launch_agent,
-            &grant,
-        )
+    // Retire's hold refuses this Start at once, while the tombstone is still
+    // unwritten. It neither loads nor waits for the tombstone.
+    let (launch_status, launch_body) = tokio::time::timeout(
+        Duration::from_secs(20),
+        post_launch(&gateway.agent_url, &gateway.secret, &dir, &agent, &grant),
+    )
+    .await
+    .expect("a start during retire waited for the tombstone");
+    assert_ne!(launch_status, 200, "{launch_body}");
+    assert!(
+        launch_body.contains("being turned off, retired or stopped"),
+        "{launch_body}"
+    );
+    gap.release.notify_one();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(20), retired)
         .await
-    });
-    let reached_load = tokio::time::timeout(Duration::from_secs(8), load.entered.notified()).await;
-    if reached_load.is_ok() {
-        load.release.notify_one();
-        let early = tokio::time::timeout(Duration::from_secs(20), &mut launch).await;
-        gap.release.notify_one();
-        let (status, body) = tokio::time::timeout(Duration::from_secs(20), retired)
-            .await
-            .expect("retire did not finish")
-            .expect("retire task");
-        assert_eq!(status, 200, "{body}");
-        let (launch_status, launch_body) = early
-            .expect("the start did not finish during retire")
-            .expect("start task");
-        assert_ne!(
-            launch_status, 200,
-            "a start registered while retire was writing the tombstone: {launch_body}"
-        );
-    } else {
-        load.release.notify_one();
-        gap.release.notify_one();
-        let (status, body) = tokio::time::timeout(Duration::from_secs(20), retired)
-            .await
-            .expect("retire did not finish")
-            .expect("retire task");
-        assert_eq!(status, 200, "{body}");
-        let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(20), launch)
-            .await
-            .expect("the start did not finish")
-            .expect("start task");
-        assert_ne!(launch_status, 200, "{launch_body}");
-    }
+        .expect("retire did not finish")
+        .expect("retire task");
+    assert_eq!(status, 200, "{body}");
     let running = runtime
         .list_capsules()
         .await
         .iter()
         .any(|info| info.ended_at.is_none());
     assert!(!running, "a session was running after retire returned");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_start_loading_when_retire_begins_is_refused_and_retire_answers() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Loading", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let load = runtime.arm_live_run_await("load");
+    let started = spawn_post_launch(&home, &gateway, &dir, &agent);
+    tokio::time::timeout(Duration::from_secs(20), load.entered.notified())
+        .await
+        .expect("the start did not reach load");
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(15),
+        post_json(
+            &gateway.addr,
+            &system_token(&home),
+            "/api/apps/system/agents/retire",
+            &json!({ "agent_id": agent }).to_string(),
+        ),
+    )
+    .await
+    .expect("retire waited on a start that was loading");
+    assert_eq!(status, 200, "{body}");
+    load.release.notify_one();
+    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(15), started)
+        .await
+        .expect("the loading start did not finish")
+        .expect("start task");
+    assert_ne!(launch_status, 200, "{launch_body}");
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(!running, "a loading start registered after retire");
     gateway.shutdown().await;
 }
 
@@ -3790,6 +3801,254 @@ async fn a_stopping_audit_row_is_not_the_kept_stop() {
     .unwrap();
     let kept = crate::agent_record_audit::signed_stop_kept(&home.data, session).unwrap();
     assert!(!kept, "a stopping row counted as the finished stop");
+}
+
+/// A Start straight to the agent plane with a fresh grant, as its own task.
+fn spawn_post_launch(
+    home: &Home,
+    gateway: &Gateway,
+    dir: &Path,
+    agent: &str,
+) -> tokio::task::JoinHandle<(u16, String)> {
+    let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+        &home.data,
+        agent,
+        HOST,
+        &home.context,
+    )
+    .unwrap();
+    let url = gateway.agent_url.clone();
+    let secret = gateway.secret.clone();
+    let dir = dir.to_path_buf();
+    let agent = agent.to_string();
+    tokio::spawn(async move { post_launch(&url, &secret, &dir, &agent, &grant).await })
+}
+
+/// A failed `agent off` stop owed for this agent, as a stop whose Runtime
+/// hop failed leaves it. The next confirm retries it under cause `agent off`.
+fn owe_failed_agent_off(home: &Home, agent: &str) {
+    crate::agent_record_audit::append_agent_row(
+        &home.data,
+        elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: format!("audit:failed-off-{agent}"),
+            event_type: "agent.stopped".to_string(),
+            principal_id: Some(home.owner.clone()),
+            proof_binding_id: Some(home.proof.clone()),
+            session_id: None,
+            challenge_id: None,
+            capsule_id: Some(HOST.to_string()),
+            result: "failed".to_string(),
+            reason: json!({ "agent_id": agent, "cause": "agent off" }).to_string(),
+            occurred_at: 1,
+            signer_did: None,
+            signature: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        crate::agent_record_audit::latest_failed_agent_stops(&home.data)
+            .iter()
+            .any(|stop| stop.agent_id == agent),
+        "the failed agent off is owed"
+    );
+}
+
+async fn wait_live_run_released(runtime: &crate::runtime::Runtime, agent: &str) {
+    for _ in 0..500 {
+        if !runtime.agent_live_run_held(agent) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the first session kept its live run");
+}
+
+#[tokio::test]
+async fn an_off_hold_refuses_starts_and_keeps_no_lock() {
+    use crate::api::agent_plane::{hold_off, starts_closed};
+    let home = Home::open();
+    let first = hold_off(&home.data, Some("agent-a")).await;
+    let second = tokio::time::timeout(
+        Duration::from_secs(5),
+        hold_off(&home.data, Some("agent-a")),
+    )
+    .await
+    .expect("a hold kept the start gate");
+    assert!(starts_closed(&home.data, "agent-a"));
+    assert!(!starts_closed(&home.data, "agent-b"));
+    drop(first);
+    assert!(
+        starts_closed(&home.data, "agent-a"),
+        "the first hold to end reopened Starts under the second"
+    );
+    drop(second);
+    assert!(!starts_closed(&home.data, "agent-a"));
+    let plane = hold_off(&home.data, None).await;
+    assert!(starts_closed(&home.data, "agent-b"));
+    drop(plane);
+    assert!(!starts_closed(&home.data, "agent-b"));
+}
+
+/// Round 5 kept the Off gate from Agents Off into the confirm, whose retry
+/// of a failed `agent off` took that same gate again and never answered.
+#[tokio::test]
+async fn agents_off_answers_with_a_failed_agent_off_owed() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Owed", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    owe_failed_agent_off(&home, &agent);
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(15),
+        home_http(
+            &gateway.addr,
+            &system_token(&home),
+            reqwest::Method::POST,
+            "/api/apps/system/agents/disable",
+        ),
+    )
+    .await
+    .expect("agents off hung on a failed agent off row");
+    assert_eq!(status, 200, "{body}");
+    assert!(!crate::agents::home_enabled(&home.data));
+    gateway.shutdown().await;
+}
+
+/// Round 5 retried a failed `agent off` with the Off gate held across the
+/// Runtime stop, which waits on the launch turn of a Start still loading,
+/// while that Start waits on the gate to register.
+#[tokio::test]
+async fn a_failed_agent_off_retry_does_not_deadlock_a_loading_start() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Retry", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let load = runtime.arm_live_run_await("load");
+    let started = spawn_post_launch(&home, &gateway, &dir, &agent);
+    tokio::time::timeout(Duration::from_secs(20), load.entered.notified())
+        .await
+        .expect("the start did not reach load");
+    owe_failed_agent_off(&home, &agent);
+    let stop = super::super::gateway_agents::arm_route_pause(&home.data, "runtime-stop");
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let listed = tokio::spawn(async move {
+        home_http(
+            &addr,
+            &token,
+            reqwest::Method::GET,
+            "/api/apps/system/agents",
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), stop.entered.notified())
+        .await
+        .expect("the retry did not reach its stop");
+    stop.release.notify_one();
+    load.release.notify_one();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(15), listed)
+        .await
+        .expect("the retry deadlocked against a loading start")
+        .expect("list task");
+    assert_eq!(status, 200, "{body}");
+    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(15), started)
+        .await
+        .expect("the loading start deadlocked against the retry")
+        .expect("start task");
+    assert_ne!(launch_status, 200, "{launch_body}");
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(!running, "a start registered under the agent off retry");
+    gateway.shutdown().await;
+}
+
+/// The route sees a live session, then that session ends before the route's
+/// Stop reaches the Runtime. A second Start, admitted before the route began,
+/// loads under its launch turn. Round 5 held the gate across that Stop, which
+/// waits on the turn, while the Start waited on the gate to register.
+async fn a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(retire: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Turn", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let first = home.launch(&agent, &dir).await;
+    let mut up = false;
+    for _ in 0..50 {
+        if capsule_live(&gateway.agent_url, &gateway.secret, &first).await {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(up, "the first session is up");
+    let admitted = runtime.arm_live_run_await("admitted");
+    let started = spawn_post_launch(&home, &gateway, &dir, &agent);
+    tokio::time::timeout(Duration::from_secs(20), admitted.entered.notified())
+        .await
+        .expect("the second start did not read the gate");
+    let load = runtime.arm_live_run_await("load");
+    let stop = super::super::gateway_agents::arm_route_pause(&home.data, "runtime-stop");
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let route_agent = agent.clone();
+    let routed = tokio::spawn(async move {
+        let (path, body) = if retire {
+            (
+                "/api/apps/system/agents/retire",
+                json!({ "agent_id": route_agent }),
+            )
+        } else {
+            (
+                "/api/apps/system/agents/activate",
+                json!({ "agent_id": route_agent, "active": false }),
+            )
+        };
+        post_json(&addr, &token, path, &body.to_string()).await
+    });
+    tokio::time::timeout(Duration::from_secs(20), stop.entered.notified())
+        .await
+        .expect("the route did not reach its stop");
+    runtime
+        .stop_capsule_with_reason(&first, "owner")
+        .await
+        .expect("the first session stops");
+    wait_live_run_released(&runtime, &agent).await;
+    admitted.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), load.entered.notified())
+        .await
+        .expect("the second start did not load");
+    load.release.notify_one();
+    stop.release.notify_one();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(15), routed)
+        .await
+        .expect("the route deadlocked against a loading start")
+        .expect("route task");
+    assert_eq!(status, 200, "{body}");
+    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(15), started)
+        .await
+        .expect("the loading start deadlocked against the route")
+        .expect("start task");
+    assert_ne!(launch_status, 200, "{launch_body}");
+    let running = runtime
+        .list_capsules()
+        .await
+        .iter()
+        .any(|info| info.ended_at.is_none());
+    assert!(!running, "a start registered under the route's hold");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn retire_does_not_deadlock_a_start_loading_after_the_session_ends() {
+    a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(true).await;
+}
+
+#[tokio::test]
+async fn agent_off_does_not_deadlock_a_start_loading_after_the_session_ends() {
+    a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(false).await;
 }
 
 #[tokio::test]

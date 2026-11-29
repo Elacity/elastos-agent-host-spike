@@ -297,6 +297,26 @@ struct AgentModelCeiling {
 
 /// The start/stop gate for one Runtime: the plane generation and one
 /// generation per agent. Off bumps a generation while it holds the mutex.
+///
+/// Lock order for starting and stopping agents. Every path takes these in
+/// this order, and none waits on an earlier one while it holds a later one:
+///
+/// 1. the gateway's Home locks: `confirm`, then `finish`, then the plane's
+///    `home_gate`;
+/// 2. one agent's launch turn (`launch_turns`);
+/// 3. this gate (`hold_off` takes every gate of one Home in address order);
+/// 4. `agent_launches`, then `stop_marks`, then `live_runs`; the registry;
+///    the agent file lock and the auth lock.
+///
+/// The launch turn comes before this gate because a Start holds its turn
+/// while it loads and takes the gate to register. So the gate is held only
+/// for short steps that wait on nothing above it: reading or raising a
+/// generation, the `refuse_start` read, and registration. Nothing keeps the
+/// gate across a Stop, a record write or a gateway lock. Off, Retire and a
+/// plane stop call `hold_off`, which raises the generation and marks this
+/// Home's Starts refused under the gate, then lets the gate go. The value it
+/// returns keeps new Starts refused until the off flag or the tombstone is
+/// written; it is not a lock, so a Stop under it can wait on a launch turn.
 #[derive(Default)]
 pub(crate) struct StartEpoch {
     plane: u64,
@@ -412,10 +432,11 @@ pub struct Runtime {
     /// a turn.
     live_runs: Arc<StdMutex<AgentLiveRuns>>,
     launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
-    /// Off holds this gate, raises the plane or one agent's generation, and
-    /// writes the off flag before it lets the gate go. A Start reads the
-    /// generation under the gate, loads outside it, and registers under the
-    /// gate only when that generation and the on flag are unchanged.
+    /// Off takes this gate, raises the plane or one agent's generation and
+    /// marks new Starts refused, then lets the gate go before it stops. A
+    /// Start reads the generation under the gate, loads outside it, and
+    /// registers under the gate only when that generation and the on flag
+    /// are unchanged. The lock order is at [`StartEpoch`].
     /// Every in-flight Start for one id keeps its own note. Dropping one
     /// does not erase the others.
     start_epoch: Arc<tokio::sync::Mutex<StartEpoch>>,

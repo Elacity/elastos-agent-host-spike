@@ -881,6 +881,8 @@ pub(super) async fn stop_runtime_agent(
     data_dir: &FsPath,
     agent_id: &str,
 ) -> anyhow::Result<RuntimeAgentStop> {
+    #[cfg(all(test, unix))]
+    super::gateway_agents::pause_route(data_dir, "runtime-stop").await;
     stop_runtime_agent_rows(data_dir, agent_id, None, None).await
 }
 

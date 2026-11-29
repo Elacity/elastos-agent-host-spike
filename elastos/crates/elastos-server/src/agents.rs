@@ -176,6 +176,11 @@ pub(crate) fn refuse_start(data_dir: &Path, agent_id: &str) -> Option<String> {
     if !agent.active {
         return Some(format!("agent '{agent_id}' cannot start: {NOT_ACTIVE}"));
     }
+    // An Off, a Retire or a plane stop of this Home is under way. Its flag or
+    // tombstone is not written yet, and this read is under the start gate.
+    if crate::api::agent_plane::starts_closed(data_dir, agent_id) {
+        return Some(format!("agent '{agent_id}' cannot start: {BEING_STOPPED}"));
+    }
     // Admission already required an admin owner. Registration reads it again,
     // under the start gate, so a demotion or last-passkey revocation that
     // landed while this Start was loading is refused here.
@@ -2170,6 +2175,7 @@ fn pause_agent_writer(data_dir: &Path, point: &str) {
 const NO_SUCH_AGENT: &str = "the caller owns no agent with that id";
 pub(crate) const ALREADY_RETIRED: &str = "agent is already retired";
 pub(crate) const NOT_ACTIVE: &str = "agent is off until its owner turns it on";
+const BEING_STOPPED: &str = "agent is being turned off, retired or stopped";
 
 /// Renames one of the caller's agents. The display name and `updated_at`
 /// are the only fields that change. The same name writes nothing. A retired

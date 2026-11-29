@@ -189,8 +189,8 @@ impl AgentPlane {
     /// and closes its pending plans, then stop the listener. The report says
     /// whether that session actually ended and whether a plan effect is still
     /// in flight. A caller signs `ok` only from those two facts.
-    /// Tests call this directly. The routes hold the gate themselves and call
-    /// [`Self::shutdown_held`].
+    /// Tests call this directly. The routes take [`hold_off`] themselves and
+    /// call [`Self::shutdown_held`].
     #[cfg(all(test, unix))]
     pub(crate) async fn shutdown(self) -> Vec<EndedGuest> {
         let _hold = hold_off(&self.data_dir, None).await;
@@ -588,15 +588,70 @@ pub(crate) fn arm_off_window(data_dir: &Path) -> OffWindowPause {
     OffWindowPause { entered, release }
 }
 
-/// The start/stop gate for every runtime this Home is still watching.
-/// The guards stay until this value is dropped.
+/// Starts one Home refuses while an Off, a Retire or a plane stop is under
+/// way. `plane` counts holds of the whole plane, `agents` holds of one agent.
+/// Counted, so the first of two holds to end does not reopen Starts.
+#[derive(Default)]
+struct ClosedStarts {
+    plane: usize,
+    agents: HashMap<String, usize>,
+}
+
+static CLOSED_STARTS: OnceLock<Mutex<HashMap<PathBuf, ClosedStarts>>> = OnceLock::new();
+
+fn closed_starts() -> std::sync::MutexGuard<'static, HashMap<PathBuf, ClosedStarts>> {
+    CLOSED_STARTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+/// Whether an [`OffHold`] of this Home refuses a Start of `agent_id`. The
+/// Start reads it under the start gate, inside `refuse_start`.
+pub(crate) fn starts_closed(data_dir: &Path, agent_id: &str) -> bool {
+    closed_starts().get(data_dir).is_some_and(|closed| {
+        closed.plane > 0 || closed.agents.get(agent_id).is_some_and(|count| *count > 0)
+    })
+}
+
+/// New Starts of this Home, or of one agent, stay refused until this value
+/// is dropped. It holds no lock: the start gate was let go when it was made,
+/// so a Stop under it may wait on a launch turn. The lock order is at
+/// [`crate::runtime::StartEpoch`].
 pub(crate) struct OffHold {
-    _guards: Vec<tokio::sync::OwnedMutexGuard<crate::runtime::StartEpoch>>,
+    data_dir: PathBuf,
+    agent_id: Option<String>,
+}
+
+impl Drop for OffHold {
+    fn drop(&mut self) {
+        let mut map = closed_starts();
+        let Some(closed) = map.get_mut(&self.data_dir) else {
+            return;
+        };
+        match self.agent_id.as_deref() {
+            Some(agent_id) => {
+                if let Some(count) = closed.agents.get_mut(agent_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        closed.agents.remove(agent_id);
+                    }
+                }
+            }
+            None => closed.plane = closed.plane.saturating_sub(1),
+        }
+        if closed.plane == 0 && closed.agents.is_empty() {
+            map.remove(&self.data_dir);
+        }
+    }
 }
 
 /// Take this Home's start gate, then any watched runtime gate that is not
 /// that one, in address order. Bump the plane generation or one agent's
-/// generation. The caller writes the off flag before dropping the hold.
+/// generation and mark new Starts refused, then let every gate go. A Start
+/// that read the old generation fails at registration. A Start that opens
+/// later is refused until the returned hold is dropped, after the caller
+/// has written the off flag or the tombstone.
 pub(crate) async fn hold_off(data_dir: &Path, agent_id: Option<&str>) -> OffHold {
     let mut epochs = vec![home_start_epoch(data_dir)];
     for runtime in watched_runtimes(data_dir) {
@@ -611,7 +666,18 @@ pub(crate) async fn hold_off(data_dir: &Path, agent_id: Option<&str>) -> OffHold
     for guard in &mut guards {
         guard.bump(agent_id);
     }
-    OffHold { _guards: guards }
+    let mut map = closed_starts();
+    let closed = map.entry(data_dir.to_path_buf()).or_default();
+    match agent_id {
+        Some(agent_id) => *closed.agents.entry(agent_id.to_string()).or_insert(0) += 1,
+        None => closed.plane += 1,
+    }
+    drop(map);
+    drop(guards);
+    OffHold {
+        data_dir: data_dir.to_path_buf(),
+        agent_id: agent_id.map(str::to_string),
+    }
 }
 
 pub(crate) async fn pause_off_window(data_dir: &Path) {
