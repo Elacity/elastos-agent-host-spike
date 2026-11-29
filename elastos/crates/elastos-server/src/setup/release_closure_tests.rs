@@ -1199,6 +1199,65 @@ async fn a_kept_root_is_refused_when_the_next_release_changes_its_cid_pin() {
     );
 }
 
+/// The CLI update refreshes support in place. A kept root pins a dependency by
+/// bundle CID and the next release changes only that dependency. The refresh
+/// must run the same kept-closure check the staged update runs, so the update
+/// is refused by the root's name before its release is committed.
+#[tokio::test]
+async fn a_cli_update_refuses_a_kept_root_whose_cid_pin_changed() {
+    let dep_v1 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v1")]);
+    let root = pack_manifest(
+        &explicit_requirement("root", "dep", &bundle_cid_of(&dep_v1)),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[
+            ("root".into(), root.clone()),
+            ("dep".into(), dep_v1.clone()),
+        ],
+        &[],
+        &[],
+        None,
+    );
+    install_row(&home, &admission, "dep", &dep_v1, true).await;
+    install_row(&home, &admission, "root", &root, true).await;
+    let seed: [u8; 32] = fs::read(home.data.join("fixture-key.bin"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let dep_v2 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v2")]);
+    let (home_b, admission_b, served_b) = signed_closure_with_seed(
+        &[("root".into(), root), ("dep".into(), dep_v2)],
+        &[],
+        &[],
+        Some(seed),
+    );
+    let old_bytes = fs::read(home.data.join("components.json")).unwrap();
+    let new_bytes = fs::read(home_b.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission_b,
+    };
+    let error = transport::FILES
+        .scope(
+            served_b,
+            refresh_installed_components_for_update(
+                &home.data,
+                Some(&old_bytes),
+                &new_bytes,
+                &detect_platform(),
+                &records,
+            ),
+        )
+        .await
+        .expect_err("the CLI update kept a root whose dependency's bundle CID changed");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("root") && text.contains("bundle_cid_mismatch"),
+        "{text}"
+    );
+}
+
 /// A kept root's dependency grows one more link. The dependency's own closure
 /// stays within depth 4, so installing that dependency alone would pass. The
 /// root's closure is then depth 5 and must be refused before commit.

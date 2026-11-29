@@ -4632,13 +4632,13 @@ async fn refresh_support(
         records,
     )?;
     admit_planned_records(&plan, platform, records)?;
-    for item in plan {
+    for item in &plan {
         let SupportUpdate {
             name,
             component,
             info,
             ..
-        } = item;
+        } = *item;
         if item.artifact {
             // Development strategies stay with setup; an artifact that cannot be
             // placed here leaves its metadata unchanged as well.
@@ -4680,6 +4680,10 @@ async fn refresh_support(
         }
     }
 
+    // A refresh writes in place, so the kept roots are judged on the data
+    // directory before the caller commits the release.
+    #[cfg(unix)]
+    verify_kept_release_closures(data_dir, None, new_manifest, &plan, records).await?;
     refreshed.sort();
     refreshed.dedup();
     Ok(refreshed)
@@ -4782,14 +4786,17 @@ fn overlay_release_capsules(data_dir: &Path, stage: &Path) -> anyhow::Result<tem
     Ok(overlay)
 }
 
-/// A root the plan leaves in place is judged against the next release before
-/// that release is committed. Planned artifacts were closed when they were
-/// extracted. A name the next release cannot resolve is refused when its
-/// capsule is part of this overlay.
+/// The one kept-closure check every update path runs before its release is
+/// committed: a staged update, a CLI update and a repair. A root the plan
+/// leaves in place is judged against the next release. Planned artifacts were
+/// closed when they were extracted. With `stage`, the check reads the installed
+/// capsules overlaid by the staged tree; without it, the data directory a
+/// refresh has already written. A name the next release cannot resolve is
+/// refused when its capsule is part of the checked tree.
 #[cfg(unix)]
 async fn verify_kept_release_closures(
     data_dir: &Path,
-    stage: &Path,
+    stage: Option<&Path>,
     new: &ComponentsManifest,
     plan: &[SupportUpdate<'_>],
     records: &crate::capsule_record::UpdateRecords,
@@ -4797,7 +4804,10 @@ async fn verify_kept_release_closures(
     let Some(pins) = records.next.pins.as_deref() else {
         return Ok(());
     };
-    let overlay = overlay_release_capsules(data_dir, stage)?;
+    let overlay = stage
+        .map(|stage| overlay_release_capsules(data_dir, stage))
+        .transpose()?;
+    let store = overlay.as_ref().map_or(data_dir, |overlay| overlay.path());
     let trust = pins.trust()?;
     for name in new.external.keys() {
         if name == browser_vm_image::NAME {
@@ -4806,16 +4816,14 @@ async fn verify_kept_release_closures(
         if plan.iter().any(|item| item.artifact && item.name == name) {
             continue;
         }
-        let manifest = overlay
-            .path()
-            .join("capsules")
-            .join(name)
-            .join("capsule.json");
+        let manifest = store.join("capsules").join(name).join("capsule.json");
         if !manifest.is_file() {
             continue;
         }
         let row = pins.resolve(name, false)?;
-        judge_installed_closure(overlay.path(), name, &row, pins, &trust).await?;
+        judge_installed_closure(store, name, &row, pins, &trust)
+            .await
+            .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))?;
     }
     Ok(())
 }
@@ -5031,7 +5039,7 @@ pub(crate) async fn stage_update_support(
             .iter()
             .any(|root| root != path && path.starts_with(root))
     });
-    verify_kept_release_closures(data_dir, stage.path(), &new, &plan, records).await?;
+    verify_kept_release_closures(data_dir, Some(stage.path()), &new, &plan, records).await?;
     Ok((stage, complete.into_iter().collect()))
 }
 
