@@ -3567,6 +3567,44 @@ mod tests {
         );
     }
 
+    /// A release list whose capsule key is not one plain path part is refused
+    /// by name when it is parsed, so the update's cache eviction never joins
+    /// it under capsules/: the folder outside and the cached capsules stay.
+    #[test]
+    fn a_capsule_key_that_is_not_one_path_part_is_never_evicted() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        for folder in ["x", "data/capsules/a/b", "data/capsules/kept"] {
+            std::fs::create_dir_all(temp.path().join(folder)).unwrap();
+            std::fs::write(temp.path().join(folder).join("file"), folder).unwrap();
+        }
+        let release = |capsules: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "external": {}, "profiles": {}, "capsules": capsules
+            }))
+            .unwrap()
+        };
+        let entry = serde_json::json!({"cid": "cid-1", "sha256": "a", "size": 1});
+        let old = release(serde_json::json!({"kept": entry}));
+        for key in ["../../x", "a/b"] {
+            let new = release(serde_json::json!({"kept": entry, key: entry}));
+            // As the update does: a refused list evicts nothing.
+            let changed = changed_capsule_names(Some(&old), &new).unwrap_or_default();
+            evict_changed_capsule_cache(&data, &changed);
+            for folder in ["x", "data/capsules/a/b", "data/capsules/kept"] {
+                let file = temp.path().join(folder).join("file");
+                assert_eq!(std::fs::read_to_string(file).ok().as_deref(), Some(folder));
+            }
+            let error = changed_capsule_names(Some(&old), &new).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("release name {key:?} is refused")),
+                "{error:#}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     async fn apply_signed_executable_fixture(
         data_dir: &Path,

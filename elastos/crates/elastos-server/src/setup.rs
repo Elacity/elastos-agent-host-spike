@@ -88,11 +88,12 @@ pub struct ComponentsManifest {
     pub extra: serde_json::Map<String, serde_json::Value>,
     /// Setup-materialized artifacts: external tools, provider binaries, and
     /// first-party app bundles installed into the runtime data directory.
+    #[serde(deserialize_with = "release_names")]
     pub external: HashMap<String, Component>,
 
     /// Capsule registry (CID-based entries). Defaults empty when a manifest has no capsules.
     /// Consumed by supervisor in M2+ (ensure_capsule, launch_capsule).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "release_names")]
     pub capsules: HashMap<String, CapsuleEntry>,
 
     pub profiles: HashMap<String, Profile>,
@@ -107,6 +108,29 @@ pub struct ComponentsManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaboration_network:
         Option<crate::collaboration_release_network::CollaborationNetworkPin>,
+}
+
+/// A release list's component and capsule names become file and folder names
+/// (`bin/<name>`, `capsules/<name>`), so each is one plain path part: never
+/// empty, `.` or `..`, and without a separator. Every parse of a release list
+/// refuses another name by name, before any writer joins it.
+fn release_names<'de, D, T>(deserializer: D) -> Result<HashMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let names = HashMap::<String, T>::deserialize(deserializer)?;
+    if let Some(name) = names.keys().find(|name| {
+        let mut parts = Path::new(name.as_str()).components();
+        name.contains(['/', '\\'])
+            || !matches!(parts.next(), Some(std::path::Component::Normal(_)))
+            || parts.next().is_some()
+    }) {
+        return Err(serde::de::Error::custom(format!(
+            "release name {name:?} is refused: a name is one plain path part"
+        )));
+    }
+    Ok(names)
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -7126,6 +7150,91 @@ pub(crate) mod tests {
         match original {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
             None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
+        }
+    }
+
+    /// A release name is one plain path part. A component or capsule key
+    /// such as `../../x` or `a/b` is refused by name wherever a release list
+    /// is parsed: setup (which links `bin/<name>`) and a Home launch (which
+    /// reads the capsule registry the supervisor joins under `capsules/`)
+    /// write nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_release_name_that_is_not_one_path_part_is_refused_by_name() {
+        let _guard = ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"tool").unwrap();
+        let platform = detect_platform();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::create_dir_all(data_dir.join("capsules/kept")).unwrap();
+        fs::write(data_dir.join("capsules/kept/capsule.json"), b"{}").unwrap();
+        let kept = || {
+            tree_snapshot(&root)
+                .into_iter()
+                .filter(|entry| !entry.contains(".elastos.install.lock"))
+                .collect::<Vec<_>>()
+        };
+        let manifest_path = root.join("components.json");
+        let original = std::env::var_os(COMPONENTS_MANIFEST_ENV);
+        std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
+        for name in ["../../x", "a/b"] {
+            let refused = format!("release name {name:?} is refused");
+            let row = serde_json::json!({"install_path": "bin/x", "platforms": {platform.clone(): {
+                "strategy": "local-copy", "source": source, "install_path": "bin/x",
+                "binary_path": "x"
+            }}});
+            let release = serde_json::json!({"external": {name: row},
+                "profiles": {"folder": {"components": [name]}}});
+            fs::write(&manifest_path, serde_json::to_vec(&release).unwrap()).unwrap();
+            let before = kept();
+            let result = run_with_data_dir(
+                data_dir.clone(),
+                Some("folder".to_string()),
+                vec![],
+                vec![],
+                false,
+                false,
+                None,
+            )
+            .await;
+            let error = result.expect_err("setup admitted a name that is not one path part");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(kept(), before, "{name}");
+            let registry = serde_json::json!({"external": {}, "profiles": {},
+                "capsules": {name: {"cid": "c", "sha256": "a"}}});
+            fs::write(
+                data_dir.join("components.json"),
+                serde_json::to_vec(&registry).unwrap(),
+            )
+            .unwrap();
+            let before = kept();
+            let error = ensure_capsule_component_for_home_launch(&data_dir, "x")
+                .await
+                .expect_err("a launch admitted a name that is not one path part");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(kept(), before, "{name}");
+            fs::remove_file(data_dir.join("components.json")).unwrap();
+        }
+        match original {
+            Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
+            None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
+        }
+        for name in ["", ".", "..", "../../x", "a/b", "a\\b"] {
+            let release =
+                serde_json::json!({"external": {name: {"platforms": {}}}, "profiles": {}});
+            let Err(error) = serde_json::from_value::<ComponentsManifest>(release) else {
+                panic!("external name {name:?} was admitted");
+            };
+            assert!(error.to_string().contains("is refused"), "{error}");
+            let release = serde_json::json!({"external": {}, "profiles": {},
+                "capsules": {name: {"cid": "c", "sha256": "a"}}});
+            let Err(error) = serde_json::from_value::<ComponentsManifest>(release) else {
+                panic!("capsule key {name:?} was admitted");
+            };
+            assert!(error.to_string().contains("is refused"), "{error}");
         }
     }
 
