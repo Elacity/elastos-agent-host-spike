@@ -2040,6 +2040,8 @@ fn validate_capsule_component_install_path(name: &str, install_path: &str) -> an
     if path.file_name().and_then(|value| value.to_str()) != Some(name) {
         anyhow::bail!("capsule component '{name}' install_path must end with the capsule name");
     }
+    // A capsule lies inside capsules/, never the whole folder.
+    refuse_unsafe_install_path(name, install_path)?;
     Ok(())
 }
 
@@ -4989,8 +4991,10 @@ pub(crate) async fn stage_update_support(
     // System updates run from the installed Home.
     let plan = plan_update_support(data_dir, &old, &new, platform, true, records)?;
     admit_planned_records(&plan, platform, records)?;
-    let stage = tempfile::tempdir_in(data_dir)?;
+    // Every planned destination is checked before the stage exists and before
+    // the first fetch, so a refused path leaves nothing fetched or staged.
     let mut paths = std::collections::BTreeMap::new();
+    let mut planned = Vec::new();
     for item in &plan {
         let name = item.name;
         let component = item.component;
@@ -5021,8 +5025,14 @@ pub(crate) async fn stage_update_support(
             validate_capsule_component_install_path(name, path)?;
             assets.push((PathBuf::from(path), info, true));
         }
-        for (relative, asset, metadata) in assets {
+        for (relative, _, _) in &assets {
             refuse_unsafe_install_path(name, &relative.to_string_lossy())?;
+        }
+        planned.push((name, component, assets));
+    }
+    let stage = tempfile::tempdir_in(data_dir)?;
+    for (name, component, assets) in planned {
+        for (relative, asset, metadata) in assets {
             let row = records.next.row(name, asset)?;
             // One line per fetched asset; unchanged support is never named here.
             println!(
@@ -7110,6 +7120,66 @@ pub(crate) mod tests {
         }
     }
 
+    /// A component named `capsules` whose capsule metadata installs at
+    /// `capsules`. Setup refuses the metadata target by name, and the whole
+    /// capsules folder is kept.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn setup_refuses_capsule_metadata_that_is_the_whole_capsules_folder() {
+        let _guard = ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"tool").unwrap();
+        let platform = detect_platform();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("capsules/kept")).unwrap();
+        fs::write(data_dir.join("capsules/kept/capsule.json"), b"{}").unwrap();
+        fs::write(data_dir.join("capsules/install-cids.json"), b"{}").unwrap();
+        let manifest_path = root.join("components.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&serde_json::json!({
+                "external": {"capsules": {
+                    "install_path": "bin/capsules",
+                    "platforms": {platform.clone(): {
+                        "strategy": "local-copy", "source": source, "install_path": "bin/capsules"
+                    }},
+                    "capsule_metadata": {"platforms": {"*": {
+                        "release_path": "capsules-capsule.tar.gz", "install_path": "capsules",
+                        "extract_path": "pkg", "checksum": format!("sha256:{}", "a".repeat(64))
+                    }}}
+                }},
+                "profiles": {"folder": {"components": ["capsules"]}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let original = std::env::var_os(COMPONENTS_MANIFEST_ENV);
+        std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
+        let before = tree_snapshot(&data_dir.join("capsules"));
+        let result = run_with_data_dir(
+            data_dir.clone(),
+            Some("folder".to_string()),
+            vec![],
+            vec![],
+            false,
+            false,
+            None,
+        )
+        .await;
+        match original {
+            Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
+            None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
+        }
+        let error = result.expect_err("setup took the whole capsules folder");
+        assert!(
+            format!("{error:#}").contains("capsules install path capsules is refused"),
+            "{error:#}"
+        );
+        assert_eq!(tree_snapshot(&data_dir.join("capsules")), before);
+    }
+
     #[tokio::test]
     async fn test_explicit_media_tools_require_prerequisite_only_before_effects() {
         let temp = tempfile::tempdir().unwrap();
@@ -9056,6 +9126,42 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("platform package CID"));
     }
 
+    /// A release names an external capsule `capsules` at install path
+    /// `capsules`. Launching it refuses by name before anything is admitted or
+    /// fetched: the whole capsules folder is never one capsule's destination.
+    #[tokio::test]
+    async fn home_launch_refuses_a_capsule_that_is_the_whole_capsules_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        fs::create_dir_all(data.join("capsules/kept")).unwrap();
+        fs::write(data.join("capsules/kept/capsule.json"), b"{}").unwrap();
+        fs::write(data.join("capsules/install-cids.json"), b"{}").unwrap();
+        let cid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let sha256 = "1".repeat(64);
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "external": {"capsules": {"install_path": "capsules", "platforms": {"*": {
+                    "cid": cid, "release_path": "capsules.tar.gz", "extract_path": "capsules",
+                    "install_path": "capsules", "checksum": format!("sha256:{sha256}")
+                }}}},
+                "capsules": {"capsules": {"cid": cid, "sha256": sha256}},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let before = tree_snapshot(data);
+        let error = ensure_capsule_component_for_home_launch(data, "capsules")
+            .await
+            .expect_err("a launch took the whole capsules folder");
+        assert!(
+            format!("{error:#}").contains("capsules install path capsules is refused"),
+            "{error:#}"
+        );
+        assert_eq!(tree_snapshot(data), before);
+    }
+
     #[tokio::test]
     async fn ensure_capsule_component_keeps_installed_source_capsule_without_registry_identity() {
         let tmp = tempfile::tempdir().unwrap();
@@ -10591,6 +10697,62 @@ pub(crate) mod tests {
             assert_eq!(tree_snapshot(temp.path()), before, "{install_path}");
         }
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Two planned rows, the second naming a whole support folder: every
+        // destination is checked before the stage exists, so the first row is
+        // never fetched or staged. The plan follows the release map's hash
+        // order, so each case runs a few times to place the first row first.
+        let named = |name: &str, path: &str| {
+            let mut row = next.clone();
+            row["install_path"] = serde_json::json!(path);
+            row["release_path"] = serde_json::json!(format!("{name}-darwin-arm64"));
+            let payload = serde_json::json!({"schema": "elastos.capsule.record/v1",
+                "name": name, "platform": "darwin-arm64", "capsule_version": null,
+                "sha256": &row["checksum"].as_str().unwrap()["sha256:".len()..],
+                "size": row["size"], "cid": row["cid"], "release_path": row["release_path"],
+                "signer_did": did});
+            (row, signed_record(&key, payload))
+        };
+        for _ in 0..4 {
+            for install_path in ["model-catalog.json", "capsules", "bin"] {
+                let (first, first_record) = named("first", "bin/first");
+                let (tool, tool_record) = named("tool", install_path);
+                let two = serde_json::to_vec(&serde_json::json!({
+                    "schema": "elastos.components/v1",
+                    "profiles": {"home": {"components": ["first", "tool"]}},
+                    "external": {
+                        "first": {"install_path": "bin/first",
+                            "platforms": {"darwin-arm64": first}},
+                        "tool": {"install_path": install_path,
+                            "platforms": {"darwin-arm64": tool}}}}))
+                .unwrap();
+                let listed = CapsuleRecords::from_release(
+                    &serde_json::json!({"capsule_records": [first_record, tool_record]}),
+                    std::slice::from_ref(&did),
+                )
+                .unwrap();
+                let update = UpdateRecords {
+                    installed: records(&current, None),
+                    next: crate::capsule_record::Admission::listing(listed),
+                };
+                let before = tree_snapshot(temp.path());
+                let error = stage_update_support(
+                    temp.path(),
+                    &manifest(&current),
+                    &two,
+                    "darwin-arm64",
+                    &update,
+                    &fetch,
+                    &mut Owner,
+                )
+                .await
+                .expect_err("the stage took a whole support folder or the catalogue");
+                let refused = format!("tool install path {install_path} is refused");
+                assert!(format!("{error:#}").contains(&refused), "{error:#}");
+                assert_eq!(tree_snapshot(temp.path()), before, "{install_path}");
+                assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+        }
     }
 
     #[test]
@@ -12069,6 +12231,39 @@ pub(crate) mod tests {
         );
         assert_eq!(fs::read(data_dir.join("bin/tool")).unwrap(), b"old-binary");
         assert!(!root.join("tool").exists());
+    }
+
+    /// A component named `capsules` whose capsule metadata installs at
+    /// `capsules`. The refresh refuses it by name before its first write, so
+    /// the whole capsules folder is never replaced.
+    #[tokio::test]
+    async fn a_refresh_refuses_capsule_metadata_that_is_the_whole_capsules_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let data_dir = root.join("data");
+        let source = root.join("new-binary");
+        fs::write(&source, b"new-binary").unwrap();
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::create_dir_all(data_dir.join("capsules/kept")).unwrap();
+        fs::write(data_dir.join("bin/capsules"), b"old-binary").unwrap();
+        fs::write(data_dir.join("capsules/kept/capsule.json"), b"{}").unwrap();
+        fs::write(data_dir.join("capsules/install-cids.json"), b"{}").unwrap();
+        let old = serde_json::json!({"external": {
+            "capsules": unpinned_component(&source, "bin/capsules", "0.1.0")
+        }, "capsules": {}, "profiles": {}});
+        let mut tool = unpinned_component(&source, "bin/capsules", "0.2.0");
+        tool["capsule_metadata"] = serde_json::json!({"platforms": {"*": {
+            "release_path": "capsules-capsule.tar.gz", "install_path": "capsules",
+            "extract_path": "pkg", "checksum": format!("sha256:{}", "a".repeat(64))
+        }}});
+        let new =
+            serde_json::json!({"external": {"capsules": tool}, "capsules": {}, "profiles": {}});
+        let text = refused_unpinned_refresh(&data_dir, old, new).await;
+        assert!(
+            text.contains("capsules install path capsules is refused")
+                && text.contains("unsafe release support path"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

@@ -48,6 +48,7 @@ pub(super) async fn ensure_host_components(
     platform: &str,
     context: super::FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
+    refuse_unsafe_host_paths(manifest)?;
     ensure_viewer_ingress(data)?;
     if matches!(context, super::FirstPartyCarrierContext::Runtime)
         && platform == "linux-arm64"
@@ -169,6 +170,25 @@ fn host_rows<'a>(
         });
     }
     Ok(Some(rows))
+}
+
+/// Every install path of every platform of the release's Browser host
+/// helpers, refused before setup, open or retirement writes a config file.
+fn refuse_unsafe_host_paths(manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
+    let Some(profile) = manifest.profiles.get("browser-host") else {
+        return Ok(());
+    };
+    for name in &profile.components {
+        let Some(component) = manifest.external.get(name) else {
+            continue; // host_rows names an absent helper.
+        };
+        for info in component.platforms.values() {
+            if let Some(relative) = super::resolve_install_path(component, Some(info)) {
+                super::refuse_unsafe_install_path(name, relative)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn local_vm_selected(data: &Path, platform: &str) -> anyhow::Result<bool> {
@@ -504,6 +524,7 @@ pub(super) fn pending_download_bytes(
 /// under `Users/` belong to their owner and stay.
 #[cfg(unix)]
 fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
+    refuse_unsafe_host_paths(manifest)?;
     let browser_installed = data.join("capsules/browser").is_dir();
     let selection = data.join("config/browser-engine-adapter.json");
     if browser_installed || selection.symlink_metadata().is_ok() {
@@ -531,7 +552,6 @@ fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Res
             // Every platform's path: an earlier release may have used another.
             for info in component.platforms.values() {
                 if let Some(relative) = super::resolve_install_path(component, Some(info)) {
-                    super::refuse_unsafe_install_path(name, relative)?;
                     paths.push(PathBuf::from(relative));
                 }
                 if info.binary_path.is_some() {
@@ -1099,6 +1119,64 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("signed release"));
         assert!(!temp.path().join("bin").exists());
+    }
+
+    /// A release names a whole support folder or the model catalogue as a
+    /// Browser host helper's install path. The host rows, open/setup and
+    /// retirement refuse it by the helper's name before any write: the data
+    /// folder and its config files are unchanged.
+    #[tokio::test]
+    async fn browser_host_refuses_a_support_folder_or_the_catalogue() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        for (path, bytes) in [
+            ("model-catalog.json", "catalog"),
+            ("capsules/browser/capsule.json", "{}"),
+            ("bin/kept", "kept"),
+            (
+                "config/browser-engine-adapter.json",
+                r#"{"adapters":[{"kind":"chromium_microvm"}]}"#,
+            ),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "elastos.components/v1", "capsules": {},
+                    "profiles": {"browser-host": {"components": ["helper"]}},
+                    "external": {"helper": {"install_path": install_path, "platforms": {
+                        "darwin-arm64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                            "release_path": "helper-darwin-arm64", "install_path": install_path}
+                    }}}
+                }))
+                .unwrap();
+            let refused = format!("helper install path {install_path} is refused");
+            let before = crate::setup::tests::tree_snapshot(data);
+            let Err(error) = host_rows(&manifest, "darwin-arm64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "darwin-arm64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup took a whole support folder or the catalogue");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = retire_host(data, &manifest)
+                .expect_err("retirement took a whole support folder or the catalogue");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            prepare_home(data, &manifest, "linux-amd64", true).await;
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
     }
 
     #[tokio::test]
