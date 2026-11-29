@@ -1137,6 +1137,28 @@ mod tests {
         assert!(stage.join("unknown").exists());
     }
 
+    /// The Linux Custody profile denies `getpid`, `fcntl(F_GETFL)` (a directory
+    /// walk's `fdopendir`), and x86_64 `rmdir`. This crate calls none of the std
+    /// functions that issue them outside its tests. The names are split so this
+    /// row does not match itself.
+    #[test]
+    fn source_uses_no_call_the_custody_fence_denies() {
+        for (file, source) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("main.rs", include_str!("main.rs")),
+        ] {
+            let product = source.split("#[cfg(all(test, unix))]\nmod tests {").next();
+            let product = product.filter(|code| code.len() < source.len()).unwrap();
+            for avoided in [
+                ["process::", "id()"].concat(),
+                ["remove_dir", "_all"].concat(),
+                ["fs::remove_dir", "("].concat(),
+            ] {
+                assert!(!product.contains(&avoided), "{file} uses {avoided}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn provision_state_root_refuses_keys_until_data_is_published() {

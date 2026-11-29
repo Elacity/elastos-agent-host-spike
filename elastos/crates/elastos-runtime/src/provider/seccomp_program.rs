@@ -475,9 +475,9 @@ mod tests {
     }
 
     /// Custody provisioning cleans up a failed stage inside this filter: `unlink`
-    /// and `unlinkat` pass. The calls round 11 needed stay denied, so the custody
-    /// source must not use them: `getpid` (a pid in the stage name), `fcntl`
-    /// `F_GETFL` (the `fdopendir` of a directory walk), and x86_64 `rmdir`.
+    /// and `unlinkat` pass. The calls round 11 needed stay denied: `getpid` (a pid
+    /// in the stage name), `fcntl` `F_GETFL` (the `fdopendir` of a directory
+    /// walk), and x86_64 `rmdir`. The custody crate pins that its source uses none.
     #[test]
     fn custody_stage_cleanup_passes_and_the_calls_it_avoids_stay_denied() {
         let provider = RuntimeProviderId::Custody;
@@ -494,10 +494,6 @@ mod tests {
                 assert_eq!(call("unlink", [0; 6]), super::ALLOW, "x86_64 custody unlink");
                 assert_eq!(call("rmdir", [0; 6]), super::DENY, "x86_64 custody rmdir");
             }
-        }
-        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/custody-provider/src/lib.rs"));
-        for avoided in ["process::id()", "remove_dir_all", "fs::remove_dir("] {
-            assert!(!source.contains(avoided), "custody provisioning uses {avoided}");
         }
     }
 
