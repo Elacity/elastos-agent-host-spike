@@ -23906,6 +23906,30 @@ pub(crate) mod tests {
             .expect("direct Carrier shutdown deadline");
     }
 
+    #[tokio::test]
+    async fn test_isolated_test_node_runs_no_mdns() {
+        // Test keys are fixed seeds: with mDNS on, a run of the same test
+        // elsewhere on the LAN answers this node's dials. The test helper
+        // keeps mDNS off whatever ELASTOS_CARRIER_MDNS says, unset included.
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[57u8; 32]);
+        let node = tokio::time::timeout(
+            Duration::from_secs(10),
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None),
+        )
+        .await
+        .expect("isolated Carrier startup deadline")
+        .unwrap();
+        assert_eq!(
+            node.endpoint.address_lookup().unwrap().len(),
+            2,
+            "an isolated test node registers only the memory and gossip lookups, no LAN mDNS"
+        );
+        tokio::time::timeout(Duration::from_secs(5), shutdown_test_carrier_node(node))
+            .await
+            .expect("isolated Carrier shutdown deadline");
+    }
+
     /// iroh-gossip's own membership state machine on a deterministic
     /// in-memory network: Homes sit behind NAT and reach only the hub (the
     /// seed's Community node), except Homes on one LAN, which also reach
