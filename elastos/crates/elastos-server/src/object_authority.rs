@@ -57,75 +57,17 @@ pub enum ContentProtection<'a> {
     Protected { data_key: &'a [u8; 32] },
 }
 
-/// `elastos-auth` token bounds. Empty is left to the caller's own check.
-/// A non-empty id that `parse_localhost_uri` trims away is not an id.
-fn principal_id_within_bounds(principal_id: &str) -> bool {
-    if principal_id.len() > 512 {
-        return false;
-    }
-    if principal_id == "." {
-        return false;
-    }
-    if principal_id == ".." {
-        return false;
-    }
-    if principal_id
-        .chars()
-        .any(|ch| ch == '/' || ch == '\\' || ch.is_ascii_control() || ch.is_ascii_whitespace())
-    {
-        return false;
-    }
-    !canonical_parser_drops_segment(principal_id)
-}
-
-/// `elastos-auth` localhost root segment: not `self`, `.`, or `..`, at most 256
-/// bytes, and no slash, backslash, ASCII whitespace, or ASCII control.
-/// `rooted_localhost_fs_path` must keep that same directory.
-fn directory_accepted(root: &str, directory: &str) -> bool {
-    if directory.is_empty() {
-        return false;
-    }
-    if directory == "self" {
-        return false;
-    }
-    if directory == "." {
-        return false;
-    }
-    if directory == ".." {
-        return false;
-    }
-    if directory.len() > 256 {
-        return false;
-    }
-    if directory
-        .chars()
-        .any(|ch| ch == '/' || ch == '\\' || ch.is_ascii_control() || ch.is_ascii_whitespace())
-    {
-        return false;
-    }
-    canonical_root_preserves_directory(root, directory)
-}
-
-/// `parse_localhost_uri` trims Unicode whitespace. A non-empty segment that
-/// trims to nothing is the blank `validate_auth_token_like_id` refuses.
-/// Empty is not this case.
-fn canonical_parser_drops_segment(segment: &str) -> bool {
-    let uri = format!("localhost://Users/{segment}");
-    match elastos_common::localhost::parse_localhost_uri(&uri) {
-        Some(("Users", rest)) => rest.is_empty() && !segment.is_empty(),
-        _ => false,
-    }
-}
-
 /// The canonical walk trims, then resolves. Its final component has to be the
-/// raw directory, so a trimmed mark cannot select `Users` or `self`.
-fn canonical_root_preserves_directory(root: &str, directory: &str) -> bool {
+/// raw directory, so a trimmed mark cannot select `Users` or `self`. Call it
+/// after `validate_principal_localhost_root`, which leaves the directory as the
+/// last `/` segment.
+fn canonical_root_preserves_directory(root: &str) -> bool {
     let Some(resolved) =
         elastos_common::localhost::rooted_localhost_fs_path(std::path::Path::new("."), root)
     else {
         return false;
     };
-    resolved.file_name().and_then(|name| name.to_str()) == Some(directory)
+    resolved.file_name().and_then(|name| name.to_str()) == root.rsplit('/').next()
 }
 
 fn is_lowercase_hex(byte: u8) -> bool {
@@ -143,19 +85,16 @@ impl ObjectAuthorityV1 {
         if wire.schema != SCHEMA || wire.version != VERSION {
             bail!(UNSUPPORTED);
         }
-        if wire.principal_id.is_empty()
-            || !principal_id_within_bounds(&wire.principal_id)
+        if elastos_runtime::auth::validate_auth_token_like_id(&wire.principal_id, "principal_id")
+            .is_err()
             || request.get("principal_id").and_then(Value::as_str)
                 != Some(wire.principal_id.as_str())
         {
             bail!(PRINCIPAL_MISMATCH);
         }
-        let directory = wire
-            .root
-            .strip_prefix("localhost://Users/")
-            .or_else(|| wire.root.strip_prefix("localhost://UsersAI/"))
-            .ok_or_else(|| anyhow!(BAD_ROOT))?;
-        if !directory_accepted(&wire.root, directory) {
+        if elastos_runtime::auth::validate_principal_localhost_root(&wire.root).is_err()
+            || !canonical_root_preserves_directory(&wire.root)
+        {
             bail!(BAD_ROOT);
         }
         if let Access::Protected { data_key_id } = &wire.access {
@@ -506,6 +445,101 @@ mod tests {
                 ObjectAuthorityV1::from_request(&request_with_root(root)).is_err(),
                 "{root:?}"
             );
+        }
+    }
+
+    #[test]
+    fn object_authority_and_elastos_auth_agree_on_tricky_inputs() {
+        let mut principals = vec![
+            "person:local:ada".to_string(),
+            "self".to_string(),
+            ".hidden".to_string(),
+            String::new(),
+            " ".to_string(),
+            "\t".to_string(),
+            "\n".to_string(),
+            "\r".to_string(),
+            "\u{0001}".to_string(),
+            "\u{007F}".to_string(),
+            "\u{00A0}".to_string(),
+            "\u{2003}".to_string(),
+            "\u{3000}".to_string(),
+            "\u{2028}".to_string(),
+            "\u{00A0}ada".to_string(),
+            "ada\u{00A0}".to_string(),
+            "a\u{00A0}b".to_string(),
+            "a/b".to_string(),
+            "a\\b".to_string(),
+            "a b".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "localhost://Users/stored-root".to_string(),
+        ];
+        principals.push("p".repeat(512));
+        principals.push("p".repeat(513));
+        principals.push("é".repeat(256));
+        principals.push("é".repeat(257));
+        let mut admitted_principals = 0;
+        for principal_id in &principals {
+            let auth_ok =
+                elastos_auth::validate_auth_token_like_id(principal_id, "principal_id").is_ok();
+            let object_ok =
+                ObjectAuthorityV1::from_request(&request_with_principal(principal_id)).is_ok();
+            assert_eq!(auth_ok, object_ok, "principal {principal_id:?}");
+            admitted_principals += usize::from(object_ok);
+        }
+        assert!(admitted_principals > 0 && admitted_principals < principals.len());
+
+        let mut roots = vec![
+            "localhost://Users/stored-root".to_string(),
+            "localhost://UsersAI/stored-agent".to_string(),
+            "localhost://Users/a%2fb".to_string(),
+            "localhost://Users/a.b".to_string(),
+            "localhost://Users/.hidden".to_string(),
+            "localhost://Users/self".to_string(),
+            "localhost://UsersAI/self".to_string(),
+            "localhost://Users/.".to_string(),
+            "localhost://Users/..".to_string(),
+            "localhost://Users/".to_string(),
+            "localhost://Users/a/b".to_string(),
+            "localhost://Users/a\\b".to_string(),
+            "localhost://Users/a b".to_string(),
+            "localhost://Users/a\nb".to_string(),
+            "localhost://Users/a\u{0001}b".to_string(),
+            "localhost://Users/\u{00A0}self".to_string(),
+            "localhost://Users/a\u{00A0}b".to_string(),
+            "localhost://ElastOS/System/Auth".to_string(),
+            "localhost://users/stored-root".to_string(),
+            "localhost://Users/../Auth".to_string(),
+            String::new(),
+        ];
+        roots.push(format!("localhost://Users/{}", "a".repeat(256)));
+        roots.push(format!("localhost://Users/{}", "a".repeat(257)));
+        roots.push(format!("localhost://UsersAI/{}", "a".repeat(256)));
+        roots.push(format!("localhost://UsersAI/{}", "b".repeat(257)));
+        roots.push(format!("localhost://Users/{}", "é".repeat(128)));
+        roots.push(format!("localhost://Users/{}", "é".repeat(129)));
+        let mut admitted_roots = 0;
+        for root in &roots {
+            let auth_ok = elastos_auth::validate_principal_localhost_root(root).is_ok();
+            let object_ok = ObjectAuthorityV1::from_request(&request_with_root(root)).is_ok();
+            assert_eq!(auth_ok, object_ok, "root {root:?}");
+            admitted_roots += usize::from(object_ok);
+        }
+        assert!(admitted_roots > 0 && admitted_roots < roots.len());
+
+        // The one deliberate difference: elastos-auth admits these roots, and
+        // the canonical walk refuses them because it trims the directory away.
+        for root in [
+            "localhost://Users/\u{00A0}",
+            "localhost://Users/self\u{00A0}",
+            "localhost://UsersAI/\u{00A0}",
+            "localhost://UsersAI/self\u{00A0}",
+        ] {
+            assert!(elastos_auth::validate_principal_localhost_root(root).is_ok());
+            assert!(!canonical_root_preserves_directory(root), "{root:?}");
+            let refused = ObjectAuthorityV1::from_request(&request_with_root(root)).is_err();
+            assert!(refused, "{root:?}");
         }
     }
 
