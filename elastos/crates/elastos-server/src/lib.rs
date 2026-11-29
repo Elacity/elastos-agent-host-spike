@@ -77,6 +77,7 @@ pub mod local_http;
 pub(crate) mod model_budget;
 pub mod notifications;
 pub mod object_authority;
+pub(crate) mod object_store;
 pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
