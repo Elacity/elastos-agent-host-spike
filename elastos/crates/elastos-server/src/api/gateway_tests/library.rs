@@ -10946,6 +10946,7 @@ mod route_17_two_person_purchases {
         )
         .await;
         for _ in 0..2 {
+            route_17_fresh_availability_receipt();
             let (pending_status, pending) = post_library(
                 app.clone(),
                 buyer_token,
@@ -10964,6 +10965,7 @@ mod route_17_two_person_purchases {
                 .complete_latest_transaction_approval()
                 .await;
         }
+        route_17_fresh_availability_receipt();
         let (ok_status, ok) = post_library(
             app.clone(),
             buyer_token,
@@ -11028,6 +11030,30 @@ mod route_17_two_person_purchases {
         base64::engine::general_purpose::STANDARD
             .decode(payload["data"]["data"].as_str().unwrap())
             .unwrap()
+    }
+
+    /// A real content plane answers `ensure` with a new observation; the mock
+    /// keeps the receipt it stamped at publish. Stamp it now, just before a
+    /// real-clock buy or open checks it, so the 60 s freshness window covers
+    /// that one call and not every earlier step of the fixture.
+    fn route_17_fresh_availability_receipt() {
+        set_mock_published_protected_content_receipt_checked_at(crate::auth::now_ts());
+    }
+
+    /// The scripted readings of one open. The open, the availability check
+    /// and the release window take `fixed` in that order (its last value
+    /// repeats). Every later read is a decision that judges stamps made by
+    /// the custody nodes, the decrypt provider and the mocks on the real
+    /// clock, so it reads the real clock when it runs: a fixed value taken
+    /// before the open would fall behind those stamps on a slow machine.
+    fn route_17_readings(fixed: &[u64]) -> Vec<crate::test_clock::Reading> {
+        assert!(!fixed.is_empty() && fixed.len() <= 3);
+        let last = fixed[fixed.len() - 1];
+        let mut readings: Vec<_> = (0..3)
+            .map(|index| crate::test_clock::Reading::At(fixed.get(index).copied().unwrap_or(last)))
+            .collect();
+        readings.push(crate::test_clock::Reading::Live);
+        readings
     }
 
     /// `open_clock` scripts the fixture's P open as `(behind, step)`: the
@@ -11191,7 +11217,7 @@ mod route_17_two_person_purchases {
             Route17OpenClock::ResponseStamp => {
                 let wall = crate::auth::now_ts();
                 let release_at = wall.saturating_sub(12);
-                Some(vec![release_at, wall, release_at, wall])
+                Some(vec![release_at, wall, release_at])
             }
         };
         let (p_open, p_open_reads, p_open_clock, p_read_init, p_read_segment) = if open_p {
@@ -11202,8 +11228,14 @@ mod route_17_two_person_purchases {
                 // `ensure` finishes. The open's availability check must read at
                 // that time (clamped at the open's own reading).
                 set_mock_published_protected_content_receipt_checked_at(verification);
-                (crate::test_clock::arm_steps(steps), first)
+                (
+                    crate::test_clock::arm_steps(&route_17_readings(steps)),
+                    first,
+                )
             });
+            if armed.is_none() {
+                route_17_fresh_availability_receipt();
+            }
             let p_open = player_open(&app, &p_player_token, &mint_a_hex, &p.principal_id).await;
             let p_open_reads = crate::test_clock::reads();
             let p_open_clock = armed.map(|(guard, first)| {
@@ -11623,15 +11655,16 @@ mod route_17_two_person_purchases {
     }
 
     /// Runs one P open on scripted readings: the open, the availability check,
-    /// then the release window, and the last one repeats. The availability
-    /// receipt is stamped at the second reading. Returns the answer and the
-    /// number of readings the open used.
+    /// then the release window, and the last one repeats for those three.
+    /// Later reads take the real clock (see [`route_17_readings`]). The
+    /// availability receipt is stamped at the second reading. Returns the
+    /// answer and the number of readings the open used.
     async fn route_17_open_on(
         fixture: &Route17Fixture,
         readings: &[u64],
     ) -> (serde_json::Value, u64) {
         set_mock_published_protected_content_receipt_checked_at(readings[1]);
-        let _clock = crate::test_clock::arm_steps(readings);
+        let _clock = crate::test_clock::arm_steps(&route_17_readings(readings));
         let answer = player_open(
             &fixture.app,
             &fixture.p_player_token,
@@ -11640,6 +11673,14 @@ mod route_17_two_person_purchases {
         )
         .await;
         (answer, crate::test_clock::reads())
+    }
+
+    /// One P open whose own readings are the wall clock when it starts, so a
+    /// row with several opens never reuses a reading taken before an earlier
+    /// open.
+    async fn route_17_open_at_wall(fixture: &Route17Fixture) -> serde_json::Value {
+        let wall = crate::auth::now_ts();
+        route_17_open_on(fixture, &[wall, wall]).await.0
     }
 
     fn route_17_approval_id(pending: &serde_json::Value) -> String {
@@ -11788,8 +11829,7 @@ mod route_17_two_person_purchases {
         let _guard = protected_content_gateway_mock_test_guard().lock().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
-        let wall = crate::auth::now_ts();
-        let (pending, _) = route_17_open_on(&fixture, &[wall, wall]).await;
+        let pending = route_17_open_at_wall(&fixture).await;
         route_17_approval_id(&pending);
         crate::protected_content_runtime::tests::plant_undecodable_pending_wallet_request(
             fixture.dir.path(),
@@ -11798,7 +11838,7 @@ mod route_17_two_person_purchases {
         );
         fixture.wallet.clear_requests().await;
 
-        let (refused, _) = route_17_open_on(&fixture, &[wall, wall]).await;
+        let refused = route_17_open_at_wall(&fixture).await;
         assert_eq!(
             refused["message"],
             crate::protected_content_runtime::RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE,
@@ -11807,7 +11847,7 @@ mod route_17_two_person_purchases {
         assert_eq!(route_17_rights_requests(&fixture).await, 0);
 
         fixture.wallet.release_rights_signatures();
-        let (opened, _) = route_17_open_on(&fixture, &[wall, wall]).await;
+        let opened = route_17_open_at_wall(&fixture).await;
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(route_17_rights_requests(&fixture).await, 1);
     }
@@ -11823,8 +11863,7 @@ mod route_17_two_person_purchases {
         let _guard = protected_content_gateway_mock_test_guard().lock().await;
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
-        let wall = crate::auth::now_ts();
-        let (pending, _) = route_17_open_on(&fixture, &[wall, wall]).await;
+        let pending = route_17_open_at_wall(&fixture).await;
         fixture
             .wallet
             .approve_rights_signature(&route_17_approval_id(&pending));
@@ -11840,7 +11879,7 @@ mod route_17_two_person_purchases {
         assert!(!record["pending_release"].is_null(), "{record}");
 
         fixture.process_fixture.refuse_next_contributions(1);
-        let (opened, _) = route_17_open_on(&fixture, &[wall, wall]).await;
+        let opened = route_17_open_at_wall(&fixture).await;
         assert_eq!(
             fixture.process_fixture.unanswered_refusals(),
             0,
@@ -11878,6 +11917,7 @@ mod route_17_two_person_purchases {
         );
         assert_eq!(reads, 3, "no custody round may start: {refused}");
 
+        route_17_fresh_availability_receipt();
         let opened = player_open(
             &fixture.app,
             &fixture.p_player_token,
