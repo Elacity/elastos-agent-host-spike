@@ -183,9 +183,10 @@ function observeTranscript(scroller, content) {
       readerMoved = true;
     }
     // A key animation can stall past the quiet gap and close the gesture away
-    // from the end. Its later movement reopens the gesture, so landing at the
-    // end resumes follow.
-    if (!readerPending && !atEnd && scroller.scrollTop !== lastScrollTop) readerInput();
+    // from the end. Its later downward movement reopens the gesture, so landing
+    // at the end resumes follow. A smaller range only clamps scrollTop lower,
+    // so a stopped reader is not pulled back into follow.
+    if (!readerPending && !atEnd && scroller.scrollTop > lastScrollTop) readerInput();
     if (readerPending) readerMoved ||= scroller.scrollTop !== readerStartTop;
     lastScrollTop = scroller.scrollTop;
     lastScrollMax = max;

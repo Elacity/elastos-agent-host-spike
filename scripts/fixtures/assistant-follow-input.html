@@ -221,6 +221,17 @@
     key(document.body, "End"); s.scrollBy(0, 300); await settle();
     s.scrollTop = s.scrollHeight;
     await followingGrowth("End animation stalls past the quiet gap then lands at the end");
+    // A smaller range clamps a stopped reader's position downward in value.
+    // That clamp is not reader movement, so following stays off.
+    await reset(); wheel(-40); s.scrollBy(0, -40); await settle();
+    c.style.height = "2540px"; await settle();
+    {
+      const held = snap();
+      const after = await grow();
+      const label = "reader stopped 40px up then range shrink clamps the position";
+      result.cases[label] = { held, after };
+      expect(!held.follow && !after.follow && after.top === held.top && after.fromEnd > 8, label);
+    }
 
     await reset();
     events.length = 0;
