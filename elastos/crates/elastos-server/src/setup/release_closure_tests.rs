@@ -1330,6 +1330,98 @@ async fn a_cli_update_refuses_metadata_the_writer_refuses_before_it_writes() {
     );
 }
 
+/// A provider capsule archive whose icon folder holds `sizes`.
+fn provider_archive(rootfs: &[u8], sizes: &[u16]) -> Vec<u8> {
+    let manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1", "name": "object-provider", "version": "0.1.0",
+        "description": "Object provider", "author": "elastos", "role": "provider",
+        "type": "microvm", "entrypoint": "rootfs.ext4", "icon": "icons",
+        "provides": "elastos://object/*",
+        "authority": {
+            "reason": "Owns object reads for Library.",
+            "capabilities": [{
+                "resource": "elastos://object/*", "actions": ["read"], "operations": ["read"]
+            }],
+            "audit_events": ["object.provider.requested"]
+        }
+    });
+    let icons: Vec<String> = sizes
+        .iter()
+        .map(|size| format!("icons/icon-{size}.png"))
+        .collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("rootfs.ext4", rootfs)];
+    files.extend(icons.iter().map(|path| (path.as_str(), &b"png"[..])));
+    pack_manifest(&manifest, &files)
+}
+
+/// The next release's provider metadata closes over its release and lacks an
+/// icon the in-place writer requires. The CLI update's pre-write stage applies
+/// the writer's metadata rule, so it refuses before the data directory changes.
+#[tokio::test]
+async fn a_cli_update_refuses_metadata_its_writer_rejects_before_it_writes() {
+    let provider = provider_archive(b"root", &PROVIDER_ICON_SIZES);
+    let (home, admission, _) = signed_closure_fixture(
+        &[("object-provider".into(), provider.clone())],
+        &["object-provider"],
+        &[],
+    );
+    install_row(&home, &admission, "object-provider", &provider, true).await;
+    fs::create_dir_all(home.data.join("bin")).unwrap();
+    fs::write(
+        home.data.join("bin/object-provider"),
+        b"fixture native provider object-provider",
+    )
+    .unwrap();
+    let seed: [u8; 32] = fs::read(home.data.join("fixture-key.bin"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sizes: Vec<u16> = PROVIDER_ICON_SIZES
+        .into_iter()
+        .filter(|size| *size != 256)
+        .collect();
+    let (home_b, admission_b, served_b) = signed_closure_with_seed(
+        &[(
+            "object-provider".into(),
+            provider_archive(b"root-v2", &sizes),
+        )],
+        &["object-provider"],
+        &[],
+        Some(seed),
+    );
+    let old_bytes = fs::read(home.data.join("components.json")).unwrap();
+    let new_bytes = fs::read(home_b.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission_b,
+    };
+    let before = tree_snapshot(&home.data);
+    let error = transport::FILES
+        .scope(
+            served_b,
+            refresh_installed_components_for_update(
+                &home.data,
+                Some(&old_bytes),
+                &new_bytes,
+                &detect_platform(),
+                &records,
+            ),
+        )
+        .await
+        .expect_err("the CLI update accepted metadata its writer refuses");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("installed capsule metadata 'object-provider' failed validation")
+            && text.contains("icon-256.png"),
+        "{text}"
+    );
+    assert_eq!(
+        tree_snapshot(&home.data),
+        before,
+        "the refused CLI update changed the data directory"
+    );
+}
+
 /// A kept root pins a dependency by bundle CID. The next release changes that
 /// dependency and leaves the root's record alone. Staging must refuse before
 /// the installed dependency changes.

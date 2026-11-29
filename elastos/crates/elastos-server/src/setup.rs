@@ -1822,12 +1822,24 @@ async fn ensure_component_capsule_metadata(
     download_component(data_dir, &row, &dest, carrier_context).await?;
     write_platform_cache_metadata(platform_info, &dest)?;
     write_archive_executable_receipt(component, platform, platform_info, &dest)?;
-    if let Some(reason) = installed_component_capsule_metadata_stale_reason(name, component, &dest)
-    {
-        anyhow::bail!("installed capsule metadata '{name}' failed validation: {reason}");
-    }
+    refuse_stale_capsule_metadata(name, component, &dest)?;
     record_installed_capsule_folder(data_dir, &dest);
     Ok(())
+}
+
+/// The in-place writer's verdict on written capsule metadata. A CLI update's
+/// pre-write stage applies it to the staged copy, so the two refuse alike.
+fn refuse_stale_capsule_metadata(
+    name: &str,
+    component: &Component,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    match installed_component_capsule_metadata_stale_reason(name, component, dest) {
+        Some(reason) => {
+            anyhow::bail!("installed capsule metadata '{name}' failed validation: {reason}")
+        }
+        None => Ok(()),
+    }
 }
 
 /// The capsule metadata row and destination the writer installs, or the
@@ -4895,6 +4907,7 @@ async fn verify_kept_closures_before_refresh(
         stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
         write_platform_cache_metadata(info, &dest)?;
         write_archive_executable_receipt(component, platform, info, &dest)?;
+        refuse_stale_capsule_metadata(name, component, &dest)?;
     }
     verify_kept_release_closures(data_dir, stage.path(), new, plan, records).await
 }
