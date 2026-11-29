@@ -5041,6 +5041,8 @@ pub(crate) async fn stage_update_support(
                 .and_then(|old| resolve_install_path(old, resolve_platform_info(old, platform)))
             {
                 if path != old_path {
+                    // The moved component's old path is removed: a destination too.
+                    refuse_unsafe_install_path(name, old_path)?;
                     paths.insert(PathBuf::from(old_path), PathBuf::new());
                 }
             }
@@ -5062,6 +5064,20 @@ pub(crate) async fn stage_update_support(
             refuse_unsafe_install_path(name, &relative.to_string_lossy())?;
         }
         planned.push((name, component, assets));
+    }
+    // A component the new release drops has its old path removed, so that
+    // path is checked like every other destination before the stage exists.
+    let mut removed = Vec::new();
+    for (name, component) in &old.external {
+        if name == browser_vm_image::NAME || new.external.contains_key(name) {
+            continue;
+        }
+        if let Some(path) =
+            resolve_install_path(component, resolve_platform_info(component, platform))
+        {
+            refuse_unsafe_install_path(name, path)?;
+            removed.push(path);
+        }
     }
     let stage = tempfile::tempdir_in(data_dir)?;
     for (name, component, assets) in planned {
@@ -5127,17 +5143,8 @@ pub(crate) async fn stage_update_support(
             }
         }
     }
-    for (name, component) in &old.external {
-        if name == browser_vm_image::NAME {
-            continue;
-        }
-        if !new.external.contains_key(name) {
-            if let Some(path) =
-                resolve_install_path(component, resolve_platform_info(component, platform))
-            {
-                paths.insert(PathBuf::from(path), PathBuf::new());
-            }
-        }
+    for path in removed {
+        paths.insert(PathBuf::from(path), PathBuf::new());
     }
     for name in old.capsules.keys().chain(new.capsules.keys()) {
         let relative = PathBuf::from("capsules").join(name);
@@ -10870,6 +10877,51 @@ pub(crate) mod tests {
                 assert_eq!(tree_snapshot(temp.path()), before, "{install_path}");
                 assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
             }
+        }
+
+        // The installed release names the catalogue as a component's path. A
+        // move away from it, or dropping that component, would remove the
+        // catalogue: the old path is refused by name before the stage exists.
+        fs::write(temp.path().join("model-catalog.json"), b"catalog").unwrap();
+        let release = |external: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({"schema": "elastos.components/v1",
+                "profiles": {}, "external": external}))
+            .unwrap()
+        };
+        let mut on_catalogue = current.clone();
+        on_catalogue["install_path"] = serde_json::json!("model-catalog.json");
+        let moved = release(serde_json::json!({"fixture-provider": {
+            "install_path": "model-catalog.json",
+            "platforms": {"darwin-arm64": on_catalogue.clone()}}}));
+        let dropped = release(serde_json::json!({
+            "fixture-provider": {"install_path": "bin/fixture-provider",
+                "platforms": {"darwin-arm64": current.clone()}},
+            "catalogue-tool": {"install_path": "model-catalog.json",
+                "platforms": {"darwin-arm64": on_catalogue}}}));
+        let update_next = UpdateRecords {
+            installed: records(&current, None),
+            next: crate::capsule_record::Admission::listing(records(&next, None)),
+        };
+        for (old_release, new_release, name, update) in [
+            (moved, manifest(&next), "fixture-provider", &update_next),
+            (dropped, manifest(&current), "catalogue-tool", &unchanged),
+        ] {
+            let before = tree_snapshot(temp.path());
+            let error = stage_update_support(
+                temp.path(),
+                &old_release,
+                &new_release,
+                "darwin-arm64",
+                update,
+                &fetch,
+                &mut Owner,
+            )
+            .await
+            .expect_err("the stage removed the catalogue");
+            let refused = format!("{name} install path model-catalog.json is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(tree_snapshot(temp.path()), before, "{name}");
+            assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
 
