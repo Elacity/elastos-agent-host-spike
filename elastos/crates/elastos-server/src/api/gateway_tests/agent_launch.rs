@@ -2284,12 +2284,17 @@ async fn a_demoted_owners_agents_are_stopped_when_no_runtime_is_watched_here() {
         crate::api::agent_plane::watched_runtimes(&data).is_empty(),
         "this row needs a Runtime that this process does not watch"
     );
-    let demoted = crate::auth::demote_passkey_to_guest(
-        &data,
-        &world.admin.proof_binding_id,
-        crate::auth::now_ts(),
-    )
-    .unwrap();
+    // The demote route's own sequence: the direct-demote hook stays quiet,
+    // and the route then runs the stop below itself.
+    let demoted = {
+        let _hold = crate::agents::OwnerDemotedHold::suppress();
+        crate::agents::demote_passkey_and_stop_owner(
+            &data,
+            &world.admin.proof_binding_id,
+            crate::auth::now_ts(),
+        )
+        .unwrap()
+    };
     assert_eq!(demoted.principal_id, world.admin.principal_id);
     let signer = crate::auth::stored_principal_record(&data, &world.other.principal_id)
         .unwrap()
