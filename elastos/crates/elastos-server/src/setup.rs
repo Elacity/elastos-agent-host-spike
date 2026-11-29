@@ -117,31 +117,38 @@ pub(crate) const INSTALL_CID_LEDGER: &str = "install-cids.json";
 
 /// A name the Runtime itself keeps directly under `capsules/` or `bin/`: the
 /// bundle store, the install-CID ledger, and every dot name (the install lock,
-/// the update journal, the release archive cache, the ledger's lock).
+/// the update journal, the release archive cache, the ledger's lock). A Mac or
+/// Windows Home ignores case, so `BY-CID` is the bundle store: the store names
+/// match ASCII case-insensitively.
 fn runtime_owned_name(name: &str) -> bool {
-    name.starts_with('.') || [BUNDLE_STORE, INSTALL_CID_LEDGER].contains(&name)
+    name.starts_with('.')
+        || [BUNDLE_STORE, INSTALL_CID_LEDGER]
+            .iter()
+            .any(|owned| name.eq_ignore_ascii_case(owned))
 }
 
 /// A release list's component and capsule names become file and folder names
-/// (`bin/<name>`, `capsules/<name>`), so each is one plain path part: never
-/// empty, `.` or `..`, without a separator or NUL, and never a name the
-/// Runtime owns. Every parse of a release list refuses another name by name,
-/// before any writer joins it.
+/// (`bin/<name>`, `capsules/<name>`), so each is plain lowercase ASCII,
+/// `[a-z0-9][a-z0-9._-]*`: one path part with no separator, NUL, leading dot,
+/// capital or other letter a case-insensitive Home could fold onto another
+/// name, and never a name the Runtime owns. Every parse of a release list
+/// refuses another name by name, before any writer joins it.
 fn release_names<'de, D, T>(deserializer: D) -> Result<HashMap<String, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
+    let plain = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
     let names = HashMap::<String, T>::deserialize(deserializer)?;
     if let Some(name) = names.keys().find(|name| {
-        let mut parts = Path::new(name.as_str()).components();
-        name.contains(['/', '\\', '\0'])
+        !name.as_bytes().first().is_some_and(plain)
+            || !name
+                .bytes()
+                .all(|byte| plain(&byte) || matches!(byte, b'.' | b'_' | b'-'))
             || runtime_owned_name(name)
-            || !matches!(parts.next(), Some(std::path::Component::Normal(_)))
-            || parts.next().is_some()
     }) {
         return Err(serde::de::Error::custom(format!(
-            "release name {name:?} is refused: a name is one plain path part the Runtime does not own"
+            "release name {name:?} is refused: a name is plain lowercase ASCII the Runtime does not own"
         )));
     }
     Ok(names)
@@ -4746,8 +4753,9 @@ async fn refresh_support(
 /// plan and stage, and the Browser host rows run it before their first write.
 /// An artifact lies inside a support folder: never a whole folder such as
 /// `capsules` or `bin`, nor the model catalogue, nor a name the Runtime owns
-/// directly under `capsules/` or `bin/`. The Browser image keeps its pinned
-/// folder.
+/// directly under `capsules/` or `bin/` in any case. The path is plain ASCII,
+/// so a case-insensitive Home folds no letter onto a Runtime-owned name. The
+/// Browser image keeps its pinned folder.
 pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyhow::Result<()> {
     if name == browser_vm_image::NAME && install_path == browser_vm_image::INSTALL_PATH {
         return Ok(());
@@ -4767,6 +4775,7 @@ pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyh
                 path.components().count() >= 2,
                 "unsafe release support path"
             );
+            anyhow::ensure!(install_path.is_ascii(), "an install path is plain ASCII");
             anyhow::ensure!(!runtime_owned, "the Runtime owns that name");
             Ok(())
         })
@@ -11041,6 +11050,8 @@ pub(crate) mod tests {
             ".archives",
             "by-cid",
             "install-cids.json",
+            "BY-CID",
+            "Install-Cids.json",
         ] {
             for (old_release, new_release) in [
                 (manifest(&current), with_capsule(manifest(&next), name)),
@@ -11121,6 +11132,48 @@ pub(crate) mod tests {
         );
         for install_path in ["capsules/kept", "bin/tool", "libexec/by-cid/1"] {
             refuse_unsafe_install_path("tool", install_path).unwrap();
+        }
+    }
+
+    /// A Mac or Windows Home ignores case, and a Mac Home also folds look-alike
+    /// letters, so `BY-CID` or `in\u{17f}tall-cids.json` is the live store or
+    /// ledger. A release name is plain lowercase ASCII, so any capital or
+    /// non-ASCII name is refused by name at parse. An install path is plain
+    /// ASCII, and its part under `capsules/` or `bin/` is compared with the
+    /// Runtime-owned names in any case, at any depth.
+    #[test]
+    fn a_runtime_owned_name_in_another_case_or_letter_is_refused() {
+        for name in [
+            "BY-CID",
+            "Install-Cids.json",
+            "in\u{17f}tall-cids.json",
+            "Tool",
+        ] {
+            let refused = format!("release name {name:?} is refused");
+            for release in [
+                serde_json::json!({"external": {name: {"platforms": {}}}, "profiles": {}}),
+                serde_json::json!({"external": {}, "profiles": {},
+                    "capsules": {name: {"cid": "c", "sha256": "a"}}}),
+            ] {
+                let Err(error) = serde_json::from_value::<ComponentsManifest>(release) else {
+                    panic!("release name {name:?} was admitted");
+                };
+                assert!(error.to_string().contains(&refused), "{error}");
+            }
+        }
+        let release = serde_json::json!({"external": {"elastos-tool_1.2": {"platforms": {}}},
+            "capsules": {"0chat": {"cid": "c", "sha256": "a"}}, "profiles": {}});
+        serde_json::from_value::<ComponentsManifest>(release).unwrap();
+        for install_path in [
+            "capsules/BY-CID",
+            "capsules/Install-Cids.json",
+            "bin/By-Cid/bundle",
+            "capsules/in\u{17f}tall-cids.json",
+            "libexec/caf\u{e9}/tool",
+        ] {
+            let error = refuse_unsafe_install_path("store", install_path).unwrap_err();
+            let refused = format!("store install path {install_path} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
         }
     }
 
