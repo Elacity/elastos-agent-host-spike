@@ -1121,6 +1121,50 @@ async fn setup_replaces_a_capsule_whose_installed_bytes_changed() {
         .unwrap();
 }
 
+/// Setup selects only the root. Its dependency is installed, and its payload
+/// changes. The root is not called installed while its closure fails the
+/// kept-closure check: setup installs it again, and that publishes the
+/// dependency from its verified archive.
+#[tokio::test]
+async fn setup_replaces_a_changed_dependency_it_did_not_select() {
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, served) = signed_closure_fixture(
+        &[("root".into(), root.clone()), ("dep".into(), dep.clone())],
+        &[],
+        &["root"],
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "root", &root, true).await;
+    fs::write(home.data.join("capsules/dep/payload.bin"), b"changed").unwrap();
+    assert!(!installed_bytes_differ(&admission, &home.data, "root"));
+    transport::FILES
+        .scope(
+            served,
+            run_with_data_dir(
+                home.data.clone(),
+                Some("fixture".into()),
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(home.data.join("capsules/dep/payload.bin")).unwrap(),
+        b"dep"
+    );
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+}
+
 /// A signed release that has capsule records still has to refuse by name when
 /// `resolve` fails. `stranger` is installed from its recorded platform row.
 /// Its metadata names a platform this host does not use, so resolve fails.

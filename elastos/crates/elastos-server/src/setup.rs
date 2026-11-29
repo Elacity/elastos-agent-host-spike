@@ -510,7 +510,7 @@ async fn run_with_data_dir(
         let comp = &manifest.external[name];
         let platform_info = resolve_platform_info(comp, &platform);
         let needs_archive = release_archive_missing(admission, &data_dir, name);
-        let differs = !needs_archive && installed_bytes_differ(admission, &data_dir, name);
+        let differs = !needs_archive && installed_closure_differs(admission, &data_dir, name).await;
 
         let mut binary_install_state =
             component_install_state_for_name(&manifest, &data_dir, name, comp, platform_info);
@@ -520,7 +520,7 @@ async fn run_with_data_dir(
             let state = InstallState::Stale(if needs_archive {
                 "signed archive verification data is missing".into()
             } else {
-                "installed bytes differ from the signed release archive".into()
+                "installed bytes or closure differ from the signed release".into()
             });
             if comp.capsule_metadata.is_some() {
                 metadata_install_state = Some(state);
@@ -5531,6 +5531,56 @@ fn release_archive_missing(
     }
 }
 
+/// The release row of `name` when its capsule is installed and its signed
+/// archive is cached. A missing folder or archive is judged by the caller.
+#[cfg(unix)]
+fn installed_archived_row(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> Option<crate::capsule_record::AdmittedRow> {
+    let row = admission
+        .pins
+        .as_ref()
+        .and_then(|pins| pins.resolve(name, false).ok())?;
+    let install = row.info().install_path.as_deref()?;
+    (data.join(install).join("capsule.json").is_file()
+        && crate::release_closure::archive_path(data, &row).is_ok_and(|path| path.is_file()))
+    .then_some(row)
+}
+
+/// Setup calls a capsule installed only when the kept-closure check passes on
+/// it: its bytes and every dependency's are their signed archives', and the
+/// closure resolves in this release. A capsule that fails is installed again,
+/// which publishes its dependencies from their verified archives. Fetch is
+/// absent here, so the check publishes nothing.
+async fn installed_closure_differs(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let (Some(pins), Some(row)) = (
+            admission.pins.as_deref(),
+            installed_archived_row(admission, data, name),
+        ) else {
+            return false;
+        };
+        let Ok(trust) = pins.trust() else {
+            return true;
+        };
+        judge_installed_closure(data, name, &row, pins, &trust)
+            .await
+            .is_err()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (admission, data, name);
+        false
+    }
+}
+
 /// The installed capsule of `name` is there, its signed archive is cached, and
 /// the two hold different bytes. A missing folder or archive is judged by the
 /// caller. Fetch is absent, so the comparison publishes nothing.
@@ -5541,21 +5591,9 @@ fn installed_bytes_differ(
 ) -> bool {
     #[cfg(unix)]
     {
-        let Some(row) = admission
-            .pins
-            .as_ref()
-            .and_then(|pins| pins.resolve(name, false).ok())
-        else {
+        let Some(row) = installed_archived_row(admission, data, name) else {
             return false;
         };
-        let Some(install) = row.info().install_path.as_deref() else {
-            return false;
-        };
-        if !data.join(install).join("capsule.json").is_file()
-            || !crate::release_closure::archive_path(data, &row).is_ok_and(|path| path.is_file())
-        {
-            return false;
-        }
         let mut session = crate::release_closure::Session::new(data, None);
         futures_lite::future::block_on(
             session.open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
