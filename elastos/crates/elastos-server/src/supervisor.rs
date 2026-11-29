@@ -1457,6 +1457,7 @@ impl Supervisor {
                     .as_deref()
                     .or(component.install_path.as_deref())
                     .with_context(|| format!("no install_path for '{name}'"))?;
+                crate::setup::refuse_unsafe_install_path(name, install_path)?;
                 Ok((platform_info.clone(), self.data_dir.join(install_path)))
             };
 
@@ -3104,6 +3105,43 @@ mod tests {
         assert!(!bundle.exists());
         server.close().await;
         assert_eq!(serving.await.unwrap(), 0);
+    }
+
+    /// A registry names an external tool's install path outside the support
+    /// folders. The download refuses it by name; a file already there is not
+    /// taken as the installed tool, and nothing is written.
+    #[tokio::test]
+    async fn download_external_refuses_an_install_path_outside_the_support_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let absolute = base.join("absolute-escape");
+        for install_path in ["../escape", absolute.to_str().unwrap()] {
+            let target = data.join(install_path);
+            std::fs::write(&target, b"outside").unwrap();
+            let registry: ComponentsManifest = serde_json::from_value(serde_json::json!({
+                "external": {"tool": {"platforms": {"*": {
+                    "release_path": "tool", "install_path": install_path,
+                    "checksum": format!("sha256:{}", "a".repeat(64))
+                }}}},
+                "capsules": {}, "profiles": {}
+            }))
+            .unwrap();
+            let supervisor = Supervisor::new(data.clone(), registry);
+            let error = supervisor
+                .download_external("tool", "linux-amd64")
+                .await
+                .expect_err("the supervisor took a tool outside the support folders");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"outside");
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        }
     }
 
     #[tokio::test]

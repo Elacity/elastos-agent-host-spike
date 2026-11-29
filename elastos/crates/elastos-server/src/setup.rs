@@ -409,6 +409,15 @@ async fn run_with_data_dir(
     if components.iter().any(|name| name == browser_vm_image::NAME) {
         browser_vm_image::component_info(&manifest, &platform)?;
     }
+    // Every selected destination is checked before setup's first write.
+    for name in &components {
+        let component = &manifest.external[name];
+        if let Some(path) =
+            resolve_install_path(component, resolve_platform_info(component, &platform))
+        {
+            refuse_unsafe_install_path(name, path)?;
+        }
+    }
 
     if components.is_empty() {
         println!("No components selected.");
@@ -4664,8 +4673,13 @@ async fn refresh_support(
 }
 
 /// Refuses, by the artifact's name, a destination outside the release support
-/// folders before a stage or the data directory joins it.
-fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyhow::Result<()> {
+/// folders before a stage or the data directory joins it. The one check for a
+/// release list's install path: setup, the supervisor's download and an update
+/// plan run it before their first write. The Browser image keeps its pinned folder.
+pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyhow::Result<()> {
+    if name == browser_vm_image::NAME && install_path == browser_vm_image::INSTALL_PATH {
+        return Ok(());
+    }
     crate::install_transaction::validate_support_path(Path::new(install_path))
         .with_context(|| format!("{name} install path {install_path} is refused"))
 }
@@ -6921,6 +6935,68 @@ pub(crate) mod tests {
 
         assert!(result.unwrap_err().to_string().contains("media-tools"));
         assert!(!data_dir.join("bin/effect").exists());
+    }
+
+    /// A release list names a selected component's install path outside the
+    /// support folders. Setup refuses it by name before its first write: the
+    /// component listed before it is not installed and nothing lands outside.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn setup_refuses_an_install_path_outside_the_support_folders_before_it_writes() {
+        let _guard = ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("source");
+        fs::write(&source, b"tool").unwrap();
+        let platform = detect_platform();
+        let absolute = root.join("absolute-escape");
+        let data_dir = root.join("data");
+        let manifest_path = root.join("components.json");
+        let original = std::env::var_os(COMPONENTS_MANIFEST_ENV);
+        std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
+        for install_path in ["../escape", absolute.to_str().unwrap()] {
+            let row = |path: &str| {
+                serde_json::json!({"install_path": path, "platforms": {platform.clone(): {
+                    "strategy": "local-copy", "source": source, "install_path": path
+                }}})
+            };
+            fs::write(
+                &manifest_path,
+                serde_json::to_vec(&serde_json::json!({
+                    "external": {"first": row("bin/first"), "tool": row(install_path)},
+                    "profiles": {"escape": {"components": ["first", "tool"]}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let result = run_with_data_dir(
+                data_dir.clone(),
+                Some("escape".to_string()),
+                vec![],
+                vec![],
+                false,
+                false,
+                None,
+            )
+            .await;
+            let error = result.expect_err("setup wrote outside the support folders");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert!(
+                !data_dir.join("bin").exists(),
+                "setup wrote before refusing"
+            );
+            assert!(!root.join("escape").exists(), "{install_path}");
+            assert!(!absolute.exists(), "{install_path}");
+        }
+        match original {
+            Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
+            None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
+        }
     }
 
     #[tokio::test]
