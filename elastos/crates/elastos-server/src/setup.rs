@@ -1827,8 +1827,10 @@ async fn ensure_component_capsule_metadata(
     Ok(())
 }
 
-/// The in-place writer's verdict on written capsule metadata. A CLI update's
-/// pre-write stage applies it to the staged copy, so the two refuse alike.
+/// The in-place writer's verdict on written capsule metadata. With capsule
+/// records (on Unix), a CLI update's pre-write stage applies it to the staged
+/// copy first, so the two refuse alike; without records the writer's verdict,
+/// after the artifact write, is the only one.
 fn refuse_stale_capsule_metadata(
     name: &str,
     component: &Component,
@@ -4622,8 +4624,11 @@ async fn refresh_support(
     )?;
     admit_planned_records(&plan, platform, records)?;
     refuse_unwritable_plan(&plan, platform)?;
-    // A refresh writes in place, so the kept roots are judged before the first
-    // write. A refusal leaves the data directory as it was.
+    // A refresh writes in place, so with capsule records (on Unix) the kept
+    // roots and the staged capsule metadata are judged before the first write,
+    // and a refusal leaves the data directory as it was. Without records, or
+    // off Unix, stale capsule metadata is still refused by the writer, after
+    // the artifact write; that closes when capsule_record::REQUIRED flips.
     #[cfg(unix)]
     verify_kept_closures_before_refresh(
         data_dir,
@@ -4881,11 +4886,14 @@ async fn verify_kept_release_closures(
     Ok(())
 }
 
-/// A CLI update and a repair write support in place. Before the first write,
-/// the support the refresh would write is fetched into a private stage, and
-/// the kept roots are judged on the installed capsules overlaid by it, as a
-/// staged update judges them. The stage is removed on return, so a refusal
-/// leaves the data directory unchanged.
+/// A CLI update and a repair write support in place. When the release has
+/// capsule records (pins), before the first write the support the refresh
+/// would write is fetched into a private stage, and the kept roots are judged
+/// on the installed capsules overlaid by it, as a staged update judges them.
+/// The stage is removed on return, so a refusal leaves the data directory
+/// unchanged. Without records this stage cannot fetch by CID and returns at
+/// once: stale capsule metadata is then refused by the writer after the
+/// artifact write, until capsule_record::REQUIRED flips.
 #[cfg(unix)]
 async fn verify_kept_closures_before_refresh(
     data_dir: &Path,
@@ -4928,7 +4936,8 @@ async fn verify_kept_closures_before_refresh(
         if !item.metadata {
             continue;
         }
-        // The in-place writer's own target and refusals, before any write.
+        // The in-place writer's own target and refusals, before any write of a
+        // release with records; refuse_unwritable_plan checked the target already.
         let Some((info, path)) = capsule_metadata_target(name, component, platform)? else {
             continue;
         };
