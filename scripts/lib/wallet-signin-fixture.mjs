@@ -6,7 +6,6 @@ const root=fileURLToPath(new URL('../../',import.meta.url));
 export const evmAddress='0x'+'12'.repeat(20),walletconnectAddress='0x'+'56'.repeat(20),bitcoinAddress='bc1q'+'a'.repeat(38);
 export const relayNotice="Your wallet connects through a relay that can see this computer's internet address.";
 export const sampleMethod=(connector='metamask',sign_in_enabled=true)=>({proof_binding_id:`wallet:${connector}`,connector,address:connector==='unisat'?bitcoinAddress:connector==='walletconnect'?walletconnectAddress:evmAddress,chain_id:connector==='unisat'?0:20,network:connector==='unisat'?'bitcoin':'',sign_in_enabled,created_at:Math.floor(Date.parse('2026-11-20T15:00:00Z')/1000),last_used_at:Math.floor(Date.parse('2026-11-21T15:00:00Z')/1000)});
-// API fixtures project two independent saved uses for the real UI modules.
 export function fixtureInventory(state) {
   const entries = new Map();
   const identity = (namespace, address) => `${namespace}:${namespace.startsWith('eip155:') ? address.toLowerCase() : address}`;
@@ -15,6 +14,7 @@ export function fixtureInventory(state) {
     const id = identity(account.chain_namespace, account.address);
     if (!entries.has(id)) entries.set(id, {inventory_id:id,address:account.address,chain_namespace:account.chain_namespace,accounts:[],sign_in:null});
     entries.get(id).accounts.push(account);
+    entries.get(id).wallet_display_name ||= account.wallet_display_name;
   }
   for (const method of state.methods) {
     if (!method.sign_in_enabled) continue;
@@ -25,7 +25,7 @@ export function fixtureInventory(state) {
     entries.get(id).wallet_display_name ||= state.revokedAccounts?.find(a=>a.chain_namespace===namespace&&a.address===method.address)?.wallet_display_name;
   }
   const rank=entry=>({metamask:1,unisat:2,walletconnect:3}[entry.accounts[0]?.connector_id?.replace('wallet-','')||entry.sign_in?.connector]||0);
-  return {schema:'elastos.wallet.inventory/v1',principal_id:'principal:alex',account_name:'Alex',entries:[...entries.values()].sort((a,b)=>rank(a)-rank(b))};
+  return {schema:'elastos.wallet.inventory/v1',principal_id:'principal:alex',account_name:'Alex',apps_available:state.appsAvailable!==false,entries:[...entries.values()].sort((a,b)=>rank(a)-rank(b))};
 }
 export async function signinFixture({port = 0, walletPreload = false} = {}) {
   const state={theme:'light',connected:[{account_id:'payment:one',connector_id:'wallet-metamask',address:evmAddress,chain_namespace:'eip155:20',proof_type:'siwe'}],wcConnected:true,methods:['metamask','unisat','walletconnect'].map(connector=>sampleMethod(connector,true)),calls:[],ceremonies:new Map(),scenario:'normal',signed:false,passkeyCount:1,serial:0,role:'admin',stepUps:new Map()};
@@ -40,7 +40,6 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
       if(path.startsWith('/api/')) {
         let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>98304)return json({error:'too_large'},413);}
         const body=raw?JSON.parse(raw):undefined;
-        // Keep secrets and signatures out of the evidence. Assertions use memory only.
         call={path,body:structuredClone(body),headers:req.headers};state.calls.push(call);
         if(path.startsWith('/api/auth/wallet')&&body?.connector){if(!['wallet-metamask','wallet-unisat','wallet-walletconnect'].includes(body.connector))return json({},403);body.connector=body.connector.slice(7);}
         const selectedBitcoin=state.walletAddresses?.bitcoin || bitcoinAddress;
@@ -179,7 +178,10 @@ export async function signinFixture({port = 0, walletPreload = false} = {}) {
         }
         if(path==='/api/provider/chain/balance')return json({status:'ok',data:{balance_hex:'0x'+BigInt(state.balanceValues?.[body.address]?.[body.network] || 0).toString(16)}});
         if(path==='/api/wallet/prices')return json({prices:{},stale:false});
-        if(path==='/api/apps/wallet/wallet/inventory')return json(fixtureInventory(state));
+        if(path==='/api/apps/wallet/wallet/inventory') {
+          if(state.inventoryFailed)return json({},503);
+          return json(fixtureInventory(state));
+        }
         if(path==='/api/apps/wallet/wallet/summary')return json({wallet_accounts:{accounts:state.connected},wallet_approvals:{approval_requests:[]},approval_methods:{walletconnect:{available:state.walletconnectAvailable!==false}}});
         if(path==='/api/auth/sessions/refresh'&&state.boundSigninCookies&&!/(?:^|; )fixture-session=passkey(?:;|$)/.test(req.headers.cookie||''))return json({},403);
         if(path==='/api/auth/sessions/refresh')return state.signed?json({home_token:'fixture-home',session_id:'fixture-session',principal_id:'principal:alex',proof_binding_id:'wallet:metamask'}):json({},403);
@@ -292,7 +294,6 @@ export async function disconnectWalletConnectEvm(){}
   return {origin,state,async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }
 
-// Boundary fixture: browsers/extensions and passkey authenticators are external signers.
 export function installSigninProviders({evmAddress,bitcoinAddress,theme='light'}) {
   addEventListener('DOMContentLoaded',()=>document.documentElement.dataset.elTheme=theme,{once:true});
   if(window!==window.top)return;

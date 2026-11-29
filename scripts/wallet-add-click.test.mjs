@@ -83,7 +83,6 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
           const frame = page.frameLocator(`iframe[title=${target}]`);
           const add = frame.getByRole('button', {name:'Add wallet',exact:true});
           await add.waitFor();
-          // System shows this heading only after its first complete list render.
           await frame.getByRole('heading',{name:'Wallets for sign-in',exact:true}).waitFor();
           const before = await accountReads(frame);
           const seen = new Promise(resolve => requested = resolve);
@@ -97,8 +96,6 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
           await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
           if (during) await page.mouse.down();
           release(); await requestBarrier(done);
-          // Wait for the product to consume the response and reach its render.
-          // A single native press is retained; this never retries a lost click.
           await waitForAccountRead(frame, before, target);
           if (!during) await page.mouse.down();
           await page.mouse.up(); counts.attempts++; group.attempts++;
@@ -120,8 +117,6 @@ for (const engine of ['chromium', 'webkit']) for (const target of ['system']) {
   });
 }
 
-// Restored Wallet connects directly from Wallets & signers. Its summary read
-// rebuilds the view while a single native press is held on each Connect button.
 for (const engine of ['chromium', 'webkit']) {
   test(`Wallet signer Connect survives delayed refresh (${engine})`, windowTestOptions(engine,90000), async () => {
     const fixture = await signinFixture();
@@ -140,13 +135,20 @@ for (const engine of ['chromium', 'webkit']) {
           let hold = false, requested, finished;
           const seen = new Promise(resolve => requested = resolve), done = new Promise(resolve => finished = resolve);
           const held = new Promise(resolve => release = resolve);
-          await context.route('**/api/apps/wallet/wallet/summary', async route => {
+          const seenKinds = new Set();
+          const doneKinds = new Set();
+          const holdRoute = async route => {
             const response = await route.fetch();
+            const kind = new URL(route.request().url()).pathname.endsWith('/summary') ? 'summary' : 'inventory';
             if (hold && route.request().frame().url().includes('/apps/wallet/')) {
-              hold = false; requested(); await held; await delay(120);
-              await route.fulfill({response}); finished();
+              seenKinds.add(kind); if (seenKinds.size === 2) { hold = false; requested(); }
+              await held; await delay(120);
+              await route.fulfill({response});
+              doneKinds.add(kind); if (doneKinds.size === 2) finished();
             } else {await delay(120); await route.fulfill({response});}
-          });
+          };
+          await context.route('**/api/apps/wallet/wallet/summary', holdRoute);
+          await context.route('**/api/apps/wallet/wallet/inventory', holdRoute);
           const page = await context.newPage(); page.setDefaultTimeout(15000);
           const errors = []; page.on('pageerror', error => errors.push(error.message));
           await page.goto(fixture.origin + '/home/');
@@ -164,15 +166,7 @@ for (const engine of ['chromium', 'webkit']) {
           await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
           if (during) await page.mouse.down();
           release(); await requestBarrier(done);
-          await frame.locator('body').evaluate((_body,before) => new Promise((resolve,reject) => {
-            const deadline = Date.now() + 15000;
-            function check() {
-              if (window.fixtureAccountReadTasks.summary > before.summary) return resolve();
-              if (Date.now() >= deadline) return reject(new Error('Wallet summary response was not consumed'));
-              setTimeout(check, 10);
-            }
-            check();
-          }), before);
+          await waitForAccountRead(frame, before, 'wallet');
           if (!during) await page.mouse.down();
           await page.mouse.up();
           await page.locator(`iframe[title=wallet-${method}]`).waitFor({state:'visible'});
@@ -188,8 +182,6 @@ for (const engine of ['chromium', 'webkit']) {
   });
 }
 
-// This fixture captures intents only. The repeated journey above uses the real
-// Home chooser, signer and connector views; here we check release edge cases.
 for (const engine of ['chromium', 'webkit']) {
   test(`Accounts refresh releases pointer and keyboard controls (${engine})`, windowTestOptions(engine,60000), async () => {
     const owner = {proof_binding_id:'passkey:one',principal_id:'alex',display_name:'Alex',role:'admin',current:true,added_from:'This computer'};
@@ -242,7 +234,6 @@ for (const engine of ['chromium', 'webkit']) {
           if (keyboard) {
             if (ending === 'focusout') {
               await frame.locator('body').evaluate(body=>{body.tabIndex=-1;body.focus();});
-              // Prove focusout drains the wait while Space is still held.
               await frame.getByText(label,{exact:true}).waitFor();
               console.log(`ISOLATED_RELEASE ${engine} ${ending} PASS before keyup`);
             }
@@ -252,7 +243,6 @@ for (const engine of ['chromium', 'webkit']) {
           else if (ending === 'blur') {await frame.locator('body').evaluate(()=>window.dispatchEvent(new Event('blur')));await page.mouse.up();}
           else if (ending === 'pointercancel' || ending === 'lostpointercapture') {
             await control.evaluate((node,type)=>node.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:Number(node.dataset.fixturePointerId)})),ending);
-            // Prove this handler drains the wait before any real release.
             await frame.getByText(label,{exact:true}).waitFor();
             console.log(`ISOLATED_RELEASE ${engine} ${ending} PASS before pointerup`);
             await page.mouse.move(2,2);await page.mouse.up();
@@ -266,9 +256,8 @@ for (const engine of ['chromium', 'webkit']) {
             assert.equal(intent.type,name === 'Add passkey' ? 'elastos.home.passkey-add.request/v1' : 'home:wallet-signin-request',ending);
             if (name !== 'Add passkey') assert.equal(intent.action,name === 'Remove from sign-in' ? 'remove' : 'add',ending);
           }
-          // The queue must drain on every release path, including cancelled presses.
           if (!ending.endsWith('-failed')) await frame.getByText(label,{exact:true}).waitFor();
-          else await frame.getByText(ending === 'passkeys-failed' ? 'Home could not load sign-in methods.' : 'Home could not load wallet sign-in methods.',{exact:true}).waitFor();
+          else await frame.getByText(ending === 'passkeys-failed' ? 'Home could not load sign-in methods.' : 'Home could not load your wallets.',{exact:true}).waitFor();
           assert.deepEqual(errors,[]);
         } finally {release();await context.close();}
       }

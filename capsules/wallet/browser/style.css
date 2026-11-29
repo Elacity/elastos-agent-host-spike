@@ -1621,6 +1621,11 @@ html[data-wallet-presentation="rail"] .wallet-drawer {
   border-radius: 14px;
 }
 
+#wallet-methods .wallet-method-account.is-highlighted {
+  outline: 1px solid color-mix(in oklab, var(--accent) 55%, transparent);
+  outline-offset: -1px;
+}
+
 .wallet-get-started[hidden] {
   display: none;
 }

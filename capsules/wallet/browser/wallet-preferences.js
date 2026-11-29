@@ -9,6 +9,9 @@ import {
   isPasskeyManagedAccount,
   walletDisplay,
   accountDisplayName,
+  chainLabel,
+  methodForAccount,
+  readText,
 } from "./wallet-format.js?v=wallet-20260720k";
 import {
   actionButton,
@@ -16,6 +19,8 @@ import {
   walletDisplayMark,
   textNode,
 } from "./wallet-render.js?v=wallet-20260720k";
+import { inventoryEntryUses } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
+import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
 
 export function createWalletPreferences({
   closeModal,
@@ -80,25 +85,36 @@ export function createWalletPreferences({
     return null;
   }
 
-  function renderMethods(accounts, approvalMethods = {}) {
+  function renderMethods(accounts, approvalMethods = {}, inventory = { entries: [], unavailable: true }) {
     if (!methodsNode) {
       return;
     }
+    const { useInventory, entries } = inventoryRows(accounts, inventory);
     const key = JSON.stringify([accounts.map(account => ({
       account_id: account.account_id, method: account.method, name: account.name,
       network: account.network, address: account.address,
       wallet_display_name: account.wallet_display_name, wallet_mark: account.wallet_mark,
-    })), approvalMethods]);
+    })), entries.map(entry => ({
+      inventory_id: entry.inventory_id,
+      address: entry.address,
+      sign_in: Boolean(entry.sign_in),
+      account_ids: (entry.accounts || []).map(account => account.account_id),
+      wallet_display_name: entry.wallet_display_name,
+    })), approvalMethods, useInventory]);
     // Balance refreshes keep the same connector buttons through click dispatch.
     if (methodsKey === key) return;
     methodsKey = key;
     methodsNode.replaceChildren();
-    const walletConnectConnected = namesForMethod(accounts, "wc");
+    const connectedNames = (methodId) => useInventory
+      ? entries.filter(entry => methodIdForInventoryEntry(entry) === methodId)
+        .map(entry => inventoryRowName(entry, accounts))
+      : namesForMethod(accounts, methodId);
+    const walletConnectConnected = connectedNames("wc");
     const walletConnectAvailable = approvalMethods.walletconnect?.available === true;
     const methods = [
-      { id: "passkey", label: "Built-in addresses", hint: "Passkey-controlled · Wallet Send", connected: namesForMethod(accounts, "passkey") },
-      { id: "metamask", label: "MetaMask", hint: "MetaMask or another wallet in this browser", connected: namesForMethod(accounts, "metamask"), target: "wallet-metamask", addLabel: "Connect", openLabel: "Add address" },
-      { id: "btc", label: "UniSat", hint: "Connect with UniSat", connected: namesForMethod(accounts, "btc"), target: "wallet-unisat", addLabel: "Connect", openLabel: "Add address" },
+      { id: "passkey", label: "Built-in addresses", hint: "Passkey-controlled · Wallet Send", connected: connectedNames("passkey") },
+      { id: "metamask", label: "MetaMask", hint: "MetaMask or another wallet in this browser", connected: connectedNames("metamask"), target: "wallet-metamask", addLabel: "Connect", openLabel: "Add address" },
+      { id: "btc", label: "UniSat", hint: "Connect with UniSat", connected: connectedNames("btc"), target: "wallet-unisat", addLabel: "Connect", openLabel: "Add address" },
       {
         id: "wc",
         label: "WalletConnect",
@@ -112,27 +128,100 @@ export function createWalletPreferences({
 
     const passkey = methods.find((method) => method.id === "passkey");
     const connectors = methods.filter((method) => method.id !== "passkey");
-    if (passkey) {
-      methodsNode.append(methodGroup(
-        passkey,
-        accounts.filter((account) => account.method === "passkey"),
-      ));
-    }
-    for (const method of connectors) {
-      methodsNode.append(methodGroup(
-        method,
-        accounts.filter((account) => account.method === method.id),
-      ));
-    }
+    const appendGroup = (method) => {
+      methodsNode.append(methodGroup(method, useInventory
+        ? entries.filter(entry => methodIdForInventoryEntry(entry) === method.id)
+        : accounts.filter(account => account.method === method.id),
+      accounts, useInventory));
+    };
+    if (passkey) appendGroup(passkey);
+    for (const method of connectors) appendGroup(method);
   }
 
-  function methodGroup(method, methodAccounts) {
+  function inventoryRows(accounts, inventory) {
+    if (!inventory || inventory.unavailable || !Array.isArray(inventory.entries)) {
+      return { useInventory: false, entries: [] };
+    }
+    const entries = inventory.entries.map(entry => ({
+      ...entry,
+      accounts: Array.isArray(entry.accounts) ? entry.accounts : [],
+    }));
+    for (const account of accounts) {
+      if (entries.some(entry => viewAccountForEntry(entry, [account]))) continue;
+      entries.push({
+        inventory_id: `${account.chain_namespace}:${readText(account.address)}`,
+        address: account.address,
+        chain_namespace: account.chain_namespace,
+        accounts: account.account_records || [account],
+        wallet_display_name: account.wallet_display_name,
+        sign_in: null,
+      });
+    }
+    return { useInventory: true, entries };
+  }
+
+  function methodIdForInventoryEntry(entry) {
+    const uses = inventoryEntryUses(entry);
+    if (uses.builtIn) return "passkey";
+    const connector = walletConnectorKind(entry.sign_in?.connector || entry.accounts[0]?.connector_id || "");
+    if (connector === "metamask") return "metamask";
+    if (connector === "unisat") return "btc";
+    if (connector === "walletconnect") return "wc";
+    if (entry.accounts[0]) return methodForAccount(entry.accounts[0]);
+    return "unknown";
+  }
+
+  function viewAccountForEntry(entry, accounts) {
+    const byId = accounts.find(item =>
+      (entry.accounts || []).some(record => (item.account_ids || [item.account_id]).includes(record.account_id)));
+    if (byId) return byId;
+    const entryAddress = readText(entry.address);
+    if (!entryAddress) return null;
+    return accounts.find(item => {
+      const namespaces = item.chain_namespaces?.length ? item.chain_namespaces : [item.chain_namespace];
+      if (!namespaces.includes(entry.chain_namespace)) return false;
+      const address = readText(item.address);
+      if (String(entry.chain_namespace).startsWith("eip155:")) {
+        return address.toLowerCase() === entryAddress.toLowerCase();
+      }
+      return address === entryAddress;
+    }) || null;
+  }
+
+  function inventoryRowName(entry, accounts) {
+    const account = viewAccountForEntry(entry, accounts);
+    if (account) return accountDisplayName(account);
+    const reported = entry.wallet_display_name || entry.accounts[0]?.wallet_display_name;
+    if (typeof reported === "string" && reported.trim()) return reported;
+    const uses = inventoryEntryUses(entry);
+    if (uses.builtIn) return "Built-in address";
+    const connector = walletConnectorKind(entry.sign_in?.connector || entry.accounts[0]?.connector_id || "");
+    return ({ metamask: "MetaMask", unisat: "UniSat", walletconnect: "WalletConnect" })[connector] || "Your wallet";
+  }
+
+  function walletUseLine(entry, account) {
+    const uses = inventoryEntryUses(entry);
+    const payments = uses.payments || Boolean(account);
+    if (uses.builtIn) return "";
+    if (payments && uses.signIn) return "Payments in Wallet · Sign-in managed in System > Accounts";
+    if (uses.signIn) return "Sign-in managed in System > Accounts";
+    if (payments) return "Payments in Wallet · Sign-in available in System > Accounts";
+    return "";
+  }
+
+  function methodGroup(method, methodItems, accounts, useInventory) {
     const group = document.createElement("section");
     group.className = "wallet-method-group";
     group.setAttribute("aria-label", method.label);
     group.append(methodRow(method));
-    for (const account of methodAccounts) {
-      group.append(methodAccountRow(account));
+    if (useInventory) {
+      for (const entry of methodItems) {
+        group.append(methodInventoryRow(entry, viewAccountForEntry(entry, accounts)));
+      }
+    } else {
+      for (const account of methodItems) {
+        group.append(methodAccountRow(account));
+      }
     }
     return group;
   }
@@ -163,19 +252,68 @@ export function createWalletPreferences({
     return row;
   }
 
+  function isolatedName(tag, value, className) {
+    const node = textNode(tag, value, className);
+    node.dir = "auto";
+    node.style.unicodeBidi = "isolate";
+    return node;
+  }
+
+  function methodInventoryRow(entry, account) {
+    const row = document.createElement("article");
+    row.className = "wallet-method wallet-method-account";
+    if (entry.inventory_id) row.dataset.walletInventoryId = entry.inventory_id;
+    const uses = inventoryEntryUses(entry);
+    const displayAccount = account || {
+      address: entry.address,
+      chain_namespace: entry.chain_namespace,
+      method: methodIdForInventoryEntry(entry),
+      name: inventoryRowName(entry, account ? [account] : []),
+      network: chainLabel(entry.chain_namespace),
+      wallet_display_name: entry.wallet_display_name || entry.accounts[0]?.wallet_display_name,
+      wallet_mark: entry.accounts[0]?.wallet_mark,
+      proof_type: uses.builtIn ? "managed_evm" : entry.accounts[0]?.proof_type,
+    };
+    const monogram = accountMonogram(displayAccount);
+    const body = document.createElement("div");
+    const title = isolatedName("strong", inventoryRowName(entry, account ? [account] : []), "wallet-card-name");
+    const network = account
+      ? `${account.network} · ${shortAddress(account.address)}`
+      : `${chainLabel(entry.chain_namespace)} · ${shortAddress(entry.address)}`;
+    body.append(title, textNode("span", network));
+    const display = walletDisplay(displayAccount);
+    if (!uses.builtIn && display.name !== "Your wallet" && display.name !== title.textContent) {
+      body.append(isolatedName("span", display.name, "wallet-display-name"));
+    }
+    const useLine = walletUseLine(entry, account);
+    if (useLine) body.append(textNode("span", useLine));
+    row.append(
+      uses.builtIn
+        ? methodMark(displayAccount.method || "passkey", monogram, true, displayAccount.chain_namespace)
+        : walletDisplayMark(display.mark),
+      body,
+    );
+    if (account && account.account_id) {
+      const remove = actionButton("Remove", "walletRemoveAccount", account.account_id, true);
+      remove.dataset.walletAccountName = account.name;
+      remove.dataset.walletDisplayName = accountDisplayName(account);
+      remove.dataset.walletAccountManaged = String(isPasskeyManagedAccount(account));
+      remove.dataset.walletAccountDescription = `${account.network} · ${shortAddress(account.address)}`;
+      row.append(remove);
+    }
+    return row;
+  }
+
   function methodAccountRow(account) {
     const row = document.createElement("article");
     row.className = "wallet-method wallet-method-account";
     const monogram = accountMonogram(account);
     const body = document.createElement("div");
-    const name = textNode("strong", accountDisplayName(account), "wallet-card-name");
-    name.dir = "auto";
+    const name = isolatedName("strong", accountDisplayName(account), "wallet-card-name");
     body.append(name, textNode("span", `${account.network} · ${shortAddress(account.address)}`));
     const display = walletDisplay(account);
     if (!isPasskeyManagedAccount(account) && display.name !== accountDisplayName(account)) {
-      const walletName = textNode("span", display.name, "wallet-display-name");
-      walletName.dir = "auto";
-      body.append(walletName);
+      body.append(isolatedName("span", display.name, "wallet-display-name"));
     }
     row.append(
       isPasskeyManagedAccount(account)
@@ -220,8 +358,6 @@ export function createWalletPreferences({
     identity.dir = "auto";
     identity.style.unicodeBidi = "isolate";
     heading.append("Remove ", identity, "?");
-    // In-window confirm sheet (same modal the flows use); the passkey prompt
-    // that follows remains the real authority gate.
     openFlowModal(
       `Remove ${displayName}?`,
       remove.dataset.walletAccountManaged === "true"
@@ -269,7 +405,6 @@ export function createWalletPreferences({
     if (!next) {
       return;
     }
-    // Swap drawers without animating the previous closed mid-flight.
     for (const node of [settingsDrawerNode, activityDrawerNode]) {
       if (node && node !== next) {
         node.classList.remove("is-open");
@@ -369,8 +504,6 @@ export function createWalletPreferences({
     if (!target || !activeHomeToken || !homeParentOrigin || window.top === window) {
       return;
     }
-    // Host-owned connector launch: exact keys only. Home launches the
-    // connector and attaches it — Wallet does not pick the surface.
     window.top.postMessage({
       type: "home:open-target",
       target,

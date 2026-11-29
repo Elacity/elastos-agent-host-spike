@@ -1,5 +1,4 @@
 import {walletConnectorKind} from './wallet-signin-options.mjs?v=wallet-signin-2';
-// Home ends management before the requesting capsule stops waiting.
 export const walletSigninRequestTimeoutMs=420000;
 export function requestWalletSigninChange({action,methodId='',token,origin}) {
   if(window.top===window || !token || !origin)return Promise.reject(new Error('Open this app from Home to change wallet sign-in.'));
@@ -26,11 +25,14 @@ export function watchWalletSigninMethods(refresh,origin) {
   window.addEventListener('focus',()=>void refresh());
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')void refresh();});
   window.addEventListener('message',event=>{
-    if(event.source===window.top && event.origin===origin && event.data?.type==='home:wallet-signin-changed' && Object.keys(event.data).length===1)void refresh();
+    if(event.source!==window.top || event.origin!==origin)return;
+    if(event.data?.type==='home:wallet-signin-changed' && Object.keys(event.data).length===1)void refresh();
+    if(event.data?.type==='elastos:runtime-events' && event.data?.schema==='elastos.home.runtime-events/v1'
+      && Array.isArray(event.data.events)
+      && event.data.events.some(item=>item?.kind==='wallet.accounts.changed'))void refresh();
   });
 }
 
-// Runtime owns the identity join. Clients select a view of that projection.
 export async function readWalletInventory(token) {
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -43,6 +45,16 @@ export async function readWalletInventory(token) {
       || !Array.isArray(inventory.entries) || inventory.entries.length > 512) throw new Error('Home could not load your wallets.');
     return inventory;
   } finally {clearTimeout(timer);}
+}
+
+const managedProofTypes = ['managed_evm', 'managed_btc_p2wpkh'];
+export function inventoryEntryUses(entry) {
+  const accounts = Array.isArray(entry?.accounts) ? entry.accounts : [];
+  return {
+    payments: accounts.length > 0,
+    signIn: Boolean(entry?.sign_in),
+    builtIn: accounts.some(account => managedProofTypes.includes(account.proof_type)),
+  };
 }
 
 export function inventorySigninMethods(inventory) {

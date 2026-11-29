@@ -1,4 +1,4 @@
-import { readWalletInventory, requestWalletSigninChange, walletSigninControls, watchWalletSigninMethods } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
+import { inventoryEntryUses, readWalletInventory, requestWalletSigninChange, walletSigninControls, watchWalletSigninMethods } from "/apps/home/wallet-signin-methods.mjs?v=wallet-signin-2";
 import { connectorName, walletNetwork, shortWalletAddress } from "/apps/home/wallet-signin-flow.mjs?v=wallet-signin-2";
 import { walletConnectorKind } from "/apps/home/wallet-signin-options.mjs?v=wallet-signin-2";
 import { createTransferProgress, announceTransferProgress } from "./transfer-progress.js?v=download-progress-20261112";
@@ -40,7 +40,7 @@ const uiSoundsInput = document.querySelector("#ui-sounds");
 const passkeyStatusNode = document.querySelector('[data-field="passkey-status"]');
 const accountListNode = document.querySelector("#account-list");
 let walletSigninListVersion = 0;
-let walletSigninMethods = {principal_id:"", methods:[]};
+let walletSigninMethods = {principal_id:"", entries:[], apps_available:false, unavailable:false};
 let walletSigninNotice = "";
 let waitForAccountListRelease = async () => {};
 const walletAddButton = document.querySelector("#wallet-signin-add");
@@ -2571,8 +2571,12 @@ function joinWords(values) {
   return `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
 }
 
+function walletSigninEntries() {
+  return Array.isArray(walletSigninMethods.entries) ? walletSigninMethods.entries : [];
+}
+
 async function changeWalletSignin(action, methodId = "") {
-  const previousMethods = new Set(walletSigninMethods.methods.map(method => method.proof_binding_id));
+  const previousMethods = new Set(walletSigninEntries().map(entry => entry.sign_in?.proof_binding_id).filter(Boolean));
   setWalletSigninNotice("");
   const button=action==="add"?document.querySelector("#wallet-signin-add"):null;
   if(button){button.setAttribute("aria-busy","true");}
@@ -2580,8 +2584,10 @@ async function changeWalletSignin(action, methodId = "") {
     const result = await requestWalletSigninChange({action, methodId, token:apiHomeToken, origin:homeParentOrigin});
     await refreshAccountList();
     if (result?.status === "complete") {
-      const added = walletSigninMethods.methods.find(method => !previousMethods.has(method.proof_binding_id));
-      setWalletSigninNotice(action === "add" ? `${added?.wallet_display_name || (added ? connectorName(added.connector) : "Wallet")} added for sign-in.` : "Wallet removed from sign-in.");
+      const added = walletSigninEntries().find(entry => entry.sign_in && !previousMethods.has(entry.sign_in.proof_binding_id));
+      const addedName = added?.wallet_display_name || added?.accounts?.[0]?.wallet_display_name
+        || (added ? connectorName(added.sign_in?.connector || added.accounts?.[0]?.connector_id) : "Wallet");
+      setWalletSigninNotice(action === "add" ? `${addedName} added for sign-in.` : "Wallet removed from sign-in.");
     }
     if(result?.status === "unknown") showSigninListFailure("Home has not confirmed this change.",()=>changeWalletSignin(action,methodId),"Check again");
     if(result?.status === "busy") showSigninListFailure("Finish the open wallet request before you start another change.",()=>changeWalletSignin(action,methodId));
@@ -2623,20 +2629,53 @@ async function refreshAccountList() {
     showSigninListFailure("Home could not load sign-in methods.");
     return;
   }
+  const passkeys = Array.isArray(data.passkeys) ? data.passkeys : [];
+  const currentPrincipal = readText(passkeys.find((account) => account.current)?.principal_id);
+  let inventory = null;
+  let inventoryUnavailable = false;
   try {
-    const inventory = await readWalletInventory(apiHomeToken).catch(() => null);
-    const methods = inventory ? {principal_id: inventory.principal_id, methods: inventory.entries.filter(entry => entry.sign_in).map(entry => ({...entry.sign_in, inventory_id:entry.inventory_id, wallet_display_name:entry.wallet_display_name || entry.accounts[0]?.wallet_display_name}))} : await fetchJson('/api/auth/wallet-methods', {headers:shellHeaders()});
+    inventory = await readWalletInventory(apiHomeToken);
+  } catch {
+    inventoryUnavailable = true;
+  }
+  try {
     await waitForAccountListRelease();
     if (version !== walletSigninListVersion) return;
-    if (walletSigninMethods.principal_id !== methods.principal_id) walletSigninNotice = "";
-    walletSigninMethods = methods;
-    renderAccounts(Array.isArray(data.passkeys) ? data.passkeys : []);
+    if (inventory && currentPrincipal && inventory.principal_id !== currentPrincipal) {
+      if (walletSigninMethods.principal_id !== currentPrincipal) {
+        walletSigninNotice = "";
+        walletSigninMethods = {principal_id: currentPrincipal, entries: [], apps_available: false, unavailable: false};
+      }
+      renderAccounts(passkeys);
+      return;
+    }
+    if (inventory) {
+      if (walletSigninMethods.principal_id !== inventory.principal_id) walletSigninNotice = "";
+      walletSigninMethods = {
+        principal_id: inventory.principal_id,
+        entries: Array.isArray(inventory.entries) ? inventory.entries : [],
+        apps_available: inventory.apps_available !== false,
+        unavailable: false,
+      };
+    } else {
+      if (currentPrincipal && walletSigninMethods.principal_id !== currentPrincipal) walletSigninNotice = "";
+      walletSigninMethods = {
+        principal_id: currentPrincipal || walletSigninMethods.principal_id,
+        entries: [],
+        apps_available: false,
+        unavailable: inventoryUnavailable,
+      };
+    }
+    renderAccounts(passkeys);
+    if (walletSigninMethods.unavailable) {
+      showSigninListFailure("Home could not load your wallets.");
+    }
   } catch {
     await waitForAccountListRelease();
     if (version !== walletSigninListVersion) return;
-    walletSigninMethods = {principal_id:"", methods:[]};
-    renderAccounts(Array.isArray(data.passkeys) ? data.passkeys : []);
-    showSigninListFailure("Home could not load wallet sign-in methods.");
+    walletSigninMethods = {principal_id: currentPrincipal, entries: [], apps_available: false, unavailable: true};
+    renderAccounts(passkeys);
+    showSigninListFailure("Home could not load your wallets.");
   }
 }
 
@@ -2655,7 +2694,6 @@ function renderAccounts(accounts) {
     accountListNode.append(empty);
     return;
   }
-  // Roles belong to accounts; one account may have several passkeys.
   const adminPasskeyCount = activeAccounts.filter((account) => readText(account.role) === "admin").length;
   const adminAccountCount = new Set(activeAccounts
     .filter((account) => readText(account.role) === "admin")
@@ -2708,7 +2746,7 @@ function renderAccounts(accounts) {
       const wallets = document.createElement('section'); wallets.className = 'system-signin-wallets';
       const heading = document.createElement('h3'); heading.textContent = 'Wallets for sign-in'; wallets.append(heading);
       if (walletSigninNotice) wallets.append(walletSigninNoticeNode());
-      for (const method of walletSigninMethods.methods) wallets.append(walletAccountRow(method));
+      for (const entry of walletSigninEntries()) wallets.append(walletAccountRow(entry));
       if (walletAddButton) {walletAddButton.className='el-button el-button-primary';wallets.append(walletAddButton);}
       block.append(wallets);
     }
@@ -2820,25 +2858,60 @@ function accountRow(passkey, listState = {}) {
   return row;
 }
 
-function walletAccountRow(method) {
-  const connector = walletConnectorKind(method.connector);
-  const row = document.createElement('div'); row.className = 'system-signin-wallet'; row.dataset.walletMethod = method.proof_binding_id;
+function walletAccountRow(entry) {
+  const uses = inventoryEntryUses(entry);
+  const signIn = entry.sign_in;
+  const account = Array.isArray(entry.accounts) ? entry.accounts[0] : null;
+  const connector = walletConnectorKind(signIn?.connector || account?.connector_id || '');
+  const address = entry.address || signIn?.address || account?.address || '';
+  const row = document.createElement('div'); row.className = 'system-signin-wallet';
+  if (signIn?.proof_binding_id) row.dataset.walletMethod = signIn.proof_binding_id;
+  if (entry.inventory_id) row.dataset.walletInventoryId = entry.inventory_id;
   const identity = document.createElement('div'); identity.className = 'system-wallet-identity';
-  const icon = document.createElement('img'); icon.alt = ''; icon.src = `/apps/home/connection-${connector}.png`;
-  const copy = document.createElement('div'), title = document.createElement('strong'), address = document.createElement('div');
-  title.textContent = method.wallet_display_name || connectorName(method.connector); title.dir = 'auto';
-  address.className = 'system-wallet-meta';
-  const code = document.createElement('code'); code.textContent = connector === 'unisat' ? `${method.address.slice(0,8)}…${method.address.slice(-6)}` : shortWalletAddress(method.address); code.title = method.address;
-  const network = document.createElement('span'); network.textContent = (method.chain_id === 20 ? 'ESC' : walletNetwork(method)) + (connector === 'walletconnect' ? ' · WalletConnect' : '');
-  address.append(code, network); copy.append(title, address); identity.append(icon, copy);
+  const icon = document.createElement('img'); icon.alt = '';
+  icon.src = uses.builtIn ? '/apps/home/connection-wallet.png' : `/apps/home/connection-${connector || 'wallet'}.png`;
+  const copy = document.createElement('div'), title = document.createElement('strong'), addressNode = document.createElement('div');
+  const displayName = entry.wallet_display_name || account?.wallet_display_name
+    || (uses.builtIn ? 'Built-in address' : connectorName(connector));
+  title.textContent = displayName; title.dir = 'auto'; title.style.unicodeBidi = 'isolate';
+  addressNode.className = 'system-wallet-meta';
+  const code = document.createElement('code');
+  code.textContent = connector === 'unisat' || String(entry.chain_namespace || '').startsWith('bip122:')
+    ? `${address.slice(0,8)}…${address.slice(-6)}` : shortWalletAddress(address);
+  code.title = address;
+  const network = document.createElement('span');
+  network.textContent = inventoryNetworkLabel(entry, connector, signIn);
+  addressNode.append(code, network);
+  const useLine = document.createElement('div'); useLine.className = 'system-wallet-meta';
+  if (uses.builtIn) useLine.textContent = 'Payment address with passkey ownership';
+  else if (!uses.signIn) useLine.textContent = 'Sign-in can be added through Add wallet';
+  copy.append(title, addressNode); if (useLine.textContent) copy.append(useLine);
+  identity.append(icon, copy);
   const actions = document.createElement('div'); actions.className = 'system-wallet-actions';
-  const open = document.createElement('a'); open.href = '#wallet'; open.className = 'wallet-inventory-link'; open.textContent = 'Open Wallet';
-  open.onclick = event => {
-    event.preventDefault(); window.top.postMessage({type:'home:open-target', target:'wallet', homeToken:apiHomeToken,
-      query:{wallet_entry:method.inventory_id}}, homeParentOrigin);
-  };
-  actions.append(open, walletSigninControls(method, {onAction:changeWalletSignin, buttonClass:'el-button'}));
+  if (entry.inventory_id) {
+    const open = document.createElement('a'); open.href = '#wallet'; open.className = 'wallet-inventory-link'; open.textContent = 'Open Wallet';
+    open.onclick = event => {
+      event.preventDefault(); window.top.postMessage({type:'home:open-target', target:'wallet', homeToken:apiHomeToken,
+        query:{wallet_entry:entry.inventory_id}}, homeParentOrigin);
+    };
+    actions.append(open);
+  }
+  if (uses.signIn && signIn?.proof_binding_id) {
+    actions.append(walletSigninControls(signIn, {onAction:changeWalletSignin, buttonClass:'el-button'}));
+  }
   row.append(identity, actions); return row;
+}
+
+function inventoryNetworkLabel(entry, connector, signIn) {
+  if (signIn) {
+    return (signIn.chain_id === 20 ? 'ESC' : walletNetwork(signIn)) + (connector === 'walletconnect' ? ' · WalletConnect' : '');
+  }
+  const namespace = entry.chain_namespace || '';
+  if (namespace === 'eip155:20') return 'ESC';
+  if (namespace === 'eip155:8453') return 'Base';
+  if (namespace.startsWith('bip122:')) return 'Bitcoin';
+  if (connector === 'walletconnect') return 'WalletConnect';
+  return connectorName(connector);
 }
 
 function accountCell(label, className) {
@@ -2884,7 +2957,6 @@ async function onAccountListClick(event) {
   const revokingCurrent = button.dataset.current === "true" || removeAccount && button.dataset.ownAccount === "true";
   try {
     if (!promote && !demote && !await confirmPasskeyRemoval(button)) {
-      // A summary refresh can replace the opener while its dialog is open.
       const key = removeAccount ? "passkeyAccountRemove" : "passkeyRevoke";
       [...accountListNode.querySelectorAll("button")]
         .find(control => control.dataset[key] === proofBindingId)?.focus({preventScroll:true});
@@ -2986,7 +3058,6 @@ function requestHomePasskeyAdd(homeToken, parentOrigin) {
   const requestId = window.crypto?.randomUUID?.()
     || `passkey-add-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return new Promise((resolve, reject) => {
-    // Two passkey prompts, each up to two minutes.
     const timeout = window.setTimeout(() => {
       window.removeEventListener("message", onResult);
       reject(new Error("Adding the passkey timed out. Select Add passkey to try again."));
@@ -3894,7 +3965,6 @@ function setAccessPolicy(access) {
   };
   setGuestRegistrationControlState();
   if (walletAddButton) walletAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
-  // Only an owner (admin) adds passkeys; the server refuses anyone else.
   if (passkeyAddButton) {
     passkeyAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
   }

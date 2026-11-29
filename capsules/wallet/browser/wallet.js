@@ -87,13 +87,13 @@ const homeClipboard = createHomeClipboardClient({
 });
 homeClipboard.start();
 let currentAccounts = [];
+let currentInventory = { principal_id: "", entries: [], apps_available: false, unavailable: false };
+let walletAccountLoadGeneration = 0;
 let walletEntryToOpen = readQueryParam("wallet_entry");
 let currentDefaults = [];
 let currentBalanceRows = [];
 let currentPrices = {};
 let currentApprovalMethods = {};
-// Home preloads the Wallet rail out of sight. Ask for market prices only
-// after the person opens it, as in the window presentation.
 let walletShownToUser = readQueryParam("preload") !== "1";
 let pricesStale = false;
 let pricesUnavailable = false;
@@ -366,7 +366,6 @@ function configureWalletWindowSelection() {
       && typeof data.query.wallet_request === "string" && /^[a-zA-Z0-9:._-]{1,256}$/.test(data.query.wallet_request)) {
       busy = true;
       try {
-        // Read without repainting: the person can start a review while this waits.
         const summary = await fetchJson("/api/apps/wallet/wallet/summary", { headers: shellHeaders() });
         if (current() && !walletSelectionBlocked()) {
           currentRequests = Array.isArray(summary?.wallet_approvals?.approval_requests)
@@ -481,7 +480,6 @@ function onWalletRefreshMessage(event) {
   if (message.type !== "elastos:wallet-refresh") {
     return;
   }
-  // Home sends this refresh when the user opens the Wallet rail.
   walletShownToUser = true;
   refreshWalletState().catch((error) =>
     showStatus(String(error.message || error), "error"),
@@ -543,15 +541,19 @@ async function refreshWalletState() {
       refreshWalletStateInFlight = null;
     }
   })();
-  // Market reads serve the committed list even when its requests are unavailable
-  // or a later account fetch fails. Preserve the account error for the caller.
   return refreshWalletStateInFlight.finally(refreshWalletMarketState);
+}
+
+function emptyInventory(unavailable = false) {
+  return { principal_id: "", entries: [], apps_available: false, unavailable };
 }
 
 async function loadWalletState() {
   if (!activeHomeToken) {
+    walletAccountLoadGeneration += 1;
     walletStateRevision += 1;
     currentAccounts = [];
+    currentInventory = emptyInventory();
     currentDefaults = [];
     currentBalanceRows = [];
     currentPrices = {};
@@ -560,7 +562,16 @@ async function loadWalletState() {
     showStatus("Open Wallet from Home.", "error");
     return;
   }
-  const summary = await fetchJson("/api/apps/wallet/wallet/summary", { headers: shellHeaders() });
+  const token = activeHomeToken;
+  const generation = ++walletAccountLoadGeneration;
+  const [summary, inventoryResult] = await Promise.all([
+    fetchJson("/api/apps/wallet/wallet/summary", { headers: shellHeaders() }),
+    readWalletInventory(token).then(
+      (inventory) => ({ ok: true, inventory }),
+      () => ({ ok: false }),
+    ),
+  ]);
+  if (generation !== walletAccountLoadGeneration || token !== activeHomeToken) return;
   const walletAccounts = summary && summary.wallet_accounts;
   const walletApprovals = summary && summary.wallet_approvals;
   const requestsUnavailable = walletApprovals?.available === false;
@@ -573,11 +584,29 @@ async function loadWalletState() {
   currentDefaults = Array.isArray(walletAccounts && walletAccounts.default_accounts)
     ? walletAccounts.default_accounts
     : [];
+  if (inventoryResult.ok) {
+    const inventory = inventoryResult.inventory;
+    if (currentInventory.principal_id && inventory.principal_id
+      && inventory.principal_id !== currentInventory.principal_id) {
+      selectedAccountId = "";
+    }
+    currentInventory = {
+      principal_id: inventory.principal_id,
+      entries: Array.isArray(inventory.entries) ? inventory.entries : [],
+      apps_available: inventory.apps_available !== false,
+      unavailable: false,
+    };
+  } else {
+    currentInventory = {
+      principal_id: currentInventory.principal_id,
+      entries: [],
+      apps_available: false,
+      unavailable: true,
+    };
+  }
   if (!requestsUnavailable) currentRequests = requestsWithDecisions(Array.isArray(walletApprovals && walletApprovals.approval_requests)
     ? walletApprovals.approval_requests : []);
-  // Only a committed account read can supersede an in-flight market result.
   walletStateRevision += 1;
-  // Saved addresses are ready before market reads.
   renderAll();
   if (walletEntryToOpen) {
     const entry = walletEntryToOpen;
@@ -602,7 +631,6 @@ async function refreshWalletMarketState() {
           loadPrices({ requestAccess: walletShownToUser }),
           loadBalanceRows(currentAccounts),
         ]);
-        // A newer account read owns the view. Coalesce its market refresh too.
         if (revision !== walletStateRevision) continue;
         currentPrices = prices.prices || {};
         pricesStale = Boolean(prices.stale);
@@ -618,6 +646,7 @@ async function refreshWalletMarketState() {
 }
 
 function renderAll() {
+  const scrollY = window.scrollY;
   currentRequests = requestsWithDecisions(currentRequests);
   const allAccounts = buildViewAccounts();
   const pending = pendingWalletRequests(currentRequests);
@@ -626,10 +655,11 @@ function renderAll() {
   renderAccounts(allAccounts);
   renderSettingsWallets(allAccounts);
   renderWalletReviewRequests();
-  renderMethods(allAccounts, currentApprovalMethods);
+  renderMethods(allAccounts, currentApprovalMethods, currentInventory);
   renderActivity(currentRequests);
   renderApprovalsBadge(pending.length);
   updateFlowButtons(allAccounts);
+  if (window.scrollY !== scrollY) window.scrollTo(0, scrollY);
 }
 
 function renderWalletReviewRequests() {
@@ -956,19 +986,63 @@ function updateFlowButtons(accounts) {
 }
 
 async function openWalletEntry(inventoryId, current = () => true) {
-  const inventory = await readWalletInventory(activeHomeToken);
-  const entry = inventory.entries.find(item => item.inventory_id === inventoryId);
-  if (!entry || !current() || walletSelectionBlocked()) return false;
+  let inventory = currentInventory.unavailable ? null : currentInventory;
+  if (!inventory || !Array.isArray(inventory.entries)) {
+    try {
+      inventory = await readWalletInventory(activeHomeToken);
+    } catch {
+      inventory = null;
+    }
+  }
+  if (!current() || walletSelectionBlocked()) return false;
+  const entry = inventory?.entries?.find(item => item.inventory_id === inventoryId);
+  if (!entry) {
+    focusSignersSection();
+    return true;
+  }
   const account = buildViewAccounts().find(item =>
-    entry.accounts.some(record => item.account_ids.includes(record.account_id)));
+    entry.accounts.some(record => item.account_ids.includes(record.account_id))
+    || inventoryIdentityMatches(item, entry));
   if (account) {
     selectedAccountId = account.account_id;
     renderAll();
     accountCardNode.scrollIntoView({behavior:"smooth", block:"nearest"});
-  } else {
+  }
+  const row = methodsRowForInventory(inventoryId);
+  if (row) {
+    highlightInventoryRow(row);
+  } else if (!account) {
     focusSignersSection();
   }
   return true;
+}
+
+function inventoryIdentityMatches(account, entry) {
+  const address = readText(account.address);
+  const entryAddress = readText(entry.address);
+  if (!address || !entryAddress) return false;
+  const namespaces = Array.isArray(account.chain_namespaces) && account.chain_namespaces.length
+    ? account.chain_namespaces
+    : [account.chain_namespace];
+  if (!namespaces.includes(entry.chain_namespace)) return false;
+  if (isEvmChainNamespace(entry.chain_namespace)) {
+    return address.toLowerCase() === entryAddress.toLowerCase();
+  }
+  return address === entryAddress;
+}
+
+function methodsRowForInventory(inventoryId) {
+  const methodsNode = document.querySelector("#wallet-methods");
+  if (!methodsNode || typeof inventoryId !== "string" || !inventoryId) return null;
+  return methodsNode.querySelector(`[data-wallet-inventory-id="${CSS.escape(inventoryId)}"]`);
+}
+
+function highlightInventoryRow(row) {
+  row.classList.add("is-highlighted");
+  row.scrollIntoView({ behavior: "auto", block: "nearest" });
+  window.setTimeout(() => {
+    row.classList.remove("is-highlighted");
+  }, 1600);
 }
 
 function focusSignersSection() {
