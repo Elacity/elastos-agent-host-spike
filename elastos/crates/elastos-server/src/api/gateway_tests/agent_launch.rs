@@ -2266,10 +2266,12 @@ async fn agents_audit_restart_shows_requested_without_completed() {
     );
 }
 
-/// The agent Runtime here is reached only through its coordinates file, and
-/// no runtime is watched in this process, as when the plane runs in another
-/// process. This process sees no capsule. After a demotion the stop is still
-/// sent to the Runtime for each of the owner's agents, with the cause.
+/// The agent Runtime here is a stub reached only through its coordinates
+/// file, which names this same process (the coordinates reader accepts no
+/// other process), and no runtime is watched in this process's map. This
+/// process sees no capsule. After a demotion the stop is still sent to the
+/// Runtime for each of the owner's agents, with the cause. This row does not
+/// model a plane in another process: agents run inside Home's own process.
 #[tokio::test]
 async fn a_demoted_owners_agents_are_stopped_when_no_runtime_is_watched_here() {
     let world = world().await;

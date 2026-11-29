@@ -87,6 +87,8 @@ pub(crate) mod tests;
 
 pub(crate) const AGENT_RECORDS_SCHEMA: &str = "elastos.agent.records/v1";
 const AGENT_RECORDS_FILE: &str = "agent-records.json";
+/// Owed stop rows kept beside the agent file while the sign-in file cannot be read.
+const OWED_ASIDE_FILE: &str = "agent-stops-owed.json";
 
 /// The refusal every operation gives in a build without the feature.
 pub(crate) const FEATURE_OFF: &str = "agents are not built into this Runtime";
@@ -2502,7 +2504,7 @@ pub(crate) fn notify_owner_demoted(data_dir: &Path, owner_id: &str) {
     if SUPPRESS_OWNER_DEMOTED.with(|flag| flag.get()) {
         return;
     }
-    if ids_owned_by(data_dir, owner_id).is_empty() {
+    if ids_owned_by(data_dir, owner_id).is_some_and(|ids| ids.is_empty()) {
         return;
     }
     let hook = OWNER_DEMOTED_HOOK
@@ -2516,31 +2518,19 @@ pub(crate) fn notify_owner_demoted(data_dir: &Path, owner_id: &str) {
 }
 
 /// Agent ids this person owns, retired records included, so their open plans close.
-/// When the sign-in file cannot be read, the agent file is read on its own, so
-/// a revoked or demoted owner's agents are still found and stopped.
-pub(crate) fn ids_owned_by(data_dir: &Path, owner_id: &str) -> Vec<String> {
-    let agents = match open(data_dir, false) {
-        Ok(opened) => opened.file.agents,
-        Err(_) => agents_without_sign_in(data_dir),
-    };
-    agents
+/// `None` when the sign-in file or the agent file cannot be read: no owner
+/// can be looked up, so the stop after an owner loses admin ends every live
+/// agent on the Home.
+pub(crate) fn ids_owned_by(data_dir: &Path, owner_id: &str) -> Option<Vec<String>> {
+    let opened = open(data_dir, false).ok()?;
+    let owned = opened
+        .file
+        .agents
         .into_iter()
         .filter(|agent| agent.record.owner.as_deref() == Some(owner_id))
         .map(|agent| agent.record.principal_id)
-        .collect()
-}
-
-/// The agent file's records, parsed but not compared with the sign-in file.
-/// Only the stop after an owner loses admin reads this. A stop can end an
-/// agent. It cannot start or charge one.
-fn agents_without_sign_in(data_dir: &Path) -> Vec<StoredAgent> {
-    let Ok(path) = agent_file_path(data_dir) else {
-        return Vec::new();
-    };
-    match read_agent_file(data_dir, &path) {
-        Ok(Some(bytes)) => parse_strict(&bytes).map_or_else(|_| Vec::new(), |file| file.agents),
-        _ => Vec::new(),
-    }
+        .collect();
+    Some(owned)
 }
 
 /// The stored owner of one agent, when the file holds that id.
@@ -2586,21 +2576,78 @@ pub(crate) fn note_stop_rows(data_dir: &Path, rows: &[RuntimeAuditEventV1]) -> a
     if !rows.iter().any(is_stop_row) {
         return Ok(());
     }
-    let opened = open(data_dir, true)?;
+    let opened = match open(data_dir, true) {
+        Ok(opened) => opened,
+        Err(error) if reason_of(&error) == SIGN_IN_CANNOT_READ => {
+            return keep_owed_aside(data_dir, rows);
+        }
+        Err(error) => return Err(error),
+    };
+    let aside = owed_aside(data_dir);
     let mut after = opened.file.clone();
-    for row in rows {
+    for row in aside.iter().chain(rows) {
         fold_stop_row(&mut after.owed_stops, row);
     }
-    if after.owed_stops == opened.file.owed_stops {
-        return Ok(());
+    if after.owed_stops != opened.file.owed_stops {
+        after.sequence += 1;
+        let caller = Caller::default();
+        write(data_dir, &opened, Operation::Heal, &after, &caller, "", 0)?;
     }
-    after.sequence += 1;
-    let caller = Caller::default();
-    write(data_dir, &opened, Operation::Heal, &after, &caller, "", 0)
+    if !aside.is_empty() {
+        std::fs::remove_file(owed_aside_path(data_dir)?)?;
+    }
+    Ok(())
 }
 
+/// The agent file is the owed stops' home, and its write needs the sign-in
+/// file. While that file cannot be read, the rows fold over the rows already
+/// kept aside, under the agent lock. The next fold that can write the agent
+/// file moves them in, so a stop is not lost while the sign-in file is out.
+fn keep_owed_aside(data_dir: &Path, rows: &[RuntimeAuditEventV1]) -> anyhow::Result<()> {
+    let _lock = lock_for_write(data_dir, None)?;
+    let before = owed_aside(data_dir);
+    let mut owed = before.clone();
+    for row in rows {
+        fold_stop_row(&mut owed, row);
+    }
+    if owed == before {
+        return Ok(());
+    }
+    let path = owed_aside_path(data_dir)?;
+    if owed.is_empty() {
+        return Ok(std::fs::remove_file(path)?);
+    }
+    crate::auth::atomic_write(&path, &serde_json::to_vec_pretty(&owed)?)
+}
+
+fn owed_aside_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    Ok(agent_file_path(data_dir)?.with_file_name(OWED_ASIDE_FILE))
+}
+
+/// The rows kept aside, read as the agent file is read: a regular file only
+/// its owner may read or write. Only open stops are kept.
+fn owed_aside(data_dir: &Path) -> Vec<RuntimeAuditEventV1> {
+    let Ok(path) = owed_aside_path(data_dir) else {
+        return Vec::new();
+    };
+    let Ok(Some(bytes)) = read_agent_file(data_dir, &path) else {
+        return Vec::new();
+    };
+    let rows: Vec<RuntimeAuditEventV1> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut owed = Vec::new();
+    for row in &rows {
+        fold_stop_row(&mut owed, row);
+    }
+    owed
+}
+
+/// The owed stops: the agent file's, then the rows kept aside folded over them.
 pub(crate) fn owed_stop_rows(data_dir: &Path) -> Vec<RuntimeAuditEventV1> {
-    open(data_dir, false).map_or(vec![], |f| f.file.owed_stops)
+    let mut owed = open(data_dir, false).map_or(vec![], |f| f.file.owed_stops);
+    for row in owed_aside(data_dir) {
+        fold_stop_row(&mut owed, &row);
+    }
+    owed
 }
 
 /// The stored agent, without the owner check. Stop uses this after it has

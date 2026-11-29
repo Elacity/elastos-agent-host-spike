@@ -5219,12 +5219,18 @@ fn a_lock_wait_on_a_home_without_agents_leaves_no_lock_file() {
     );
 }
 
-/// With the sign-in file unreadable, the stop after an owner loses admin still
-/// finds that owner's agents in the agent file, and no other owner's.
+/// With the sign-in file unreadable, no owner is looked up: the stop after an
+/// owner loses admin names no one, so it ends every live agent on the Home.
+/// With it readable, only that owner's agents are named.
 #[test]
-fn an_unreadable_sign_in_file_still_names_the_owners_agents_for_the_stop() {
+fn an_unreadable_sign_in_file_names_no_owner_for_the_stop() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, owner, agent) = fresh_agent_home();
+    assert_eq!(ids_owned_by(dir.path(), &owner), Some(vec![agent]));
+    assert_eq!(
+        ids_owned_by(dir.path(), "person:local:someone-else"),
+        Some(Vec::new())
+    );
     let path = crate::auth::auth_state_path(dir.path()).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     crate::auth::invalidate_verified_auth_state_cache_for_test(dir.path());
@@ -5232,9 +5238,43 @@ fn an_unreadable_sign_in_file_still_names_the_owners_agents_for_the_stop() {
         open(dir.path(), false).is_err(),
         "the sign-in file was read"
     );
-    assert_eq!(ids_owned_by(dir.path(), &owner), vec![agent]);
-    assert!(ids_owned_by(dir.path(), "person:local:someone-else").is_empty());
+    assert_eq!(ids_owned_by(dir.path(), &owner), None);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// While the sign-in file cannot be read, an owed stop is kept aside and
+/// still counts as owed. Once that file reads again, the next fold moves it
+/// into the agent file, the aside file is gone, and the stop settles once.
+#[test]
+fn an_owed_stop_is_kept_aside_while_the_sign_in_file_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let stopping = stop_plant(&home, "aside", "agent.stopped", "stopping");
+    let path = crate::auth::auth_state_path(home.path()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    crate::auth::invalidate_verified_auth_state_cache_for_test(home.path());
+    crate::agents::note_stop_rows(home.path(), std::slice::from_ref(&stopping))
+        .expect("the owed stop was kept aside");
+    let owed = crate::agents::owed_stop_rows(home.path());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::auth::invalidate_verified_auth_state_cache_for_test(home.path());
+    assert_eq!(owed, vec![stopping.clone()]);
+    let aside = owed_aside_path(home.path()).unwrap();
+    assert!(aside.exists(), "nothing was kept aside");
+    crate::agent_record_audit::reconcile_owed_stops(home.path()).unwrap();
+    assert!(!aside.exists(), "the aside file stayed after the fold");
+    assert!(
+        open(home.path(), false)
+            .unwrap()
+            .file
+            .owed_stops
+            .iter()
+            .any(|row| row.result == "stopping" && row.session_id == stopping.session_id),
+        "the agent file did not take the owed stop"
+    );
+    crate::agent_record_audit::confirm_stopping_rows(home.path(), |_| true).unwrap();
+    assert_eq!(signed_rows(&home, "ok"), 1);
+    assert!(crate::agents::owed_stop_rows(home.path()).is_empty());
 }
 
 /// An unreadable sign-in file is named at the open, with no message-text test.

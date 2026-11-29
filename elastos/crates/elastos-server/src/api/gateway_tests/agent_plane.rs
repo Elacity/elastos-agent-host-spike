@@ -4287,19 +4287,33 @@ async fn the_last_passkey_revocation_stops_the_agent_and_one_of_two_does_not() {
     gateway.shutdown().await;
 }
 
-/// From the failed owner-role read on, the sign-in file cannot be read.
-fn lose_sign_in(data: &Path) {
-    let path = crate::auth::auth_state_path(data).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+/// From the failed owner-role read on, neither the sign-in file nor the agent
+/// file can be read.
+fn lose_both_files(data: &Path) {
+    for path in [
+        crate::auth::auth_state_path(data).unwrap(),
+        crate::agents::agent_file_path(data).unwrap(),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
     crate::auth::invalidate_verified_auth_state_cache_for_test(data);
 }
 
-/// The revoke's owner-role read fails and the sign-in file cannot be read
-/// when the stop looks for the owner's agents. The revoke answers with an
-/// error, the revoked owner's agent still stops, and another owner's agent
-/// stays live.
-#[tokio::test]
-async fn a_revoke_whose_sign_in_file_cannot_be_read_still_stops_the_owners_agent() {
+fn restore_both_files(data: &Path) {
+    for path in [
+        crate::auth::auth_state_path(data).unwrap(),
+        crate::agents::agent_file_path(data).unwrap(),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    crate::auth::invalidate_verified_auth_state_cache_for_test(data);
+}
+
+/// Two owners, each with one live agent. The revoke of `owner`'s passkey
+/// fails its owner-role read on purpose, and `then` runs at that moment.
+async fn revoke_with_failed_admin_read(
+    then: Option<fn(&Path)>,
+) -> (Home, Gateway, Vec<String>, u16, String) {
     let home = Home::open();
     let owner = super::passkey_authority_with_name_role_credential(
         &home.data,
@@ -4334,7 +4348,9 @@ async fn a_revoke_whose_sign_in_file_cannot_be_read_still_stops_the_owners_agent
         sessions.push(launched.session_id);
     }
     crate::agents::fail_owner_admin_read(&home.data);
-    crate::agents::after_failed_owner_admin_read(&home.data, lose_sign_in);
+    if let Some(then) = then {
+        crate::agents::after_failed_owner_admin_read(&home.data, then);
+    }
     let (status, body) = home_http(
         &gateway.addr,
         &other.system_token,
@@ -4342,9 +4358,49 @@ async fn a_revoke_whose_sign_in_file_cannot_be_read_still_stops_the_owners_agent
         &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
     )
     .await;
-    let path = crate::auth::auth_state_path(&home.data).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    crate::auth::invalidate_verified_auth_state_cache_for_test(&home.data);
+    (home, gateway, sessions, status, body)
+}
+
+/// The revoke's owner-role read fails, and from then on neither the sign-in
+/// file nor the agent file can be read, so no owner can be looked up. The
+/// revoke answers with an error and fails closed for the whole Home: every
+/// live agent stops, the other owner's too. Each stop's owed row survives
+/// both files being out: once they read again, the signed `agent.stopped`
+/// row follows for every stopped session.
+#[tokio::test]
+async fn a_revoke_whose_files_cannot_be_read_stops_every_agent_and_signs_each_stop_later() {
+    let (home, gateway, sessions, status, body) =
+        revoke_with_failed_admin_read(Some(lose_both_files)).await;
+    restore_both_files(&home.data);
+    assert_ne!(status, 200, "{body}");
+    for session in &sessions {
+        assert!(
+            !capsule_live(&gateway.agent_url, &gateway.secret, session).await,
+            "live agent session {session} kept running with no owner to look up"
+        );
+    }
+    super::super::gateway_agents::confirm_stopping_rows(&home.data)
+        .await
+        .expect("the owed stops were signed");
+    let audit = crate::auth::load_auth_state(&home.data).unwrap().audit;
+    for session in &sessions {
+        assert!(
+            audit.iter().any(|event| event.event_type == "agent.stopped"
+                && event.result == "ok"
+                && event.session_id.as_deref() == Some(session.as_str())),
+            "no signed agent.stopped row for session {session}: the owed stop was lost"
+        );
+    }
+    assert!(crate::agents::owed_stop_rows(&home.data).is_empty());
+    gateway.shutdown().await;
+}
+
+/// The revoke's owner-role read fails, but both files still read. The owner
+/// is looked up as before: the revoke answers with an error, the revoked
+/// owner's agent stops, and another owner's agent stays live.
+#[tokio::test]
+async fn a_revoke_whose_admin_read_fails_with_readable_files_stops_only_the_owners_agent() {
+    let (_home, gateway, sessions, status, body) = revoke_with_failed_admin_read(None).await;
     assert_ne!(status, 200, "{body}");
     assert!(
         !capsule_live(&gateway.agent_url, &gateway.secret, &sessions[0]).await,

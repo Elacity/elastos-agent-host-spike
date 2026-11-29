@@ -1832,18 +1832,18 @@ pub(super) fn schedule_demoted_owner_stop(data_dir: &std::path::Path, owner_id: 
     });
 }
 
-/// Agents with a live session whose start record names this owner, in every
-/// watched Runtime. The sign-in file is not read.
-async fn live_agents_owned_by(data_dir: &std::path::Path, owner_id: &str) -> Vec<String> {
+/// Agents with a live session in a watched Runtime, whoever owns them. A
+/// capsule names its agent from registration on, before its start record.
+async fn live_agents(data_dir: &std::path::Path) -> Vec<String> {
     let mut found = Vec::new();
     for runtime in crate::api::agent_plane::watched_runtimes(data_dir) {
         for info in runtime.list_capsules().await {
             if info.ended_at.is_some() {
                 continue;
             }
-            if let Some(record) = runtime.agent_session(&info.id).await {
-                if record.owner == owner_id && !found.contains(&record.agent_id) {
-                    found.push(record.agent_id);
+            if let Some(agent) = info.principal.filter(|id| !id.is_empty()) {
+                if !found.contains(&agent) {
+                    found.push(agent);
                 }
             }
         }
@@ -1865,9 +1865,12 @@ async fn agent_has_live_session(data_dir: &std::path::Path, agent_id: &str) -> b
 /// Every agent of this owner is bumped first, including one with no live
 /// session, so a Start that is still loading re-checks the owner's authority
 /// when it registers. The hold is dropped before Stop. Stop then runs when a
-/// session is already live, or when no runtime is watched in this process
-/// and the coordinates name a Runtime. The owner's agents are found without
-/// the sign-in file: the agent file and the watched Runtimes' start records.
+/// session is already live, or when no runtime is watched in this map and
+/// the coordinates name a Runtime. When the sign-in file or the agent file
+/// cannot be read, no owner can be looked up, so this fails closed for the
+/// whole Home: every Start is bumped and every live agent stops. Each stop
+/// still owes its row first, kept aside while the sign-in file is out, so
+/// the signed stop follows once that file reads again.
 /// A build without agents has nothing to do.
 pub(in crate::api) async fn stop_agents_after_admin_lost(
     data_dir: &std::path::Path,
@@ -1884,12 +1887,14 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
         principal: principal.clone(),
     };
     let mut failed: Option<anyhow::Error> = None;
-    let mut owned = crate::agents::ids_owned_by(data_dir, owner_id);
-    for agent_id in live_agents_owned_by(data_dir, owner_id).await {
-        if !owned.contains(&agent_id) {
-            owned.push(agent_id);
+    let owned = match crate::agents::ids_owned_by(data_dir, owner_id) {
+        Some(owned) => owned,
+        None => {
+            // A Start inside registration finishes first and is listed below.
+            drop(crate::api::agent_plane::hold_off(data_dir, None).await);
+            live_agents(data_dir).await
         }
-    }
+    };
     for agent_id in owned {
         // Plans close before Stop. Denying the ask here lets a parked guest
         // finish and leave Stop with no session, so the denial is inside Stop.
@@ -1898,9 +1903,9 @@ pub(in crate::api) async fn stop_agents_after_admin_lost(
         // check has read the owner's authority. A Start still loading reads
         // it again at registration. The hold ends here, before Stop.
         drop(crate::api::agent_plane::hold_off(data_dir, Some(&agent_id)).await);
-        // No capsule: nothing to stop. With no watched runtime this process
-        // sees no capsule, and the plane may run in another process, so Stop
-        // asks the Runtime.
+        // No capsule: nothing to stop. With no runtime watched in this map,
+        // this process sees no capsule, so Stop asks the Runtime its
+        // coordinates name (in this prototype, one in this same process).
         let watched = !crate::api::agent_plane::watched_runtimes(data_dir).is_empty();
         if watched && !agent_has_live_session(data_dir, &agent_id).await {
             continue;
