@@ -4645,6 +4645,7 @@ async fn refresh_support(
             let Some(install_path) = resolve_install_path(component, Some(info)) else {
                 continue;
             };
+            refuse_unsafe_install_path(name, install_path)?;
             let dest = data_dir.join(install_path);
             if info.strategy.as_deref() == Some("local-copy") {
                 let Some(source) = info.source.as_ref().map(PathBuf::from) else {
@@ -4679,6 +4680,13 @@ async fn refresh_support(
     refreshed.sort();
     refreshed.dedup();
     Ok(refreshed)
+}
+
+/// Refuses, by the artifact's name, a destination outside the release support
+/// folders before a stage or the data directory joins it.
+fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyhow::Result<()> {
+    crate::install_transaction::validate_support_path(Path::new(install_path))
+        .with_context(|| format!("{name} install path {install_path} is refused"))
 }
 
 /// Hardlink `source` onto `dest`. The closure walk refuses a symlink, so the
@@ -4864,6 +4872,7 @@ async fn verify_kept_closures_before_refresh(
             let Some(install_path) = resolve_install_path(component, Some(info)) else {
                 continue;
             };
+            refuse_unsafe_install_path(name, install_path)?;
             let dest = stage.path().join(install_path);
             if info.strategy.as_deref() == Some("local-copy") {
                 let Some(source) = info.source.as_deref().map(Path::new) else {

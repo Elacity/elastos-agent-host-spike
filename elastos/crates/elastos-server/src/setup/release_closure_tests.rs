@@ -28,15 +28,35 @@ fn signed_closure_with_seed(
     crate::capsule_record::Admission,
     HashMap<String, Vec<u8>>,
 ) {
+    signed_closure_with_paths(archives, provider_names, selected, seed, &[])
+}
+
+/// As `signed_closure_with_seed`, with a signed `install_path` replaced for each
+/// name in `paths`.
+fn signed_closure_with_paths(
+    archives: &[(String, Vec<u8>)],
+    provider_names: &[&str],
+    selected: &[&str],
+    seed: Option<[u8; 32]>,
+    paths: &[(&str, &str)],
+) -> (
+    crate::installed_release::tests::Fixture,
+    crate::capsule_record::Admission,
+    HashMap<String, Vec<u8>>,
+) {
     let mut home = crate::installed_release::tests::Fixture::new();
     let repo_components: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../../../components.json")).unwrap();
     let mut external = serde_json::Map::new();
     let mut served = HashMap::new();
     for (name, archive) in archives {
+        let install_path = paths
+            .iter()
+            .find(|(path_name, _)| *path_name == name.as_str())
+            .map_or_else(|| format!("capsules/{name}"), |(_, path)| path.to_string());
         let row = serde_json::json!({
             "release_path":format!("{name}-capsule.tar.gz"),
-            "install_path":format!("capsules/{name}"), "extract_path":"pkg",
+            "install_path":install_path, "extract_path":"pkg",
             "checksum":format!("sha256:{:x}",sha2::Sha256::digest(archive)),
             "size":archive.len(), "cid":catalog_head_cid(archive).unwrap()
         });
@@ -1354,6 +1374,95 @@ async fn a_cli_update_refuses_a_kept_root_whose_cid_pin_changed() {
     verify_installed_launch_closure(&home.data, "root")
         .await
         .unwrap();
+}
+
+/// A signed release moves a planned artifact's `install_path` out of the
+/// release support folders: up one folder onto an installed capsule, or to an
+/// absolute path. The CLI update stages the plan before it judges kept roots,
+/// so it must refuse that destination by the artifact's name before it writes.
+/// A kept root whose pinned dependency changed makes the old code refuse after
+/// that write instead. Nothing is written in the data directory or outside the
+/// stage, and the root still opens.
+#[tokio::test]
+async fn a_cli_update_refuses_an_artifact_install_path_outside_the_stage() {
+    let outside = tempfile::tempdir().unwrap();
+    let absolute = fs::canonicalize(outside.path()).unwrap().join("escape");
+    for install_path in ["../capsules/dep", absolute.to_str().unwrap()] {
+        let dep_v1 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v1")]);
+        let root = pack_manifest(
+            &explicit_requirement("root", "dep", &bundle_cid_of(&dep_v1)),
+            &[("payload.bin", b"root")],
+        );
+        let tool = pack_manifest(&closure_manifest("tool", &[]), &[("payload.bin", b"tool")]);
+        let (home, admission, _) = signed_closure_with_seed(
+            &[
+                ("root".into(), root.clone()),
+                ("dep".into(), dep_v1.clone()),
+                ("tool".into(), tool.clone()),
+            ],
+            &[],
+            &[],
+            None,
+        );
+        install_row(&home, &admission, "dep", &dep_v1, true).await;
+        install_row(&home, &admission, "root", &root, true).await;
+        install_row(&home, &admission, "tool", &tool, true).await;
+        let seed: [u8; 32] = fs::read(home.data.join("fixture-key.bin"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let dep_v2 = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep-v2")]);
+        let (home_b, admission_b, served_b) = signed_closure_with_paths(
+            &[
+                ("root".into(), root),
+                ("dep".into(), dep_v2),
+                ("tool".into(), tool),
+            ],
+            &[],
+            &[],
+            Some(seed),
+            &[("tool", install_path)],
+        );
+        let old_bytes = fs::read(home.data.join("components.json")).unwrap();
+        let new_bytes = fs::read(home_b.data.join("components.json")).unwrap();
+        let records = crate::capsule_record::UpdateRecords {
+            installed: admission.records().cloned(),
+            next: admission_b,
+        };
+        let before = tree_snapshot(&home.data);
+        let error = transport::FILES
+            .scope(
+                served_b,
+                refresh_installed_components_for_update(
+                    &home.data,
+                    Some(&old_bytes),
+                    &new_bytes,
+                    &detect_platform(),
+                    &records,
+                ),
+            )
+            .await
+            .expect_err("the CLI update accepted an artifact outside the support folders");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("tool install path {install_path} is refused"))
+                && text.contains("unsafe release support path"),
+            "{text}"
+        );
+        assert_eq!(
+            tree_snapshot(&home.data),
+            before,
+            "the refused CLI update changed the data directory ({install_path})"
+        );
+        assert_eq!(
+            tree_snapshot(outside.path()),
+            Vec::<String>::new(),
+            "the refused CLI update wrote outside the stage ({install_path})"
+        );
+        verify_installed_launch_closure(&home.data, "root")
+            .await
+            .unwrap();
+    }
 }
 
 /// A kept root's dependency grows one more link. The dependency's own closure
