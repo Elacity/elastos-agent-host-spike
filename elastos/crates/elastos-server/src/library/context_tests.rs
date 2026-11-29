@@ -790,3 +790,371 @@ fn row_h_deleting_published_propagates_the_store_refusal() {
 }
 
 const METADATA_ONLY_TEXT: &str = "metadata authority cannot access object content";
+
+/// Content that records each request: a publish answers a CID of its bytes,
+/// anything else echoes the request's CID.
+#[derive(Default)]
+struct StubContent {
+    requests: std::sync::Mutex<Vec<Value>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for StubContent {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw requests only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+    fn name(&self) -> &'static str {
+        "stub-content"
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let cid = match request["op"].as_str() {
+            Some("publish") => {
+                let digest = Sha256::digest(request["data"].as_str().unwrap_or_default());
+                format!("bafy4a1{}", &hex::encode(digest)[..16])
+            }
+            _ => request["cid"].as_str().unwrap_or_default().to_string(),
+        };
+        Ok(json!({ "status": "ok", "data": {
+            "cid": cid,
+            "availability": { "status": "local_pinned" },
+            "receipt": { "status": "local_pinned" },
+        }}))
+    }
+}
+
+const COORDINATOR_BYTES: &[u8] = b"coordinator bytes";
+
+/// A stored human whose admitted root holds one file, and a Content stub.
+struct Coordinator {
+    dir: tempfile::TempDir,
+    context: LibraryContext<'static>,
+    registry: Arc<ProviderRegistry>,
+    content: Arc<StubContent>,
+    uri: String,
+}
+
+async fn coordinator() -> Coordinator {
+    let dir = tempfile::tempdir().unwrap();
+    r4_fixture::store(dir.path(), PrincipalKind::Human);
+    let admitted = LibraryContext::existing(dir.path(), r4_fixture::ID).unwrap();
+    let context = supplied(r4_fixture::ID, admitted.root());
+    let uri = format!("{}/Documents/report.txt", context.root());
+    seed(dir.path(), &uri, COORDINATOR_BYTES);
+    let registry = Arc::new(ProviderRegistry::new());
+    let content = Arc::new(StubContent::default());
+    registry
+        .register_sub_provider("content", content.clone())
+        .await
+        .unwrap();
+    Coordinator {
+        dir,
+        context,
+        registry,
+        content,
+        uri,
+    }
+}
+
+impl Coordinator {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn requests(&self, op: &str) -> Vec<Value> {
+        let requests = self.content.requests.lock().unwrap();
+        requests.iter().filter(|r| r["op"] == op).cloned().collect()
+    }
+
+    fn record(&self) -> LibraryPublishRecord {
+        read_publish_record_in_context(self.path(), &self.context, &self.uri).unwrap()
+    }
+
+    fn last_event(&self) -> LibraryEvent {
+        let mut events = read_library_events_with_root_in_context(self.path(), &self.context);
+        events.as_mut().unwrap().pop().unwrap()
+    }
+
+    /// An active publication of the file, as Publish leaves it.
+    fn seed_published(&self, context: &LibraryContext<'_>) -> LibraryPublishRecord {
+        let record: LibraryPublishRecord = serde_json::from_value(json!({
+            "schema": "elastos.library.publish-record/v1",
+            "object_uri": self.uri, "cid": "bafy-4a1-seeded", "published_at": 1,
+            "receipt": {}, "availability": { "status": "local_pinned" },
+            "revision": format!("rev:{}", hex::encode(Sha256::digest(COORDINATOR_BYTES))),
+            "publication_id": "4a1-seeded", "size_bytes": COORDINATOR_BYTES.len(),
+        }))
+        .unwrap();
+        write_publish_record_in_context(self.path(), context, &record).unwrap();
+        record
+    }
+
+    async fn publish(&self, context: &LibraryContext<'_>, uri: &str) -> anyhow::Result<Value> {
+        let registry = self.registry.clone();
+        library_publish_in_context(self.path(), registry, context, uri, None, None, None).await
+    }
+
+    async fn unpublish(&self, context: &LibraryContext<'_>, uri: &str) -> anyhow::Result<Value> {
+        let registry = self.registry.clone();
+        library_unpublish_in_context(self.path(), registry, context, uri, None).await
+    }
+
+    async fn repair(&self, context: &LibraryContext<'_>, uri: &str) -> anyhow::Result<Value> {
+        library_repair_in_context(self.path(), self.registry.clone(), context, uri).await
+    }
+
+    async fn attach(
+        &self,
+        context: &LibraryContext<'_>,
+        request_id: &str,
+        uri: &str,
+    ) -> anyhow::Result<LibraryFilePublication> {
+        let registry = &self.registry;
+        chat_attach_publication(
+            self.path(),
+            registry,
+            context,
+            request_id,
+            uri,
+            None,
+            || Ok(()),
+        )
+        .await
+    }
+}
+
+fn assert_auth_unread(co: &Coordinator) {
+    let auth = co.path().join("ElastOS/System/Auth");
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[tokio::test]
+async fn row_4a1_r1_publish_records_under_the_admitted_root_without_auth() {
+    let co = coordinator().await;
+    make_auth_unreadable(co.path());
+    let published = co.publish(&co.context, &co.uri).await.unwrap();
+    let cid = published["cid"].as_str().unwrap().to_string();
+    assert_eq!(published["uri"], format!("elastos://{cid}"));
+    let publishes = co.requests("publish");
+    assert_eq!(publishes.len(), 1, "one content call");
+    assert_eq!(publishes[0]["publisher_did"], r4_fixture::ID);
+    let record = co.record();
+    assert!(record_is_published(&record));
+    assert_eq!(record.cid, cid);
+    assert_eq!(
+        record.content_security["source_storage"],
+        "plain_localhost_root"
+    );
+    let audience = published_cid_audience(co.path(), &cid).unwrap();
+    assert!(audience.principals.contains(r4_fixture::ID));
+    let event = co.last_event();
+    assert_eq!(
+        (event.op.as_str(), event.uri.as_str()),
+        ("publish", co.uri.as_str())
+    );
+    assert_auth_unread(&co);
+}
+
+#[tokio::test]
+async fn row_4a1_r2_unpublish_withdraws_under_the_admitted_root_without_auth() {
+    let co = coordinator().await;
+    let seeded = co.seed_published(&co.context);
+    make_auth_unreadable(co.path());
+    let withdrawn = co.unpublish(&co.context, &co.uri).await.unwrap();
+    assert_eq!(withdrawn["availability"]["status"], "withdrawn");
+    assert!(co.record().unpublished_at.is_some());
+    assert!(published_cid_audience(co.path(), &seeded.cid).is_none());
+    assert_eq!(co.last_event().op, "unpublish");
+    // A plain Unpublish leaves the pin: no content call.
+    assert!(co.requests("unpublish").is_empty());
+    assert_auth_unread(&co);
+}
+
+#[tokio::test]
+async fn row_4a1_r3_repair_repins_under_the_admitted_root_without_auth() {
+    let co = coordinator().await;
+    let seeded = co.seed_published(&co.context);
+    make_auth_unreadable(co.path());
+    let repaired = co.repair(&co.context, &co.uri).await.unwrap();
+    assert_eq!(repaired["cid"], seeded.cid);
+    let repairs = co.requests("repair");
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0]["publisher_did"], r4_fixture::ID);
+    assert_eq!(
+        repairs[0]["availability_policy"],
+        crate::content::LOCAL_PIN_AVAILABILITY_POLICY
+    );
+    assert_eq!(co.record().availability["status"], "local_pinned");
+    assert_eq!(co.last_event().op, "repair");
+    assert_auth_unread(&co);
+}
+
+#[tokio::test]
+async fn row_4a1_r4_status_reads_object_and_record_without_auth() {
+    let co = coordinator().await;
+    let seeded = co.seed_published(&co.context);
+    make_auth_unreadable(co.path());
+    let status = run(co.path(), &co.context, json!({"op":"status", "uri":co.uri}));
+    assert_eq!(status["object"]["uri"], co.uri);
+    assert_eq!(status["published"]["cid"], seeded.cid);
+    assert_auth_unread(&co);
+}
+
+#[tokio::test]
+async fn row_4a1_r5_share_writes_record_and_event_without_auth() {
+    let co = coordinator().await;
+    co.seed_published(&co.context);
+    make_auth_unreadable(co.path());
+    let friend = "did:key:z6MkFriend4a1";
+    let shared = run(
+        co.path(),
+        &co.context,
+        json!({"op":"share", "uri":co.uri, "recipients":[friend]}),
+    );
+    assert_eq!(shared["policy"], "recipient_scoped");
+    assert_eq!(
+        shared["remote_enforcement"],
+        share_remote_enforcement_contract("recipient_scoped", &shared["key_release"])
+    );
+    let record = co.record();
+    assert!(record.shared_at.is_some());
+    assert_eq!(record.share_grants.len(), 1);
+    assert_eq!(record.share_grants[0].recipient, friend);
+    let event = co.last_event();
+    assert_eq!(event.op, "share");
+    assert_eq!(event.details["recipients"], json!([friend]));
+    assert_auth_unread(&co);
+}
+
+#[tokio::test]
+async fn row_4a1_r6_shared_access_allows_and_denies_with_events_without_auth() {
+    let co = coordinator().await;
+    co.seed_published(&co.context);
+    make_auth_unreadable(co.path());
+    run(co.path(), &co.context, json!({"op":"share", "uri":co.uri}));
+    let anyone = "did:key:z6MkAnyone4a1";
+    let allowed = run(
+        co.path(),
+        &co.context,
+        json!({"op":"shared_access", "uri":co.uri, "recipient":anyone}),
+    );
+    assert_eq!(allowed["access"]["policy"], "public_link");
+    let event = co.last_event();
+    assert_eq!(
+        (event.op.as_str(), &event.details["allowed"]),
+        ("shared_access", &json!(true))
+    );
+    let scoped = json!({"op":"share", "uri":co.uri, "recipients":["did:key:z6MkFriend4a1"]});
+    run(co.path(), &co.context, scoped);
+    let mut denied =
+        json!({"op":"shared_access", "uri":co.uri, "recipient":"did:key:z6MkStranger"});
+    denied["principal_id"] = json!(r4_fixture::ID);
+    let request = serde_json::from_value(denied).unwrap();
+    let error = handle_library_request_in_context(co.path(), &co.context, request).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "library shared_access recipient is not authorized"
+    );
+    let event = co.last_event();
+    assert_eq!(event.details["allowed"], false);
+    assert_eq!(event.details["reason"], error.to_string());
+    assert_auth_unread(&co);
+}
+
+#[tokio::test]
+async fn row_4a1_r7_chat_attach_binds_and_publishes_under_the_admitted_root_without_auth() {
+    let co = coordinator().await;
+    make_auth_unreadable(co.path());
+    let posted = co
+        .attach(&co.context, "chat-attach:4a1", &co.uri)
+        .await
+        .unwrap();
+    assert_eq!(
+        co.record().publication_id.as_deref(),
+        Some(posted.publication_id.as_str())
+    );
+    let bindings = format!("{}/{LIBRARY_RUNTIME_DIR}/ChatAttach", co.context.root());
+    let bindings = rooted_localhost_fs_path(co.path(), &bindings).unwrap();
+    assert_eq!(std::fs::read_dir(bindings).unwrap().count(), 1);
+    let again = co
+        .attach(&co.context, "chat-attach:4a1", &co.uri)
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.cid.as_str(), co.requests("publish").len()),
+        (posted.cid.as_str(), 1)
+    );
+    let other = format!("{}/Documents/other.txt", co.context.root());
+    let reused = co
+        .attach(&co.context, "chat-attach:4a1", &other)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        find_library_refusal(&reused).unwrap().code,
+        "request_id_reused"
+    );
+    co.unpublish(&co.context, &co.uri).await.unwrap();
+    let gone = co
+        .attach(&co.context, "chat-attach:4a1", &co.uri)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(find_library_refusal(&gone).unwrap().code, "withdrawn");
+    assert_auth_unread(&co);
+}
+
+#[tokio::test]
+async fn row_4a1_r8_coordinator_refuses_another_principals_root_before_any_change() {
+    let co = coordinator().await;
+    let other_root = crate::auth::principal_localhost_root("person:local:unstored-other");
+    let other = format!("{other_root}/Documents/kept.txt");
+    seed(co.path(), &other, b"ID-derived decoy");
+    let index = published_index_path(co.path());
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(&index, b"shared index sentinel").unwrap();
+    make_auth_unreadable(co.path());
+    let before = snapshot(co.path());
+    let refusals = [
+        co.publish(&co.context, &other).await.unwrap_err(),
+        co.unpublish(&co.context, &other).await.unwrap_err(),
+        co.repair(&co.context, &other).await.unwrap_err(),
+    ];
+    for error in refusals {
+        assert_eq!(
+            error.to_string(),
+            "library object URI is outside the active principal root"
+        );
+    }
+    assert_eq!(snapshot(co.path()), before);
+    assert!(co.content.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn row_4a1_r9_store_mutation_guard_refuses_before_any_coordinator_change() {
+    let co = coordinator().await;
+    let existing = LibraryContext::existing(co.path(), r4_fixture::ID).unwrap();
+    co.seed_published(&existing);
+    let guarded = LibraryContext {
+        authority: supplied(r4_fixture::ID, co.context.root()).authority,
+        store: &GuardRefusingStore,
+    };
+    let before = snapshot(co.path());
+    let refusals = [
+        co.publish(&guarded, &co.uri).await.err(),
+        co.unpublish(&guarded, &co.uri).await.err(),
+        co.repair(&guarded, &co.uri).await.err(),
+        co.attach(&guarded, "chat-attach:4a1-guard", &co.uri)
+            .await
+            .err(),
+    ];
+    for refusal in refusals {
+        let refusal = refusal.map(|error| error.to_string());
+        assert_eq!(refusal.as_deref(), Some("the mutation guard ran"));
+    }
+    assert_eq!(snapshot(co.path()), before);
+    assert!(co.content.requests.lock().unwrap().is_empty());
+}
