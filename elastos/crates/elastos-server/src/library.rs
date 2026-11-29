@@ -5013,7 +5013,7 @@ fn library_download_object_in_context(
     if !target.path.is_dir() {
         bail!("library download target must be a file or directory");
     }
-    // Slice 4a: a directory download still resolves Auth through the
+    // Slice 4a-2: a directory download still resolves Auth through the
     // archive wrappers (budget, protection, per-file reads), not `context`.
     let bytes =
         archive_library_directory(data_dir, context.principal_id(), &target, archive_format)?;
