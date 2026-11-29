@@ -139,7 +139,15 @@ pub(super) async fn start_gateway_server_with_shutdown(
     // holds it, leftover coordinates are not an owner. With no host lock, only
     // coordinates whose update generation and kernel start name a live process
     // keep that process's plans.
-    if another_live_gateway_owner(&data_dir) {
+    // A refused file prepare leaves `ElastOS` unmade, so the owner can move the
+    // five encrypted roots aside and recover. Every agent start step below loads
+    // auth state, which makes `ElastOS`, so none of them runs on this start.
+    let files_refused = crate::local_apps::refusal_leaves_elastos_unmade(&data_dir);
+    if files_refused {
+        eprintln!(
+            "[gateway] local files were refused and ElastOS is unmade; left agent plans, grants and stops unchanged"
+        );
+    } else if another_live_gateway_owner(&data_dir) {
         eprintln!(
             "[gateway] another live gateway owns this data directory; left its plans unchanged"
         );
@@ -187,11 +195,18 @@ pub(super) async fn start_gateway_server_with_shutdown(
     // The agent Runtime starts only when this build has agents and the owner
     // has already allowed them. Allow brings it up later, without a second
     // Home start. Off takes it down.
-    if crate::agents::build_allows() && crate::agents::home_enabled(&data_dir) {
-        if let Err(error) =
-            crate::api::agent_plane::ensure_running(&data_dir, agent_providers).await
-        {
-            tracing::info!(%error, "agent runtime stayed down");
+    // A refused file prepare keeps it down: reading the owner's choice loads auth.
+    if crate::agents::build_allows() {
+        if files_refused {
+            eprintln!(
+                "[gateway] agent runtime stayed down: local files were refused and ElastOS is unmade"
+            );
+        } else if crate::agents::home_enabled(&data_dir) {
+            if let Err(error) =
+                crate::api::agent_plane::ensure_running(&data_dir, agent_providers).await
+            {
+                tracing::info!(%error, "agent runtime stayed down");
+            }
         }
     }
     // Every Home start, local or public and whoever launched it, publishes its
@@ -1385,6 +1400,89 @@ mod trusted_gateway_tests {
                 && dispatch_text.contains("not approved")
                 && after == "unresolved",
             "stranded plans stayed {statuses:?}; result {result_text}; dispatch {dispatch_text}; after {after}; listened {listened}; server {joined:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    static REFUSED_START_READY: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
+
+    #[cfg(unix)]
+    fn record_refused_start_ready(_: &str) {
+        if let Some(ready) = REFUSED_START_READY.lock().unwrap().take() {
+            let _ = ready.send(());
+        }
+    }
+
+    #[cfg(unix)]
+    fn inspect_action_files(data: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(data.join("inspect-actions"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A refused file prepare leaves `ElastOS` unmade, so the owner can move the
+    /// five encrypted roots aside and recover. Home still starts. Its agent start
+    /// steps make no `ElastOS` and leave the plan files as they were.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_file_prepare_start_leaves_elastos_and_plans_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().to_path_buf();
+        plant_dispatching_plan(&data);
+        assert!(
+            !data.join("ElastOS").exists(),
+            "planting a plan made ElastOS"
+        );
+        let before = inspect_action_files(&data);
+        crate::local_apps::set_local_apps_refusal(
+            &data,
+            Some("the local file key does not match".to_string()),
+        );
+        assert!(crate::local_apps::refusal_leaves_elastos_unmade(&data));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        *REFUSED_START_READY.lock().unwrap() = Some(ready_tx);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let addr = unused_localhost_address();
+        let task_data = data.clone();
+        let server = tokio::spawn(async move {
+            start_gateway_server_with_shutdown(
+                &addr,
+                None,
+                GatewayCollaborationContext::default(),
+                task_data.join("cache"),
+                task_data,
+                Some(record_refused_start_ready),
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+        let ready = tokio::time::timeout(Duration::from_secs(20), ready_rx).await;
+        let made_at_start = data.join("ElastOS").exists();
+        let after_start = inspect_action_files(&data);
+        let _ = stop_tx.send(());
+        let joined = tokio::time::timeout(Duration::from_secs(20), server).await;
+        let made_at_stop = data.join("ElastOS").exists();
+        let after_stop = inspect_action_files(&data);
+        crate::local_apps::set_local_apps_refusal(&data, None);
+        assert!(
+            ready.is_ok_and(|sent| sent.is_ok()),
+            "a refused prepare start did not open Home: {joined:?}"
+        );
+        assert!(
+            !made_at_start && !made_at_stop,
+            "a refused prepare start made ElastOS (start {made_at_start}, stop {made_at_stop})"
+        );
+        assert!(
+            after_start == before && after_stop == before,
+            "a refused prepare start changed inspect-actions/"
         );
     }
 }
