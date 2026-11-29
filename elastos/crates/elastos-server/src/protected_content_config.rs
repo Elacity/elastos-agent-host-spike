@@ -1244,6 +1244,22 @@ pub(crate) mod tests {
         install_provision_program(data_dir, &format!("fn main() {{ {body} }}"))
     }
 
+    /// A probe that runs `body` only after the launcher has checked it. The
+    /// Linux launcher refuses a child that exits with status 0 before its
+    /// executable check, so a probe that exits at once can lose that race.
+    /// The launcher holds the write end of the child's stdin until the check
+    /// passes, and provisioning closes it right after. The probe reads stdin
+    /// to its end first, so it cannot exit before the check.
+    #[cfg(unix)]
+    fn install_checked_provision_probe(data_dir: &Path, body: &str) -> PathBuf {
+        install_provision_probe(
+            data_dir,
+            &format!(
+                "std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new()).unwrap(); {body}"
+            ),
+        )
+    }
+
     #[cfg(unix)]
     fn install_provision_program(data_dir: &Path, program: &str) -> PathBuf {
         let dir = safe_ancestor_tempdir();
@@ -1342,7 +1358,7 @@ pub(crate) mod tests {
             ));
         }
         body.push_str(&format!("println!(\"{{}}\", {output_json:?});"));
-        install_provision_probe(data_dir, &body);
+        install_checked_provision_probe(data_dir, &body);
         output
     }
 
@@ -1692,7 +1708,7 @@ pub(crate) mod tests {
             "custody provider state provisioning failed: the provider exited with status 61"
         );
 
-        install_provision_probe(&data_dir, r#"println!("{{\"status\":\"ok\"}}");"#);
+        install_checked_provision_probe(&data_dir, r#"println!("{{\"status\":\"ok\"}}");"#);
         let invalid_output_error = run_provision_custody_node_for_test(
             data_dir.clone(),
             dir.path().join("invalid-output.descriptor.json"),
@@ -1710,7 +1726,7 @@ pub(crate) mod tests {
         wrong_receipt["data"]["receipt"] =
             serde_json::json!(format!("0x{}", hex::encode([0x66; 32])));
         let wrong_receipt_json = serde_json::to_string(&wrong_receipt).unwrap();
-        install_provision_probe(
+        install_checked_provision_probe(
             &data_dir,
             &format!("println!(\"{{}}\", {wrong_receipt_json:?});"),
         );
@@ -1734,7 +1750,7 @@ pub(crate) mod tests {
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
 
-        install_provision_probe(&data_dir, r#"print!("{}", "a".repeat(9000));"#);
+        install_checked_provision_probe(&data_dir, r#"print!("{}", "a".repeat(9000));"#);
         let oversized_error = run_provision_custody_node_for_test(
             data_dir.clone(),
             dir.path().join("oversized.descriptor.json"),
