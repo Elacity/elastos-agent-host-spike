@@ -4751,8 +4751,16 @@ fn merge_hardlinked_files(source: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Only the archive cache and the release's own capsule directories are
+/// linked. Store slots and other folders under `capsules/` are not read by the
+/// kept-closure check, so they are left out.
 #[cfg(unix)]
-fn copy_capsule_layer(source: &Path, dest: &Path, replace: bool) -> anyhow::Result<()> {
+fn copy_capsule_layer(
+    source: &Path,
+    dest: &Path,
+    replace: bool,
+    release: &ComponentsManifest,
+) -> anyhow::Result<()> {
     if !source.is_dir() {
         return Ok(());
     }
@@ -4762,6 +4770,12 @@ fn copy_capsule_layer(source: &Path, dest: &Path, replace: bool) -> anyhow::Resu
         let into = dest.join(&name);
         if name == ".archives" {
             merge_hardlinked_files(&entry.path(), &into)?;
+            continue;
+        }
+        let member = name.to_str().is_some_and(|name| {
+            release.external.contains_key(name) || release.capsules.contains_key(name)
+        });
+        if !member {
             continue;
         }
         if into.exists() {
@@ -4779,12 +4793,16 @@ fn copy_capsule_layer(source: &Path, dest: &Path, replace: bool) -> anyhow::Resu
 /// The staged capsule directories replace the installed ones. The archive cache
 /// is the union, and a staged digest replaces the installed file of that name.
 #[cfg(unix)]
-fn overlay_release_capsules(data_dir: &Path, stage: &Path) -> anyhow::Result<tempfile::TempDir> {
+fn overlay_release_capsules(
+    data_dir: &Path,
+    stage: &Path,
+    release: &ComponentsManifest,
+) -> anyhow::Result<tempfile::TempDir> {
     let overlay = tempfile::tempdir_in(data_dir)?;
     let dest = overlay.path().join("capsules");
     fs::create_dir(&dest)?;
-    copy_capsule_layer(&data_dir.join("capsules"), &dest, false)?;
-    copy_capsule_layer(&stage.join("capsules"), &dest, true)?;
+    copy_capsule_layer(&data_dir.join("capsules"), &dest, false, release)?;
+    copy_capsule_layer(&stage.join("capsules"), &dest, true, release)?;
     Ok(overlay)
 }
 
@@ -4807,7 +4825,7 @@ async fn verify_kept_release_closures(
         return Ok(());
     };
     let overlay = stage
-        .map(|stage| overlay_release_capsules(data_dir, stage))
+        .map(|stage| overlay_release_capsules(data_dir, stage, new))
         .transpose()?;
     let store = overlay.as_ref().map_or(data_dir, |overlay| overlay.path());
     let trust = pins.trust()?;

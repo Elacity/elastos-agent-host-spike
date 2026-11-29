@@ -1407,6 +1407,35 @@ async fn a_kept_root_is_refused_when_the_next_release_makes_its_closure_too_deep
     );
 }
 
+/// The kept-closure overlay links only the archive cache and the release's own
+/// capsule directories. A link elsewhere under `capsules/` is not part of any
+/// closure, so it does not stop an update.
+#[tokio::test]
+async fn a_link_outside_the_release_capsules_does_not_stop_staging() {
+    let (home, admission, served) = installed_root_and_dep().await;
+    std::os::unix::fs::symlink(
+        home.data.join("components.json"),
+        home.data.join("capsules/stray"),
+    )
+    .unwrap();
+    let components = fs::read(home.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission,
+    };
+    stage_update_support(
+        &home.data,
+        &components,
+        &components,
+        &detect_platform(),
+        &records,
+        &fixture_fetch(served),
+        &mut IdleOwner,
+    )
+    .await
+    .unwrap();
+}
+
 /// A kept root requires a provider whose capsule directory is gone. The
 /// provider binary and the signed archive are still present, so the binary
 /// looks installed. The update must put the capsule directory back.
