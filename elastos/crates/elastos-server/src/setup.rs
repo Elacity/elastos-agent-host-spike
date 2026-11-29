@@ -1801,8 +1801,35 @@ async fn ensure_component_capsule_metadata(
     admission: &crate::capsule_record::Admission,
     carrier_context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
-    let Some(metadata) = component.capsule_metadata.as_ref() else {
+    let Some((platform_info, install_path)) = capsule_metadata_target(name, component, platform)?
+    else {
         return Ok(());
+    };
+    let dest = data_dir.join(install_path);
+    if !progress::reporting() {
+        println!("[install] {} capsule metadata ...", name);
+    }
+    let row = admission.row(name, platform_info)?;
+    download_component(data_dir, &row, &dest, carrier_context).await?;
+    write_platform_cache_metadata(platform_info, &dest)?;
+    write_archive_executable_receipt(component, platform, platform_info, &dest)?;
+    if let Some(reason) = installed_component_capsule_metadata_stale_reason(name, component, &dest)
+    {
+        anyhow::bail!("installed capsule metadata '{name}' failed validation: {reason}");
+    }
+    record_installed_capsule_folder(data_dir, &dest);
+    Ok(())
+}
+
+/// The capsule metadata row and destination the writer installs, or the
+/// writer's refusal. The pre-write stage reads the same, so the two agree.
+fn capsule_metadata_target<'a>(
+    name: &str,
+    component: &'a Component,
+    platform: &str,
+) -> anyhow::Result<Option<(&'a PlatformInfo, &'a str)>> {
+    let Some(metadata) = component.capsule_metadata.as_ref() else {
+        return Ok(None);
     };
     let platform_info = resolve_component_capsule_metadata_platform_info(metadata, platform)
         .ok_or_else(|| {
@@ -1823,21 +1850,7 @@ async fn ensure_component_capsule_metadata(
             "provider capsule metadata '{name}' uses local-copy and cannot be setup-managed"
         );
     }
-
-    let dest = data_dir.join(install_path);
-    if !progress::reporting() {
-        println!("[install] {} capsule metadata ...", name);
-    }
-    let row = admission.row(name, platform_info)?;
-    download_component(data_dir, &row, &dest, carrier_context).await?;
-    write_platform_cache_metadata(platform_info, &dest)?;
-    write_archive_executable_receipt(component, platform, platform_info, &dest)?;
-    if let Some(reason) = installed_component_capsule_metadata_stale_reason(name, component, &dest)
-    {
-        anyhow::bail!("installed capsule metadata '{name}' failed validation: {reason}");
-    }
-    record_installed_capsule_folder(data_dir, &dest);
-    Ok(())
+    Ok(Some((platform_info, install_path)))
 }
 
 fn validate_capsule_package_identity(
@@ -4856,29 +4869,13 @@ async fn verify_kept_closures_before_refresh(
                 write_cache_metadata(new, Some(info), platform, name, &dest)?;
             }
         }
-        let Some(metadata) = component
-            .capsule_metadata
-            .as_ref()
-            .filter(|_| item.metadata)
-        else {
+        if !item.metadata {
+            continue;
+        }
+        // The in-place writer's own target and refusals, before any write.
+        let Some((info, path)) = capsule_metadata_target(name, component, platform)? else {
             continue;
         };
-        // The in-place refresh refuses these strategies before it writes them.
-        let Some(info) = resolve_component_capsule_metadata_platform_info(metadata, platform)
-            .filter(|info| {
-                !matches!(
-                    info.strategy.as_deref(),
-                    Some("source-build" | "local-copy")
-                )
-            })
-        else {
-            continue;
-        };
-        let Some(path) = resolve_component_capsule_metadata_install_path(metadata, Some(info))
-        else {
-            continue;
-        };
-        validate_capsule_component_install_path(name, path)?;
         let dest = stage.path().join(path);
         let row = records.next.row(name, info)?;
         stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;

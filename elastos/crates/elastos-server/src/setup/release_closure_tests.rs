@@ -1249,6 +1249,87 @@ async fn an_installed_name_resolve_cannot_admit_is_refused_by_name() {
     );
 }
 
+/// The CLI update stages what its in-place writer writes and refuses where
+/// that writer refuses. `stranger`'s capsule metadata names only a platform
+/// this host does not use, and the next release changes its archive. The
+/// writer would replace the archive and then refuse the metadata; the update
+/// must refuse before that write, and the data directory stays as it was.
+#[tokio::test]
+async fn a_cli_update_refuses_metadata_the_writer_refuses_before_it_writes() {
+    let root = pack_manifest(&closure_manifest("root", &[]), &[("payload.bin", b"root")]);
+    let stranger = pack_manifest(
+        &closure_manifest("stranger", &[]),
+        &[("payload.bin", b"stranger-v1")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[
+            ("root".into(), root.clone()),
+            ("stranger".into(), stranger.clone()),
+        ],
+        &[],
+        &[],
+        None,
+    );
+    install_row(&home, &admission, "root", &root, true).await;
+    let manifest: ComponentsManifest =
+        serde_json::from_slice(&fs::read(home.data.join("components.json")).unwrap()).unwrap();
+    let info = resolve_platform_info(
+        manifest.external.get("stranger").unwrap(),
+        &detect_platform(),
+    )
+    .unwrap();
+    let row = admission.row("stranger", info).unwrap();
+    let dest = home.data.join("capsules/stranger");
+    extract_release_tarball(&home.data, &home.data, &stranger, &dest, &row, None)
+        .await
+        .unwrap();
+    write_platform_cache_metadata(row.info(), &dest).unwrap();
+    let seed: [u8; 32] = fs::read(home.data.join("fixture-key.bin"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let stranger_v2 = pack_manifest(
+        &closure_manifest("stranger", &[]),
+        &[("payload.bin", b"stranger-v2")],
+    );
+    let (home_b, admission_b, served_b) = signed_closure_with_seed(
+        &[("root".into(), root), ("stranger".into(), stranger_v2)],
+        &[],
+        &[],
+        Some(seed),
+    );
+    let old_bytes = fs::read(home.data.join("components.json")).unwrap();
+    let new_bytes = fs::read(home_b.data.join("components.json")).unwrap();
+    let records = crate::capsule_record::UpdateRecords {
+        installed: admission.records().cloned(),
+        next: admission_b,
+    };
+    let before = tree_snapshot(&home.data);
+    let error = transport::FILES
+        .scope(
+            served_b,
+            refresh_installed_components_for_update(
+                &home.data,
+                Some(&old_bytes),
+                &new_bytes,
+                &detect_platform(),
+                &records,
+            ),
+        )
+        .await
+        .expect_err("the CLI update accepted metadata its writer refuses");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("provider capsule metadata 'stranger' is not available"),
+        "{text}"
+    );
+    assert_eq!(
+        tree_snapshot(&home.data),
+        before,
+        "the refused CLI update changed the data directory"
+    );
+}
+
 /// A kept root pins a dependency by bundle CID. The next release changes that
 /// dependency and leaves the root's record alone. Staging must refuse before
 /// the installed dependency changes.
