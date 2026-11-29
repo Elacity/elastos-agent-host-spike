@@ -827,8 +827,11 @@ impl Provider for StubContent {
 }
 
 const COORDINATOR_BYTES: &[u8] = b"coordinator bytes";
+const COORDINATOR_ROOT: &str = "localhost://Users/stored-human-root";
 
 /// A stored human whose admitted root holds one file, and a Content stub.
+/// The stored root is not the ID-derived one, so a coordinator that derives
+/// a root from the principal id instead of the context's root misses it.
 struct Coordinator {
     dir: tempfile::TempDir,
     context: LibraryContext<'static>,
@@ -840,8 +843,19 @@ struct Coordinator {
 async fn coordinator() -> Coordinator {
     let dir = tempfile::tempdir().unwrap();
     r4_fixture::store(dir.path(), PrincipalKind::Human);
+    r4_fixture::set_kind(
+        dir.path(),
+        r4_fixture::ID,
+        PrincipalKind::Human,
+        COORDINATOR_ROOT,
+    );
     let admitted = LibraryContext::existing(dir.path(), r4_fixture::ID).unwrap();
     let context = supplied(r4_fixture::ID, admitted.root());
+    assert_eq!(context.root(), COORDINATOR_ROOT);
+    assert_ne!(
+        context.root(),
+        crate::auth::principal_localhost_root(r4_fixture::ID)
+    );
     let uri = format!("{}/Documents/report.txt", context.root());
     seed(dir.path(), &uri, COORDINATOR_BYTES);
     let registry = Arc::new(ProviderRegistry::new());
