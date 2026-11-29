@@ -109,7 +109,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
         "gateway child ownership and private local control are unsupported on Windows",
     ))?;
     crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
-    crate::auth::verify_auth_audit_chain_ready(&data_dir)?;
+    crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
     let listener = TcpListener::bind(addr).await?;
     let local_control_registry = provider_registry.clone();
     let agent_providers = provider_registry.clone();
