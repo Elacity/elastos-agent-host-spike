@@ -4306,8 +4306,10 @@ fn plan_update_support<'a>(
             continue;
         }
         // An interrupted Undo can leave another release's bytes under an unchanged
-        // description; those are replaced like a changed component.
-        let missing = release_archive_missing(&records.next, data_dir, name);
+        // description; those are replaced like a changed component. So are
+        // installed bytes that differ from the cached signed archive.
+        let missing = release_archive_missing(&records.next, data_dir, name)
+            || installed_bytes_differ(&records.next, data_dir, name);
         let artifact = !matches!(state, InstallState::Installed)
             || component_signature(old_component, platform)
                 != component_signature(Some(component), platform)

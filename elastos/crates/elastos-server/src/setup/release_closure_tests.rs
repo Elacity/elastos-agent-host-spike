@@ -1058,6 +1058,38 @@ async fn a_repair_replaces_a_dependency_whose_installed_bytes_changed() {
         .unwrap();
 }
 
+/// Repair judges a root the same way it judges a dependency. The root's
+/// manifest, receipts and cached archive stay; its payload changes. Repair puts
+/// the archive's bytes back instead of calling the release up to date.
+#[tokio::test]
+async fn a_repair_replaces_a_root_whose_installed_bytes_changed() {
+    let (home, admission, served) = installed_root_and_dep().await;
+    fs::write(home.data.join("capsules/root/payload.bin"), b"changed").unwrap();
+    assert!(installed_bytes_differ(&admission, &home.data, "root"));
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    transport::FILES
+        .scope(
+            served,
+            repair_installed_support(
+                &home.data,
+                Path::new(&source.install_path),
+                &source,
+                false,
+                CatalogueRepair::Optional,
+                FirstPartyCarrierContext::Setup,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(home.data.join("capsules/root/payload.bin")).unwrap(),
+        b"root"
+    );
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+}
+
 /// Setup does not call a capsule installed when its bytes differ from the
 /// signed archive. It installs that capsule again.
 #[tokio::test]
