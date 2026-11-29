@@ -4619,6 +4619,7 @@ async fn refresh_support(
         records,
     )?;
     admit_planned_records(&plan, platform, records)?;
+    refuse_unwritable_plan(&plan, platform)?;
     // A refresh writes in place, so the kept roots are judged before the first
     // write. A refusal leaves the data directory as it was.
     #[cfg(unix)]
@@ -4647,7 +4648,6 @@ async fn refresh_support(
             let Some(install_path) = resolve_install_path(component, Some(info)) else {
                 continue;
             };
-            refuse_unsafe_install_path(name, install_path)?;
             let dest = data_dir.join(install_path);
             if info.strategy.as_deref() == Some("local-copy") {
                 let Some(source) = info.source.as_ref().map(PathBuf::from) else {
@@ -4694,6 +4694,24 @@ pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyh
     }
     crate::install_transaction::validate_support_path(Path::new(install_path))
         .with_context(|| format!("{name} install path {install_path} is refused"))
+}
+
+/// Every destination a refresh plan writes, refused before its first write,
+/// with or without capsule records: an artifact's install path, and the
+/// capsule metadata target and refusals of the in-place writer. The writer and
+/// its pre-write stage then join only checked paths.
+fn refuse_unwritable_plan(plan: &[SupportUpdate<'_>], platform: &str) -> anyhow::Result<()> {
+    for item in plan {
+        if item.artifact && item.info.strategy.as_deref() != Some("source-build") {
+            if let Some(install_path) = resolve_install_path(item.component, Some(item.info)) {
+                refuse_unsafe_install_path(item.name, install_path)?;
+            }
+        }
+        if item.metadata {
+            capsule_metadata_target(item.name, item.component, platform)?;
+        }
+    }
+    Ok(())
 }
 
 /// Hardlink `source` onto `dest`. The closure walk refuses a symlink, so the
@@ -4879,7 +4897,6 @@ async fn verify_kept_closures_before_refresh(
             let Some(install_path) = resolve_install_path(component, Some(info)) else {
                 continue;
             };
-            refuse_unsafe_install_path(name, install_path)?;
             let dest = stage.path().join(install_path);
             if info.strategy.as_deref() == Some("local-copy") {
                 let Some(source) = info.source.as_deref().map(Path::new) else {
@@ -11804,6 +11821,103 @@ pub(crate) mod tests {
         let installed = fs::read(&manifest_path).unwrap();
         assert_eq!(sha2::Sha256::digest(&installed), expected_hash);
         assert_eq!(installed, new_bytes);
+    }
+
+    /// A component the refresh replaces, before 0.8.0 (no capsule records).
+    fn unpinned_component(source: &Path, install_path: &str, version: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": version,
+            "install_path": install_path,
+            "platforms": {"x86_64-linux": {
+                "strategy": "local-copy",
+                "source": source.to_string_lossy(),
+                "install_path": install_path
+            }}
+        })
+    }
+
+    /// A refresh of `new` over `old`, with no capsule records, refused before it
+    /// writes. Its error text, with the data directory unchanged.
+    async fn refused_unpinned_refresh(
+        data_dir: &Path,
+        old: serde_json::Value,
+        new: serde_json::Value,
+    ) -> String {
+        let before = tree_snapshot(data_dir);
+        let error = refresh_installed_components_for_update(
+            data_dir,
+            Some(&serde_json::to_vec(&old).unwrap()),
+            &serde_json::to_vec(&new).unwrap(),
+            "x86_64-linux",
+            &crate::capsule_record::UpdateRecords::default(),
+        )
+        .await
+        .expect_err("a release without records was written past a refusal");
+        assert_eq!(
+            tree_snapshot(data_dir),
+            before,
+            "the refused refresh changed the data directory"
+        );
+        format!("{error:#}")
+    }
+
+    /// A release without capsule records skips the closure stage, so the plan
+    /// check is what refuses an artifact path outside the support folders.
+    #[tokio::test]
+    async fn a_release_without_records_refuses_an_unsafe_install_path_before_it_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let data_dir = root.join("data");
+        let source = root.join("new-binary");
+        fs::write(&source, b"new-binary").unwrap();
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::write(data_dir.join("bin/tool"), b"old-binary").unwrap();
+        let absolute = root.join("absolute-escape");
+        for install_path in ["../escape", absolute.to_str().unwrap()] {
+            let old = serde_json::json!({"external": {
+                "tool": unpinned_component(&source, "bin/tool", "0.1.0")
+            }, "capsules": {}, "profiles": {}});
+            let new = serde_json::json!({"external": {
+                "tool": unpinned_component(&source, install_path, "0.2.0")
+            }, "capsules": {}, "profiles": {}});
+            let text = refused_unpinned_refresh(&data_dir, old, new).await;
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert!(!root.join("escape").exists(), "{install_path}");
+            assert!(!absolute.exists(), "{install_path}");
+        }
+    }
+
+    /// Before 0.8.0 the artifact was written in place and its metadata target
+    /// refused after it. The plan check refuses both before the first write.
+    #[tokio::test]
+    async fn a_release_without_records_refuses_a_metadata_target_before_its_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let data_dir = root.join("data");
+        let source = root.join("new-binary");
+        fs::write(&source, b"new-binary").unwrap();
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::write(data_dir.join("bin/tool"), b"old-binary").unwrap();
+        let old = serde_json::json!({"external": {
+            "tool": unpinned_component(&source, "bin/tool", "0.1.0")
+        }, "capsules": {}, "profiles": {}});
+        let mut tool = unpinned_component(&source, "bin/tool", "0.2.0");
+        tool["capsule_metadata"] = serde_json::json!({"platforms": {"*": {
+            "release_path": "tool-capsule.tar.gz", "install_path": "../tool",
+            "extract_path": "pkg", "checksum": format!("sha256:{}", "a".repeat(64))
+        }}});
+        let new = serde_json::json!({"external": {"tool": tool}, "capsules": {}, "profiles": {}});
+        let text = refused_unpinned_refresh(&data_dir, old, new).await;
+        assert!(
+            text.contains("capsule component 'tool' install_path must not escape data_dir"),
+            "{text}"
+        );
+        assert_eq!(fs::read(data_dir.join("bin/tool")).unwrap(), b"old-binary");
+        assert!(!root.join("tool").exists());
     }
 
     #[tokio::test]
