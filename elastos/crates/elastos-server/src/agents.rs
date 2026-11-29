@@ -2403,16 +2403,6 @@ type AfterFailedAdminRead = std::collections::HashMap<std::path::PathBuf, fn(&Pa
 static AFTER_FAILED_ADMIN_READ: std::sync::LazyLock<std::sync::Mutex<AfterFailedAdminRead>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// When the planted read fails, `then` runs once, for example to make the
-/// sign-in file unreadable from that point on.
-#[cfg(all(test, unix, feature = "prototype-agents"))]
-pub(crate) fn after_failed_owner_admin_read(data_dir: &Path, then: fn(&Path)) {
-    AFTER_FAILED_ADMIN_READ
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(data_dir.to_path_buf(), then);
-}
-
 /// The owner is an admin now: Admin role, and a live passkey when they have one.
 /// A Guest, and an admin whose every passkey is revoked, is not. A failed read
 /// is an error. It is not a Guest.

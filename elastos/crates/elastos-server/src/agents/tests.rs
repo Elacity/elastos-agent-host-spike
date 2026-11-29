@@ -5219,6 +5219,18 @@ fn a_lock_wait_on_a_home_without_agents_leaves_no_lock_file() {
     );
 }
 
+/// When the planted owner-role read fails, `then` runs once, for example to
+/// make the sign-in file unreadable from that point on. Built only where its
+/// one caller is: test builds with the feature. This file may name the
+/// feature; `agents.rs` names it once.
+#[cfg(feature = "prototype-agents")]
+pub(crate) fn after_failed_owner_admin_read(data_dir: &Path, then: fn(&Path)) {
+    super::AFTER_FAILED_ADMIN_READ
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(data_dir.to_path_buf(), then);
+}
+
 /// With the sign-in file unreadable, no owner is looked up: the stop after an
 /// owner loses admin names no one, so it ends every live agent on the Home.
 /// With it readable, only that owner's agents are named.

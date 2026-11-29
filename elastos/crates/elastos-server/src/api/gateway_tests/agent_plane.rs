@@ -4349,7 +4349,7 @@ async fn revoke_with_failed_admin_read(
     }
     crate::agents::fail_owner_admin_read(&home.data);
     if let Some(then) = then {
-        crate::agents::after_failed_owner_admin_read(&home.data, then);
+        crate::agents::tests::after_failed_owner_admin_read(&home.data, then);
     }
     let (status, body) = home_http(
         &gateway.addr,
