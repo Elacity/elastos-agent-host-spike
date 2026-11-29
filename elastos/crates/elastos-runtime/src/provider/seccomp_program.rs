@@ -474,6 +474,33 @@ mod tests {
         }
     }
 
+    /// Custody provisioning cleans up a failed stage inside this filter: `unlink`
+    /// and `unlinkat` pass. The calls round 11 needed stay denied, so the custody
+    /// source must not use them: `getpid` (a pid in the stage name), `fcntl`
+    /// `F_GETFL` (the `fdopendir` of a directory walk), and x86_64 `rmdir`.
+    #[test]
+    fn custody_stage_cleanup_passes_and_the_calls_it_avoids_stay_denied() {
+        let provider = RuntimeProviderId::Custody;
+        let admitted = super::super::rights::admit_runtime_grant(provider);
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e_u32), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let prog = program(provider, &admitted, arch);
+            let call = |name: &str, args: [u64; 6]| interpret(&prog, number(name, arch).expect(name), args, audit);
+            for name in ["unlinkat", "openat", "mkdirat", "getdents64", "flock", "geteuid", "getrandom"] {
+                assert_eq!(call(name, [0; 6]), super::ALLOW, "{arch:?} custody {name}");
+            }
+            assert_eq!(call("getpid", [0; 6]), super::DENY, "{arch:?} custody getpid");
+            assert_eq!(call("fcntl", [3, 3, 0, 0, 0, 0]), super::DENY, "{arch:?} custody F_GETFL");
+            if matches!(arch, AuditArch::X86_64) {
+                assert_eq!(call("unlink", [0; 6]), super::ALLOW, "x86_64 custody unlink");
+                assert_eq!(call("rmdir", [0; 6]), super::DENY, "x86_64 custody rmdir");
+            }
+        }
+        let source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/custody-provider/src/lib.rs"));
+        for avoided in ["process::id()", "remove_dir_all", "fs::remove_dir("] {
+            assert!(!source.contains(avoided), "custody provisioning uses {avoided}");
+        }
+    }
+
     /// The pin's model golden, minus the post-pin rename pair, is the unconditional
     /// baseline. Measured probe names are dropped the same way. The argument tail
     /// is the interpreter row above, not this pin.
