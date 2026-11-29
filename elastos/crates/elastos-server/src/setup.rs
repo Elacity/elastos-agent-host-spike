@@ -2705,6 +2705,9 @@ pub(crate) fn local_model_engine_confinement_bundle(
         "local model engine pin is invalid"
     );
     let expected = format!("libexec/llama.cpp/{version}/{platform}");
+    // No Seatbelt read is granted over a version or platform part that is not
+    // a plain name, such as `B10516` or `.cache`.
+    refuse_unsafe_install_path("llama-server", &expected)?;
     anyhow::ensure!(
         resolve_install_path(component, Some(info)) == Some(expected.as_str()),
         "local model engine confinement path is invalid"
@@ -2873,6 +2876,9 @@ pub(crate) async fn ensure_local_model_engine(
         .ok_or_else(|| anyhow::anyhow!("local model engine platform is unavailable"))?;
     let install_path = resolve_install_path(component, Some(info))
         .ok_or_else(|| anyhow::anyhow!("local model engine install path is unavailable"))?;
+    // The on-demand engine is in no profile: its path is refused by name
+    // before anything is read, fetched or written.
+    refuse_unsafe_install_path("llama-server", install_path)?;
     // An installed engine is verified against its receipt and used without
     // the installation writer, so a running update does not block model offers.
     match fs::symlink_metadata(data_dir.join(install_path)) {
@@ -4294,6 +4300,18 @@ pub(crate) fn admit_release_components(
         ];
         for (index, info) in assets.into_iter().enumerate() {
             let Some(info) = info else { continue };
+            // Every row, in a profile or fetched on demand, installs only at
+            // a path of plain names inside a support folder.
+            let install_path = if index == 0 {
+                resolve_install_path(component, Some(info))
+            } else {
+                component.capsule_metadata.as_ref().and_then(|metadata| {
+                    resolve_component_capsule_metadata_install_path(metadata, Some(info))
+                })
+            };
+            if let Some(install_path) = install_path {
+                refuse_unsafe_install_path(name, install_path)?;
+            }
             if !known_strategy(info) {
                 unknown.push(name.clone());
                 continue;
@@ -11680,12 +11698,14 @@ pub(crate) mod tests {
         }
         let mut bytes = archive.into_inner().unwrap().finish().unwrap();
         let platform = detect_platform();
-        let relative = format!("libexec/llama.cpp/fixture/{platform}");
+        // A `version:<v>` fault pins the engine at version `<v>`.
+        let version = fault.strip_prefix("version:").unwrap_or("fixture");
+        let relative = format!("libexec/llama.cpp/{version}/{platform}");
         let bundle = data.join(&relative);
         let mut components: serde_json::Value =
             serde_json::from_slice(&fs::read(data.join("components.json")).unwrap()).unwrap();
         components["external"]["llama-server"] = serde_json::json!({
-            "version":"fixture", "platforms":{platform.clone():{
+            "version":version, "platforms":{platform.clone():{
                 "release_path": if fault == "url-only" { None } else { Some("llama-fixture.tar.gz") },
                 "url":"http://127.0.0.1:1/refused-upstream",
                 "checksum":format!("sha256:{:x}", sha2::Sha256::digest(&bytes)),
@@ -12014,6 +12034,43 @@ pub(crate) mod tests {
         assert!(!data.join("bin/helper").exists());
         server.close().await;
         assert_eq!(serving.await.unwrap(), 0);
+    }
+
+    /// The on-demand engine is in no profile, so its pinned version is a path
+    /// part checked where it is used: admission, the model provider's Seatbelt
+    /// read and the fetch each refuse `B10516` or `.cache` by name, with nothing
+    /// fetched or written and no read granted.
+    #[tokio::test]
+    async fn on_demand_engine_refuses_a_version_that_is_not_a_plain_name() {
+        for version in ["B10516", ".cache"] {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(
+                root.path().join("components.json"),
+                br#"{"external":{},"profiles":{}}"#,
+            )
+            .unwrap();
+            let fault = format!("version:{version}");
+            let (server, serving, bundle) = signed_engine_fixture(root.path(), &fault).await;
+            let bytes = fs::read(root.path().join("components.json")).unwrap();
+            let manifest: ComponentsManifest = serde_json::from_slice(&bytes).unwrap();
+            let refused = format!(
+                "llama-server install path libexec/llama.cpp/{version}/{} is refused",
+                detect_platform()
+            );
+            let error = admit_release_components(&manifest, &detect_platform()).unwrap_err();
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = local_model_engine_confinement_bundle(root.path(), &manifest).unwrap_err();
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let before = tree_snapshot(root.path());
+            let Err(error) = ensure_local_model_engine(root.path(), &bytes).await else {
+                panic!("{version}: engine acquisition must be refused");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(tree_snapshot(root.path()), before, "{version}");
+            assert!(!bundle.exists(), "{version}");
+            server.close().await;
+            assert_eq!(serving.await.unwrap(), 0, "{version}");
+        }
     }
 
     #[tokio::test]
