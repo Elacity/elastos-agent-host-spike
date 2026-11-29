@@ -129,26 +129,31 @@ fn runtime_owned_name(name: &str) -> bool {
             .any(|owned| name.eq_ignore_ascii_case(owned))
 }
 
+/// One plain lowercase ASCII path part, `[a-z0-9][a-z0-9._-]*`: no
+/// separator, NUL, leading dot, capital or other letter a case-insensitive
+/// Home could fold onto another name.
+fn plain_name(name: &str) -> bool {
+    let plain = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    name.as_bytes().first().is_some_and(plain)
+        && name
+            .bytes()
+            .all(|byte| plain(&byte) || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// A release list's component and capsule names become file and folder names
-/// (`bin/<name>`, `capsules/<name>`), so each is plain lowercase ASCII,
-/// `[a-z0-9][a-z0-9._-]*`: one path part with no separator, NUL, leading dot,
-/// capital or other letter a case-insensitive Home could fold onto another
-/// name, and never a name the Runtime owns. Every parse of a release list
-/// refuses another name by name, before any writer joins it.
+/// (`bin/<name>`, `capsules/<name>`), so each is one plain name and never a
+/// name the Runtime owns. Every parse of a release list refuses another name
+/// by name, before any writer joins it.
 fn release_names<'de, D, T>(deserializer: D) -> Result<HashMap<String, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    let plain = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
     let names = HashMap::<String, T>::deserialize(deserializer)?;
-    if let Some(name) = names.keys().find(|name| {
-        !name.as_bytes().first().is_some_and(plain)
-            || !name
-                .bytes()
-                .all(|byte| plain(&byte) || matches!(byte, b'.' | b'_' | b'-'))
-            || runtime_owned_name(name)
-    }) {
+    if let Some(name) = names
+        .keys()
+        .find(|name| !plain_name(name) || runtime_owned_name(name))
+    {
         return Err(serde::de::Error::custom(format!(
             "release name {name:?} is refused: a name is plain lowercase ASCII the Runtime does not own"
         )));
@@ -4168,12 +4173,13 @@ fn resolve_cid_display_url(cid: &str) -> String {
     format!("elastos://{}", cid)
 }
 
-/// Every installed component comes from the signed release over Carrier.
+/// Every installed component comes from the signed release over Carrier, by
+/// a relative release path of plain parts: never absolute or with `..`.
 pub(crate) fn required_release_path<'a>(
     name: &str,
     platform_info: &'a PlatformInfo,
 ) -> anyhow::Result<&'a str> {
-    platform_info
+    let path = platform_info
         .release_path
         .as_deref()
         .filter(|path| !path.trim().is_empty())
@@ -4181,7 +4187,15 @@ pub(crate) fn required_release_path<'a>(
             anyhow::anyhow!(
                 "component '{name}' must come from the signed release: release_path is required"
             )
-        })
+        })?;
+    anyhow::ensure!(
+        !Path::new(path).is_absolute()
+            && Path::new(path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "component '{name}' release_path {path:?} is refused: it is relative, with plain parts"
+    );
+    Ok(path)
 }
 
 fn requires_release_artifact_checksum(platform_info: &PlatformInfo) -> bool {
@@ -4755,9 +4769,10 @@ async fn refresh_support(
 /// plan and stage, and the Browser host rows run it before their first write.
 /// An artifact lies inside a support folder: never a whole folder such as
 /// `capsules` or `bin`, nor the model catalogue, nor a name the Runtime owns
-/// directly under `capsules/` or `bin/` in any case. The path is plain ASCII,
-/// so a case-insensitive Home folds no letter onto a Runtime-owned name. The
-/// Browser image keeps its pinned folder.
+/// directly under `capsules/` or `bin/` in any case. Every part is a plain
+/// name, so a case-insensitive Home folds no part onto another, and no part is
+/// a dot name such as a Runtime receipt beside an install. The Browser image
+/// keeps its pinned folder.
 pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyhow::Result<()> {
     if name == browser_vm_image::NAME && install_path == browser_vm_image::INSTALL_PATH {
         return Ok(());
@@ -4777,7 +4792,10 @@ pub(crate) fn refuse_unsafe_install_path(name: &str, install_path: &str) -> anyh
                 path.components().count() >= 2,
                 "unsafe release support path"
             );
-            anyhow::ensure!(install_path.is_ascii(), "an install path is plain ASCII");
+            anyhow::ensure!(
+                install_path.split('/').all(plain_name),
+                "every install path part is plain lowercase ASCII"
+            );
             anyhow::ensure!(!runtime_owned, "the Runtime owns that name");
             Ok(())
         })
@@ -11246,6 +11264,39 @@ pub(crate) mod tests {
             let error = refuse_unsafe_install_path("store", install_path).unwrap_err();
             let refused = format!("store install path {install_path} is refused");
             assert!(format!("{error:#}").contains(&refused), "{error:#}");
+        }
+    }
+
+    /// Every part of an install path is a plain name, so no part folds onto
+    /// another on a case-insensitive Home and none is a dot name such as a
+    /// Runtime receipt beside an install under `tools/`, `libexec/` or
+    /// `scripts/`. A release path is relative with plain parts, never
+    /// absolute or with `..`.
+    #[test]
+    fn every_install_path_part_is_plain_and_a_release_path_is_relative() {
+        for install_path in [
+            "capsules/Foo",
+            "bin/Tool/x",
+            "libexec/tool/Bin",
+            "libexec/.cache/1",
+            "tools/.x.elastos-install-cid",
+            "scripts/.x.tmp-1",
+        ] {
+            let error = refuse_unsafe_install_path("tool", install_path).unwrap_err();
+            let refused = format!("tool install path {install_path} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+        }
+        refuse_unsafe_install_path("tool", "libexec/llama.cpp/b1-2/darwin_arm64").unwrap();
+        let info = |path: &str| -> PlatformInfo {
+            serde_json::from_value(serde_json::json!({"release_path": path})).unwrap()
+        };
+        for path in ["/etc/passwd", "../x", "a/../b", "./a"] {
+            let error = required_release_path("tool", &info(path)).unwrap_err();
+            let refused = format!("component 'tool' release_path {path:?} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+        }
+        for path in ["helper-linux-amd64", "dir/file.tar.gz"] {
+            assert_eq!(required_release_path("tool", &info(path)).unwrap(), path);
         }
     }
 
