@@ -12564,7 +12564,7 @@ pub(crate) mod tests {
         let good_checksum = format!("sha256:{:x}", Sha256::digest(b"fixture"));
         let manifest: crate::setup::ComponentsManifest = serde_json::from_value(serde_json::json!({
             "external": {
-                "good-fixture": {"install_path": "good-fixture",
+                "good-fixture": {"install_path": "bin/good-fixture",
                     "provider_runtime": {
                         "role": "provider", "substrate": "native",
                         "runtime_abi": "elastos.provider-stdio/v1",
@@ -12704,7 +12704,10 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(response.status == "ok", accepted, "{:?}", response.error);
             if accepted {
-                assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"fixture");
+                assert_eq!(
+                    std::fs::read(dir.path().join("bin").join(name)).unwrap(),
+                    b"fixture"
+                );
             } else {
                 assert!(response.error.unwrap().contains("Checksum mismatch"));
                 assert!(!dir.path().join(name).exists());
@@ -12728,7 +12731,7 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(format!("{refused:#}").contains(&bind_addr.to_string()));
         assert_eq!(
-            std::fs::read(dir.path().join("good-fixture")).unwrap(),
+            std::fs::read(dir.path().join("bin/good-fixture")).unwrap(),
             b"fixture"
         );
         let refreshed = tokio::time::timeout(
