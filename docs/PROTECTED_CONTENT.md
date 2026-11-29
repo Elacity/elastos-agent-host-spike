@@ -287,6 +287,15 @@ timestamps. These display rules do not change finalized chain-rights checks,
 pool resolution or per-part verification. Contract and source checks remain
 separate from installed Marketplace acceptance.
 
+### Purchase authority
+
+The object buy operation uses the previous Stable's Write authority while
+Homes learn the Buy action word. Runtime also requires a verified app launch,
+principal-bound Wallet authority, explicit payment approval, and exact purchase
+settlement. Generic object Write authority alone cannot approve a payment.
+The validator accepts Buy for future declarations. A release can declare that
+word one Stable release after the validator accepts it.
+
 ### Buying from an offer
 
 Buying and reading are two workflows over two datasets. Buying from a live

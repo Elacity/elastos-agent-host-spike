@@ -270,9 +270,10 @@ fn object_operation_action(op: &str) -> Option<Action> {
         "download_owned_copy" => Some(Action::Write),
         "write" | "mkdir" | "rename" | "move" | "copy" | "trash" | "restore" | "publish"
         | "unpublish" | "repair" | "share" => Some(Action::Write),
-        // `buy` spends the user's money: it must never be satisfied by a
-        // capsule that only holds generic object write authority.
-        "buy" => Some(Action::Buy),
+        // Keep the previous Stable's object authority contract until a Stable
+        // updater accepts the Buy declaration. Wallet approval and exact
+        // purchase settlement remain separate requirements in the coordinator.
+        "buy" => Some(Action::Write),
         "delete_permanently" | "empty_trash" => Some(Action::Delete),
         _ => None,
     }
@@ -787,11 +788,9 @@ mod tests {
                         path.display()
                     );
                     let action = action.unwrap();
-                    // The manifest's own declared `actions` must cover every
-                    // action its `operations` actually require -- otherwise a
-                    // narrower action (e.g. `buy`) can silently ride on a
-                    // broader one already listed there (e.g. `write`), which
-                    // is exactly how `buy` used to be an alias for `write`.
+                    // The manifest must cover each operation's canonical action.
+                    // Stable-compatible declarations are also checked by the
+                    // source gate before release packaging.
                     assert!(
                         capability
                             .actions
@@ -1515,12 +1514,25 @@ mod tests {
     }
 
     #[test]
-    fn buy_requires_its_own_action() {
-        // The real "does the manifest's declared `actions` list cover `buy`"
-        // check lives in `first_party_provider_authority_operations_have_action_mapping`
-        // below, against the actual `capsules/object-provider/capsule.json` --
-        // a check built from a fixture the test itself constructs cannot fail
-        // on a production regression (e.g. deleting `"buy"` from that file).
-        assert_eq!(object_operation_action("buy"), Some(Action::Buy));
+    fn buy_uses_stable_write_authority_until_buy_can_be_declared() {
+        assert_eq!(object_operation_action("buy"), Some(Action::Write));
+        // Exercise the real declaration, not a locally constructed fixture.
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../../capsules/object-provider/capsule.json"
+        ))
+        .unwrap();
+        manifest.validate().unwrap();
+        let authority = manifest.authority.unwrap();
+        let buy = authority
+            .capabilities
+            .iter()
+            .find(|cap| cap.operations.iter().any(|op| op == "buy"))
+            .unwrap();
+        assert_eq!(buy.actions, ["read", "write", "delete"]);
+        assert_eq!(object_operation_action("write"), Some(Action::Write));
+        assert_eq!(
+            object_operation_action("download_owned_copy"),
+            Some(Action::Write)
+        );
     }
 }
