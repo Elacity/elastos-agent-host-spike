@@ -8626,6 +8626,15 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+        // The guest now waits for the owner's decision on its plan. The owner
+        // refuses it, which needs no passkey and has no document effect.
+        let request_id = agent_host_plan_request(&fx).await;
+        crate::api::gateway::deny_agent_plan_request(
+            &fx.data_dir,
+            &fx._home.owner.principal_id,
+            &request_id,
+        )
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), launch)
             .await
             .expect("the agent host must finish after its grants")
@@ -8670,6 +8679,41 @@ pub(crate) mod tests {
             outcomes.contains(&("read".to_string(), "ok".to_string())),
             "{outcomes:?}"
         );
+        let block = crate::api::gateway::agent_plan_approval_block(&fx.data_dir, &request_id)
+            .expect("the refused plan cannot be approved");
+        assert!(block.contains("denied"), "{block}");
+        let document = format!("{root}/Documents/note.txt");
+        let document =
+            elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &document).unwrap();
+        assert!(!document.exists(), "a refused plan writes no document");
+    }
+
+    /// The request id of the guest's submitted plan, read from the owner's
+    /// Inbox card once the guest has submitted it.
+    #[cfg(unix)]
+    async fn agent_host_plan_request(fx: &AgentHostRuntime) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let cards = crate::api::gateway::inbox_request_entries_for_test(
+                    &fx.data_dir,
+                    &fx._home.owner.principal_id,
+                    Some(&fx._home.owner.proof_binding_id),
+                    crate::auth::PrincipalKind::Human,
+                )
+                .await;
+                let card = cards.iter().find_map(|(id, kind, _)| {
+                    (kind == "agent_plan")
+                        .then(|| id.strip_prefix("agent-plan-request:"))
+                        .flatten()
+                });
+                if let Some(request_id) = card {
+                    break request_id.to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the agent host must submit its plan to the owner")
     }
 
     /// A journal written by the agent host's format 1 encoder (examples/

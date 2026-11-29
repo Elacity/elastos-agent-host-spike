@@ -111,6 +111,8 @@ pub(crate) use gateway_inspect_actions::close_agent_plans;
 pub(crate) use gateway_inspect_actions::close_home_plans;
 pub(crate) use gateway_inspect_actions::close_instance_plans;
 pub(crate) use gateway_inspect_actions::close_owner_open_plans;
+#[cfg(test)]
+pub(crate) use gateway_inspect_actions::deny_agent_plan_request;
 #[cfg(all(test, unix))]
 pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
 pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
