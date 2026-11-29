@@ -73,7 +73,11 @@ fn a_fenced_write_failure_leaves_the_root_empty_and_a_retry_succeeds() {
     unsafe { libc::signal(libc::SIGXFSZ, previous) };
 
     let error = failed.expect_err("a write past the file-size limit fails provisioning");
-    assert_eq!(error, "custody provider state provisioning failed");
+    // The provider's provisioning failure exits with status 1 (main.rs).
+    assert_eq!(
+        error,
+        "custody provider state provisioning failed: the provider exited with status 1"
+    );
     let left: Vec<_> = fs::read_dir(&state)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
