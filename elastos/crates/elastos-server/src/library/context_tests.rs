@@ -70,6 +70,42 @@ impl LibraryObjectStore for ExplicitStore {
     }
 }
 
+/// Refuses the target guard and all content, so only a path that runs
+/// neither (link inspection) can pass with it.
+struct GuardRefusingStore;
+
+impl LibraryObjectStore for GuardRefusingStore {
+    fn guard_target(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<()> {
+        bail!("the target guard ran")
+    }
+
+    fn read_file(
+        &self,
+        _: &Path,
+        _: &ObjectAuthorityV1,
+        _: &str,
+        _: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        bail!("content was read")
+    }
+
+    fn read(&self, _: &Path, _: &ObjectAuthorityV1, _: &str, _: &Path) -> anyhow::Result<Vec<u8>> {
+        bail!("content was read")
+    }
+
+    fn write(
+        &self,
+        _: &Path,
+        _: &ObjectAuthorityV1,
+        _: &str,
+        _: &Path,
+        _: &[u8],
+        _: bool,
+    ) -> anyhow::Result<()> {
+        bail!("content was written")
+    }
+}
+
 fn supplied(principal_id: &str, root: &str) -> LibraryContext<'static> {
     LibraryContext {
         authority: ObjectAuthorityV1::from_request(&json!({
@@ -207,6 +243,14 @@ fn row_a_list_and_trash_use_injected_stored_roots_without_auth() {
         assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
         let events = read_library_events_with_root_in_context(dir.path(), &context).unwrap();
         assert_eq!(events.last().unwrap().op, "empty_trash");
+        let events = run(dir.path(), &context, json!({"op":"events"}));
+        assert_eq!(events["schema"], "elastos.library.events/v1");
+        assert_eq!(
+            events["events"].as_array().unwrap().last().unwrap()["op"],
+            "empty_trash"
+        );
+        let filtered = run(dir.path(), &context, json!({"op":"events", "uri":source}));
+        assert!(!filtered["events"].as_array().unwrap().is_empty());
     }
 }
 
@@ -298,6 +342,21 @@ fn row_c_link_inspection_needs_no_recovery_key_and_rejects_links() {
         &format!("{folder_uri}/plain.txt")
     )
     .is_err());
+    // The in-context path runs no target guard: a store whose guard refuses
+    // still passes a plain file and names the link for linked ones.
+    let guarded = LibraryContext {
+        authority: supplied(principal, &protection.localhost_root).authority,
+        store: &GuardRefusingStore,
+    };
+    refuse_linked_library_object_in_context(dir.path(), &guarded, &uri).unwrap();
+    for linked in [link_uri, format!("{folder_uri}/plain.txt")] {
+        let error =
+            refuse_linked_library_object_in_context(dir.path(), &guarded, &linked).unwrap_err();
+        assert!(
+            error.to_string().contains("is a link"),
+            "{linked}: {error:#}"
+        );
+    }
     assert!(!key.exists(), "link inspection created a recovery key");
     assert_eq!(std::fs::read(path).unwrap(), b"metadata only");
 }
@@ -425,6 +484,29 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
     let read = run(dir.path(), &context, json!({"op":"read", "uri":uri}));
     assert_eq!(decoded(&read), b"new");
+    // create_only creates a new object once and refuses to replace it.
+    let created_uri = format!("{documents}/created.txt");
+    let create = json!({"op":"write", "uri":created_uri, "data":"bmV3", "create_only":true});
+    let created = run(dir.path(), &context, create.clone());
+    assert_eq!(created["object"]["uri"], created_uri);
+    let created_path = rooted_localhost_fs_path(dir.path(), &created_uri).unwrap();
+    assert_eq!(std::fs::read(&created_path).unwrap(), b"new");
+    let mut again = create;
+    again["data"] = json!("b3Zlcg==");
+    again["principal_id"] = json!(principal);
+    let refused = handle_library_request_in_context(
+        dir.path(),
+        &context,
+        serde_json::from_value(again).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("library destination already exists"),
+        "{refused:#}"
+    );
+    assert_eq!(std::fs::read(&created_path).unwrap(), b"new");
     assert_eq!(
         crate::object_store::EnvelopeLibraryStore
             .content_bound(dir.path(), &context.authority, &uri, &path)

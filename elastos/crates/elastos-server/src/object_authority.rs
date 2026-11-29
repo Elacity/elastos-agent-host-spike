@@ -59,7 +59,7 @@ pub enum ContentProtection<'a> {
 
 /// Which access the envelope grants, so a store classifies without reading
 /// error text. Test-only until the protected store lands.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AuthorityAccess {
     Metadata,
@@ -139,7 +139,7 @@ impl ObjectAuthorityV1 {
         &self.root
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn access_kind(&self) -> AuthorityAccess {
         match self.access {
             Access::Metadata {} => AuthorityAccess::Metadata,

@@ -1371,6 +1371,9 @@ fn handle_library_request(
     handle_library_request_in_context(data_dir, &context, request)
 }
 
+/// Every arm uses this admitted context except those marked "slice 4a",
+/// which still resolve Auth through their wrappers: the five archive ops, a
+/// directory download, Status, Share and SharedAccess.
 fn handle_library_request_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -1457,6 +1460,7 @@ fn handle_library_request_in_context(
             uri,
             if_revision,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             let extracted_uri = extract_library_archive(data_dir, &principal_id, &target)?;
@@ -1477,6 +1481,7 @@ fn handle_library_request_in_context(
             }))
         }
         ObjectProviderRequest::ArchiveEntries { principal_id, uri } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             Ok(library_archive_entries(data_dir, &principal_id, &target)?)
         }
@@ -1486,6 +1491,7 @@ fn handle_library_request_in_context(
             entry,
             if_revision,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             archive_preview_entry(data_dir, &principal_id, &target, &entry)
@@ -1499,6 +1505,7 @@ fn handle_library_request_in_context(
             if_revision,
             cancel,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             extract_library_archive_entries(
@@ -1517,6 +1524,7 @@ fn handle_library_request_in_context(
             uris,
             if_revision,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let object = compress_library_archive(
                 data_dir,
                 &principal_id,
@@ -1870,13 +1878,13 @@ fn handle_library_request_in_context(
             bail!("library sync is only supported for Spaces objects")
         }
         ObjectProviderRequest::Events {
-            principal_id,
+            principal_id: _,
             uri,
             since,
             limit,
         } => Ok(json!({
             "schema": "elastos.library.events/v1",
-            "events": library_events(data_dir, &principal_id, uri.as_deref(), since, limit)?,
+            "events": library_events_in_context(data_dir, context, uri.as_deref(), since, limit)?,
         })),
         ObjectProviderRequest::Share {
             principal_id,
@@ -4259,6 +4267,7 @@ fn append_library_event(
     )
 }
 
+#[cfg(all(test, unix))]
 fn read_library_events_with_root(
     data_dir: &Path,
     principal_id: &str,
@@ -4322,6 +4331,16 @@ pub(crate) fn refuse_linked_library_object(
     uri: &str,
 ) -> anyhow::Result<()> {
     let context = LibraryContext::existing(data_dir, principal_id)?;
+    refuse_linked_library_object_in_context(data_dir, &context, uri)
+}
+
+/// Link inspection reads no content, so it skips the store's target guard
+/// (which may create a recovery key in the object helper).
+fn refuse_linked_library_object_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+) -> anyhow::Result<()> {
     let target = library_target_from_root(data_dir, context.root(), uri)?;
     crate::auth::ensure_no_symlink_components(data_dir, &target.path).map_err(|_| {
         anyhow!("This file is a link or is in a linked folder, so it is not viewable in Home.")
@@ -4921,6 +4940,8 @@ fn library_download_object_in_context(
     if !target.path.is_dir() {
         bail!("library download target must be a file or directory");
     }
+    // Slice 4a: a directory download still resolves Auth through the
+    // archive wrappers (budget, protection, per-file reads), not `context`.
     let bytes =
         archive_library_directory(data_dir, context.principal_id(), &target, archive_format)?;
     let filename = format!(
@@ -8993,6 +9014,7 @@ fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyh
     Ok(())
 }
 
+#[cfg(all(test, unix))]
 fn library_events(
     data_dir: &Path,
     principal_id: &str,
@@ -9000,14 +9022,22 @@ fn library_events(
     since: Option<u64>,
     limit: Option<usize>,
 ) -> anyhow::Result<Vec<LibraryEvent>> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    library_events_in_context(data_dir, &context, uri_filter, since, limit)
+}
+
+fn library_events_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri_filter: Option<&str>,
+    since: Option<u64>,
+    limit: Option<usize>,
+) -> anyhow::Result<Vec<LibraryEvent>> {
     let uri_filter = uri_filter
-        .map(|uri| clean_library_uri(&root, uri))
+        .map(|uri| clean_library_uri(context.root(), uri))
         .transpose()?;
     let limit = limit.unwrap_or(64).clamp(1, MAX_LIBRARY_EVENTS);
-    let mut events = read_library_events_with_root(data_dir, principal_id, &root)?;
+    let mut events = read_library_events_with_root_in_context(data_dir, context)?;
     events.retain(|event| {
         since.map(|since| event.at > since).unwrap_or(true)
             && uri_filter

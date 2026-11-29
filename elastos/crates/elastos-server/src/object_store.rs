@@ -171,20 +171,20 @@ impl LibraryObjectStore for ExistingLibraryStore {
 /// root, and every byte goes through `ObjectStore` (no protection activation,
 /// no key creation). Metadata refuses content; protected content fails closed
 /// until the key-binding slice. Test-only until the helper registers it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct EnvelopeLibraryStore;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const ENVELOPE_STORE: EnvelopeLibraryStore = EnvelopeLibraryStore;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) const PROTECTED_STORE_UNAVAILABLE: &str = "protected object content is not available";
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 const STORED_UNPROTECTED_FOUND_PROTECTED: &str =
     "stored-unprotected authority found protected object content";
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl EnvelopeLibraryStore {
     pub(crate) fn is_protected(
         &self,
@@ -234,7 +234,7 @@ impl EnvelopeLibraryStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl LibraryObjectStore for EnvelopeLibraryStore {
     fn guard_target(
         &self,
@@ -271,6 +271,9 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         let bytes = store.read_plaintext()?;
         match auth::classify_principal_root_object_bytes(&bytes, &store.expected) {
             auth::PrincipalRootObjectClass::Plaintext => Ok(bytes),
+            // Unreachable until slice 8a binds a data key: `expected` sets
+            // none, so a sealed object classifies as Damaged (no key). Kept so
+            // a key-bound expectation still refuses sealed bytes here.
             auth::PrincipalRootObjectClass::Envelope => {
                 Err(anyhow!(STORED_UNPROTECTED_FOUND_PROTECTED))
             }
@@ -303,7 +306,7 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
 }
 
 /// Test seam for an envelope-admitted context; the helper slice un-gates it.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl LibraryContext<'_> {
     pub(crate) fn from_envelope(
         request: &serde_json::Value,
