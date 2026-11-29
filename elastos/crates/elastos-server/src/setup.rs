@@ -444,40 +444,8 @@ async fn run_with_data_dir(
         return Ok(());
     }
 
-    let mut pending_count = 0usize;
-    let mut pending_bytes = 0u64;
-    for name in &components {
-        let comp = &manifest.external[name];
-        let platform_info = resolve_platform_info(comp, &platform);
-        let (binary_install_state, metadata_install_state, reinstall) =
-            selected_install_states(&manifest, admission, &data_dir, name, &platform).await;
-        if !skipped_before_install(comp, platform_info, &binary_install_state)
-            && (reinstall
-                || !matches!(
-                    effective_component_install_state_for_name(
-                        &manifest,
-                        &data_dir,
-                        name,
-                        comp,
-                        platform_info,
-                        &platform,
-                    ),
-                    InstallState::Installed
-                ))
-        {
-            pending_count += 1;
-            pending_bytes = pending_bytes.saturating_add(
-                pending_signed_size(
-                    comp,
-                    platform_info,
-                    &binary_install_state,
-                    metadata_install_state.as_ref(),
-                    &platform,
-                )
-                .unwrap_or(0),
-            );
-        }
-    }
+    let (pending_count, pending_bytes) =
+        pending_install_summary(&manifest, admission, &data_dir, &components, &platform).await;
     let browser_bytes = browser_config::pending_download_bytes(
         &data_dir,
         &manifest,
@@ -5677,6 +5645,52 @@ fn installed_archived_row(
     (data.join(install).join("capsule.json").is_file()
         && crate::release_closure::archive_path(data, &row).is_ok_and(|path| path.is_file()))
     .then_some(row)
+}
+
+/// The summary's pending count and signed bytes for the selected components.
+/// It reads the install loop's states, so a closure-driven reinstall counts.
+async fn pending_install_summary(
+    manifest: &ComponentsManifest,
+    admission: &crate::capsule_record::Admission,
+    data_dir: &Path,
+    components: &[String],
+    platform: &str,
+) -> (usize, u64) {
+    let mut pending_count = 0usize;
+    let mut pending_bytes = 0u64;
+    for name in components {
+        let comp = &manifest.external[name];
+        let platform_info = resolve_platform_info(comp, platform);
+        let (binary_install_state, metadata_install_state, reinstall) =
+            selected_install_states(manifest, admission, data_dir, name, platform).await;
+        if !skipped_before_install(comp, platform_info, &binary_install_state)
+            && (reinstall
+                || !matches!(
+                    effective_component_install_state_for_name(
+                        manifest,
+                        data_dir,
+                        name,
+                        comp,
+                        platform_info,
+                        platform,
+                    ),
+                    InstallState::Installed
+                ))
+        {
+            pending_count += 1;
+            pending_bytes = pending_bytes.saturating_add(
+                pending_signed_size(
+                    comp,
+                    platform_info,
+                    &binary_install_state,
+                    metadata_install_state.as_ref(),
+                    platform,
+                )
+                .unwrap_or(0),
+            );
+        }
+    }
+    (pending_count, pending_bytes)
 }
 
 /// Setup's install states for one selected component, the artifact's and its

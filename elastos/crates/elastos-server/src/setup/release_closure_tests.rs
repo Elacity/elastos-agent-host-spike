@@ -1173,6 +1173,18 @@ async fn setup_replaces_a_changed_dependency_it_did_not_select() {
     )
     .await;
     assert!(reinstall, "setup's summary counts the root as installed");
+    assert_eq!(
+        pending_install_summary(
+            &manifest,
+            &admission,
+            &home.data,
+            &["root".to_string()],
+            &detect_platform(),
+        )
+        .await,
+        (1, root.len() as u64),
+        "setup's summary does not count the root and its signed bytes"
+    );
     transport::FILES
         .scope(
             served,
