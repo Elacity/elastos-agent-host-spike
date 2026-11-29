@@ -84,4 +84,7 @@
 # +30: P2-4 P1 round 10 types every provider signal target: a ProviderPid is above
 # 1, not this process and not its group, so no group kill can be kill(-1) or
 # kill(0). Measured 29 Nov 2026.
-13863
+# +23: P2-4 P1 round 11 still kills the group of a macOS provider whose leader
+# exited by itself: macOS getpgid fails for that unreaped leader, so waitid
+# confirms it is still our child before the group signal. Measured 29 Nov 2026.
+13886
