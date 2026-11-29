@@ -5049,13 +5049,28 @@ async fn two_stops_keep_the_cause_the_first_success_raised() {
     assert!(!flag.cancelled.load(Ordering::Acquire));
 }
 
+/// Agents are turned on for this Home, and one active agent is stored, the
+/// way the product writes the agent file. Start reads that file first and
+/// refuses a Home whose agents are off, so the Start rows below need it to
+/// reach the stopping and already-running answers they test.
+#[cfg(unix)]
+fn agents_on_with_one_agent(dir: &Path, owner: &str) -> String {
+    crate::auth::store_test_human_principal(dir, owner);
+    let agent = crate::agents::tests::plant_for_dispatch(dir, owner, owner);
+    assert!(
+        crate::agents::refuse_start(dir, &agent).is_none(),
+        "the planted agent cannot start"
+    );
+    agent
+}
+
 /// A failed Stop leaves the live run. The next Start says already running.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_stop_lets_start_say_already_running() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = bare_runtime(dir.path()).await;
-    let agent = "agent:r5-start";
+    let agent = &agents_on_with_one_agent(dir.path(), "person:local:r5-start-owner");
     let session = "session-r5-start";
     runtime.plant_open_agent_stop_for_test(agent, session).await;
     register_component_handle(&runtime, agent, session).await;
@@ -5656,7 +5671,7 @@ async fn the_second_callers_cause_wins_when_the_first_fails() {
 async fn a_stop_dropped_while_waiting_leaves_start_stopping() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = bare_runtime(dir.path()).await;
-    let agent = "agent:r6-wait";
+    let agent = &agents_on_with_one_agent(dir.path(), "person:local:r6-wait-owner");
     let session = "session-r6-wait";
     runtime.plant_open_agent_stop_for_test(agent, session).await;
     let _limit = runtime.limit_stop_wait_for_test(std::time::Duration::from_secs(5));

@@ -9453,6 +9453,21 @@ pub(crate) mod tests {
         );
     }
 
+    /// Agents are turned on for this Home, and one active agent is stored, the
+    /// way the product writes the agent file. Start reads that file first and
+    /// refuses a Home whose agents are off, before it says stopping or
+    /// already running.
+    #[cfg(unix)]
+    fn agents_on_with_one_agent(data_dir: &std::path::Path, owner: &str) -> String {
+        crate::auth::store_test_human_principal(data_dir, owner);
+        let agent = crate::agents::tests::plant_for_dispatch(data_dir, owner, owner);
+        assert!(
+            crate::agents::refuse_start(data_dir, &agent).is_none(),
+            "the planted agent cannot start"
+        );
+        agent
+    }
+
     /// What `start_agent_once` answers. The launch route returns this sentence
     /// once admission has passed, and System paints Running or Stopping from it.
     #[cfg(unix)]
@@ -9519,7 +9534,7 @@ pub(crate) mod tests {
     async fn a_live_run_with_a_held_step_says_already_running() {
         let (runtime, dir) = crate::runtime::tests::test_runtime().await;
         let runtime = Arc::new(runtime);
-        let agent = "agent:r10-live";
+        let agent = &agents_on_with_one_agent(dir.path(), "person:local:r10-live-owner");
         let session = "session-r10-live";
         runtime.plant_open_agent_stop_for_test(agent, session).await;
         let guard =
@@ -9548,7 +9563,7 @@ pub(crate) mod tests {
     async fn a_stopped_run_with_a_landing_step_says_stopping() {
         let (runtime, dir) = crate::runtime::tests::test_runtime().await;
         let runtime = Arc::new(runtime);
-        let agent = "agent:r10-land";
+        let agent = &agents_on_with_one_agent(dir.path(), "person:local:r10-land-owner");
         let session = "session-r10-land";
         runtime.plant_open_agent_stop_for_test(agent, session).await;
         let guard =
