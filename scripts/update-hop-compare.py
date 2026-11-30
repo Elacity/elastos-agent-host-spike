@@ -2486,6 +2486,23 @@ def cli_census():
     return rows
 
 
+def cli_descendant_pids(rows, roots):
+    """Find the host's process tree across provider-owned process groups."""
+    children = {}
+    for row in rows:
+        children.setdefault(row["parent"], []).append(row["pid"])
+    seen = set(roots)
+    pending = list(seen)
+    descendants = set()
+    while pending:
+        for pid in children.get(pending.pop(), ()):
+            if pid not in seen:
+                seen.add(pid)
+                descendants.add(pid)
+                pending.append(pid)
+    return descendants
+
+
 class CliProcesses:
     def __init__(self, output):
         self.output, self.processes, self.streams, self.roots = output, [], [], {}
@@ -2519,15 +2536,20 @@ class CliProcesses:
 
     def cleanup(self):
         errors, owned = [], []
+        retained = {}
+        def signature(row):
+            # Parent changes when a host exits; the admitted process stays owned.
+            return (row["pid"], row["group"], row["command"])
         def census():
             live_groups = {proc.pid for proc in self.processes if proc.poll() is None}
             historical = {proc.pid for proc in self.processes}
             rows = cli_census()
+            descendants = cli_descendant_pids(rows, live_groups)
             verified_groups = set(live_groups)
             verified_pids = set()
             for row in rows:
                 root = next((path for path in self.roots if row["command"] == path or row["command"].startswith(path + " ")), None)
-                if root is None and row["group"] in historical:
+                if root is None and (row["pid"] in descendants or retained.get(row["pid"]) == signature(row)):
                     # Native providers exec the checked descriptor through
                     # /proc/self/fd/N, so argv[0] does not name the installed file.
                     try:
@@ -2542,11 +2564,15 @@ class CliProcesses:
                     need(digest(root) in self.roots[root], "cleanup executable hash differs")
                     verified_groups.add(row["group"])
                     verified_pids.add(row["pid"])
+            owned_descendants = cli_descendant_pids(rows, live_groups | verified_pids)
             matches = []
             for row in rows:
-                if row["group"] in verified_groups or row["pid"] in verified_pids:
+                if (row["group"] in verified_groups or row["pid"] in verified_pids
+                        or row["pid"] in owned_descendants
+                        or retained.get(row["pid"]) == signature(row)):
                     need(row["pid"] != os.getpid() and row["group"] != os.getpgrp(), "cleanup reached observer process")
                     matches.append(row)
+                    retained[row["pid"]] = signature(row)
                 elif row["group"] in historical:
                     raise ValueError("historical process group has unverifiable ownership")
             return matches
@@ -2570,7 +2596,17 @@ class CliProcesses:
                     current = next((item for item in cli_census() if item["pid"] == row["pid"]), None)
                     if current != row:
                         continue
+                    # A provider leads its own group. Stop its helpers too,
+                    # including children born after the initial census.
+                    if row["pid"] == row["group"]:
+                        try:
+                            os.killpg(row["group"], sig)
+                        except ProcessLookupError:
+                            pass
+                        except OSError as error:
+                            errors.append(cli_safe_error(error))
                     try:
+                        # A missing group still permits the verified PID attempt.
                         os.kill(row["pid"], sig)
                     except ProcessLookupError:
                         pass

@@ -38,6 +38,15 @@ def port(kind=socket.SOCK_STREAM):
         return probe.getsockname()[1]
 
 
+def provider_identity(observer, holder_fixture, host, provider):
+    rows = observer.cli_census()
+    descendants = observer.cli_descendant_pids(rows, {host.pid})
+    matches = [row for row in rows if row["pid"] in descendants
+               and holder_fixture.runs_provider(row, provider)]
+    assert len(matches) == 1, "exact single native provider generation required"
+    return identity(matches[0]["pid"])
+
+
 def main():
     assert os.environ["GITHUB_ACTIONS"] == "true" and os.environ["RUNNER_OS"] == "Linux"
     accepted, output = Path(os.environ["HOLDER_BUILD"]), Path(os.environ["HOLDER_OUTPUT"])
@@ -201,10 +210,7 @@ def main():
         assert carrier_fetch(consumer_auth, cids[0], warmup) == warmup.read_bytes()
         assert "Runtime host role Gateway; idle stop disabled" in processes.text("always-on-holder", "stderr")
         holder_identity, consumer_identity = identity(holder.pid), identity(consumer.pid)
-        matches = [row for row in observer.cli_census() if row["group"] == holder.pid
-                   and holder_fixture.runs_provider(row, data / "bin/ipfs-provider")]
-        assert len(matches) == 1, "exact single native provider generation required"
-        provider_identity = identity(matches[0]["pid"])
+        native_identity = provider_identity(observer, holder_fixture, holder, data / "bin/ipfs-provider")
         coord_path = data / "ipfs-coords.json"
         before = json.loads(coord_path.read_bytes())
         kubo_identity = identity(before["kubo_pid"])
@@ -215,7 +221,7 @@ def main():
         while time.monotonic() - started < 665:
             assert holder.poll() is None and consumer.poll() is None
             assert identity(holder.pid) == holder_identity and identity(consumer.pid) == consumer_identity
-            assert identity(provider_identity["pid"]) == provider_identity
+            assert identity(native_identity["pid"]) == native_identity
             assert identity(kubo_identity["pid"]) == kubo_identity
             assert json.loads(coord_path.read_bytes()) == before, "idle coordinates changed"
             time.sleep(1)
@@ -232,7 +238,7 @@ def main():
         consumer_auth = fresh_auth
         assert identity(consumer.pid) == consumer_identity
         assert identity(holder.pid) == holder_identity
-        assert identity(provider_identity["pid"]) == provider_identity
+        assert identity(native_identity["pid"]) == native_identity
         assert identity(kubo_identity["pid"]) == kubo_identity
         assert json.loads(coord_path.read_bytes()) == before, "consumer attach changed holder coordinates"
         result["consumer_authorization"] = {
@@ -249,7 +255,7 @@ def main():
         assert {key: value for key, value in after.items() if key != "last_used"} == {
             key: value for key, value in before.items() if key != "last_used"}
         assert identity(kubo_identity["pid"]) == kubo_identity
-        assert identity(provider_identity["pid"]) == provider_identity
+        assert identity(native_identity["pid"]) == native_identity
         assert identity(holder.pid) == holder_identity
         fetched = consumer_home / ".local/bin/carrier-fetched-elastos"
         fetched.write_bytes(payload)

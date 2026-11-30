@@ -1049,6 +1049,48 @@ class CliFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "literal trust default"):
             observer.cli_installer_metadata(installer, {})
 
+    def test_descendant_match_ignores_groups_and_unrelated_processes(self):
+        rows = [{"pid": 10, "parent": 1, "group": 10},
+                {"pid": 11, "parent": 10, "group": 11},
+                {"pid": 12, "parent": 11, "group": 12},
+                {"pid": 13, "parent": 1, "group": 10}]
+        self.assertEqual(observer.cli_descendant_pids(list(reversed(rows)), {10}), {11, 12})
+        self.assertEqual(observer.cli_descendant_pids(rows, set()), set())
+
+    def test_cleanup_keeps_provider_group_owned_after_host_exits(self):
+        class Host:
+            pid, returncode = 34000, 0
+            live = True
+            def poll(self):
+                return None if self.live else 0
+            def wait(self, timeout=None):
+                return 0
+        host = Host()
+        manager = observer.CliProcesses(self.root)
+        manager.processes = [host]
+        executable = self.root / "payload/kubo"
+        manager.roots[str(executable)] = {observer.digest(executable)}
+        rows = [{"pid": 34001, "parent": host.pid, "group": 34001, "command": "/proc/self/fd/9"},
+                {"pid": 34002, "parent": 34001, "group": 34001, "command": "helper"},
+                {"pid": 35001, "parent": 1, "group": 35001, "command": "/proc/self/fd/9"}]
+        def killpg(group, sig):
+            if group == host.pid:
+                host.live = False
+                rows[0]["parent"] = 1
+            if group == 34001 and sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["group"] != group]
+        with patch.object(observer, "cli_census", side_effect=lambda: [dict(row) for row in rows]), \
+             patch.object(observer.os, "readlink", return_value=str(executable)) as readlink, \
+             patch.object(observer.os, "killpg", side_effect=killpg) as groups, \
+             patch.object(observer.os, "kill") as pids, patch.object(observer.time, "sleep"):
+            cleanup = manager.cleanup()
+        self.assertEqual(cleanup["errors"], [])
+        self.assertEqual(cleanup["remaining_pids"], [])
+        self.assertIn(unittest.mock.call(34001, observer.signal.SIGKILL), groups.call_args_list)
+        self.assertEqual({call.args[0] for call in pids.call_args_list}, {34001, 34002})
+        self.assertTrue(all("35001" not in str(call) for call in readlink.call_args_list))
+        self.assertTrue(all(call.args[0] != 35001 for call in groups.call_args_list))
+
     def test_cleanup_does_not_signal_recycled_historic_process_groups(self):
         class Exited:
             pid, returncode = 30000, 0
@@ -1073,44 +1115,47 @@ class CliFixtureTests(unittest.TestCase):
                 {"pid": 31001, "parent": 31000, "group": 31000, "command": "/usr/bin/owned-child"}]
         def kill(pid, sig):
             rows[:] = [row for row in rows if row["pid"] != pid]
-        with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), patch.object(observer.os, "kill", side_effect=kill) as pids, patch.object(observer.time, "sleep"):
+        with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), patch.object(observer.os, "killpg"), patch.object(observer.os, "kill", side_effect=kill) as pids, patch.object(observer.time, "sleep"):
             cleanup = manager.cleanup()
         self.assertEqual({call.args[0] for call in pids.call_args_list}, {31000, 31001})
         self.assertEqual(cleanup["remaining_pids"], [])
         self.assertFalse(cleanup["errors"])
 
     def test_cleanup_rechecks_fd_exec_provider_hash_before_signalling(self):
-        class Exited:
+        class Host:
             pid, returncode = 33000, 0
             def poll(self):
-                return 0
+                return None
             def wait(self, timeout=None):
                 return 0
 
         executable = self.root / "payload/kubo"
         expected_hash = observer.digest(executable)
         manager = observer.CliProcesses(self.root)
-        manager.processes = [Exited()]
+        manager.processes = [Host()]
         manager.roots[str(executable)] = {expected_hash}
-        row = {"pid": 33001, "parent": 1, "group": 33000, "command": "/proc/self/fd/9"}
+        row = {"pid": 33001, "parent": 33000, "group": 33001, "command": "/proc/self/fd/9"}
         rows = [row]
         def kill(pid, sig):
             rows.clear()
         with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
              patch.object(observer.os, "readlink", return_value=str(executable)) as readlink, \
+             patch.object(observer.os, "killpg") as groups, \
              patch.object(observer.os, "kill", side_effect=kill) as pids, patch.object(observer.time, "sleep"):
             cleanup = manager.cleanup()
         self.assertFalse(cleanup["errors"])
         self.assertEqual(cleanup["remaining_pids"], [])
         self.assertEqual({call.args[0] for call in pids.call_args_list}, {row["pid"]})
         readlink.assert_called()
+        self.assertIn(unittest.mock.call(33001, observer.signal.SIGTERM), groups.call_args_list)
 
         executable.write_bytes(b"changed installed provider")
         manager = observer.CliProcesses(self.root)
-        manager.processes = [Exited()]
+        manager.processes = [Host()]
         manager.roots[str(executable)] = {expected_hash}
         with patch.object(observer, "cli_census", return_value=[row]), \
              patch.object(observer.os, "readlink", return_value=str(executable)), \
+             patch.object(observer.os, "killpg"), \
              patch.object(observer.os, "kill") as pids, patch.object(observer.time, "sleep"):
             cleanup = manager.cleanup()
         pids.assert_not_called()
