@@ -334,12 +334,18 @@ fn row_b_unstored_principal_refuses_before_files_or_shared_index_change() {
         json!({"op":"write", "uri":format!("{root}/Documents/new.txt"), "data":"bmV3"}),
         json!({"op":"trash", "uri":format!("{root}/Documents/kept.txt")}),
         json!({"op":"empty_trash"}),
+        json!({"op":"extract_archive", "uri":format!("{root}/Documents/Pack.zip")}),
     ] {
         let dir = tempfile::tempdir().unwrap();
         // Establish Home's Auth/lock files with a different stored principal.
         // The requested principal remains absent throughout this row.
         crate::auth::store_test_human_principal(dir.path(), "person:local:other");
         seed(dir.path(), &format!("{root}/Documents/kept.txt"), b"kept");
+        seed(
+            dir.path(),
+            &format!("{root}/Documents/Pack.zip"),
+            &zip_of(&[("a.txt", b"a")]),
+        );
         seed(
             dir.path(),
             &format!("{root}/.Trash/kept.txt"),
@@ -591,6 +597,21 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
 }
 
+#[test]
+fn row_4b_existing_store_reports_a_protected_root_and_its_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let protection = crate::auth::store_test_principal_root_protection(dir.path(), r4_fixture::ID);
+    let context = LibraryContext::existing(dir.path(), r4_fixture::ID).unwrap();
+    assert_eq!(
+        context.protection_key_id(dir.path()).unwrap(),
+        Some(protection.data_key_id.clone())
+    );
+    assert_eq!(
+        published_source_storage(dir.path(), &context).unwrap(),
+        "protected_principal_root"
+    );
+}
+
 /// Every content entry of the envelope store for one authority and target.
 fn content_errors(
     data_dir: &Path,
@@ -693,6 +714,28 @@ fn row_f_protected_authority_fails_closed() {
     assert_mutations_refused(&protected_access(), |error| {
         error == crate::object_store::PROTECTED_STORE_UNAVAILABLE
     });
+}
+
+#[test]
+fn row_4b_envelope_store_refuses_a_key_bound_content_bound() {
+    use crate::object_store::{EnvelopeLibraryStore, PROTECTED_STORE_UNAVAILABLE};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("{ENVELOPE_ROOT}/Documents/plain.txt");
+    let path = seed(dir.path(), &uri, b"plain");
+    let context = LibraryContext::from_envelope(&envelope_request(
+        ENVELOPE_PRINCIPAL,
+        ENVELOPE_ROOT,
+        json!({"mode":"stored_unprotected"}),
+    ))
+    .unwrap();
+    let key_id = format!("pdek:{}", "0a".repeat(16));
+    let refused = EnvelopeLibraryStore
+        .content_bound(dir.path(), &context.authority, &uri, &path, Some(&key_id))
+        .unwrap_err();
+    assert_eq!(refused.to_string(), PROTECTED_STORE_UNAVAILABLE);
+    let bound =
+        EnvelopeLibraryStore.content_bound(dir.path(), &context.authority, &uri, &path, None);
+    assert_eq!(bound.unwrap(), 5);
 }
 
 fn protected_access() -> Value {
@@ -1364,6 +1407,92 @@ impl LibraryObjectStore for WriteRefusingStore {
     }
 }
 
+/// Serves like `ExplicitStore` but refuses every content bound.
+struct ContentBoundRefusingStore;
+
+impl LibraryObjectStore for ContentBoundRefusingStore {
+    fn guard_target(&self, data_dir: &Path, authority: &ObjectAuthorityV1) -> anyhow::Result<()> {
+        ExplicitStore.guard_target(data_dir, authority)
+    }
+
+    fn guard_mutation(&self, authority: &ObjectAuthorityV1) -> anyhow::Result<()> {
+        ExplicitStore.guard_mutation(authority)
+    }
+
+    fn read_file(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        ExplicitStore.read_file(d, a, uri, p)
+    }
+
+    fn read(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        ExplicitStore.read(d, a, uri, p)
+    }
+
+    fn write(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+        bytes: &[u8],
+        create_only: bool,
+    ) -> anyhow::Result<()> {
+        ExplicitStore.write(d, a, uri, p, bytes, create_only)
+    }
+
+    fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
+        ExplicitStore.protection_key_id(d, a)
+    }
+
+    fn content_bound(
+        &self,
+        _: &Path,
+        _: &ObjectAuthorityV1,
+        _: &str,
+        _: &Path,
+        _: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        bail!("the store refused the content bound")
+    }
+}
+
+#[test]
+fn row_4b_refusing_content_bound_stops_compress_before_any_archive() {
+    let (dir, _) = archive_fixture();
+    let documents = format!("{ARCHIVE_ROOT}/Documents");
+    let uris = json!([format!("{documents}/a.txt"), format!("{documents}/b.txt")]);
+    seed(dir.path(), &format!("{documents}/a.txt"), b"alpha");
+    seed(dir.path(), &format!("{documents}/b.txt"), b"beta");
+    let before = snapshot(dir.path());
+    let refusing = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &ContentBoundRefusingStore,
+    };
+    let refused = try_run(
+        dir.path(),
+        &refusing,
+        json!({"op":"compress_archive", "uris":uris}),
+    )
+    .unwrap_err();
+    assert_eq!(refused.to_string(), "the store refused the content bound");
+    assert_eq!(snapshot(dir.path()), before);
+    let archive = format!("{documents}/Documents Selection.zip");
+    assert!(!rooted_localhost_fs_path(dir.path(), &archive)
+        .unwrap()
+        .exists());
+}
+
 #[test]
 fn row_4a2_r10_folder_download_archives_under_the_admitted_root_without_auth() {
     let (dir, context) = archive_fixture();
@@ -1481,7 +1610,7 @@ fn row_4a2_r13_extract_archive_writes_through_the_store_without_auth() {
         &context,
         json!({"op":"extract_archive", "uri":hostile}),
     );
-    assert!(refused.is_err());
+    assert_eq!(refused.unwrap_err().to_string(), UNSAFE_ARCHIVE_ENTRY_PATH);
     assert_eq!(snapshot(dir.path()), before, "a refused archive wrote");
     let destination = rooted_localhost_fs_path(dir.path(), &format!("{documents}/Hostile"));
     assert!(!destination.unwrap().exists());
@@ -1535,6 +1664,31 @@ fn row_4a2_r14_extract_selected_entries_writes_only_through_the_store() {
         "archive_extract_entries"
     );
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn row_4b_r14_folder_entry_is_written() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let uri = format!("{documents}/Pack.zip");
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    writer.add_directory("notes/", options).unwrap();
+    writer.start_file("notes/a.txt", options).unwrap();
+    writer.write_all(b"alpha").unwrap();
+    seed(dir.path(), &uri, &writer.finish().unwrap().into_inner());
+    let out = format!("{documents}/Out");
+    let done = run(
+        dir.path(),
+        &context,
+        json!({"op":"archive_extract_entries", "uri":uri, "destination_uri":out,
+               "entries":["notes/", "notes/a.txt"], "conflict_policy":"keep_both"}),
+    );
+    assert_eq!(done["written"][0]["kind"], "directory", "{done}");
+    assert_eq!(done["written"][0]["uri"], format!("{out}/notes"));
+    assert_eq!(done["written"][1]["uri"], format!("{out}/notes/a.txt"));
+    let path = rooted_localhost_fs_path(dir.path(), &format!("{out}/notes/a.txt")).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"alpha");
 }
 
 #[test]
@@ -1871,4 +2025,39 @@ fn row_4b_r22_http_download_body_uses_the_supplied_store() {
         expected
     );
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[tokio::test]
+async fn row_4b_unstored_principal_refuses_both_download_handlers_before_any_change() {
+    let dir = unstored_home();
+    let root = crate::auth::principal_localhost_root(r4_fixture::ID);
+    let uri = |name: &str| format!("{root}/Documents/{name}");
+    for name in ["kept.txt", "a.txt", "b.txt"] {
+        seed(dir.path(), &uri(name), name.as_bytes());
+    }
+    let before = snapshot(dir.path());
+    let no_record = format!(
+        "principal '{}' has no stored record; its root cannot be chosen",
+        r4_fixture::ID
+    );
+    let registry = Arc::new(ProviderRegistry::new());
+    let one = handle_library_download_bytes_runtime(
+        dir.path(),
+        registry,
+        r4_fixture::ID,
+        &uri("kept.txt"),
+        LibraryArchiveFormat::Zip,
+    )
+    .await;
+    assert_eq!(one.err().map(|e| e.to_string()), Some(no_record.clone()));
+    assert_eq!(snapshot(dir.path()), before);
+    let selection = handle_library_download_selection_bytes_runtime(
+        dir.path(),
+        r4_fixture::ID,
+        &[uri("a.txt"), uri("b.txt")],
+        LibraryArchiveFormat::Zip,
+    )
+    .await;
+    assert_eq!(selection.err().map(|e| e.to_string()), Some(no_record));
+    assert_eq!(snapshot(dir.path()), before);
 }
