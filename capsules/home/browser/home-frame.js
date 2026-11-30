@@ -1,21 +1,41 @@
 // The owner's Home paints one stored document. Each block is an element.
 // Text is textContent. An image is its name, unless the caller supplies a
-// read of a grant this owner already holds. Nothing here builds a script,
-// a link, or a byte URL.
+// read of a grant the presenting app holds, and that read is a blob: URL.
+// Nothing here builds a script, a link, or a byte URL.
+
+// What each panel last painted, and the picture URLs that paint showed.
+const painted = new WeakMap();
 
 export function paintFrame(root, frame, readImage) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+  const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
+  // The same document from the same app is not painted again, so focus and
+  // a screen reader's place stay where they were.
+  const seen = app + "\n" + JSON.stringify(nodes);
+  const last = painted.get(root);
+  if (last && last.seen === seen) return;
+  if (last) for (const url of last.urls) forgetUrl(url);
+  const urls = [];
+  painted.set(root, { seen, urls });
+  if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
   target.replaceChildren();
   box(target);
   if (target !== root) box(root);
-  const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
+  // Inside a named region the app's headings start below Home's own h2.
+  const read = { readImage, app, urls, shift: app === "" ? 0 : 2 };
   for (const block of nodes) {
-    target.appendChild(paintBlock(doc, block, readImage, app));
+    target.appendChild(paintBlock(doc, block, read));
   }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
+}
+
+function forgetUrl(url) {
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
 }
 
 // The region stays. A poll replaces the document, not the heading, and
@@ -44,11 +64,11 @@ function openRegion(root, doc, app) {
   return body;
 }
 
-function paintBlock(doc, block, readImage, app) {
+function paintBlock(doc, block, read) {
   const kind = block && typeof block.kind === "string" ? block.kind : "";
   if (kind === "heading") {
     const level = Number(block.level);
-    const tag = level >= 1 && level <= 6 ? "h" + level : "p";
+    const tag = level >= 1 && level <= 6 ? "h" + Math.min(6, level + read.shift) : "p";
     return spans(doc.createElement(tag), block.spans, doc);
   }
   if (kind === "paragraph") return spans(doc.createElement("p"), block.spans, doc);
@@ -73,7 +93,7 @@ function paintBlock(doc, block, readImage, app) {
     for (const item of items) {
       const line = box(doc.createElement("li"));
       if (item && Array.isArray(item.blocks)) {
-        for (const nested of item.blocks) line.appendChild(paintBlock(doc, nested, readImage, app));
+        for (const nested of item.blocks) line.appendChild(paintBlock(doc, nested, read));
       } else {
         spans(line, item && item.spans, doc);
       }
@@ -82,29 +102,29 @@ function paintBlock(doc, block, readImage, app) {
     return list;
   }
   if (kind === "rule") return box(doc.createElement("hr"));
-  if (kind === "image") return paintImage(doc, block, readImage, app);
+  if (kind === "image") return paintImage(doc, block, read);
   return spans(doc.createElement("p"), [], doc);
 }
 
-function paintImage(doc, block, readImage, app) {
+function paintImage(doc, block, read) {
   const resource = String(block.resource == null ? "" : block.resource);
-  const alt = String(block.alt == null ? "" : block.alt);
+  const alt = String(block.alt == null ? "" : block.alt).trim();
   const name = alt !== "" ? alt : resource;
   // No app means the read cannot be bound to that app's grant book.
-  if (block.empty === true || app === "" || typeof readImage !== "function") {
+  const shown =
+    block.empty === true || read.app === "" || typeof read.readImage !== "function"
+      ? null
+      : read.readImage(read.app, resource);
+  // Only a blob: URL the reader made is a picture. Anything else is the name.
+  if (typeof shown !== "string" || !shown.startsWith("blob:")) {
     const place = box(doc.createElement("p"));
     place.textContent = name;
     return place;
   }
-  const shown = readImage(String(app), resource);
-  if (!shown) {
-    const place = box(doc.createElement("p"));
-    place.textContent = name;
-    return place;
-  }
+  read.urls.push(shown);
   const image = box(doc.createElement("img"));
   image.alt = name;
-  image.src = String(shown);
+  image.src = shown;
   return image;
 }
 
@@ -152,10 +172,10 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         }),
       ]);
       failures = 0;
-      paintFrame(root, frame);
+      paintFrame(root, frame, options.readImage);
     } catch {
       failures += 1;
-      if (failures >= 2) paintFrame(root, { nodes: [] });
+      if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
     } finally {
       clearTimeout(timer);
       busy = false;

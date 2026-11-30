@@ -118,7 +118,7 @@ test("the panel heading is the app name and a later paint keeps that heading", (
   assert.equal(panel.children[0].tag, "h2");
   assert.equal(panel.children[0].textContent, "Docs");
   assert.equal(panel.children[1].tag, "div");
-  assert.equal(panel.children[1].children[0].tag, "h1");
+  assert.equal(panel.children[1].children[0].tag, "h3", "an app h1 sits below Home's h2");
   assert.equal(texts(panel.children[1].children[0]).join(""), "Trip notes");
   const heading = panel.children[0];
   const body = panel.children[1];
@@ -130,6 +130,72 @@ test("the panel heading is the app name and a later paint keeps that heading", (
   assert.equal(heading.textContent, "Docs");
   assert.equal(panel["aria-live"], "off");
   assert.equal(body.children[0].children[0].textContent, "next");
+});
+
+test("the same document is not painted again, and a cleared app leaves no label", () => {
+  const panel = root();
+  panel.dataset.app = "Docs";
+  panel.id = "home-v2-frame";
+  paintFrame(panel, trip);
+  const body = panel.children[1];
+  const first = body.children[0];
+  paintFrame(panel, JSON.parse(JSON.stringify(trip)));
+  assert.equal(panel.children[1], body);
+  assert.equal(body.children[0], first, "the 2 s poll keeps the painted nodes");
+  assert.equal(first.tag, "h3");
+  delete panel.dataset.app;
+  paintFrame(panel, trip);
+  assert.equal(panel["aria-labelledby"], undefined);
+  assert.equal(panel.children[0].tag, "h1");
+});
+
+test("a blank alt is not a name and only a blob: read is a picture", () => {
+  const panel = root();
+  panel.dataset.app = "Docs";
+  panel.id = "home-v2-frame";
+  const picture = { kind: "image", resource: "localhost://photo", alt: "   ", empty: false };
+  paintFrame(panel, { nodes: [picture] }, () => "blob:one");
+  const image = panel.children[1].children[0];
+  assert.equal(image.tag, "img");
+  assert.equal(image.alt, "localhost://photo");
+  for (const shown of ["javascript:alert(1)", "https://x.example/a.png", "data:image/png;base64,AA", ""]) {
+    paintFrame(panel, { nodes: [{ ...picture, alt: shown || "x" }] }, () => shown);
+    const place = panel.children[1].children[0];
+    assert.equal(place.tag, "p", shown);
+    assert.equal(place.src, "", shown);
+  }
+});
+
+test("the poll passes the picture reader and a new document lets the old URL go", async () => {
+  const panel = root();
+  panel.dataset.app = "Docs";
+  panel.id = "home-v2-frame";
+  const gone = [];
+  const revoke = URL.revokeObjectURL;
+  URL.revokeObjectURL = (url) => gone.push(url);
+  let n = 0;
+  const frames = [
+    { nodes: [{ kind: "image", resource: "localhost://photo", alt: "a cat", empty: false }] },
+    { nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "next" }] }] },
+  ];
+  const reads = [];
+  const timer = startHomeFrame(panel, async () => frames[Math.min(n++, 1)], 20, {
+    readImage: (app, resource) => {
+      reads.push([app, resource]);
+      return "blob:first";
+    },
+  });
+  try {
+    const start = Date.now();
+    while (gone.length === 0 && Date.now() - start < 1000) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(reads, [["Docs", "localhost://photo"]]);
+    assert.deepEqual(gone, ["blob:first"]);
+  } finally {
+    clearInterval(timer);
+    URL.revokeObjectURL = revoke;
+  }
 });
 
 test("a script-shaped string is text and an empty image is only its name", () => {
