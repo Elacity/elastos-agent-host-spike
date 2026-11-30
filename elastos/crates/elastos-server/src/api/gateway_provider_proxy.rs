@@ -2017,7 +2017,7 @@ pub(super) async fn gateway_provider_proxy(
 
     let mut response = if scheme == "object"
         && (library_operation_needs_runtime_coordinator(&op)
-            || library_request_targets_webspace(&request))
+            || crate::library::library_request_value_touches_webspace(&request))
     {
         let wallet_authority =
             if (op == "publish" && request.get("protection").is_some()) || op == "buy" {
@@ -4488,26 +4488,6 @@ fn library_operation_needs_runtime_coordinator(op: &str) -> bool {
             | "read_viewer"
             | "close_viewer"
     )
-}
-
-fn library_request_targets_webspace(request: &serde_json::Value) -> bool {
-    [
-        "uri",
-        "parent_uri",
-        "target_uri",
-        "target_parent_uri",
-        "destination_uri",
-    ]
-    .iter()
-    .filter_map(|field| request.get(field).and_then(|value| value.as_str()))
-    .map(str::trim)
-    .map(|value| value.trim_end_matches('/'))
-    .any(|value| {
-        value == "localhost://WebSpaces"
-            || value
-                .strip_prefix("localhost://WebSpaces/")
-                .is_some_and(|rest| !rest.is_empty())
-    })
 }
 
 struct LibraryEventsStreamState {

@@ -1341,8 +1341,8 @@ async fn handle_library_webspace_request(
             } else {
                 let target = library_target_in_context(data_dir, context, &uri)?;
                 check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
-                let archive_name = library_archive_name(&target, "selected extraction")?;
-                let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
+                let (archive_name, bytes) =
+                    read_selected_extraction_archive(data_dir, context, &target)?;
                 (target.uri.clone(), archive_name, bytes)
             };
             let request = ArchiveExtractRequest {
@@ -4484,6 +4484,15 @@ fn clean_webspace_uri(uri: &str) -> anyhow::Result<String> {
     Ok(uri)
 }
 
+/// The gateway's routing test: the same matcher the runtime dispatcher uses,
+/// so a request that touches a Space always reaches the runtime. A request
+/// that does not parse goes to the object provider, which refuses it the same
+/// way.
+pub(crate) fn library_request_value_touches_webspace(request: &Value) -> bool {
+    ObjectProviderRequest::deserialize(request)
+        .is_ok_and(|request| library_request_touches_webspace(&request))
+}
+
 fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
     fn any_webspace(values: &[&str]) -> bool {
         values
@@ -6010,15 +6019,14 @@ struct ArchiveExtractResponseInput<'a> {
     cancel_requested: bool,
 }
 
-fn extract_library_archive_entries(
+/// The one rule for a local archive that selected extraction reads, whether
+/// it lands in Localhost or in a Space: a regular file, not runtime-private,
+/// of an extractable kind. Returns its name and bytes.
+fn read_selected_extraction_archive(
     data_dir: &Path,
     context: &LibraryContext<'_>,
     target: &LibraryTarget,
-    destination_uri: &str,
-    entries: &[String],
-    conflict_policy: Option<&str>,
-    cancel: bool,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<(String, Vec<u8>)> {
     if !target.path.is_file() {
         bail!("library archive selected extraction target must be a file");
     }
@@ -6032,6 +6040,19 @@ fn extract_library_archive_entries(
         );
     }
     let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
+    Ok((name, bytes))
+}
+
+fn extract_library_archive_entries(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    target: &LibraryTarget,
+    destination_uri: &str,
+    entries: &[String],
+    conflict_policy: Option<&str>,
+    cancel: bool,
+) -> anyhow::Result<Value> {
+    let (name, bytes) = read_selected_extraction_archive(data_dir, context, target)?;
     let request = ArchiveExtractRequest {
         source_uri: &target.uri,
         archive_name: &name,
