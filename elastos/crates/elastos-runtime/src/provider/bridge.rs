@@ -6,8 +6,6 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicBool;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,11 +17,14 @@ use elastos_common::ProviderAuthority;
 #[cfg(target_os = "macos")]
 use elastos_model_contract::{model_input_hash, model_run_id, RuntimeCreateBinding};
 
+#[cfg(test)]
+use elastos_provider_fence::process_group::test_hooks::*;
+use elastos_provider_fence::{signal_provider_tree, ForkChild, GroupChild, ProviderPid};
 use serde::Serialize;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use super::checked_executable::PreparedExecutable;
 use super::registry::{
@@ -455,9 +456,9 @@ struct ProviderIo {
 /// them one at a time).
 pub struct ProviderBridge {
     io: Arc<Mutex<ProviderIo>>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<GroupChild>>>,
     /// A forked provider whose pid this process owns. At most one of `child`
-    /// and `fork` is set. The blocking `waitpid` task is the only reaper.
+    /// and `fork` is set. The host adapter owns signalling and reaping.
     fork: Mutex<Option<ForkChild>>,
     /// The private verified copy the provider was started from. The bridge's
     /// exit watcher takes it as soon as the child is reaped, even if a Runtime
@@ -551,57 +552,6 @@ impl Drop for BrokerTasks {
     }
 }
 
-/// A forked provider the Runtime owns. `status` resolves after the blocking
-/// `waitpid` task reaps the pid, so that task is the only reaper.
-struct ForkChild {
-    pid: libc::pid_t,
-    /// Opened before the wait. A later signal names this process.
-    #[cfg(target_os = "linux")]
-    pidfd: OwnedFd,
-    status: oneshot::Receiver<i32>,
-    /// True once the status was received; the waitpid task has reaped the pid,
-    /// so `Drop` must not signal it again.
-    reaped: bool,
-    /// Set by the waitpid task once it has reaped this child. The confined
-    /// macOS copy watcher reads it while the bridge is still held.
-    #[cfg(target_os = "macos")]
-    exited: Arc<AtomicBool>,
-}
-
-#[cfg(target_os = "linux")]
-fn open_pidfd(pid: libc::pid_t) -> Result<OwnedFd, BridgeError> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if fd < 0 {
-        Err(refused(
-            "provider start is refused: the process handle could not be opened",
-        ))
-    } else {
-        Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-    }
-}
-
-/// The child is still ours: it has not been waited on, so the pid cannot have
-/// been reused. Reap it and refuse the start.
-#[cfg(any(test, target_os = "linux"))]
-fn reap_refused_child(pid: libc::pid_t) {
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    let mut status = 0;
-    loop {
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-        if waited == pid
-            || (waited < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR))
-        {
-            break;
-        }
-    }
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn refuse_child_without_process_handle(pid: libc::pid_t) -> BridgeError {
-    reap_refused_child(pid);
-    refused("provider start is refused: the process handle could not be opened")
-}
-
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static REPORT_LAUNCHED_PID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -625,31 +575,6 @@ fn launched_pid_line(pid: libc::pid_t) -> Option<String> {
 fn launched_pid_line(_pid: libc::pid_t) -> Option<String> {
     None
 }
-
-#[cfg(test)]
-static REAP_HOLD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-/// Tests can hold the reaper for one pid. Production returns at once.
-#[cfg(test)]
-fn pause_before_reap(pid: libc::pid_t) {
-    while REAP_HOLD_PID.load(std::sync::atomic::Ordering::Acquire) == pid {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-#[cfg(not(test))]
-fn pause_before_reap(_pid: libc::pid_t) {}
-
-#[cfg(test)]
-static REAP_WAIT_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-fn note_reap_wait() {
-    REAP_WAIT_STARTED.store(true, std::sync::atomic::Ordering::Release);
-}
-
-#[cfg(not(test))]
-fn note_reap_wait() {}
 
 #[cfg(test)]
 fn swap_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -940,111 +865,6 @@ fn pause_after_creating_root(parent: &OwnedFd, name: &std::ffi::CStr) {
 
 #[cfg(not(test))]
 fn pause_after_creating_root(_parent: &OwnedFd, _name: &std::ffi::CStr) {}
-
-impl ForkChild {
-    fn start(pid: libc::pid_t) -> Result<Self, BridgeError> {
-        #[cfg(target_os = "linux")]
-        let pidfd = match open_pidfd(pid) {
-            Ok(pidfd) => pidfd,
-            Err(_) => return Err(refuse_child_without_process_handle(pid)),
-        };
-        let (sender, status) = oneshot::channel();
-        #[cfg(target_os = "macos")]
-        let exited = Arc::new(AtomicBool::new(false));
-        #[cfg(target_os = "macos")]
-        let exited_flag = Arc::clone(&exited);
-        tokio::task::spawn_blocking(move || {
-            pause_before_reap(pid);
-            let mut word = 0;
-            loop {
-                let waited = unsafe { libc::waitpid(pid, &mut word, 0) };
-                if waited == pid {
-                    // The child has exited and this task has reaped it. The
-                    // macOS copy watcher observes this before shutdown runs.
-                    #[cfg(target_os = "macos")]
-                    exited_flag.store(true, Ordering::Release);
-                    break;
-                }
-                if waited < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                {
-                    break;
-                }
-            }
-            let _ = sender.send(word);
-        });
-        Ok(Self {
-            pid,
-            #[cfg(target_os = "linux")]
-            pidfd,
-            status,
-            reaped: false,
-            #[cfg(target_os = "macos")]
-            exited,
-        })
-    }
-
-    fn force_kill(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            // The pid stays with the wait. The signal names the pidfd opened
-            // for this process.
-            let _ = self.pid;
-            let _ = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    self.pidfd.as_raw_fd(),
-                    libc::SIGKILL,
-                    0,
-                    0,
-                )
-            };
-        }
-        #[cfg(not(target_os = "linux"))]
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-        }
-    }
-}
-
-fn fresh_status() -> oneshot::Receiver<i32> {
-    let (_sender, status) = oneshot::channel();
-    status
-}
-
-/// `blocking_recv` panics on a runtime thread, so the wait runs on its own thread.
-fn wait_for_reaper(status: oneshot::Receiver<i32>) {
-    note_reap_wait();
-    let waiting = std::thread::spawn(move || {
-        let _ = status.blocking_recv();
-    });
-    let _ = waiting.join();
-}
-
-impl Drop for ForkChild {
-    fn drop(&mut self) {
-        // A received status means the waitpid task already reaped the pid.
-        if self.reaped {
-            return;
-        }
-        let pending = match self.status.try_recv() {
-            Ok(_) => {
-                self.reaped = true;
-                false
-            }
-            Err(oneshot::error::TryRecvError::Closed) => {
-                self.reaped = true;
-                false
-            }
-            Err(oneshot::error::TryRecvError::Empty) => true,
-        };
-        if pending {
-            self.force_kill();
-            let status = std::mem::replace(&mut self.status, fresh_status());
-            wait_for_reaper(status);
-            self.reaped = true;
-        }
-    }
-}
 
 /// A provider that was confined at launch and answered `Init`.
 ///
@@ -1738,9 +1558,12 @@ fn insert_chain_operator_settings(config: &mut ProviderConfig) {
 
 impl ProviderBridge {
     async fn force_child_reap(
-        child: &mut Child,
+        child: &mut GroupChild,
         shutdown_timeout: std::time::Duration,
     ) -> Result<(), BridgeError> {
+        if let Some(pid) = ProviderPid::from_child_id(child.id()) {
+            signal_provider_tree(pid);
+        }
         child.start_kill().map_err(BridgeError::Io)?;
         match tokio::time::timeout(shutdown_timeout, child.wait()).await {
             Ok(Ok(_)) => Ok(()),
@@ -1750,7 +1573,7 @@ impl ProviderBridge {
     }
 
     async fn terminate_child_for_init_failure(
-        child_mutex: &Mutex<Option<Child>>,
+        child_mutex: &Mutex<Option<GroupChild>>,
         shutdown_timeout: std::time::Duration,
     ) {
         let mut child_guard = child_mutex.lock().await;
@@ -1789,7 +1612,7 @@ impl ProviderBridge {
                 None
             }
         };
-        let fork = ForkChild::start(launched.pid)?;
+        let fork = ForkChild::start(launched.pid).map_err(|error| refused(&error.to_string()))?;
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
             use std::io::Write as _;
@@ -2074,10 +1897,12 @@ impl ProviderBridge {
             return;
         };
         child.force_kill();
-        match tokio::time::timeout(self.shutdown_timeout, &mut child.status).await {
-            Ok(_) => child.reaped = true,
+        match tokio::time::timeout(self.shutdown_timeout, child.status_mut()).await {
+            Ok(_) => child.mark_reaped(),
             Err(_) => {
-                child.reaped = (&mut child.status).await.is_ok();
+                if child.status_mut().await.is_ok() {
+                    child.mark_reaped();
+                }
             }
         }
         self.shutdown_completed
@@ -2232,7 +2057,7 @@ impl ProviderBridge {
             .lock()
             .await
             .as_ref()
-            .and_then(tokio::process::Child::id)
+            .and_then(|child| child.id())
             .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
         let birth = match super::local_model_broker::process_birth(pid) {
             Some(birth) => birth,
@@ -2328,7 +2153,7 @@ impl ProviderBridge {
             .lock()
             .await
             .as_ref()
-            .and_then(tokio::process::Child::id)
+            .and_then(|child| child.id())
             .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
         let birth = match super::local_model_broker::process_birth(pid) {
             Some(birth) => birth,
@@ -2710,13 +2535,17 @@ impl ProviderBridge {
         #[cfg(target_os = "linux")]
         prepared.configure_command(&mut command);
         swap_after_verify();
-        let mut child = command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(stderr)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(BridgeError::Spawn)?;
+        use std::os::unix::process::CommandExt as _;
+        command.as_std_mut().process_group(0);
+        let mut child = GroupChild::new(
+            command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(stderr)
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(BridgeError::Spawn)?,
+        );
         // Linux has exec'd the held descriptor; the child keeps its own copy
         // when a script needs one. macOS keeps the private copy in the bridge.
         #[cfg(not(target_os = "macos"))]
@@ -2779,6 +2608,9 @@ impl ProviderBridge {
                             // Dropping a bridge ends its provider. Hold the copy
                             // until the child is reaped, even across that drop.
                             if Arc::strong_count(&child) == 1 {
+                                if let Some(pid) = ProviderPid::from_child_id(process.id()) {
+                                    signal_provider_tree(pid);
+                                }
                                 let _ = process.start_kill();
                             }
                             matches!(process.try_wait(), Ok(Some(_)))
@@ -2803,7 +2635,7 @@ impl ProviderBridge {
             .fork
             .try_lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|fork| Arc::clone(&fork.exited)))
+            .and_then(|guard| guard.as_ref().map(|fork| fork.exited_flag()))
         else {
             return;
         };
@@ -3227,9 +3059,11 @@ impl ProviderBridge {
         if let Some(mut fork) = self.fork.lock().await.take() {
             let protocol_error = self.protocol_shutdown().await.err();
             let status_error =
-                match tokio::time::timeout(self.shutdown_timeout, &mut fork.status).await {
+                match tokio::time::timeout(self.shutdown_timeout, fork.status_mut()).await {
                     Ok(status) => {
-                        fork.reaped = status.is_ok();
+                        if status.is_ok() {
+                            fork.mark_reaped();
+                        }
                         match status {
                             Ok(0) => None,
                             _ => Some(BridgeError::ProcessExited),
@@ -3237,9 +3071,11 @@ impl ProviderBridge {
                     }
                     Err(_) => {
                         fork.force_kill();
-                        match tokio::time::timeout(self.shutdown_timeout, &mut fork.status).await {
+                        match tokio::time::timeout(self.shutdown_timeout, fork.status_mut()).await {
                             Ok(status) => {
-                                fork.reaped = status.is_ok();
+                                if status.is_ok() {
+                                    fork.mark_reaped();
+                                }
                                 Some(BridgeError::Timeout)
                             }
                             Err(_) => {
@@ -3247,7 +3083,9 @@ impl ProviderBridge {
                                 // collected the child. Wait for that collection
                                 // before returning, so the caller does not remove
                                 // the root while the child is still live.
-                                fork.reaped = (&mut fork.status).await.is_ok();
+                                if fork.status_mut().await.is_ok() {
+                                    fork.mark_reaped();
+                                }
                                 Some(BridgeError::Timeout)
                             }
                         }
@@ -4290,6 +4128,447 @@ mod tests {
             .trim()
             .parse()
             .unwrap()
+    }
+
+    /// A child can create the file before the pid bytes land. The macOS
+    /// launcher also sweeps descriptors before exec, so the wait covers that.
+    #[cfg(unix)]
+    fn read_pid_when_written(path: &Path) -> libc::pid_t {
+        for _ in 0..500 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let pid_text = text.trim();
+                let digits =
+                    !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
+                if digits {
+                    if let Ok(pid) = pid_text.parse::<libc::pid_t>() {
+                        if pid > 0 {
+                            return pid;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("pid file {} was not written", path.display());
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_reaped(pid: libc::pid_t, role: &str) {
+        let mut errno = 0;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::ESRCH {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{role} pid {pid} is still present after the provider stopped (errno {errno})");
+    }
+
+    /// Kills a provider that outlived the assertion so a red row cannot hold
+    /// the test output pipe open. It signals through `sigkill`, so a leader
+    /// it may not signal is `None` and is never sent a group kill.
+    #[cfg(unix)]
+    struct ReapProviderTree {
+        leader: Option<ProviderPid>,
+        grandchild: Option<ProviderPid>,
+    }
+
+    #[cfg(unix)]
+    impl ReapProviderTree {
+        fn new(leader: Option<ProviderPid>, grandchild: libc::pid_t) -> Self {
+            Self {
+                leader,
+                grandchild: ProviderPid::new(grandchild),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl ReapProviderTree {
+        /// The row has proved both pids reaped, so either number may already
+        /// name another process. Drop without signalling, and show it.
+        fn release_reaped(mut self) {
+            self.leader = None;
+            self.grandchild = None;
+            let _ = take_sigkills();
+            drop(self);
+            assert_eq!(
+                take_sigkills(),
+                Vec::<libc::pid_t>::new(),
+                "the test reaper signalled a pid the row had reaped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReapProviderTree {
+        fn drop(&mut self) {
+            if let Some(leader) = self.leader {
+                signal_provider_tree(leader);
+            }
+            if let Some(grandchild) = self.grandchild {
+                sigkill(grandchild, false);
+            }
+        }
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        text.lines()
+            .find_map(|line| line.strip_prefix("PPid:")?.trim().parse().ok())
+    }
+
+    /// `pid`'s parent when that parent is this test's own child, so it can
+    /// lead a provider group. An orphan's parent (init or a subreaper) and an
+    /// unreadable parent are `None`.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn owned_parent_of(pid: libc::pid_t) -> Option<ProviderPid> {
+        let parent = ProviderPid::new(parent_of(pid)?)?;
+        (parent_of(parent.get())? == unsafe { libc::getpid() }).then_some(parent)
+    }
+
+    /// The fenced launcher's `setpgid` puts the grandchild in the leader's
+    /// group. Init timeout then force-kills that group.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn provider_group_fenced_init_timeout_kills_looping_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let grandchild_pid_path = temp.path().join("grandchild.pid");
+        let binary = build_confined_probe(temp.path(), Path::new(""), "hang");
+        let task = tokio::spawn({
+            let binary = binary.clone();
+            let root = root.clone();
+            let grandchild_pid_path = grandchild_pid_path.clone();
+            async move {
+                super::super::os_entry::arm_looping_grandchild(Some(&grandchild_pid_path));
+                let result = ProviderBridge::spawn_confined(
+                    "did-provider",
+                    &committed_authority("did"),
+                    &CheckedExecutable::for_test(&binary),
+                    &root,
+                    ProviderConfig::default(),
+                )
+                .await;
+                super::super::os_entry::arm_looping_grandchild(None);
+                result
+            }
+        });
+        tokio::task::yield_now().await;
+        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        let leader = owned_parent_of(grandchild);
+        let reap = ReapProviderTree::new(leader, grandchild);
+        let provider = leader
+            .expect("the hanging provider is this test's child")
+            .get();
+        tokio::time::advance(INIT_TIMEOUT).await;
+        tokio::time::resume();
+        let error = match task.await.unwrap() {
+            Ok(_) => panic!("init timeout should not return a usable bridge"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                BridgeError::InitFailed(ref detail) if detail.starts_with("provider init timed out")
+            ),
+            "{error}"
+        );
+        assert_pid_reaped(grandchild, "grandchild");
+        assert_pid_reaped(provider, "provider");
+        reap.release_reaped();
+    }
+
+    /// The same `setpgid` group dies when the test calls `force_kill` itself.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_group_fenced_force_kill_kills_looping_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let grandchild_pid_path = temp.path().join("grandchild.pid");
+        let binary = build_confined_probe(temp.path(), Path::new(""), "ok");
+        super::super::os_entry::arm_looping_grandchild(Some(&grandchild_pid_path));
+        let confined = ProviderBridge::spawn_confined(
+            "did-provider",
+            &committed_authority("did"),
+            &CheckedExecutable::for_test(&binary),
+            &root,
+            ProviderConfig::default(),
+        )
+        .await
+        .expect("the fenced provider answers init");
+        super::super::os_entry::arm_looping_grandchild(None);
+        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        let provider = {
+            let guard = confined.bridge().fork.lock().await;
+            guard
+                .as_ref()
+                .expect("the fork child is still owned")
+                .pid()
+                .get()
+        };
+        let reap = ReapProviderTree::new(ProviderPid::new(provider), grandchild);
+        {
+            let mut guard = confined.bridge().fork.lock().await;
+            let fork = guard.take().expect("the fork child is still owned");
+            fork.force_kill();
+        }
+        assert_pid_reaped(grandchild, "grandchild");
+        assert_pid_reaped(provider, "provider");
+        reap.release_reaped();
+    }
+
+    /// A fenced launch that fails after its grandchild forked leaves that
+    /// grandchild under init or a subreaper. The reaper built for it takes no
+    /// leader, and dropping it signals only the grandchild: no kill(-1), no
+    /// kill(0), and nothing in this process's group.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_group_failed_fenced_launch_reaper_never_signals_every_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let grandchild_pid_path = temp.path().join("grandchild.pid");
+        let binary = build_confined_probe(temp.path(), Path::new(""), "ok");
+        super::super::os_entry::arm_looping_grandchild(Some(&grandchild_pid_path));
+        super::super::os_entry::arm_failure_after_grandchild(true);
+        let result = ProviderBridge::spawn_confined(
+            "did-provider",
+            &committed_authority("did"),
+            &CheckedExecutable::for_test(&binary),
+            &root,
+            ProviderConfig::default(),
+        )
+        .await;
+        super::super::os_entry::arm_failure_after_grandchild(false);
+        super::super::os_entry::arm_looping_grandchild(None);
+        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        let reap = ReapProviderTree::new(owned_parent_of(grandchild), grandchild);
+        assert!(result.is_err(), "the armed fenced launch must fail");
+        assert_eq!(
+            reap.leader, None,
+            "the failed provider is reaped, so its orphan has no leader to signal"
+        );
+        let _ = take_sigkills();
+        drop(reap);
+        let sent = take_sigkills();
+        let own_group = unsafe { libc::getpgrp() };
+        assert!(
+            !sent.iter().any(|&target| target == -1
+                || target == 0
+                || target.checked_abs() == Some(own_group)),
+            "the reaper signalled every process or its own group: {sent:?}"
+        );
+        assert_eq!(
+            sent,
+            vec![grandchild],
+            "the reaper signals only the grandchild"
+        );
+        assert_pid_reaped(grandchild, "grandchild");
+    }
+
+    /// A provider that never answers Init is timed out. Its looping grandchild
+    /// stays in the provider's process group (`set +m`), so both must be gone.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_init_timeout_kills_provider_and_looping_grandchild() {
+        let tempdir = TempDir::new().unwrap();
+        let provider_pid_path = tempdir.path().join("provider.pid");
+        let grandchild_pid_path = tempdir.path().join("grandchild.pid");
+        let script = format!(
+            "#!/bin/sh\n\
+             set +m\n\
+             printf '%s\\n' \"$$\" > '{}'\n\
+             ( while :; do :; done ) &\n\
+             printf '%s\\n' \"$!\" > '{}'\n\
+             while IFS= read -r _line; do :; done\n",
+            provider_pid_path.display(),
+            grandchild_pid_path.display(),
+        );
+        let script_path = write_provider_script(&tempdir, "grandchild-provider.sh", &script);
+        let task = tokio::spawn(async move {
+            spawn_test_bridge_with_timeouts(
+                &script_path,
+                ProviderConfig::default(),
+                INIT_TIMEOUT,
+                std::time::Duration::from_secs(1),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        wait_for_file(&provider_pid_path);
+        wait_for_file(&grandchild_pid_path);
+        let provider_pid = read_pid_when_written(&provider_pid_path);
+        let grandchild_pid = read_pid_when_written(&grandchild_pid_path);
+        assert_ne!(provider_pid, grandchild_pid);
+        let reap = ReapProviderTree::new(ProviderPid::new(provider_pid), grandchild_pid);
+        tokio::time::advance(INIT_TIMEOUT).await;
+        tokio::time::resume();
+        let error = match task.await.unwrap() {
+            Ok(_) => panic!("init timeout should not return a usable bridge"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                BridgeError::InitFailed(ref detail) if detail.starts_with("provider init timed out")
+            ),
+            "{error}"
+        );
+        assert_pid_reaped(provider_pid, "provider");
+        assert_pid_reaped(grandchild_pid, "grandchild");
+        reap.release_reaped();
+    }
+
+    /// Drop the `GroupChild` while its bridge is still held. `kill_on_drop`
+    /// kills only the leader; the grandchild dies because `GroupChild::drop`
+    /// signals the group.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_group_drop_kills_looping_grandchild() {
+        let tempdir = TempDir::new().unwrap();
+        let provider_pid_path = tempdir.path().join("provider.pid");
+        let grandchild_pid_path = tempdir.path().join("grandchild.pid");
+        let script = format!(
+            "#!/bin/sh\n\
+             set +m\n\
+             printf '%s\\n' \"$$\" > '{}'\n\
+             ( while :; do :; done ) &\n\
+             printf '%s\\n' \"$!\" > '{}'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"op\":\"init\"'*) printf '%s\\n' '{{\"status\":\"ok\"}}' ;;\n\
+                 *) printf '%s\\n' '{{\"status\":\"ok\"}}' ;;\n\
+               esac\n\
+             done\n",
+            provider_pid_path.display(),
+            grandchild_pid_path.display(),
+        );
+        let script_path = write_provider_script(&tempdir, "drop-grandchild.sh", &script);
+        let bridge = spawn_test_bridge(&script_path, ProviderConfig::default())
+            .await
+            .unwrap();
+        let provider = read_pid_when_written(&provider_pid_path);
+        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        assert_ne!(provider, grandchild);
+        let reap = ReapProviderTree::new(ProviderPid::new(provider), grandchild);
+        {
+            let mut guard = bridge.child.lock().await;
+            let child = guard.take().expect("the provider is still running");
+            assert_eq!(child.id(), Some(u32::try_from(provider).unwrap()));
+            drop(child);
+        }
+        let mut status = 0;
+        while unsafe { libc::waitpid(provider, &mut status, 0) } < 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        assert_pid_reaped(grandchild, "grandchild");
+        assert_pid_reaped(provider, "provider");
+        reap.release_reaped();
+    }
+
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    fn launch_macos_looping_provider(temp: &Path) -> (ProviderBridge, libc::pid_t, libc::pid_t) {
+        launch_macos_group_provider(temp, "while :; do :; done")
+    }
+
+    /// A macOS provider in its own group with a looping grandchild. The
+    /// leader then runs `leader_tail`.
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    fn launch_macos_group_provider(
+        temp: &Path,
+        leader_tail: &str,
+    ) -> (ProviderBridge, libc::pid_t, libc::pid_t) {
+        let provider_pid_path = temp.join("provider.pid");
+        let grandchild_pid_path = temp.join("grandchild.pid");
+        let script = format!(
+            "#!/bin/sh\n\
+             set +m\n\
+             printf '%s\\n' \"$$\" > '{}'\n\
+             ( while :; do :; done ) &\n\
+             printf '%s\\n' \"$!\" > '{}'\n\
+             {leader_tail}\n",
+            provider_pid_path.display(),
+            grandchild_pid_path.display(),
+        );
+        let script_path = temp.join("group-provider.sh");
+        write_executable_closed(&script_path, &script);
+        let prepared = CheckedExecutable::for_test(&script_path)
+            .verify_at_spawn()
+            .expect("the provider script copies");
+        let command = std::process::Command::new(prepared.exec_path());
+        let (stdin_read, stdout_write, stdio) = ProviderBridge::protocol_pipes().unwrap();
+        let launched = super::super::os_entry::launch_test_provider_group(command, stdio, prepared)
+            .expect("the macOS provider starts in its own group");
+        drop(stdin_read);
+        drop(stdout_write);
+        let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
+        let provider = read_pid_when_written(&provider_pid_path);
+        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        assert_ne!(provider, grandchild);
+        (bridge, provider, grandchild)
+    }
+
+    /// `os_entry`'s `process_group(0)` puts the grandchild in the leader's
+    /// group. `ForkChild::force_kill` then takes the whole group.
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn provider_group_force_kill_kills_looping_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (bridge, provider, grandchild) = launch_macos_looping_provider(temp.path());
+        let reap = ReapProviderTree::new(ProviderPid::new(provider), grandchild);
+        {
+            let fork = bridge.fork.lock().await.take().expect("fork child");
+            fork.force_kill();
+        }
+        assert_pid_reaped(grandchild, "grandchild");
+        assert_pid_reaped(provider, "provider");
+        reap.release_reaped();
+    }
+
+    /// A shutdown that the provider never answers force-kills the same group.
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn provider_group_timeout_kills_looping_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut bridge, provider, grandchild) = launch_macos_looping_provider(temp.path());
+        let reap = ReapProviderTree::new(ProviderPid::new(provider), grandchild);
+        bridge.tail.shutdown_timeout = std::time::Duration::from_millis(200);
+        let error = bridge.shutdown().await.unwrap_err();
+        assert!(matches!(error, BridgeError::Timeout), "{error}");
+        assert_pid_reaped(grandchild, "grandchild");
+        assert_pid_reaped(provider, "provider");
+        reap.release_reaped();
     }
 
     #[cfg(unix)]
@@ -5675,7 +5954,8 @@ int main(void) {
             .expect("no live request holds the fork handle")
             .as_ref()
             .expect("a confined start keeps its fork handle")
-            .pid
+            .pid()
+            .get()
     }
 
     #[cfg(target_os = "linux")]
@@ -6383,21 +6663,21 @@ int main(void) {
         struct Release(libc::pid_t);
         impl Drop for Release {
             fn drop(&mut self) {
-                if REAP_HOLD_PID.load(std::sync::atomic::Ordering::Acquire) == self.0 {
-                    REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
+                if reap_hold_pid() == self.0 {
+                    set_reap_hold_pid(0);
                     unsafe {
                         libc::kill(self.0, libc::SIGKILL);
                     }
                 }
             }
         }
-        REAP_HOLD_PID.store(pid, std::sync::atomic::Ordering::Release);
+        set_reap_hold_pid(pid);
         let release = Release(pid);
-        REAP_WAIT_STARTED.store(false, std::sync::atomic::Ordering::Release);
+        reset_reap_wait_started();
         let fork = match ForkChild::start(pid) {
             Ok(fork) => fork,
             Err(error) => {
-                REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
+                set_reap_hold_pid(0);
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 let mut status = 0;
                 let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -6422,19 +6702,19 @@ int main(void) {
         let root_path = root.clone();
         let watcher = std::thread::spawn(move || {
             let began = std::time::Instant::now();
-            while !REAP_WAIT_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+            while !reap_wait_started() {
                 if began.elapsed() > std::time::Duration::from_secs(5) {
                     return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             let stayed = root_path.exists();
-            REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
+            set_reap_hold_pid(0);
             stayed
         });
         drop(start);
         let stayed = watcher.join().expect("the watcher finishes");
-        REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
+        set_reap_hold_pid(0);
         drop(release);
         assert!(stayed, "the root stays until the child is reaped");
         assert!(!root.exists(), "the root goes after the child is reaped");
@@ -6474,17 +6754,17 @@ int main(void) {
         struct Release(libc::pid_t);
         impl Drop for Release {
             fn drop(&mut self) {
-                if REAP_HOLD_PID.load(std::sync::atomic::Ordering::Acquire) == self.0 {
-                    REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
+                if reap_hold_pid() == self.0 {
+                    set_reap_hold_pid(0);
                 }
             }
         }
-        REAP_HOLD_PID.store(pid, std::sync::atomic::Ordering::Release);
+        set_reap_hold_pid(pid);
         let _release = Release(pid);
         let fork = match ForkChild::start(pid) {
             Ok(fork) => fork,
             Err(error) => {
-                REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
+                set_reap_hold_pid(0);
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 let mut status = 0;
                 let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -6499,8 +6779,8 @@ int main(void) {
         *bridge.fork.lock().await = Some(fork);
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            if REAP_HOLD_PID.load(std::sync::atomic::Ordering::Acquire) == pid {
-                REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
+            if reap_hold_pid() == pid {
+                set_reap_hold_pid(0);
             }
         });
         let _ = bridge.shutdown().await;
@@ -6510,29 +6790,6 @@ int main(void) {
             waited == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
         let _ = releaser.join();
         assert!(reaped, "shutdown returns only after the child is reaped");
-    }
-
-    #[test]
-    fn a_start_without_a_process_handle_reaps_the_child() {
-        let pid = unsafe { libc::fork() };
-        assert!(pid > 0, "fork");
-        if pid == 0 {
-            unsafe { libc::_exit(0) };
-        }
-        let error = refuse_child_without_process_handle(pid);
-        assert_eq!(
-            error.to_string(),
-            "provider start is refused: the process handle could not be opened"
-        );
-        let mut status = 0;
-        assert_eq!(
-            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
     }
 
     #[tokio::test]

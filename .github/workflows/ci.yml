@@ -961,6 +961,7 @@ jobs:
               - 'elastos/Cargo.toml'
               - 'elastos/Cargo.lock'
               - 'elastos/crates/elastos-runtime/**'
+              - 'elastos/crates/elastos-provider-fence/**'
               - 'elastos/crates/elastos-protected-content-*/**'
               # Path dependencies of the capsules above.
               - 'elastos/crates/elastos-auth/**'
