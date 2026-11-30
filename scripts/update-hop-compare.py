@@ -2594,7 +2594,7 @@ class CliProcesses:
             try:
                 for row in observed:
                     current = next((item for item in cli_census() if item["pid"] == row["pid"]), None)
-                    if current != row:
+                    if current is None or signature(current) != signature(row):
                         continue
                     # A provider leads its own group. Stop its helpers too,
                     # including children born after the initial census.

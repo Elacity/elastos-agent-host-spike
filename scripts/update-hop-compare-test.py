@@ -1091,6 +1091,40 @@ class CliFixtureTests(unittest.TestCase):
         self.assertTrue(all("35001" not in str(call) for call in readlink.call_args_list))
         self.assertTrue(all(call.args[0] != 35001 for call in groups.call_args_list))
 
+    def test_cleanup_ends_provider_group_after_host_dies_on_sigkill(self):
+        class Host:
+            pid, returncode = 36000, 0
+            live = True
+            def poll(self):
+                return None if self.live else 0
+            def wait(self, timeout=None):
+                return 0
+        host = Host()
+        manager = observer.CliProcesses(self.root)
+        manager.processes = [host]
+        executable = self.root / "payload/kubo"
+        manager.roots[str(executable)] = {observer.digest(executable)}
+        rows = [{"pid": 36001, "parent": host.pid, "group": 36001, "command": "/proc/self/fd/9"},
+                {"pid": 36002, "parent": 36001, "group": 36001, "command": "helper"}]
+        def killpg(group, sig):
+            if group == host.pid and sig == observer.signal.SIGKILL:
+                host.live = False
+                rows[0]["parent"] = 1
+            if group == 36001 and sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["group"] != group]
+        def kill(pid, sig):
+            if sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["pid"] != pid]
+        with patch.object(observer, "cli_census", side_effect=lambda: [dict(row) for row in rows]), \
+             patch.object(observer.os, "readlink", return_value=str(executable)), \
+             patch.object(observer.os, "killpg", side_effect=killpg) as groups, \
+             patch.object(observer.os, "kill", side_effect=kill) as pids, patch.object(observer.time, "sleep"):
+            cleanup = manager.cleanup()
+        self.assertEqual(cleanup["errors"], [])
+        self.assertEqual(cleanup["remaining_pids"], [])
+        self.assertIn(unittest.mock.call(36001, observer.signal.SIGKILL), groups.call_args_list)
+        self.assertIn(unittest.mock.call(36001, observer.signal.SIGKILL), pids.call_args_list)
+
     def test_cleanup_does_not_signal_recycled_historic_process_groups(self):
         class Exited:
             pid, returncode = 30000, 0
@@ -1116,6 +1150,24 @@ class CliFixtureTests(unittest.TestCase):
         def kill(pid, sig):
             rows[:] = [row for row in rows if row["pid"] != pid]
         with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), patch.object(observer.os, "killpg"), patch.object(observer.os, "kill", side_effect=kill) as pids, patch.object(observer.time, "sleep"):
+            cleanup = manager.cleanup()
+        self.assertEqual({call.args[0] for call in pids.call_args_list}, {31000, 31001})
+        self.assertEqual(cleanup["remaining_pids"], [])
+        self.assertFalse(cleanup["errors"])
+
+    def test_cleanup_signals_verified_pid_when_its_group_is_already_gone(self):
+        manager = observer.CliProcesses(self.root)
+        executable = self.root / "payload/kubo"
+        manager.roots[str(executable)] = {observer.digest(executable)}
+        rows = [{"pid": 31000, "parent": 1, "group": 31000, "command": str(executable)},
+                {"pid": 31001, "parent": 31000, "group": 31000, "command": "/usr/bin/owned-child"}]
+        def killpg(group, sig):
+            raise ProcessLookupError()
+        def kill(pid, sig):
+            rows[:] = [row for row in rows if row["pid"] != pid]
+        with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+             patch.object(observer.os, "killpg", side_effect=killpg) as groups, \
+             patch.object(observer.os, "kill", side_effect=kill) as pids, patch.object(observer.time, "sleep"):
             cleanup = manager.cleanup()
         self.assertEqual({call.args[0] for call in pids.call_args_list}, {31000, 31001})
         self.assertEqual(cleanup["remaining_pids"], [])

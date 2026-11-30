@@ -4,8 +4,10 @@
 import ast
 import errno
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -61,6 +63,32 @@ class ProviderCensusTests(unittest.TestCase):
                 with self.subTest(matcher=name, count=count), patch.object(observer, "cli_census", return_value=rows):
                     with self.assertRaisesRegex(AssertionError, "exact single native provider generation required"):
                         match()
+
+
+class HolderIdleResultTests(unittest.TestCase):
+    def test_result_payload_json_serializes_with_native_provider_identity(self):
+        # The CI finally-block writes json.dumps(result, indent=2); the native
+        # provider identity must be the recorded dict, never the census function.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            (data / "bin").mkdir(parents=True)
+            runtime = root / "elastos"
+            runtime.write_bytes(b"runtime")
+            (data / "bin/ipfs-provider").write_bytes(b"provider")
+            (data / "bin/kubo").write_bytes(b"kubo")
+            (data / "components.json").write_text("{}")
+            fetched = root / "carrier-fetched-elastos"
+            fetched.write_bytes(b"carrier payload")
+            holder, native, kubo = {"pid": 34000}, {"pid": 34001}, {"pid": 34002}
+            payload = idle.result_payload(fetched, runtime, data, "bafyrelease", "2.0.1",
+                                          1.25, 665.0, "before", "after", holder, native, kubo)
+            (root / "holder-always-on.json").write_text(json.dumps(payload, indent=2) + "\n")
+            self.assertEqual(payload["provider"], native)
+            self.assertEqual(payload["holder"], holder)
+            self.assertEqual(payload["kubo"], kubo)
+            self.assertEqual(payload["carrier_read"]["size"], fetched.stat().st_size)
+            self.assertTrue(payload["passed"])
 
 
 if __name__ == "__main__":
