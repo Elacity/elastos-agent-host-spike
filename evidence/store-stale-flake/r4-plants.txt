@@ -1,0 +1,16 @@
+Round 4 prune plant — M2 (exact !contains_key prune check, PlanWaitPermit::drop)
+
+Broken variant planted in elastos/crates/elastos-server/src/resource_bridge.rs:
+    if false && map.contains_key(&self.key) && Arc::strong_count(&self.wait) == 1 {
+
+Command: nice -n 10 cargo test -p elastos-server --lib a_notify_for_another_home -- --test-threads 1
+RED (prune broken):
+    test resource_bridge::a_notify_for_another_home_leaves_this_homes_wait_alone ... FAILED
+    thread '...' panicked at crates/elastos-server/src/resource_bridge.rs:1028:13:
+    the last dropped permit must leave no plan-wait entry
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5016 filtered out; finished in 0.09s
+
+Command: nice -n 10 cargo test -p elastos-server --lib a_notify_for_another_home -- --test-threads 1
+GREEN (prune restored to map.contains_key(&self.key) && Arc::strong_count(&self.wait) == 1):
+    test resource_bridge::a_notify_for_another_home_leaves_this_homes_wait_alone ... ok
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5016 filtered out; finished in 0.03s

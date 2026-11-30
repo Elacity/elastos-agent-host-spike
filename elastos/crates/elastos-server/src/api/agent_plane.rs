@@ -5,11 +5,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU64;
-#[cfg(any(test, unix))]
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -33,8 +31,17 @@ const COORDS_FILE: &str = "agent-runtime-coords.json";
 pub(crate) const TASK_ENDED: &str = "agent runtime task ended";
 
 static FAULTS: OnceLock<Mutex<HashMap<PathBuf, &'static str>>> = OnceLock::new();
-#[cfg(test)]
-static PLANT_TASK_PANIC: AtomicBool = AtomicBool::new(false);
+/// A planted task panic, kept per data folder so one test's plant never
+/// lands in another test's agent Runtime. `done` fires once Home has finished
+/// the ended task.
+#[cfg(all(test, unix))]
+struct PlantedPanic {
+    armed: bool,
+    done: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+static PLANTED_PANICS: OnceLock<Mutex<HashMap<PathBuf, PlantedPanic>>> = OnceLock::new();
 
 fn faults() -> &'static Mutex<HashMap<PathBuf, &'static str>> {
     FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -73,9 +80,52 @@ fn clear_fault(data_dir: &Path) {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn plant_task_panic() {
-    PLANT_TASK_PANIC.store(true, Ordering::Release);
+#[cfg(all(test, unix))]
+fn planted_panics() -> std::sync::MutexGuard<'static, HashMap<PathBuf, PlantedPanic>> {
+    PLANTED_PANICS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+/// Panic this data folder's agent Runtime task. The notice fires after Home
+/// has finished the ended task, so the caller waits on that, not on time.
+#[cfg(all(test, unix))]
+pub(crate) fn plant_task_panic(data_dir: &Path) -> Arc<tokio::sync::Notify> {
+    let done = Arc::new(tokio::sync::Notify::new());
+    planted_panics().insert(
+        data_dir.to_path_buf(),
+        PlantedPanic {
+            armed: true,
+            done: Arc::clone(&done),
+        },
+    );
+    done
+}
+
+#[cfg(all(test, unix))]
+fn has_planted_task_panic(data_dir: &Path) -> bool {
+    planted_panics()
+        .get(data_dir)
+        .is_some_and(|planted| planted.armed)
+}
+
+#[cfg(all(test, unix))]
+fn take_planted_panic(data_dir: &Path) -> bool {
+    match planted_panics().get_mut(data_dir) {
+        Some(planted) if planted.armed => {
+            planted.armed = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(test, unix))]
+fn finish_planted_panic(data_dir: &Path) {
+    if let Some(planted) = planted_panics().remove(data_dir) {
+        planted.done.notify_one();
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +321,10 @@ impl Drop for AgentPlane {
         clear_ended_guests(&self.data_dir);
         #[cfg(all(test, unix))]
         clear_registry(&self.data_dir);
+        #[cfg(all(test, unix))]
+        planted_panics().remove(&self.data_dir);
+        #[cfg(all(test, unix))]
+        stop_gaps().remove(&self.data_dir);
     }
 }
 
@@ -545,12 +599,22 @@ pub(crate) fn plant_retiring_runtime(data_dir: &Path, runtime: Arc<crate::runtim
         .retiring = Some(runtime);
 }
 
+/// Data folders whose next Stop waits in the gap. Kept per folder so one
+/// test's gap never delays another test's Stop.
 #[cfg(all(test, unix))]
-static STOP_GAP: AtomicBool = AtomicBool::new(false);
+static STOP_GAPS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
 
 #[cfg(all(test, unix))]
-pub(crate) fn arm_stop_gap() {
-    STOP_GAP.store(true, Ordering::Release);
+fn stop_gaps() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    STOP_GAPS
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn arm_stop_gap(data_dir: &Path) {
+    stop_gaps().insert(data_dir.to_path_buf());
 }
 
 /// A test holds Off in the window after the guest is stopped and before the
@@ -736,7 +800,7 @@ pub(crate) async fn stop_running(data_dir: &Path) -> (Vec<EndedGuest>, anyhow::R
         return (Vec::new(), Ok(()));
     };
     #[cfg(all(test, unix))]
-    if STOP_GAP.swap(false, Ordering::AcqRel) {
+    if stop_gaps().remove(data_dir) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let runtime = Arc::clone(&plane.runtime);
@@ -1222,6 +1286,8 @@ impl RunningServer {
 
 #[cfg(unix)]
 fn spawn_agent_server(config: ServerConfig, data_dir: PathBuf) -> RunningServer {
+    #[cfg(test)]
+    let server_dir = data_dir.clone();
     let server = tokio::spawn(async move {
         let serve = crate::api::server::start_server_with_sessions(config);
         #[cfg(test)]
@@ -1237,7 +1303,7 @@ fn spawn_agent_server(config: ServerConfig, data_dir: PathBuf) -> RunningServer 
                         break;
                     }
                     _ = tokio::time::sleep(Duration::from_millis(20)) => {
-                        if PLANT_TASK_PANIC.swap(false, Ordering::AcqRel) {
+                        if take_planted_panic(&server_dir) {
                             panic!("planted agent runtime task panic");
                         }
                     }
@@ -1255,6 +1321,8 @@ fn spawn_agent_server(config: ServerConfig, data_dir: PathBuf) -> RunningServer 
             if error.is_panic() {
                 note_fault(&data_dir, TASK_ENDED);
                 crate::api::gateway::finish_task_ended(&data_dir).await;
+                #[cfg(test)]
+                finish_planted_panic(&data_dir);
             }
         }
     });
@@ -1502,7 +1570,11 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             assert!(super::installed_provider_registry(dir.path()).is_none());
         }
-        assert!(!super::PLANT_TASK_PANIC.load(std::sync::atomic::Ordering::Acquire));
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("temp dir");
+            assert!(!super::has_planted_task_panic(dir.path()));
+        }
         #[cfg(unix)]
         {
             fn name_task_faults(
@@ -1519,7 +1591,7 @@ mod tests {
             // Calling the gap here would delay another test's stop.
             fn name_plane_plants(
                 plant: fn(&std::path::Path, std::sync::Arc<crate::runtime::Runtime>),
-                arm: fn(),
+                arm: fn(&std::path::Path),
                 release: fn(&std::path::Path),
             ) {
                 let _ = (plant, arm, release);
@@ -1530,13 +1602,16 @@ mod tests {
                 super::release_dir_for_test,
             );
         }
-        // The planter stays uncalled. Calling it here would arm a listener
-        // that shares this process. A default test build still names it.
-        fn not_the_planter() {}
-        assert!(!std::ptr::fn_addr_eq(
-            super::plant_task_panic as fn(),
-            not_the_planter as fn()
-        ));
+        #[cfg(unix)]
+        {
+            // A plant on a fresh folder reaches no listener: the plant is
+            // kept per data folder, and no agent Runtime serves this one.
+            let dir = tempfile::tempdir().expect("temp dir");
+            let _done = super::plant_task_panic(dir.path());
+            assert!(super::has_planted_task_panic(dir.path()));
+            super::planted_panics().remove(dir.path());
+            assert!(!super::has_planted_task_panic(dir.path()));
+        }
     }
 
     #[test]

@@ -4453,6 +4453,34 @@ fn lock_for_write_refuses_when_this_thread_already_holds_it() {
     );
 }
 
+/// A writer held in one Home leaves another Home's writer free, and still
+/// shuts out a second writer of its own Home. With one process mutex for
+/// every Home, a paused writer used up another Home's bounded charge wait.
+/// The 60 s receive only bounds a hang on the old code.
+#[cfg(unix)]
+#[test]
+fn a_writer_held_in_one_home_leaves_another_home_free() {
+    let (held_home, free_home) = (Home::new(), Home::new());
+    let held = hold_agent_file_lock_for_test(held_home.path()).unwrap();
+    let write_in = |dir: PathBuf, wait: Duration| {
+        let (sent, answer) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let opened = open_for(&dir, true, Some(wait)).map(drop);
+            let _ = sent.send(opened.map_err(|err| reason_of(&err)));
+        });
+        (writer, answer)
+    };
+    let (same, same_answer) = write_in(held_home.path().to_path_buf(), HEAL_LOCK_WAIT);
+    let same_home = same_answer.recv_timeout(Duration::from_secs(60));
+    let (other, other_answer) = write_in(free_home.path().to_path_buf(), CHARGE_LOCK_WAIT);
+    let other_home = other_answer.recv_timeout(Duration::from_secs(60));
+    drop(held);
+    same.join().unwrap();
+    other.join().unwrap();
+    assert_eq!(same_home, Ok(Err(LOCK_NOT_FREE)));
+    assert_eq!(other_home, Ok(Ok(())));
+}
+
 fn source_from<'a>(source: &'a str, needle: &str) -> &'a str {
     let start = source
         .find(needle)

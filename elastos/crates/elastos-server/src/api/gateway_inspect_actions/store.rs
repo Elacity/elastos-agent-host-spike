@@ -340,7 +340,7 @@ fn write_inspect_action_record_unlocked(
 /// This Home's store lock. The caller holds the returned `Arc` for as long
 /// as it holds the guard, so the lock outlives every writer on the Home.
 fn inspect_action_store_mutex(data_dir: &Path) -> anyhow::Result<Arc<Mutex<()>>> {
-    let key = crate::resource_bridge::canonical_home_key(data_dir);
+    let key = crate::auth_state_files::home_key(data_dir);
     let mut map = INSPECT_ACTION_STORE_LOCKS
         .lock()
         .map_err(|_| anyhow::anyhow!("Inspector action store lock table is poisoned"))?;
@@ -1531,7 +1531,7 @@ mod tests {
             assert!(crate::resource_bridge::agent_plan_authority_is_held(
                 &request_id
             ));
-            crate::api::gateway::seams::set_plan_park_ms(dir.path(), 15_000);
+            crate::api::gateway::seams::set_plan_park_ms(dir.path(), 60_000);
             let _sentinel = crate::resource_bridge::hold_plan_wait_for_test(dir.path())
                 .expect("sentinel permit");
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1541,7 +1541,7 @@ mod tests {
             let parked_requester = requester.to_string();
             let parked_capsule = capsule.to_string();
             let parked_session = session.to_string();
-            std::thread::spawn(move || {
+            let parked = std::thread::spawn(move || {
                 let answer = crate::resource_bridge::tests::park_agent_plan_result_for_test(
                     &home,
                     &parked_id,
@@ -1552,14 +1552,15 @@ mod tests {
                 );
                 let _ = tx.send(answer);
             });
-            let waiting = std::time::Instant::now();
-            while !crate::resource_bridge::plan_park_is_waiting(dir.path()) {
-                assert!(
-                    waiting.elapsed() < std::time::Duration::from_secs(2),
-                    "{status} did not park"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            // Hang bounds only. The park clock is 60s, so an answer inside
+            // 20s still comes from the settle, not from the park running out.
+            assert!(
+                crate::resource_bridge::wait_for_plan_park(
+                    dir.path(),
+                    std::time::Duration::from_secs(20)
+                ),
+                "{status} did not park"
+            );
             if case == "not_sent" {
                 super::super::settle_plan_through_dispatch_for_test(
                     dir.path(),
@@ -1601,8 +1602,11 @@ mod tests {
                 .expect_err("a changed card leaves the plan stale");
                 assert!(error.to_string().contains("stale"), "{error}");
             }
-            let answered = rx.recv_timeout(std::time::Duration::from_secs(2));
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(20));
             crate::api::gateway::seams::set_plan_park_ms(dir.path(), 0);
+            if answered.is_ok() {
+                parked.join().expect("the parked agent thread");
+            }
             let Ok(answer) = answered else {
                 misses.push(format!("{case} did not answer the waiting agent at once"));
                 continue;
@@ -1646,14 +1650,19 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("holder took the store lock");
 
-        // A second writer on Home A waits for the held lock. It signals once
-        // it holds the lock Arc and is about to block on the mutex, so the
-        // wait below is proof the writer is contending, not a timing guess.
+        // A second writer on Home A waits for the held lock. It proves it
+        // reached the contended lock with a failed try on the same mutex
+        // the holder owns, then signals, so the wait below is contention,
+        // not a timing guess.
         let (a_written_tx, a_written_rx) = std::sync::mpsc::channel();
         let (contending_tx, contending_rx) = std::sync::mpsc::channel();
         let second_dir = home_a.path().to_path_buf();
         let second_writer = std::thread::spawn(move || {
             let lock = inspect_action_store_mutex(&second_dir).unwrap();
+            assert!(
+                lock.try_lock().is_err(),
+                "the held store lock must refuse a second try"
+            );
             contending_tx.send(()).unwrap();
             drop(lock);
             write_inspect_action_record(&second_dir, &pending_record("inspect-second")).unwrap();
