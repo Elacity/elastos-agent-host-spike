@@ -437,7 +437,7 @@ fn a_full_span_budget_still_names_the_list_that_follows() {
 #[test]
 fn a_present_the_host_refuses_is_shown_as_more_and_the_reader_continues() {
     let mut state = reader_state(&[(NOTES, b"# kept\n".to_vec()), (TODO, b"second\n".to_vec())]);
-    state.refuse_next_present = true;
+    state.refuse_next_present = Some(bus2_host::ui::ANSWER_DOES_NOT_FIT.into());
     let (outcome, _) = read(state, vec![NOTES, TODO], Duration::from_millis(300));
     assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
     let flat = frames(&outcome)
@@ -448,6 +448,26 @@ fn a_present_the_host_refuses_is_shown_as_more_and_the_reader_continues() {
     assert!(flat.contains("more is not shown"), "{flat}");
     assert!(flat.contains("second"), "{flat}");
     assert!(!flat.contains("kept"), "{flat}");
+}
+
+/// A refusal that is not a limit is a plain line. It does not say "more".
+#[test]
+fn a_present_refused_for_another_reason_is_a_plain_line() {
+    let mut state = reader_state(&[(NOTES, b"# kept\n".to_vec()), (TODO, b"second\n".to_vec())]);
+    state.refuse_next_present = Some("a heading level is 1 to 6".into());
+    let (outcome, _) = read(state, vec![NOTES, TODO], Duration::from_millis(300));
+    assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
+    let flat = frames(&outcome)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        flat.contains("Not shown: this document could not be displayed"),
+        "{flat}"
+    );
+    assert!(!flat.contains("more"), "{flat}");
+    assert!(flat.contains("second"), "{flat}");
 }
 
 /// A control character in the document name is not a limit. The line does not

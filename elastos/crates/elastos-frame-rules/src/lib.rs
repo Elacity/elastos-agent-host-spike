@@ -11,6 +11,8 @@ pub const MAX_ANSWER_BYTES: usize = 48 * 1024;
 pub const MAX_REVOKED: usize = 32;
 
 pub const CONTROL: &str = "a text has a control character other than newline or tab";
+/// The refusal of a document whose encoded answer is over [`MAX_ANSWER_BYTES`].
+pub const ANSWER_DOES_NOT_FIT: &str = "the answer does not fit";
 
 pub fn control_refusal(text: &str) -> Option<&'static str> {
     text.chars()

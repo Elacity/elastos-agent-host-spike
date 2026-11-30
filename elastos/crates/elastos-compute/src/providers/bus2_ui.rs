@@ -336,7 +336,9 @@ pub fn present_blocks(
     }
     let encoded = encode_frame(&out);
     if encoded.is_empty() || encoded.len() > MAX_ANSWER_BYTES {
-        return Err(PresentError::Invalid("the answer does not fit".into()));
+        return Err(PresentError::Invalid(
+            elastos_frame_rules::ANSWER_DOES_NOT_FIT.into(),
+        ));
     }
     Ok(Frame { nodes: out })
 }

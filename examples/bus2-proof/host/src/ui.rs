@@ -11,7 +11,8 @@ use crate::elastos::bus::ui::{Block, Item, Nested, Span};
 use crate::{BusError, HostState};
 
 pub use elastos_frame_rules::{
-    is_image, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS, MAX_TEXT_BYTES,
+    is_image, ANSWER_DOES_NOT_FIT, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS,
+    MAX_TEXT_BYTES,
 };
 
 /// A drawn frame. Images name a grant and a resource, never the bytes.

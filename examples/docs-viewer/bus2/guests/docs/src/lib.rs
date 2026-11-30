@@ -28,11 +28,14 @@ use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::StreamResult;
 
 pub use elastos_frame_rules::{
-    control_refusal, is_image, MAX_BLOCKS, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS, MAX_TEXT_BYTES,
+    control_refusal, is_image, ANSWER_DOES_NOT_FIT, MAX_BLOCKS, MAX_DOCUMENT_BYTES, MAX_ITEMS,
+    MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 /// A name that cannot be shown. The name itself stays out of the line.
 const PLAIN_NOT_SHOWN: &str = "Not shown: the name has a control character";
+/// A present the host refused for a reason that is not a limit.
+const NOT_DISPLAYED: &str = "Not shown: this document could not be displayed";
 
 /// Bytes the guest asks for per read of the stream.
 const READ_BUFFER: usize = 16 * 1024;
@@ -297,7 +300,8 @@ impl Room {
         true
     }
 
-    fn block(&mut self, block: UiBlock) -> Option<UiBlock> {
+    /// `extra` is the text the host adds to this block: an image's resource name.
+    fn block(&mut self, block: UiBlock, extra: usize) -> Option<UiBlock> {
         match block {
             UiBlock::Heading((level, spans)) => self
                 .kept_spans(spans)
@@ -331,9 +335,8 @@ impl Room {
             UiBlock::Rule => Some(UiBlock::Rule),
             UiBlock::Image(image) => {
                 let Image { grant, alt } = image;
-                let (alt, uri) = alt.split_once('\u{1e}').unwrap_or((&alt, ""));
-                let alt = cut_bytes(alt);
-                if uri.len() > MAX_TEXT_BYTES || !self.take_text(alt.len() + uri.len()) {
+                let alt = cut_bytes(&alt);
+                if extra > MAX_TEXT_BYTES || !self.take_text(alt.len() + extra) {
                     return None;
                 }
                 Some(UiBlock::Image(Image { grant, alt }))
@@ -390,13 +393,14 @@ fn push_pending(out: &mut Vec<UiBlock>, room: &mut Room) {
     }
 }
 
-fn fit(blocks: Vec<UiBlock>) -> Vec<UiBlock> {
+/// Each block comes with the text the host adds to it (see [`Room::block`]).
+fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
     if blocks.is_empty() {
         return vec![paragraph("(this document is empty)")];
     }
     let many = blocks.len() > MAX_NODES;
-    let span_total: usize = blocks.iter().map(block_spans).sum();
-    let item_total: usize = blocks.iter().map(block_items).sum();
+    let span_total: usize = blocks.iter().map(|(block, _)| block_spans(block)).sum();
+    let item_total: usize = blocks.iter().map(|(block, _)| block_items(block)).sum();
     let mut reserve = usize::from(many)
         + usize::from(span_total > MAX_SPANS)
         + usize::from(item_total > MAX_ITEMS);
@@ -413,13 +417,13 @@ fn fit(blocks: Vec<UiBlock>) -> Vec<UiBlock> {
     };
     let total = blocks.len();
     let mut out = Vec::new();
-    for (at, block) in blocks.into_iter().enumerate() {
+    for (at, (block, extra)) in blocks.into_iter().enumerate() {
         let left = total - at;
         if left > 1 && out.len() + 1 >= MAX_NODES {
             out.push(more(left));
             break;
         }
-        match room.block(block) {
+        match room.block(block, extra) {
             Some(node) => {
                 out.push(node);
                 push_pending(&mut out, &mut room);
@@ -502,26 +506,28 @@ async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
     for segment in segments(text) {
         match segment {
             Segment::Text(chunk) => match parse_chunk(kind, &chunk) {
-                Ok(parsed) => blocks.extend(parsed),
+                Ok(parsed) => blocks.extend(parsed.into_iter().map(|block| (block, 0))),
                 Err(ModelError::TooLong) => {
                     return Ok(not_shown(uri, "has too many blocks or spans"));
                 }
             },
             Segment::Image { alt, uri: image } => {
                 if control_refusal(&image).is_some() || control_refusal(&alt).is_some() {
-                    blocks.extend([paragraph(PLAIN_NOT_SHOWN)]);
+                    blocks.push((paragraph(PLAIN_NOT_SHOWN), 0));
                     continue;
                 }
-                match read_document(&image).await? {
+                let shown = match read_document(&image).await? {
                     Ok((grant, bytes)) if is_image(&bytes) => {
-                        blocks.push(UiBlock::Image(Image {
-                            grant,
-                            alt: format!("{alt}\u{1e}{image}"),
-                        }));
+                        vec![UiBlock::Image(Image { grant, alt })]
                     }
-                    Ok(_) => blocks.extend(not_shown(&image, "is not an image")),
-                    Err(why) => blocks.extend(not_shown(&image, &why)),
-                }
+                    Ok(_) => not_shown(&image, "is not an image"),
+                    Err(why) => not_shown(&image, &why),
+                };
+                let extra = match shown.as_slice() {
+                    [UiBlock::Image(_)] => image.len(),
+                    _ => 0,
+                };
+                blocks.extend(shown.into_iter().map(|block| (block, extra)));
             }
         }
     }
@@ -541,13 +547,13 @@ impl exports::elastos::bus::lifecycle::Guest for Reader {
                     if matches!(error, BusError::Denied(_)) {
                         return Err(error);
                     }
-                    // A limit stays a "more" line. Any other Invalid, including
-                    // a control character, is a plain not-shown line.
+                    // The answer size is the one limit `fit` cannot see, so
+                    // it stays a "more" line. Any other refusal is plain.
                     let line = match &error {
-                        BusError::Invalid(why) if why.contains("control character") => {
-                            PLAIN_NOT_SHOWN
+                        BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => {
+                            "… more is not shown"
                         }
-                        _ => "… more is not shown",
+                        _ => NOT_DISPLAYED,
                     };
                     ui::present(vec![paragraph(line)]).await?;
                 }
