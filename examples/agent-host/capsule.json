@@ -25,11 +25,24 @@
     {
       "resource": "localhost://UsersAI/self/Documents/*",
       "actions": ["write"]
+    },
+    {
+      "resource": "elastos://model/offers",
+      "actions": ["read"]
+    },
+    {
+      "resource": "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs",
+      "actions": ["execute"]
+    },
+    {
+      "resource": "elastos://model/runs/sha256/*",
+      "actions": ["read"]
     }
   ],
   "resources": {
     "memory_mb": 16,
     "cpu_shares": 10,
-    "gpu": false
+    "gpu": false,
+    "model_tokens": 16000
   }
 }

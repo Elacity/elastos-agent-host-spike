@@ -3999,6 +3999,142 @@ trait ResourceBus {
     ) -> Result<Vec<u8>, BusFailure>;
 }
 
+/// Runtime owns request ids, model authority, and the park between polls.
+/// The guest creates once and keeps the returned run id through a bounded wait.
+#[cfg(any(test, target_arch = "wasm32"))]
+const MODEL_POLL_LIMIT: usize = 120;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_call(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    action: &str,
+    operation: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    let grant = bus
+        .request_grant(resource, action, "Complete the agent's document task")
+        .map_err(|_| "model grant refused")?;
+    if grant.is_empty() {
+        return Err("model grant invalid");
+    }
+    let bytes = serde_json::to_vec(&body).map_err(|_| "model request invalid")?;
+    let reply = bus
+        .invoke(resource, operation, &bytes, &grant)
+        .map_err(|_| "model invoke refused")?;
+    let reply: serde_json::Value =
+        serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
+    if reply["status"] != "ok" || !reply["data"].is_object() {
+        return Err("model provider refused");
+    }
+    Ok(reply["data"].clone())
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_turn(
+    bus: &mut impl ResourceBus,
+    journal: &mut Journal,
+    prompt: &str,
+) -> Result<String, &'static str> {
+    const OFFER: &str = "model:openrouter";
+    let offers = model_call(
+        bus,
+        "elastos://model/offers",
+        "read",
+        "offers_list",
+        serde_json::json!({}),
+    )?;
+    if !offers["offers"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|offer| offer["id"] == OFFER))
+    {
+        return Err("model offer unavailable");
+    }
+    let resource = format!(
+        "elastos://model/offers/sha256/{}/runs",
+        hex_digest(&sha256(OFFER.as_bytes()))
+    );
+    let mut run = model_call(
+        bus,
+        &resource,
+        "execute",
+        "runs_create",
+        serde_json::json!({
+            "offer_id": OFFER,
+            "operation": "text.generate",
+            "input": {"schema": "elastos.model.input.text/v1", "prompt": prompt},
+        }),
+    )?;
+    let run_id = run["run_id"]
+        .as_str()
+        .ok_or("model run id missing")?
+        .to_string();
+    let digest = run_id
+        .strip_prefix("run:sha256:")
+        .ok_or("model run id invalid")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("model run id invalid");
+    }
+    let resource = format!("elastos://model/runs/sha256/{digest}");
+    for poll in 0..=MODEL_POLL_LIMIT {
+        if run["run_id"] != run_id || run["offer_id"] != OFFER {
+            return Err("model run binding changed");
+        }
+        match run["status"].as_str() {
+            Some("completed") => {
+                if run["terminal"]["status"] != "completed" {
+                    return Err("model terminal invalid");
+                }
+                let text = run["terminal"]["output"]["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty() && text.len() <= 4096)
+                    .ok_or("model answer invalid")?
+                    .to_string();
+                admit_assistant(journal, &text);
+                return Ok(text);
+            }
+            Some("prepared" | "running" | "reconciling") if run["terminal"].is_null() => {}
+            _ => return Err("model run failed"),
+        }
+        if poll == MODEL_POLL_LIMIT {
+            return Err("model wait limit reached");
+        }
+        run = model_call(
+            bus,
+            &resource,
+            "read",
+            "runs_get",
+            serde_json::json!({
+                "run_id": run_id,
+            }),
+        )?;
+    }
+    Err("model wait limit reached")
+}
+
+/// The task and answer stay in the guest journal. Runtime receives the same
+/// one-step preview as the planner; the owner still approves the document write.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_document_plan(
+    bus: &mut impl ResourceBus,
+    journal: &mut Journal,
+) -> Result<serde_json::Value, &'static str> {
+    const TASK: &str = "Write a short useful note for the owner. Return only the note text.";
+    const DOCUMENT: &str = "localhost://UsersAI/self/Documents/note.txt";
+    admit_user(journal, TASK);
+    let answer = model_turn(bus, journal, TASK)?;
+    let mut document = empty_journal();
+    if !observe(&mut document, DOCUMENT, 2, "two lines") {
+        return Err("document observation refused");
+    }
+    let edit = propose_edit(&mut document, DOCUMENT, "two lines", &answer, Some(2))?;
+    preview_document_plan(bus, &document, edit)
+}
+
 /// The prepared document edit becomes one typed provider step. The observed
 /// whole file supplies the write bytes; the proposal supplies the path and
 /// replacement. Building this preview has no Bus call and changes no step.
@@ -5195,7 +5331,7 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
         let edit = propose_edit(&mut seen, resource, "two", "three", Some(2)).map_err(|_| {
             elastos::bus::types::BusError::Invalid("a current edit was refused".to_string())
         })?;
-        let plan = preview_document_plan(&mut WasmBus, &seen, edit)
+        let _plan = preview_document_plan(&mut WasmBus, &seen, edit)
             .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
         let step = seen
             .steps
@@ -8468,6 +8604,21 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
             ));
         }
         if journal_written {
+            let plan = model_document_plan(&mut WasmBus, &mut journal)
+                .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
+            if !matches!(
+                append_journal(
+                    &mut WasmBus,
+                    &mut journal,
+                    &mut cursor,
+                    grants.write.as_ref()
+                ),
+                AppendOutcome::Written
+            ) {
+                return Err(elastos::bus::types::BusError::Invalid(
+                    "model answer journal write failed".to_string(),
+                ));
+            }
             // An admitted agent proposes only after its activation journal is
             // stored and read back. It stays up and reads the owner's decision
             // through the same grant. The host parks that read. A refused
@@ -8733,7 +8884,15 @@ struct ManifestDeclaredAsk {
 
 #[cfg(test)]
 fn manifest_resource_refusal(resource: &str) -> Option<&'static str> {
-    if resource == "elastos://inspect/submit_agent_plan" {
+    if resource == "elastos://inspect/submit_agent_plan"
+        || resource == "elastos://model/offers"
+        || resource == "elastos://model/runs/sha256/*"
+        || resource
+            == format!(
+                "elastos://model/offers/sha256/{}/runs",
+                hex_digest(&sha256(b"model:openrouter"))
+            )
+    {
         return None;
     }
     let Some(path) = resource.strip_prefix("localhost://") else {
@@ -9852,6 +10011,264 @@ mod sparks_http {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct ModelBus {
+        manifest: serde_json::Value,
+        replies: std::collections::VecDeque<serde_json::Value>,
+        calls: Vec<(String, serde_json::Value)>,
+        grants: Vec<(String, String)>,
+    }
+
+    fn model_run(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": format!("run:sha256:{}", "a".repeat(64)),
+            "offer_id": "model:openrouter", "status": status,
+        })
+    }
+
+    fn model_answer(text: &str) -> serde_json::Value {
+        let mut run = model_run("completed");
+        run["terminal"] = serde_json::json!({
+            "status": "completed", "output": {"text": text},
+        });
+        run
+    }
+
+    fn model_bus(runs: Vec<serde_json::Value>) -> ModelBus {
+        let mut replies = std::collections::VecDeque::from([
+            serde_json::json!({"offers": [{"id": "model:openrouter"}]}),
+        ]);
+        replies.extend(runs);
+        ModelBus {
+            manifest: serde_json::from_str(include_str!("../capsule.json")).unwrap(),
+            replies,
+            calls: Vec::new(),
+            grants: Vec::new(),
+        }
+    }
+
+    impl ResourceBus for ModelBus {
+        fn request_grant(
+            &mut self,
+            resource: &str,
+            action: &str,
+            _: &str,
+        ) -> Result<String, BusFailure> {
+            self.grants.push((resource.into(), action.into()));
+            let allowed = self.manifest["asks"].as_array().unwrap().iter().any(|ask| {
+                let scope = ask["resource"].as_str().unwrap();
+                (scope == resource
+                    || scope
+                        .strip_suffix('*')
+                        .is_some_and(|prefix| resource.starts_with(prefix)))
+                    && ask["actions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == action)
+            });
+            if !allowed {
+                return Err(BusFailure::Denied);
+            }
+            Ok(format!("grant:{resource}:{action}"))
+        }
+
+        fn invoke(
+            &mut self,
+            resource: &str,
+            operation: &str,
+            body: &[u8],
+            grant: &str,
+        ) -> Result<Vec<u8>, BusFailure> {
+            assert!(grant.starts_with(&format!("grant:{resource}:")));
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            self.calls.push((operation.into(), body));
+            let reply = self
+                .replies
+                .pop_front()
+                .unwrap_or_else(|| model_run("running"));
+            Ok(serde_json::to_vec(&serde_json::json!({"status":"ok", "data":reply})).unwrap())
+        }
+    }
+
+    #[test]
+    fn a4r_manifest_has_model_authority_and_two_run_ceiling() {
+        let mut bus = model_bus(vec![model_run("running"), model_answer("A useful note.")]);
+        model_document_plan(&mut bus, &mut empty_journal()).unwrap();
+        assert_eq!(bus.manifest["resources"]["model_tokens"], 16000);
+        let ceiling = bus.manifest["resources"]["model_tokens"].as_u64().unwrap();
+        assert!(2 * (4096 + 1024 + 4096 / 4) <= ceiling);
+        assert!(3 * (4096 + 1024 + 4096 / 4) > ceiling);
+        assert_eq!(
+            bus.grants
+                .iter()
+                .map(|(_, action)| action.as_str())
+                .collect::<Vec<_>>(),
+            ["read", "execute", "read"]
+        );
+    }
+
+    #[test]
+    fn a4r_model_turn_lists_creates_polls_admits_and_previews_answer() {
+        let mut journal = one_turn();
+        let head = journal.events[0].clone();
+        let mut bus = model_bus(vec![
+            model_run("running"),
+            model_run("running"),
+            model_answer("A useful note."),
+        ]);
+        let plan = model_document_plan(&mut bus, &mut journal).unwrap();
+        assert_eq!(
+            bus.calls
+                .iter()
+                .map(|(op, _)| op.as_str())
+                .collect::<Vec<_>>(),
+            ["offers_list", "runs_create", "runs_get", "runs_get"]
+        );
+        assert_eq!(bus.calls[1].1["offer_id"], "model:openrouter");
+        assert_eq!(bus.calls[1].1["operation"], "text.generate");
+        assert_eq!(
+            bus.calls[1].1["input"]["schema"],
+            "elastos.model.input.text/v1"
+        );
+        assert!(bus.calls[1].1["input"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("note"));
+        assert_eq!(bus.calls[2].1["run_id"], model_run("running")["run_id"]);
+        assert_eq!(bus.calls[3].1, bus.calls[2].1);
+        assert_eq!(
+            bus.grants[2].0,
+            format!("elastos://model/runs/sha256/{}", "a".repeat(64))
+        );
+        assert_eq!(journal.events[0], head);
+        assert_eq!(journal.events.last().unwrap().role, Role::Assistant);
+        assert_eq!(journal.events.last().unwrap().text, "A useful note.");
+        assert_eq!(
+            plan["steps"][0]["request"]["content"],
+            serde_json::json!(b"A useful note.")
+        );
+        assert_eq!(
+            plan["steps"][0]["request"]["path"],
+            "localhost://UsersAI/self/Documents/note.txt"
+        );
+        assert_eq!(plan["steps"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a4r_model_poll_stops_at_the_limit_without_an_answer() {
+        let mut bus = model_bus(vec![model_run("running")]);
+        let mut journal = one_turn();
+        let before = journal.clone();
+        assert_eq!(
+            model_turn(&mut bus, &mut journal, "task"),
+            Err("model wait limit reached")
+        );
+        assert_eq!(bus.calls.len(), 2 + MODEL_POLL_LIMIT);
+        assert_eq!(journal, before);
+    }
+
+    #[test]
+    fn a4r_model_accepts_an_immediate_answer_and_refuses_bad_create_ids() {
+        let mut bus = model_bus(vec![model_answer("Immediate answer.")]);
+        assert_eq!(
+            model_turn(&mut bus, &mut one_turn(), "task").unwrap(),
+            "Immediate answer."
+        );
+        assert_eq!(bus.calls.len(), 2);
+        for id in [
+            "bad",
+            "run:sha256:abc",
+            &format!("run:sha256:{}", "A".repeat(64)),
+        ] {
+            let mut run = model_answer("answer");
+            run["run_id"] = serde_json::json!(id);
+            let mut bus = model_bus(vec![run]);
+            let mut journal = one_turn();
+            let before = journal.clone();
+            assert_eq!(
+                model_turn(&mut bus, &mut journal, "task"),
+                Err("model run id invalid")
+            );
+            assert_eq!(journal, before);
+            assert_eq!(bus.calls.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a4r_manifest_model_patterns_stay_on_the_three_declared_resources() {
+        for resource in [
+            "elastos://model/*",
+            "elastos://model/runs/*",
+            "elastos://model/runs/sha256/*/other",
+            "elastos://model/offers/sha256/other/runs",
+            "https://api.example.com/model",
+        ] {
+            let manifest = asks_document(
+                &serde_json::json!({
+                    "resource": resource, "actions": ["read"],
+                })
+                .to_string(),
+            );
+            assert!(parse_manifest_asks(&manifest).is_err(), "{resource}");
+        }
+    }
+
+    #[test]
+    fn a4r_model_denied_grants_stop_before_the_protected_operation() {
+        for (index, calls) in [(3, 0), (4, 1), (5, 2)] {
+            let mut bus = model_bus(vec![model_run("running"), model_answer("answer")]);
+            bus.manifest["asks"].as_array_mut().unwrap().remove(index);
+            let mut journal = one_turn();
+            let before = journal.clone();
+            assert_eq!(
+                model_turn(&mut bus, &mut journal, "task"),
+                Err("model grant refused")
+            );
+            assert_eq!(bus.calls.len(), calls);
+            assert_eq!(journal, before);
+        }
+    }
+
+    #[test]
+    fn a4r_model_refuses_unlisted_offer_and_invalid_provider_reply() {
+        for reply in [serde_json::json!({"offers": []}), serde_json::Value::Null] {
+            let mut bus = model_bus(vec![]);
+            bus.replies[0] = reply;
+            assert!(model_turn(&mut bus, &mut one_turn(), "task").is_err());
+            assert_eq!(bus.calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a4r_model_refuses_failed_malformed_or_rebound_runs_without_admission() {
+        let mut changed = model_answer("answer");
+        changed["run_id"] = serde_json::json!(format!("run:sha256:{}", "b".repeat(64)));
+        let mut other_offer = model_answer("answer");
+        other_offer["offer_id"] = serde_json::json!("other");
+        let mut bad_terminal = model_answer("answer");
+        bad_terminal["terminal"]["status"] = serde_json::json!("failed");
+        for run in [
+            model_run("failed"),
+            model_run("cancelled"),
+            model_run("settlement_unknown"),
+            model_run("unknown"),
+            model_run("completed"),
+            model_answer(""),
+            model_answer(&"x".repeat(4097)),
+            changed,
+            other_offer,
+            bad_terminal,
+            serde_json::json!({"run_id":"bad"}),
+        ] {
+            let mut bus = model_bus(vec![model_run("running"), run]);
+            let mut journal = one_turn();
+            let before = journal.clone();
+            assert!(model_turn(&mut bus, &mut journal, "task").is_err());
+            assert_eq!(journal, before);
+            assert_eq!(bus.calls.len(), 3);
+        }
+    }
 
     #[derive(Default)]
     struct PlanBus {
@@ -21276,13 +21693,25 @@ mod tests {
             .unwrap_or_else(|reason| panic!("the manifest asks are refused: {reason}"));
         assert_eq!(
             asks.len(),
-            3,
-            "the manifest lists journal, submit and document asks"
+            6,
+            "the manifest lists journal, submit, document and three model asks"
         );
         assert_eq!(asks[1].resource, "elastos://inspect/submit_agent_plan");
         assert_eq!(asks[1].actions, ["write"]);
         assert_eq!(asks[2].resource, "localhost://UsersAI/self/Documents/*");
         assert_eq!(asks[2].actions, ["write"]);
+        assert_eq!(asks[3].resource, "elastos://model/offers");
+        assert_eq!(asks[3].actions, ["read"]);
+        assert_eq!(
+            asks[4].resource,
+            format!(
+                "elastos://model/offers/sha256/{}/runs",
+                hex_digest(&sha256(b"model:openrouter"))
+            )
+        );
+        assert_eq!(asks[4].actions, ["execute"]);
+        assert_eq!(asks[5].resource, "elastos://model/runs/sha256/*");
+        assert_eq!(asks[5].actions, ["read"]);
         let ask = &asks[0];
         (ask.resource.clone(), ask.actions.clone())
     }

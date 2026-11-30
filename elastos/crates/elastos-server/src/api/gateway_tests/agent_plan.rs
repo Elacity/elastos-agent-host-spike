@@ -1391,7 +1391,19 @@ fn real_submit(dir: &Path, owner: &str, agent: &str, now: u64) -> serde_json::Va
         "../../../../../../examples/agent-host/capsule.json"
     ))
     .unwrap();
-    assert_eq!(manifest.asks.len(), 3);
+    assert_eq!(manifest.asks.len(), 6);
+    assert_eq!(
+        serde_json::to_value(&manifest.asks).unwrap(),
+        json!([
+            {"resource": "localhost://UsersAI/self/.AppData/Agents/agent-host/*", "actions": ["write", "read"]},
+            {"resource": "elastos://inspect/submit_agent_plan", "actions": ["write"]},
+            {"resource": "localhost://UsersAI/self/Documents/*", "actions": ["write"]},
+            {"resource": "elastos://model/offers", "actions": ["read"]},
+            {"resource": "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs", "actions": ["execute"]},
+            {"resource": "elastos://model/runs/sha256/*", "actions": ["read"]}
+        ])
+    );
+    assert_eq!(manifest.resources.model_tokens, Some(16000));
     let step = serde_json::from_str::<serde_json::Value>(REAL_STEP).unwrap();
     submit_with_bounds(
         dir,
