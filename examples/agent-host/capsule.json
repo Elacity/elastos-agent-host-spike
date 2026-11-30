@@ -2,7 +2,7 @@
   "schema": "elastos.capsule/v1",
   "name": "agent-host",
   "version": "0.1.0",
-  "description": "Agent Host journal and document plan guest. It asks for write and read on its own task journal, and write on the exact Runtime plan submit resource. The document plan waits for owner approval. No Home icon.",
+  "description": "Agent Host journal and document plan guest. It asks for write and read on its own task journal, write on the exact Runtime plan submit resource, read on the model offers list, execute on the model run create resource, and read on model runs. The document plan waits for owner approval. Model turns are capped at 100352 tokens, two hosted runs. No Home icon.",
   "author": "local-development",
   "role": "app",
   "agent": {"kind": "agent"},

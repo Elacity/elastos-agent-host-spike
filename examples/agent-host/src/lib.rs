@@ -4161,6 +4161,10 @@ fn model_turn_after_offers(
                     .as_str()
                     .filter(|text| !text.trim().is_empty() && text.len() <= 4096)
                     .ok_or("model answer invalid")?
+                    // Trim before the emptiness verdict and before the note
+                    // cap, so leading whitespace can never survive into a
+                    // blank preview prefix.
+                    .trim()
                     .to_string();
                 admit_assistant(journal, &text);
                 return Ok(text);
@@ -8795,9 +8799,7 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
                 // A failure after the run dispatched is named and submits no
                 // plan: the guest stays up without proposing a default edit.
                 Err(reason) => {
-                    return Err(elastos::bus::types::BusError::Invalid(
-                        reason.to_string(),
-                    ));
+                    return Err(elastos::bus::types::BusError::Invalid(reason.to_string()));
                 }
             };
             // An admitted agent proposes only after its activation journal is
@@ -10314,10 +10316,7 @@ mod tests {
             if reply["status"] == "error" {
                 Ok(serde_json::to_vec(&reply).unwrap())
             } else {
-                Ok(
-                    serde_json::to_vec(&serde_json::json!({"status":"ok", "data":reply}))
-                        .unwrap(),
-                )
+                Ok(serde_json::to_vec(&serde_json::json!({"status":"ok", "data":reply})).unwrap())
             }
         }
     }
@@ -10325,7 +10324,9 @@ mod tests {
     #[test]
     fn a4r_manifest_has_model_authority_and_two_run_ceiling() {
         let mut bus = model_bus(vec![model_run("running"), model_answer("A useful note.")]);
-        assert!(model_document_plan(&mut bus, &mut empty_journal()).unwrap().is_some());
+        assert!(model_document_plan(&mut bus, &mut empty_journal())
+            .unwrap()
+            .is_some());
         assert_eq!(bus.manifest["resources"]["model_tokens"], 100352);
         let ceiling = bus.manifest["resources"]["model_tokens"].as_u64().unwrap();
         assert!(2 * (32768 + 1024 + 65536 / 4) <= ceiling);
@@ -10348,7 +10349,9 @@ mod tests {
             model_run("running"),
             model_answer("A useful note."),
         ]);
-        let plan = model_document_plan(&mut bus, &mut journal).unwrap().unwrap();
+        let plan = model_document_plan(&mut bus, &mut journal)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             bus.calls
                 .iter()
@@ -10368,9 +10371,25 @@ mod tests {
             .contains("note"));
         assert_eq!(bus.calls[2].1["run_id"], model_run("running")["run_id"]);
         assert_eq!(bus.calls[3].1, bus.calls[2].1);
+        // The poll grant is asked exactly once, right before the first
+        // `runs_get`, and the full ordered list shows no further grant even
+        // though this turn polls twice.
         assert_eq!(
-            bus.grants[2].0,
-            format!("elastos://model/runs/sha256/{}", "a".repeat(64))
+            bus.grants
+                .iter()
+                .map(|(resource, action)| (resource.as_str(), action.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("elastos://model/offers", "read"),
+                (
+                    "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs",
+                    "execute"
+                ),
+                (
+                    "elastos://model/runs/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "read"
+                ),
+            ]
         );
         assert_eq!(journal.events[0], head);
         assert_eq!(journal.events.last().unwrap().role, Role::Assistant);
@@ -10558,7 +10577,9 @@ mod tests {
     fn a4r_model_turn_admits_the_task_before_the_answer() {
         let mut bus = model_bus(vec![model_answer("Immediate answer.")]);
         let mut journal = one_turn();
-        assert!(model_document_plan(&mut bus, &mut journal).unwrap().is_some());
+        assert!(model_document_plan(&mut bus, &mut journal)
+            .unwrap()
+            .is_some());
         let told = without_refusal_records(&journal.events);
         let second_last = told.len() - 2;
         assert_eq!(told[second_last].role, Role::User);
@@ -10661,11 +10682,15 @@ mod tests {
         let answer = "x".repeat(4000);
         let mut bus = model_bus(vec![model_answer(&answer)]);
         let mut journal = one_turn();
-        let plan = model_document_plan(&mut bus, &mut journal).unwrap().unwrap();
+        let plan = model_document_plan(&mut bus, &mut journal)
+            .unwrap()
+            .unwrap();
         assert_eq!(journal.events.last().unwrap().text, answer);
-        // The run completed inside `runs_create`, so no poll read was asked.
+        // The run completed inside `runs_create`, so the poll read was never
+        // asked: the whole grant list is exactly the offers read and the run
+        // execute, with no trailing poll read.
         assert_eq!(
-            bus.grants[..2]
+            bus.grants
                 .iter()
                 .map(|(_, action)| action.as_str())
                 .collect::<Vec<_>>(),
