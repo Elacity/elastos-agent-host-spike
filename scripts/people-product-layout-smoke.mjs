@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
 import { createServer } from "node:http";
-import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+import { productSmokeLaunchOptions, requireProductSmokePlaywright, armSmokeDeadline, parsePositiveMs, runWithBrowserCrashRetry, SmokeAssertionError } from "./product-smoke-browser.mjs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverySummary } from "./lib/people-discovery-fixture.mjs";
@@ -17,7 +18,7 @@ const SHOTS_DIR = process.env.PEOPLE_SHOTS_DIR || "/tmp/people-pages-shots";
 
 function assert(condition, message, details = undefined) {
   if (!condition) {
-    throw new Error(`${message}${details ? `\n${JSON.stringify(details, null, 2)}` : ""}`);
+    throw new SmokeAssertionError(`${message}${details ? `\n${JSON.stringify(details, null, 2)}` : ""}`);
   }
 }
 
@@ -889,36 +890,86 @@ async function runScenario(page, port, scenario, width, trace) {
   throw new Error(`unknown People smoke scenario: ${scenario}`);
 }
 
+// The retry re-runs the whole journey, so per-attempt counters start from zero.
+function resetTrace(trace) {
+  trace.discoveryRefreshes = 0;
+  trace.discoveryToggles = 0;
+  trace.discoveryRequests = 0;
+  trace.profileAttempts = 0;
+  trace.removalTargets.length = 0;
+}
+
+function smokeDeadlineMs(env) {
+  const named = env.PEOPLE_SMOKE_DEADLINE_MS;
+  if (named === undefined || named.trim() === "") return null;
+  return parsePositiveMs(named, "PEOPLE_SMOKE_DEADLINE_MS");
+}
+
 async function main() {
+  const deadlineMs = smokeDeadlineMs(process.env);
   const { server, trace } = await startServer();
   const port = server.address().port;
-  const profile = await mkdtemp(join(tmpdir(), "elastos-people-layout-"));
-  const context = await chromium.launchPersistentContext(profile, {
-    ...productSmokeLaunchOptions(),
-    headless: true,
-    viewport: { width: 1280, height: 900 },
+  // The deadline handler needs whatever browser and profile the current
+  // attempt holds, so they are tracked here and cleared as teardown proceeds.
+  const active = { context: null, profile: null };
+  const deadlineTimer = deadlineMs === null ? null : armSmokeDeadline(deadlineMs, {
+    killBrowser: () => active.context?.browser()?.process()?.kill("SIGKILL"),
+    closeServer: () => {
+      server.closeAllConnections?.();
+      server.close();
+    },
+    removeProfile: () => {
+      if (active.profile) rmSync(active.profile, { recursive: true, force: true });
+    },
+    log: (message) => console.error(`${message} People smoke deadline PEOPLE_SMOKE_DEADLINE_MS=${deadlineMs}.`),
   });
-  const page = context.pages()[0] || await context.newPage();
   try {
-    await assertPhoneScenario(page, port);
-    for (const width of [375, 1280]) {
-      await runScenario(page, port, "first-run", width);
-      await runScenario(page, port, "ready-off", width);
-      await runScenario(page, port, "visible", width, trace);
-      await runScenario(page, port, "profile-failure", width);
-      await runScenario(page, port, "remove-confirmation", width, trace);
-    }
-    assert(trace.discoveryRefreshes === 2, "People smoke changed Public refresh count", trace);
-    assert(trace.discoveryToggles === 2, "People smoke changed Public toggle count", trace);
-    assert(trace.discoveryRequests === 2, "People smoke changed Public request count", trace);
-    assert(trace.profileAttempts === 4, "People smoke changed Profile attempt count", trace);
-    assert(trace.removalTargets.length === 4, "People smoke changed removal attempt count", trace);
-    console.log(`PASS People, Profile and Public pages: first run, Public, retry, exact contact confirmation, layout; screenshots in ${SHOTS_DIR}`);
+    await runWithBrowserCrashRetry(async (markCrashed) => {
+      resetTrace(trace);
+      const profile = await mkdtemp(join(tmpdir(), "elastos-people-layout-"));
+      active.profile = profile;
+      const context = await chromium.launchPersistentContext(profile, {
+        ...productSmokeLaunchOptions(),
+        headless: true,
+        viewport: { width: 1280, height: 900 },
+      });
+      active.context = context;
+      try {
+        const page = context.pages()[0] || await context.newPage();
+        page.on("crash", markCrashed);
+        await assertPhoneScenario(page, port);
+        for (const width of [375, 1280]) {
+          await runScenario(page, port, "first-run", width);
+          await runScenario(page, port, "ready-off", width);
+          await runScenario(page, port, "visible", width, trace);
+          await runScenario(page, port, "profile-failure", width);
+          await runScenario(page, port, "remove-confirmation", width, trace);
+        }
+        assert(trace.discoveryRefreshes === 2, "People smoke changed Public refresh count", trace);
+        assert(trace.discoveryToggles === 2, "People smoke changed Public toggle count", trace);
+        assert(trace.discoveryRequests === 2, "People smoke changed Public request count", trace);
+        assert(trace.profileAttempts === 4, "People smoke changed Profile attempt count", trace);
+        assert(trace.removalTargets.length === 4, "People smoke changed removal attempt count", trace);
+      } catch (error) {
+        // A crashed or hung browser cannot close cleanly; the original
+        // failure must reach the retry logic untouched.
+        await context.close().catch(() => {});
+        await rm(profile, { recursive: true, force: true }).catch(() => {});
+        active.context = null;
+        active.profile = null;
+        throw error;
+      }
+      await context.close();
+      await rm(profile, { recursive: true, force: true });
+      active.context = null;
+      active.profile = null;
+    });
   } finally {
-    await context.close();
+    clearTimeout(deadlineTimer);
+    server.closeAllConnections?.();
     server.close();
-    await rm(profile, { recursive: true, force: true });
   }
+  console.log(`PASS People, Profile and Public pages: first run, Public, retry, exact contact confirmation, layout; screenshots in ${SHOTS_DIR}`);
 }
 
 main().catch((error) => {

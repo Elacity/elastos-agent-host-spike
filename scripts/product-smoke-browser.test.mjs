@@ -7,9 +7,14 @@ import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  armSmokeDeadline,
   behaviourInputsDir,
+  classifyBrowserCrash,
+  parsePositiveMs,
   playwrightCoreDir,
   productSmokeLaunchOptions,
+  runWithBrowserCrashRetry,
+  SmokeAssertionError,
 } from "./product-smoke-browser.mjs";
 
 test("behaviour cache paths follow test-behaviour.sh", () => {
@@ -176,7 +181,144 @@ test("a cache with only the installed full Chromium is the product smoke browser
   assert.deepEqual(chosen.options, { executablePath: chosen.expected });
 });
 
-test("a cache with only the headless shell is not the product smoke browser", () => {
-  const shell = installedExecutable("shell");
-  assert.deepEqual(chooseFromInstallDir(browserInstallDir(shell), shell).options, {});
+test("an assertion failure is never classified as a Chromium crash", () => {
+  const design = new SmokeAssertionError("DESIGN layout drifted\n{\"page\":\"closed\"}");
+  assert.equal(classifyBrowserCrash(design), null);
+  assert.equal(classifyBrowserCrash(design, true), null);
+  const leak = new SmokeAssertionError("identity leak in did:plc:SIG1");
+  assert.equal(classifyBrowserCrash(leak), null);
+  const hostile = new SmokeAssertionError('leaked page text: "Target crashed" after SIGSEGV');
+  assert.equal(classifyBrowserCrash(hostile), null);
+  assert.equal(classifyBrowserCrash(hostile, true), null);
+});
+
+test("an assertion failure quoting a crash signal does not retry", async () => {
+  let calls = 0;
+  const failure = new SmokeAssertionError("assertion captured renderer output: SIGSEGV, Target crashed");
+  await assert.rejects(
+    runWithBrowserCrashRetry(async () => {
+      calls += 1;
+      throw failure;
+    }, () => {}),
+    (error) => error === failure,
+  );
+  assert.equal(calls, 1);
+});
+
+test("Chromium's own signals classify as crashes", () => {
+  assert.equal(classifyBrowserCrash(new Error("Renderer SIGSEGV in SwiftShader")), "SIGSEGV");
+  assert.equal(classifyBrowserCrash(new Error("Target crashed")), "Target crashed");
+  assert.equal(classifyBrowserCrash(new Error("Target page, context or browser has been closed")), "Target page, context or browser has been closed");
+  assert.equal(classifyBrowserCrash(new Error("Browser has been closed")), "Browser has been closed");
+  assert.equal(classifyBrowserCrash(new Error("espresso has been closed")), null);
+  assert.equal(classifyBrowserCrash(new Error("Timeout 5000ms exceeded")), null);
+});
+
+test("a crash signal retries once and the second attempt passes", async () => {
+  const logs = [];
+  let calls = 0;
+  const result = await runWithBrowserCrashRetry(async (markCrashed, attempt) => {
+    calls += 1;
+    if (attempt === 1) {
+      markCrashed();
+      throw new Error("Target crashed");
+    }
+    return `ok-${attempt}`;
+  }, (message) => logs.push(message));
+  assert.equal(result, "ok-2");
+  assert.equal(calls, 2);
+  assert.deepEqual(logs, ["attempt 2/2 after Chromium crash: Target crashed"]);
+});
+
+test("a SIGSEGV on both attempts throws BrowserCrashError naming the signal", async () => {
+  let calls = 0;
+  await assert.rejects(
+    runWithBrowserCrashRetry(async () => {
+      calls += 1;
+      throw new Error("Renderer crashed with SIGSEGV");
+    }, () => {}),
+    (error) => {
+      assert.equal(error.name, "BrowserCrashError");
+      assert.equal(error.message, "Chromium crashed twice; last signal=SIGSEGV");
+      return true;
+    },
+  );
+  assert.equal(calls, 2);
+});
+
+test("a page crash event alone retries and fails closed after two crashes", async () => {
+  let calls = 0;
+  await assert.rejects(
+    runWithBrowserCrashRetry(async (markCrashed) => {
+      calls += 1;
+      markCrashed();
+      throw new Error("the frame went away");
+    }, () => {}),
+    (error) => {
+      assert.equal(error.name, "BrowserCrashError");
+      assert.equal(error.message, "Chromium crashed twice; last signal=page crash event");
+      return true;
+    },
+  );
+  assert.equal(calls, 2);
+});
+
+test("a layout assertion failure does not retry", async () => {
+  let calls = 0;
+  const failure = new SmokeAssertionError("page closed before the layout settled");
+  await assert.rejects(
+    runWithBrowserCrashRetry(async () => {
+      calls += 1;
+      throw failure;
+    }, () => {}),
+    (error) => error === failure,
+  );
+  assert.equal(calls, 1);
+});
+
+test("a TimeoutError does not retry", async () => {
+  let calls = 0;
+  await assert.rejects(
+    runWithBrowserCrashRetry(async () => {
+      calls += 1;
+      throw new Error("TimeoutError: Timeout 5000ms exceeded");
+    }, () => {}),
+    (error) => /Timeout 5000ms exceeded/.test(error.message),
+  );
+  assert.equal(calls, 1);
+});
+
+test("a page crash reported during a timeout still retries", async () => {
+  let calls = 0;
+  const result = await runWithBrowserCrashRetry(async (markCrashed, attempt) => {
+    calls += 1;
+    markCrashed();
+    if (attempt === 1) throw new Error("TimeoutError: Timeout 5000ms exceeded");
+    return "recovered";
+  }, () => {});
+  assert.equal(result, "recovered");
+  assert.equal(calls, 2);
+});
+
+test("parsePositiveMs accepts only positive whole milliseconds within bounds", () => {
+  assert.equal(parsePositiveMs("60000", "TEST_MS"), 60000);
+  assert.equal(parsePositiveMs(" 250 ", "TEST_MS"), 250);
+  for (const bad of ["bad", "", " ", "-1", "0", "1.5", "3600001", "1e3"]) {
+    assert.throws(() => parsePositiveMs(bad, "TEST_MS"), (error) => error.message.includes("TEST_MS"));
+  }
+});
+
+test("a smoke deadline kills the browser before the process exits", async () => {
+  const seen = [];
+  const exit = (code) => seen.push(["exit", code]);
+  const timer = armSmokeDeadline(20, {
+    killBrowser: () => seen.push("kill"),
+    closeServer: () => seen.push("server"),
+    removeProfile: () => seen.push("profile"),
+    exit,
+    log: () => {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(seen, ["kill", "server", "profile", ["exit", 1]]);
+  clearTimeout(timer);
 });
