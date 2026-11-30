@@ -54,7 +54,6 @@
 //!   derived from it and wraps the agent's own data key under that.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
@@ -486,7 +485,7 @@ fn protection_is_sound(agent: &StoredAgent) -> bool {
 /// One agent writer mutex per Home in this process, keyed like the auth
 /// mutexes. A writer held in one Home does not use up another Home's bounded
 /// lock wait. Each mutex is leaked so a held guard can be `'static`.
-static AGENT_WRITE: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+static AGENT_WRITE: crate::auth_state_files::HomeMutexes = OnceLock::new();
 
 thread_local! {
     static AGENT_FILE_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
@@ -685,14 +684,9 @@ fn lock_the_agents_file(path: &Path, wait: Option<Duration>) -> anyhow::Result<F
 }
 
 fn agent_process_mutex(data_dir: &Path) -> MutexGuard<'static, ()> {
-    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let home: &'static Mutex<()> = *AGENT_WRITE
-        .get_or_init(|| Mutex::new(HashMap::new()))
+    crate::auth_state_files::home_mutex(&AGENT_WRITE, data_dir)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(key)
-        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))));
-    home.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn acquire_agent_lock_for(

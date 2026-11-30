@@ -13,12 +13,33 @@ use std::io::{ErrorKind, Write};
 use anyhow::{anyhow, Context};
 use serde::Serialize;
 
-#[cfg(test)]
 use std::collections::HashMap;
-#[cfg(test)]
 use std::path::PathBuf;
-#[cfg(test)]
 use std::sync::{Mutex, OnceLock};
+
+/// Per-Home mutexes for one process: one map of them per caller.
+pub(crate) type HomeMutexes = OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>>;
+
+/// This Home's mutex in `locks`, keyed by the canonical data folder. It is
+/// leaked so a held guard can be `'static`. A process that opens many Homes,
+/// as the test suite does, keeps one Home's writers out of another's queue.
+pub(crate) fn home_mutex(locks: &'static HomeMutexes, data_dir: &Path) -> &'static Mutex<()> {
+    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let mut homes = locks
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *homes
+        .entry(key)
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+/// The auth-state mutation mutex of one Home. The state file lock is still
+/// taken under it.
+pub(crate) fn auth_state_mutation_lock(data_dir: &Path) -> &'static Mutex<()> {
+    static LOCKS: HomeMutexes = OnceLock::new();
+    home_mutex(&LOCKS, data_dir)
+}
 
 #[cfg(not(unix))]
 fn unsupported_on_this_platform() -> anyhow::Error {
@@ -551,5 +572,36 @@ mod tests {
         super::write_secret_bytes_atomic(&path, b"{\"ok\":true}").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"{\"ok\":true}");
         assert!(!elastos_identity::object_helper_process());
+    }
+
+    /// An auth-state mutation held in one Home leaves another Home's
+    /// mutation free, and the held Home's own mutation waits for it. With one
+    /// process mutex for every Home, each Home's sign-in writes queued behind
+    /// every other Home's. The 60 s receive only bounds a hang on the old code.
+    #[test]
+    fn a_held_auth_mutation_in_one_home_leaves_another_home_free() {
+        use std::sync::mpsc::{channel, TryRecvError};
+        let (held_home, free_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let held = super::auth_state_mutation_lock(held_home.path())
+            .lock()
+            .unwrap();
+        let mutate = |dir: std::path::PathBuf| {
+            let (sent, answer) = channel();
+            let writer = std::thread::spawn(move || {
+                let done = crate::auth::set_guest_registration_enabled(&dir, true, 20);
+                let _ = sent.send(done.map(drop).map_err(|err| err.to_string()));
+            });
+            (writer, answer)
+        };
+        let (same, same_answer) = mutate(held_home.path().to_path_buf());
+        let (other, other_answer) = mutate(free_home.path().to_path_buf());
+        let other_home = other_answer.recv_timeout(std::time::Duration::from_secs(60));
+        let same_while_held = same_answer.try_recv();
+        drop(held);
+        same.join().unwrap();
+        other.join().unwrap();
+        assert_eq!(other_home, Ok(Ok(())));
+        assert_eq!(same_while_held, Err(TryRecvError::Empty));
+        assert_eq!(same_answer.recv(), Ok(Ok(())));
     }
 }

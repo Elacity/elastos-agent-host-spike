@@ -182,7 +182,6 @@ const MAX_MIGRATION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PRINCIPAL_ROOT_SCAN_PROBE_BYTES: u64 =
     MAX_MIGRATION_TOTAL_BYTES + MAX_MIGRATION_OBJECT_BYTES;
 
-static AUTH_STATE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static AUDIT_CHAIN_ACTIVATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
     OnceLock::new();
 static PRINCIPAL_ROOT_OBJECT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
@@ -444,10 +443,6 @@ fn maybe_inject_principal_root_migration_indexed_fault(
         let _ = (data_dir, stage, index);
     }
     Ok(())
-}
-
-fn auth_state_mutation_lock() -> &'static Mutex<()> {
-    AUTH_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// One mutex per Home. The mutex is leaked so a held guard can be `'static`.
@@ -4799,7 +4794,7 @@ fn mutate_auth_state<T>(
     data_dir: &Path,
     mutation: impl FnOnce(&mut AuthState) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let _guard = auth_state_mutation_lock()
+    let _guard = crate::auth_state_files::auth_state_mutation_lock(data_dir)
         .lock()
         .map_err(|_| anyhow!("auth state mutation lock poisoned"))?;
     let lock = lock_auth_state_file(open_auth_state_lock(data_dir)?)?;
