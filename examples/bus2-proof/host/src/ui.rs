@@ -13,7 +13,7 @@ use crate::{BusError, HostState};
 
 pub use elastos_frame_rules::{
     is_image, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES,
-    MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_SPANS, MAX_TEXT_BYTES,
+    MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_REVOKED, MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 /// A drawn frame. Images name a grant and a resource, never the bytes.
@@ -98,10 +98,68 @@ pub fn check_document(state: &HostState, document: &[Block]) -> Result<Frame, Bu
         nodes.push(check_block(state, block, 1, &mut counts)?);
     }
     let frame = Frame { nodes };
-    if serde_json::to_vec(&frame).is_ok_and(|answer| answer.len() > MAX_ANSWER_BYTES) {
+    // The Runtime answers Home in its own wire shape: `kind` tags, no grant
+    // id. That is the byte count the 48 KiB bound rules, so measure it.
+    let answer = wire_answer(&frame);
+    if answer.is_empty() || answer.len() > MAX_ANSWER_BYTES {
         return Err(BusError::Invalid(ANSWER_DOES_NOT_FIT.into()));
     }
     Ok(frame)
+}
+
+/// The frame as the Runtime's `encode_frame` sends it: `kind` on every node,
+/// `style` and `text` on every span, and an image with no grant id.
+fn wire_answer(frame: &Frame) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "nodes": frame.nodes.iter().map(wire_node).collect::<Vec<_>>()
+    }))
+    .unwrap_or_default()
+}
+
+fn wire_node(node: &Node) -> serde_json::Value {
+    match node {
+        Node::Heading { level, spans } => serde_json::json!({
+            "kind": "heading",
+            "level": level,
+            "spans": wire_spans(spans),
+        }),
+        Node::Paragraph { spans } => {
+            serde_json::json!({ "kind": "paragraph", "spans": wire_spans(spans) })
+        }
+        Node::Code { text } => serde_json::json!({ "kind": "code", "text": text }),
+        Node::Quote { paragraphs } => serde_json::json!({
+            "kind": "quote",
+            "paragraphs": paragraphs.iter().map(|spans| wire_spans(spans)).collect::<Vec<_>>(),
+        }),
+        Node::List { ordered, items } => serde_json::json!({
+            "kind": "list",
+            "ordered": ordered,
+            "items": items.iter().map(wire_item).collect::<Vec<_>>(),
+        }),
+        Node::Rule => serde_json::json!({ "kind": "rule" }),
+        Node::Image { resource, alt, .. } => serde_json::json!({
+            "kind": "image",
+            "resource": resource,
+            "alt": alt,
+            "empty": false,
+        }),
+    }
+}
+
+fn wire_spans(spans: &[Piece]) -> Vec<serde_json::Value> {
+    spans
+        .iter()
+        .map(|piece| serde_json::json!({ "style": piece.style, "text": piece.text }))
+        .collect()
+}
+
+fn wire_item(item: &ListItem) -> serde_json::Value {
+    match item {
+        ListItem::Spans(spans) => serde_json::json!({ "spans": wire_spans(spans) }),
+        ListItem::Blocks(blocks) => {
+            serde_json::json!({ "blocks": blocks.iter().map(wire_node).collect::<Vec<_>>() })
+        }
+    }
 }
 
 fn check_block(

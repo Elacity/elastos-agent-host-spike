@@ -226,12 +226,20 @@ async function launchWalletConnectorFromTrustedSource(context, target) {
   }
 }
 
+let shownV2App = "";
+
+function showV2App(id) {
+  shownV2App = typeof id === "string" ? id : "";
+  if (shownV2App) homeV2Frame.dataset.app = shownV2App;
+  else delete homeV2Frame.dataset.app;
+}
+
 function retireLaunchedAppContext(homeToken) {
   const context = launchedAppContexts.get(homeToken);
   if (!context) {
     return false;
   }
-  cancelBrowserAuthorityRenewalsForToken(homeToken);
+  if (context.capsuleId && context.capsuleId === shownV2App) showV2App("");
   cancelFrameRenewal(context);
   cancelLibraryPicker(context);
   homeClipboardHost.retireFrame(context.clipboardState);
@@ -249,6 +257,7 @@ function clearLaunchedAppContexts() {
   }
   launchedAppContexts.clear();
   homeExternalLinkPrompt.clear();
+  showV2App("");
 }
 
 function cancelFrameRenewal(context) {
@@ -576,6 +585,7 @@ async function launchHomeTarget(target, query = {}) {
     method: "POST",
     body: JSON.stringify(body),
   });
+  const capsuleId = typeof launched?.capsule_id === "string" ? launched.capsule_id : "";
   if (launched?.attach_kind === "iframe") {
     rememberLaunchedAppContext(launched, readBackgroundImage);
     if (pickerOwner) {
@@ -588,7 +598,10 @@ async function launchHomeTarget(target, query = {}) {
       launchedAppContexts.get(token).pickerOwner = pickerOwner;
     }
   }
-  return launched;
+  // A component app draws in the v2 frame. An iframe launch, a renewal, and
+  // a launch with no capsule id leave the frame that is already showing.
+  // Closing that app clears it.
+  if (launched?.attach_kind === "component" && capsuleId) showV2App(capsuleId);
 }
 
 function homeGuiActive() {
@@ -999,6 +1012,7 @@ function rememberLaunchedAppContext(launched, readBackgroundImage) {
       inFlight: false,
       requestIds: new Set(),
     },
+    capsuleId: typeof launched.capsule_id === "string" ? launched.capsule_id : "",
   });
 }
 

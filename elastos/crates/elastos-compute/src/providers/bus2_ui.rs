@@ -582,7 +582,9 @@ pub fn image_grant_ids(frame: &Frame) -> Vec<String> {
                         }
                     }
                 }
-                Block::Image { grant, empty, .. } if !empty && !grant.is_empty() => {
+                Block::Image { grant, empty, .. }
+                    if !empty && !grant.is_empty() && ids.iter().all(|id| id != grant) =>
+                {
                     ids.push(grant.clone());
                 }
                 _ => {}
@@ -820,6 +822,11 @@ fn clean_item(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
     if let Some(spans) = object.get("spans") {
         return Some(json!({ "spans": clean_spans(spans, caps)? }));
     }
+    // `present_blocks` refuses a list item's blocks at the depth cap even
+    // when the list is empty, so the cleaned route refuses them too.
+    if depth == MAX_DEPTH {
+        return None;
+    }
     let blocks = object.get("blocks")?.as_array()?;
     let mut nested = Vec::new();
     for block in blocks {
@@ -916,6 +923,48 @@ mod tests {
         let fits = vec![Vec::new(); MAX_QUOTE_PARAGRAPHS];
         let frame = present_blocks(vec![Block::Quote { paragraphs: fits }], &book, 0).unwrap();
         assert_eq!(frame.nodes.len(), 1);
+        // The cleaned route holds the same cap: one paragraph over refuses
+        // the whole answer, the cap exactly passes.
+        let over = json!({
+            "nodes": [{
+                "kind": "quote",
+                "paragraphs": vec![Vec::<Value>::new(); MAX_QUOTE_PARAGRAPHS + 1],
+            }],
+        });
+        let bytes = serde_json::to_vec(&over).unwrap();
+        assert!(accept_frame(&bytes, 48 * 1024).is_empty());
+        let answer = encode_frame(&frame.nodes);
+        assert_eq!(accept_frame(&answer, 48 * 1024).len(), 1);
+    }
+
+    #[test]
+    fn a_nested_list_at_the_depth_cap_holds_no_blocks() {
+        let deep = json!({
+            "nodes": [{
+                "kind": "list",
+                "ordered": false,
+                "items": [{
+                    "blocks": [{
+                        "kind": "list",
+                        "ordered": false,
+                        "items": [{ "blocks": [] }],
+                    }],
+                }],
+            }],
+        });
+        let bytes = serde_json::to_vec(&deep).unwrap();
+        assert!(accept_frame(&bytes, 48 * 1024).is_empty());
+    }
+
+    #[test]
+    fn one_grant_across_two_images_names_one_grant() {
+        let frame = Frame {
+            nodes: vec![
+                Block::image("g1", "localhost://Users/self/Pictures/a.png"),
+                Block::image("g1", "localhost://Users/self/Pictures/b.png"),
+            ],
+        };
+        assert_eq!(image_grant_ids(&frame), vec!["g1".to_string()]);
     }
 
     #[test]

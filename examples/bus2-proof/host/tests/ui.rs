@@ -3,9 +3,10 @@ mod common;
 
 use std::time::Duration;
 
+use bus2_host::elastos::bus::types::InvokeRequest;
 use bus2_host::elastos::bus::ui::{Block, Image, Item, Nested, Span};
-use bus2_host::objects::request_grant;
-use bus2_host::ui::{check_document, note_read, revoke, MAX_QUOTE_PARAGRAPHS};
+use bus2_host::objects::{request_grant, start_read};
+use bus2_host::ui::{check_document, note_read, revoke, MAX_QUOTE_PARAGRAPHS, MAX_REVOKED};
 use bus2_host::{
     run_resident, BusError, Event, Frame, HostState, Limits, Node, Outcome, Piece, StubObject,
     Ticker,
@@ -222,11 +223,29 @@ fn a_revoked_grant_cannot_be_reused_after_the_ring_moves_on() {
     note_read(&mut state, &photo.id, PNG);
     assert!(check_document(&state, &image(&photo.id)).is_ok());
     revoke(&mut state, &photo.id);
-    for n in 0..40 {
+    // Two full ring turns: the id leaves `revoked` for `dropped`, then leaves
+    // `dropped` too. Only then does the held-grant check decide, so this test
+    // fails if a revoke ever leaves the grant in `grants`.
+    for n in 0..2 * MAX_REVOKED + 6 {
         revoke(&mut state, &format!("old-{n}"));
     }
+    assert!(!state.revoked.contains(&photo.id));
+    assert!(!state.dropped.contains(&photo.id));
     match refused(&state, &image(&photo.id)) {
-        BusError::Denied(why) => assert!(why.contains("not among the 32"), "{why}"),
+        BusError::Denied(why) => assert!(why.contains("not a grant this guest holds"), "{why}"),
         other => panic!("{other:?}"),
+    }
+    let request = InvokeRequest {
+        resource: PHOTO.into(),
+        operation: "read".into(),
+        grant: Some(photo.id.clone()),
+        params: b"{\"max_bytes\":100}".to_vec(),
+    };
+    match start_read(&mut state, request, false) {
+        Ok(_) => panic!("an evicted grant was streamed"),
+        Err(BusError::Denied(why)) => {
+            assert!(why.contains("not a grant this guest holds"), "{why}")
+        }
+        Err(other) => panic!("{other:?}"),
     }
 }
