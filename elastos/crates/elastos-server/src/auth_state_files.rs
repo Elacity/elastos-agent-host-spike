@@ -29,7 +29,7 @@ pub(crate) fn home_mutex(locks: &'static HomeMutexes, data_dir: &Path) -> &'stat
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *homes
+    homes
         .entry(key)
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }

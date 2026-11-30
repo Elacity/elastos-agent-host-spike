@@ -57,8 +57,8 @@ use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
-use std::sync::Condvar;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex};
+use std::sync::{MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
