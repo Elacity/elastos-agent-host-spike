@@ -3285,6 +3285,70 @@ fn make_signed_terminal_receipt_at(
     .unwrap()
 }
 
+/// Every party reads one scripted clock: the nodes stamp the contributions at
+/// `NOW + 5`, the open's reading is `NOW + 6`, and the receipt's own reading
+/// has stepped 70 s behind. The receipt clamps that reading at the open's, so
+/// the operation and the contributions verify and the receipt is signed.
+/// Without the clamp it would verify them at `NOW - 64` and refuse the
+/// contributions as issued in the future.
+#[test]
+fn terminal_receipt_reading_behind_the_open_is_clamped_at_its_reading() {
+    let envelope = custody_envelope_for_media(0x11);
+    let operation = make_signed_runtime_release_operation_for_envelope_and_seed(0x42, &envelope);
+    let contributions = vec![
+        make_signed_node_contribution(&operation, 1),
+        make_signed_node_contribution(&operation, 2),
+    ];
+    let device_key = SigningKey::from_bytes(&[0x61; 32]);
+    let open_now = NOW + 6;
+    let reads = std::cell::Cell::new(0_u32);
+    let behind = || {
+        reads.set(reads.get() + 1);
+        open_now - 70
+    };
+
+    let receipt = super::sign_runtime_terminal_receipt(
+        &device_key,
+        &operation,
+        &contributions,
+        &signed_custody_epoch(),
+        open_now,
+        behind,
+    )
+    .expect("a backward step must not verify the stamps before the open");
+
+    assert_eq!(reads.get(), 1, "the receipt decision reads the clock once");
+    assert_eq!(receipt.statement().outcome(), KeyReleaseOutcomeV1::Released);
+    assert_eq!(receipt.statement().contribution_refs().len(), 2);
+}
+
+/// The session-open decision verifies the provider-stamped contributions and
+/// the terminal receipt at `release_now.max(viewer_decision_now())`, so a
+/// backward step never verifies them against a moment before the release.
+/// That reading sits inside the viewer open, whose custody nodes and decrypt
+/// provider are child processes on the real clock: a row that fed it a
+/// backward reading would compare the frozen release reading with real
+/// stamps, which is the flake this file removed. This guard pins the clamp
+/// and that the session open receives the clamped reading.
+#[test]
+fn viewer_session_open_reading_is_clamped_at_the_release_reading() {
+    let source = include_str!("../protected_content_runtime.rs");
+    assert_eq!(
+        source
+            .matches("let session_now_unix_seconds = release_now.max(viewer_decision_now());")
+            .count(),
+        1,
+        "the session-open reading must be clamped at the release reading"
+    );
+    assert_eq!(
+        source
+            .matches("now_unix_seconds: session_now_unix_seconds,")
+            .count(),
+        1,
+        "the session open must verify at the clamped reading"
+    );
+}
+
 fn provisioning_record_for_selected_node(
     envelope: &CustodyEnvelopeV1,
     selected_node_public_key: NodePublicKey,

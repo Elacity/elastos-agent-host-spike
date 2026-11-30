@@ -11046,6 +11046,13 @@ mod route_17_two_person_purchases {
     /// the custody nodes, the decrypt provider and the mocks on the real
     /// clock, so it reads the real clock when it runs: a fixed value taken
     /// before the open would fall behind those stamps on a slow machine.
+    ///
+    /// The order open -> availability -> release window is pinned by rows:
+    /// a pending open reads exactly twice (open and availability, then the
+    /// Wallet holds it; asserted in the resume rows), a release-window
+    /// refusal reads exactly three times (the delayed rows), and the
+    /// response-stamp row's `expires_at` holds only if the third reading is
+    /// the release window.
     fn route_17_readings(fixed: &[u64]) -> Vec<crate::test_clock::Reading> {
         assert!(!fixed.is_empty() && fixed.len() <= 3);
         let last = fixed[fixed.len() - 1];
@@ -11605,11 +11612,18 @@ mod route_17_two_person_purchases {
         );
     }
 
-    /// The wall clock steps 70 s backward after the open's reading. Each later
-    /// decision clamps its own reading at the open's, so no decision ever
-    /// verifies a provider-stamped artifact against a moment before the
-    /// operation: the open still completes. A decision that used the raw
-    /// stepped value would see a 70 s old availability receipt and refuse.
+    /// The wall clock steps 70 s backward after the open's reading, for the
+    /// availability check and the release window. Both clamp at the open's
+    /// reading: availability verifies the receipt (stamped at the open's
+    /// reading) at that reading, where the raw stepped value would see it
+    /// 70 s in the future and refuse, and the release window and the session
+    /// expiry start at the open's reading, not 70 s earlier. The later
+    /// decisions read the real clock here (see [`route_17_readings`]), so this
+    /// row does not prove their clamps; those are proven where every party
+    /// reads one scripted clock:
+    /// `response_clock_behind_the_operation_is_clamped_at_its_reading`
+    /// (coordinator), `terminal_receipt_reading_behind_the_open_is_clamped_at_its_reading`
+    /// and `viewer_session_open_reading_is_clamped_at_the_release_reading`.
     #[cfg(unix)]
     #[tokio::test]
     async fn route_17_open_never_uses_a_reading_behind_its_own() {
@@ -11657,13 +11671,14 @@ mod route_17_two_person_purchases {
     /// Runs one P open on scripted readings: the open, the availability check,
     /// then the release window, and the last one repeats for those three.
     /// Later reads take the real clock (see [`route_17_readings`]). The
-    /// availability receipt is stamped at the second reading. Returns the
+    /// availability receipt is stamped at the availability check's own
+    /// reading, which is the second reading clamped at the open's. Returns the
     /// answer and the number of readings the open used.
     async fn route_17_open_on(
         fixture: &Route17Fixture,
         readings: &[u64],
     ) -> (serde_json::Value, u64) {
-        set_mock_published_protected_content_receipt_checked_at(readings[1]);
+        set_mock_published_protected_content_receipt_checked_at(readings[0].max(readings[1]));
         let _clock = crate::test_clock::arm_steps(&route_17_readings(readings));
         let answer = player_open(
             &fixture.app,
@@ -11725,7 +11740,11 @@ mod route_17_two_person_purchases {
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
         let (wall, open_at, last_good) = route_17_resume_readings(latest);
-        let (pending, _) = route_17_open_on(&fixture, &[open_at, wall]).await;
+        let (pending, pending_reads) = route_17_open_on(&fixture, &[open_at, wall]).await;
+        assert_eq!(
+            pending_reads, 2,
+            "a pending open reads the open and the availability check only: {pending}"
+        );
         fixture
             .wallet
             .approve_rights_signature(&route_17_approval_id(&pending));
@@ -11754,7 +11773,11 @@ mod route_17_two_person_purchases {
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
         let (wall, open_at, closed_at) = route_17_resume_readings(latest.saturating_add(1));
-        let (pending, _) = route_17_open_on(&fixture, &[open_at, wall]).await;
+        let (pending, pending_reads) = route_17_open_on(&fixture, &[open_at, wall]).await;
+        assert_eq!(
+            pending_reads, 2,
+            "a pending open reads the open and the availability check only: {pending}"
+        );
         route_17_approval_id(&pending);
         fixture.wallet.clear_requests().await;
 
@@ -11801,7 +11824,11 @@ mod route_17_two_person_purchases {
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
         let (wall, open_at, last_good) = route_17_resume_readings(latest);
-        let (pending, _) = route_17_open_on(&fixture, &[open_at, wall]).await;
+        let (pending, pending_reads) = route_17_open_on(&fixture, &[open_at, wall]).await;
+        assert_eq!(
+            pending_reads, 2,
+            "a pending open reads the open and the availability check only: {pending}"
+        );
         let stale = route_17_approval_id(&pending);
         fixture.wallet.approve_rights_signature(&stale);
         fixture.wallet.clear_requests().await;

@@ -1644,6 +1644,59 @@ mod tests {
         assert_eq!(c3.request_count(), 0);
     }
 
+    /// Reads served by [`response_clock_70_s_behind`]; only
+    /// `response_clock_behind_the_operation_is_clamped_at_its_reading` uses it.
+    static BEHIND_RESPONSE_CLOCK_READS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    /// A response clock that has stepped 70 s behind the operation's reading.
+    fn response_clock_70_s_behind() -> u64 {
+        BEHIND_RESPONSE_CLOCK_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        NOW - 70
+    }
+
+    /// Every party reads one scripted clock: the nodes stamp their decisions
+    /// and contributions at `NOW + 4` and `NOW + 5`, the operation reads
+    /// `NOW + 6`, and the response clock reads 70 s behind that. Each response
+    /// check clamps its reading at the operation's, so the stamps verify and
+    /// the release completes. Without the clamp the checks would read
+    /// `NOW - 70` and refuse the stamps as issued in the future.
+    #[tokio::test]
+    async fn response_clock_behind_the_operation_is_clamped_at_its_reading() {
+        let temp = tempdir().unwrap();
+        let operation = signed_runtime_release_operation(0x42);
+        let (wallet_request, wallet_response) = wallet_request_response(&operation);
+        let (r1, r2, r3, c1, c2, c3) = provider_triplet(&operation);
+        let runtime = coordinator(
+            &owner_only_root(&temp),
+            vec![
+                selected(&r1, &c1, 1),
+                selected(&r2, &c2, 2),
+                selected(&r3, &c3, 3),
+            ],
+        )
+        .with_response_clock(response_clock_70_s_behind);
+
+        let outcome = runtime
+            .release(&wallet_request, &wallet_response, operation, NOW + 6)
+            .await
+            .unwrap();
+        match outcome {
+            RuntimeReleaseCoordinatorOutcome::Terminal(
+                RuntimeReleaseTerminalResult::ContributionsReady {
+                    signed_node_contributions,
+                },
+            ) => assert_eq!(signed_node_contributions.len(), 2),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(
+            BEHIND_RESPONSE_CLOCK_READS.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+            "each rights response and each contribution must read the response clock"
+        );
+        assert_eq!(c1.request_count(), 1);
+        assert_eq!(c2.request_count(), 1);
+    }
+
     #[tokio::test]
     async fn runtime_coordination_denial_is_terminal_and_skips_custody() {
         let temp = tempdir().unwrap();
