@@ -1492,6 +1492,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// How long a probe wait polls for its event before it calls the event
+    /// missing. It only bounds a hang: every wait returns as soon as its event
+    /// is seen. A loaded host (the whole suite at 32 threads, or a busy Mac)
+    /// takes many times longer than an idle one to compile and run a guest.
+    const PROBE_HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
     /// A Home whose stored agents are the probe package: the probe's manifest
     /// name and the CID its capsule directory records, signed by a key the
     /// runtime trusts. Two agents, or as many as asked for, share the Home.
@@ -2074,7 +2080,7 @@ pub(crate) mod tests {
         /// the entry: its status and cause are where a launch's outcome is
         /// now observable (`runtime.rs:start_loaded`).
         pub(crate) async fn wait_ended(&self, id: &str) -> crate::runtime::RunningCapsuleInfo {
-            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(info) = self.runtime.get_capsule(id).await {
                         if info.ended_at.is_some() {
@@ -2091,7 +2097,7 @@ pub(crate) mod tests {
         /// Wait for the watcher's state change after the guest's first call.
         #[cfg(unix)]
         pub(crate) async fn wait_running(&self, id: &str) -> crate::runtime::RunningCapsuleInfo {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(info) = self.runtime.get_capsule(id).await {
                         if info.status == "running" {
@@ -2112,7 +2118,7 @@ pub(crate) mod tests {
             session: &str,
         ) -> elastos_runtime::capability::pending::PendingCapabilityRequest {
             let wanted = session.to_string();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(request) = self
                         .pending_store
@@ -2771,7 +2777,7 @@ pub(crate) mod tests {
         let a_home = home.clone();
         let a_name = a.clone();
         let a_task = tokio::spawn(async move { a_home.launch(&a_name).await });
-        let a_pending = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let a_pending = tokio::time::timeout(PROBE_HANG_BOUND, async {
             loop {
                 if let Some(request) = home.pending_store.list_pending().await.into_iter().next() {
                     break request;
@@ -2787,13 +2793,13 @@ pub(crate) mod tests {
         let b_home = home.clone();
         let b_name = b.clone();
         let b_task = tokio::spawn(async move { b_home.launch(&b_name).await });
-        let b_launch = tokio::time::timeout(std::time::Duration::from_secs(5), b_task)
+        let b_launch = tokio::time::timeout(PROBE_HANG_BOUND, b_task)
             .await
             .expect("the second launch returns while the first runs")
             .expect("B's route task stays alive")
             .unwrap()
             .0;
-        let a_launch = tokio::time::timeout(std::time::Duration::from_secs(5), a_task)
+        let a_launch = tokio::time::timeout(PROBE_HANG_BOUND, a_task)
             .await
             .expect("A's launch returns while its guest runs")
             .expect("A's route task stays alive")
