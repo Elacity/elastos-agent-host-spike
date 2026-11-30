@@ -1486,7 +1486,7 @@ mod tests {
             assert!(crate::resource_bridge::agent_plan_authority_is_held(
                 &request_id
             ));
-            crate::api::gateway::seams::set_plan_park_ms(dir.path(), 15_000);
+            crate::api::gateway::seams::set_plan_park_ms(dir.path(), 60_000);
             let _sentinel = crate::resource_bridge::hold_plan_wait_for_test(dir.path())
                 .expect("sentinel permit");
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1496,7 +1496,7 @@ mod tests {
             let parked_requester = requester.to_string();
             let parked_capsule = capsule.to_string();
             let parked_session = session.to_string();
-            std::thread::spawn(move || {
+            let parked = std::thread::spawn(move || {
                 let answer = crate::resource_bridge::tests::park_agent_plan_result_for_test(
                     &home,
                     &parked_id,
@@ -1507,14 +1507,15 @@ mod tests {
                 );
                 let _ = tx.send(answer);
             });
-            let waiting = std::time::Instant::now();
-            while !crate::resource_bridge::plan_park_is_waiting(dir.path()) {
-                assert!(
-                    waiting.elapsed() < std::time::Duration::from_secs(2),
-                    "{status} did not park"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            // Hang bounds only. The park clock is 60s, so an answer inside
+            // 20s still comes from the settle, not from the park running out.
+            assert!(
+                crate::resource_bridge::wait_for_plan_park(
+                    dir.path(),
+                    std::time::Duration::from_secs(20)
+                ),
+                "{status} did not park"
+            );
             if case == "not_sent" {
                 super::super::settle_plan_through_dispatch_for_test(
                     dir.path(),
@@ -1556,8 +1557,11 @@ mod tests {
                 .expect_err("a changed card leaves the plan stale");
                 assert!(error.to_string().contains("stale"), "{error}");
             }
-            let answered = rx.recv_timeout(std::time::Duration::from_secs(2));
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(20));
             crate::api::gateway::seams::set_plan_park_ms(dir.path(), 0);
+            if answered.is_ok() {
+                parked.join().expect("the parked agent thread");
+            }
             let Ok(answer) = answered else {
                 misses.push(format!("{case} did not answer the waiting agent at once"));
                 continue;
