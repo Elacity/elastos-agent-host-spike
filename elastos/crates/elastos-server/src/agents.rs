@@ -692,8 +692,7 @@ fn agent_process_mutex(data_dir: &Path) -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .entry(key)
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))));
-    home.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    home.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn acquire_agent_lock_for(
