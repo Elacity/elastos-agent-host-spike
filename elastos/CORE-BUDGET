@@ -70,5 +70,5 @@
 # RequestHandler, CapsuleIoBridge, prepare_fetched_capsule). Measured 27 Nov 2026.
 # Merge of origin/spike/agent-host 75616ff93 (#1871) into the P2-4 fences. Both notes stay. Measured 27 Nov 2026.
 # +7: round 39 shares one close-range step, which close_except calls. Measured 27 Nov 2026.
-# Host process ownership and reaping move to elastos-provider-fence.
-13476
+# -98: host process ownership, group signals and reaping move to the non-core elastos-provider-fence crate (rounds 1-4). Measured 1 Dec 2026.
+13470
