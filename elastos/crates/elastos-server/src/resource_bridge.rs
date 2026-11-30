@@ -674,10 +674,12 @@ impl Drop for PlanWaitPermit {
             state.held = state.held.saturating_sub(1);
         }
         let mut map = plan_waits();
-        if map
-            .get(&self.key)
-            .is_some_and(|weak| weak.strong_count() == 0)
-        {
+        // Holding the table lock keeps a concurrent try_acquire_plan_wait
+        // from upgrading the entry while this drop decides. The wait Arc is
+        // still alive here, so its strong count is at least one: a count of
+        // one means this permit holds the last strong reference and the entry
+        // dies with this drop.
+        if map.contains_key(&self.key) && Arc::strong_count(&self.wait) == 1 {
             map.remove(&self.key);
         }
     }
@@ -900,6 +902,9 @@ fn plan_wait_entry_is_pruned_for_test(home: &Path) -> bool {
 #[cfg(test)]
 #[test]
 fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
+    // A concurrent Home-less notify from the wake-everyone test would bump
+    // this Home's generation mid-assert, so both tests hold the same lock.
+    let _serial = plan_wait_notify_all_test_lock();
     let home = std::path::Path::new("/plan-notify-home");
     let other = std::path::Path::new("/plan-notify-other");
     let permit = hold_plan_wait_for_test(home).expect("held wait");
@@ -918,6 +923,45 @@ fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
     );
     drop(permit);
     assert!(plan_wait_entry_is_pruned_for_test(home));
+}
+
+/// Serializes the tests that wake every Home: a Home-less notify bumps the
+/// generation of every live wait, including one another test is asserting on.
+#[cfg(test)]
+fn plan_wait_notify_all_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// A notify that cannot name a Home wakes every Home's wait, and the last
+/// dropped permit prunes every entry.
+#[cfg(test)]
+#[test]
+fn a_notify_without_a_home_wakes_every_homes_wait() {
+    let _serial = plan_wait_notify_all_test_lock();
+    let home = std::path::Path::new("/plan-notify-all-home");
+    let other = std::path::Path::new("/plan-notify-all-other");
+    let first = hold_plan_wait_for_test(home).expect("first held wait");
+    let second = hold_plan_wait_for_test(other).expect("second held wait");
+    let before = (
+        plan_wait_generation_for_test(home),
+        plan_wait_generation_for_test(other),
+    );
+    notify_plan_waiters(None);
+    assert_eq!(
+        plan_wait_generation_for_test(home),
+        before.0.wrapping_add(1),
+        "a Home-less notify wakes this Home's wait"
+    );
+    assert_eq!(
+        plan_wait_generation_for_test(other),
+        before.1.wrapping_add(1),
+        "a Home-less notify wakes the other Home's wait too"
+    );
+    drop(first);
+    drop(second);
+    assert!(plan_wait_entry_is_pruned_for_test(home));
+    assert!(plan_wait_entry_is_pruned_for_test(other));
 }
 
 fn plan_result_value(
