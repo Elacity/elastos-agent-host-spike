@@ -2596,11 +2596,17 @@ class CliProcesses:
                     current = next((item for item in cli_census() if item["pid"] == row["pid"]), None)
                     if current != row:
                         continue
-                    try:
-                        # A provider leads its own group. Stop its helpers too,
-                        # including children born after the initial census.
-                        if row["pid"] == row["group"]:
+                    # A provider leads its own group. Stop its helpers too,
+                    # including children born after the initial census.
+                    if row["pid"] == row["group"]:
+                        try:
                             os.killpg(row["group"], sig)
+                        except ProcessLookupError:
+                            pass
+                        except OSError as error:
+                            errors.append(cli_safe_error(error))
+                    try:
+                        # A missing group still permits the verified PID attempt.
                         os.kill(row["pid"], sig)
                     except ProcessLookupError:
                         pass
