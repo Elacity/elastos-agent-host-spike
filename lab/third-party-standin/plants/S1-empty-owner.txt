@@ -2,7 +2,15 @@ id: S1-empty-owner
 file: elastos/crates/elastos-runtime/src/provider/registry.rs
 test: claim_guard_invalid_claims_are_atomic
 --- old
-            if owner.trim().is_empty() || scheme.is_empty() || !seen.insert(scheme) {
+            if owner.trim().is_empty()
+                || scheme.trim().is_empty()
+                || scheme != scheme.trim()
+                || !seen.insert(scheme)
+            {
 --- new
-            if (false && owner.trim().is_empty()) || scheme.is_empty() || !seen.insert(scheme) {
+            if (false && owner.trim().is_empty())
+                || scheme.trim().is_empty()
+                || scheme != scheme.trim()
+                || !seen.insert(scheme)
+            {
 --- end

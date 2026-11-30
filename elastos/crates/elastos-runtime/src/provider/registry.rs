@@ -908,7 +908,11 @@ impl ProviderRegistry {
         let mut providers = self.providers.write().await;
         let mut seen = std::collections::HashSet::new();
         for scheme in &schemes {
-            if owner.trim().is_empty() || scheme.trim().is_empty() || !seen.insert(scheme) {
+            if owner.trim().is_empty()
+                || scheme.trim().is_empty()
+                || scheme != scheme.trim()
+                || !seen.insert(scheme)
+            {
                 return Err(ProviderError::PermissionDenied(format!(
                     "invalid claim '{scheme}'"
                 )));
@@ -5699,6 +5703,27 @@ mod claim_guard_tests {
                 .await
                 .is_err());
             assert!(registry.schemes().await.is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn claim_guard_whitespace_padded_scheme_is_refused_by_name() {
+        let registry = ProviderRegistry::new();
+        let first = claim(vec!["http"]);
+        registry
+            .register("owner", first.clone(), false)
+            .await
+            .unwrap();
+        for scheme in [" http ", "http ", " http", "\thttp\n"] {
+            let error = registry
+                .register("other", claim(vec!["fresh", scheme]), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::PermissionDenied(_)));
+            assert!(error
+                .to_string()
+                .contains(&format!("invalid claim '{scheme}'")));
+            assert_eq!(registry.schemes().await, vec!["http"]);
+            assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
