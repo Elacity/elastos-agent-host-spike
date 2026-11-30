@@ -3040,6 +3040,20 @@ impl ProviderBridge {
         serde_json::from_str(line.trim()).map_err(BridgeError::Serde)
     }
 
+    /// A raw request on this bridge's own pipe, like `request_raw`: no chain
+    /// resolver hop and no Init record. The chain restart replays its kept
+    /// Inits to the replacement through this, which keeps the restart from
+    /// calling back into `send_raw`.
+    pub(super) async fn send_raw_line(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, BridgeError> {
+        let line = self
+            .send_json_line(request, None, super::dispatch::current())
+            .await?;
+        serde_json::from_str(line.trim()).map_err(BridgeError::Serde)
+    }
+
     /// Send arbitrary JSON to the provider (bypasses typed ProviderRequest enum).
     /// Used by the generic provider proxy to forward custom ops.
     pub async fn send_raw(

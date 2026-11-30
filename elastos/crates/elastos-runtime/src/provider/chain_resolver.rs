@@ -109,9 +109,10 @@ async fn replay_inits(
 ) -> Result<(), BridgeError> {
     for config in inits {
         let request = serde_json::json!({"op": "init", "config": replay_config(config)});
-        let answer = tokio::time::timeout(super::bridge::INIT_TIMEOUT, bridge.send_raw(&request))
-            .await
-            .map_err(|_| BridgeError::Timeout)??;
+        let answer =
+            tokio::time::timeout(super::bridge::INIT_TIMEOUT, bridge.send_raw_line(request))
+                .await
+                .map_err(|_| BridgeError::Timeout)??;
         if answer["status"] != "ok" {
             return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
         }
