@@ -917,6 +917,19 @@ pub(crate) fn bus_model_provider_request(
     if let Some(object) = body.as_object_mut() {
         object.remove("op");
         object.remove("runtime_binding");
+        // Guests have no clock. HTTP callers retain ownership of their IDs.
+        if matches!(op, "runs_create" | "runs_get")
+            && object.get("request_id").and_then(serde_json::Value::as_str) == Some("")
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|err| ("invalid_model_request", err.to_string()))?
+                .as_millis();
+            object.insert(
+                "request_id".to_string(),
+                serde_json::json!(format!("model-v1:{now_ms}:{:032x}", rand::random::<u128>())),
+            );
+        }
     }
     let request = normalize_model_provider_request(op, &body, &context, capsule_id)
         .map_err(|(_, message)| ("invalid_model_request", message))?;

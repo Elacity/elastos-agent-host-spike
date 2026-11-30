@@ -257,3 +257,30 @@ fn an_approval_under_the_second_passkey_counts_when_the_first_is_revoked() {
         0
     );
 }
+
+#[test]
+fn s1_http_empty_ids_are_refused_by_the_shared_normalizer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (principal, proof) = enroll_owner(dir.path());
+    let root =
+        crate::auth::ResolvedPrincipalRoot::resolve(dir.path(), dir.path(), &principal).unwrap();
+    let context = super::HomeLaunchTokenContext::resolved(
+        root,
+        "s1-http".into(),
+        Some(proof),
+        "s1-grant".into(),
+    );
+    for op in ["runs_create", "runs_get"] {
+        let body = if op == "runs_create" {
+            serde_json::json!({"offer_id":"m", "operation":"text.generate", "input":{"prompt":"hi"}, "request_id":""})
+        } else {
+            serde_json::json!({"run_id":format!("run:sha256:{}", "a".repeat(64)), "request_id":""})
+        };
+        let refused = super::gateway_provider_proxy::normalize_model_provider_request(
+            op, &body, &context, "s1-http",
+        )
+        .unwrap_err();
+        assert_eq!(refused.0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(refused.1.contains("request_id"), "{refused:?}");
+    }
+}
