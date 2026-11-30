@@ -54,11 +54,12 @@
 //!   derived from it and wraps the agent's own data key under that.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::Condvar;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -482,7 +483,10 @@ fn protection_is_sound(agent: &StoredAgent) -> bool {
         && envelope.salt == OWNER_ROOT_ENVELOPE_SALT
 }
 
-static AGENT_WRITE: Mutex<()> = Mutex::new(());
+/// One agent writer mutex per Home in this process, keyed like the auth
+/// mutexes. A writer held in one Home does not use up another Home's bounded
+/// lock wait. Each mutex is leaked so a held guard can be `'static`.
+static AGENT_WRITE: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
 
 thread_local! {
     static AGENT_FILE_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
@@ -520,8 +524,8 @@ impl Drop for AgentFileLockFlag {
 /// The agent file lock is already held on this thread.
 pub(crate) const LOCK_ORDER: &str = "agent file lock before the budget mutex";
 
-/// The agent lock: one writer in this process, and on Unix one across
-/// processes.
+/// The agent lock: one writer per Home in this process, and on Unix one
+/// across processes.
 ///
 /// The in-process mutex is not enough when `agent-records.json` is absent.
 /// Another process can create that file and the first agent while this
@@ -680,9 +684,15 @@ fn lock_the_agents_file(path: &Path, wait: Option<Duration>) -> anyhow::Result<F
     }
 }
 
-fn agent_process_mutex() -> MutexGuard<'static, ()> {
-    AGENT_WRITE
+fn agent_process_mutex(data_dir: &Path) -> MutexGuard<'static, ()> {
+    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let home: &'static Mutex<()> = *AGENT_WRITE
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(key)
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))));
+    home.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -701,7 +711,7 @@ fn acquire_agent_lock_for(
     if absent && !create_when_absent {
         return Ok(WriteLock {
             _file: None,
-            _process: agent_process_mutex(),
+            _process: agent_process_mutex(data_dir),
             _order: AgentFileLockFlag::idle(),
             temporary_lock: None,
         });
@@ -723,7 +733,7 @@ fn acquire_agent_lock_for(
     };
     Ok(WriteLock {
         _file: Some(file),
-        _process: agent_process_mutex(),
+        _process: agent_process_mutex(data_dir),
         _order: AgentFileLockFlag::take(),
         temporary_lock,
     })
