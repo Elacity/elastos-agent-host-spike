@@ -18,9 +18,13 @@ use std::sync::LazyLock;
 use ed25519_dalek::{Signature, VerifyingKey};
 
 use elastos_bundle_identity::{Budget, CheckedBundle, LabCid, Refusal, MANIFEST_FILE};
+use elastos_common::localhost::{
+    is_runtime_system_service_resource, is_system_only_backend_resource,
+};
 use elastos_common::{
-    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, PinnedManifest,
-    PinnedManifestError, ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
+    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, ManifestAsk,
+    PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
+    ELASTOS_BUS_V2_CONTRACT,
 };
 use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
@@ -507,9 +511,14 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
     "asks",
 ];
 
+/// Extra keys accepted only for a provider bundle.
+pub const PROVIDER_BUNDLE_MANIFEST_KEYS: [&str; 2] = ["provides", "authority"];
+
 /// What a bundle is, as a start by CID tells them apart by the manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundleKind {
+    /// An admitted native provider, held inert until installation is supported.
+    Provider,
     /// An app component of the one contract: the only kind that runs.
     Program,
     /// Passive content: bytes that are described. It pins its viewer.
@@ -521,6 +530,7 @@ pub enum BundleKind {
 /// How a refusal names a kind.
 pub fn kind_word(kind: BundleKind) -> &'static str {
     match kind {
+        BundleKind::Provider => "a provider",
         BundleKind::Program => "a program",
         BundleKind::Content => "content",
         BundleKind::Page => "a page",
@@ -537,9 +547,18 @@ pub fn misplaced(found: BundleKind, expected: Option<BundleKind>) -> BundleRefus
     })
 }
 
+/// The single authority projection consumed by later install and grant steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleAuthoritySurface {
+    pub needs: Vec<ManifestAsk>,
+    pub provides: Option<String>,
+    pub authority: Option<ProviderAuthority>,
+}
+
 /// The manifest and the entrypoint of a bundle that a start by CID takes.
 #[derive(Debug, Clone)]
 pub struct AdmittedBundle {
+    pub surface: BundleAuthoritySurface,
     pub manifest: CapsuleManifest,
     pub kind: BundleKind,
     /// The entrypoint's bytes as the walk read them: for a program, the
@@ -547,7 +566,7 @@ pub struct AdmittedBundle {
     pub component: Vec<u8>,
     /// For content and for a page, every file the walk read, by its path in
     /// the bundle: a content launch serves its program's reads and its page's
-    /// files from these and not from the store. Empty for a program.
+    /// files from these and not from the store. Empty for a program or provider.
     pub files: BTreeMap<String, Vec<u8>>,
     /// The bundles the manifest pins: requirement name and CID text, in the
     /// manifest's order. Every requirement of the manifest is one of them.
@@ -556,13 +575,13 @@ pub struct AdmittedBundle {
 
 /// Decide, from the walked bytes alone, whether a start by CID takes this
 /// bundle's manifest. The order: every key as written is on
-/// [`BUNDLE_MANIFEST_KEYS`], before the manifest is parsed as a type; the
+/// [`BUNDLE_MANIFEST_KEYS`] or the provider-only extension, before typed parsing; the
 /// Runtime's reader of a manifest that may pin checks the pins and gives
 /// them; here, and nowhere else in the server, the pins are then taken off
 /// and the ordinary manifest type parses and validates what is left, so the
 /// manifest that can start exists only beside its pins, in the value this
-/// returns; it is one of the three kinds (passive content, a page that asks
-/// for nothing, or an app component of the one contract); its entrypoint is
+/// returns; it is passive content, a page that asks for nothing, an app
+/// component of the one contract, or an inert native provider; its entrypoint is
 /// one of the walked files; every requirement has a plain name and a pin.
 /// Where each kind may sit is the start's to judge, not this function's.
 /// Nothing is read from disk here. The start calls this only for a bundle
@@ -577,10 +596,11 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         .ok_or_else(|| invalid(format!("the bundle has no {MANIFEST_FILE}")))?;
     let keys: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-    if let Some(key) = keys
-        .keys()
-        .find(|key| !BUNDLE_MANIFEST_KEYS.contains(&key.as_str()))
-    {
+    let is_provider = keys.get("role").and_then(serde_json::Value::as_str) == Some("provider");
+    if let Some(key) = keys.keys().find(|key| {
+        !(BUNDLE_MANIFEST_KEYS.contains(&key.as_str())
+            || is_provider && PROVIDER_BUNDLE_MANIFEST_KEYS.contains(&key.as_str()))
+    }) {
         return Err(BundleRefusal::ManifestFieldRefused(key.clone()));
     }
     // The Runtime's one reader of pins judges them; it hands out no manifest.
@@ -613,6 +633,15 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         serde_json::from_value(unpinned)
     }
     .map_err(|error| invalid(error.to_string()))?;
+    let native_provider = manifest.role == CapsuleRole::Provider
+        && manifest.capsule_type == CapsuleType::NativeProvider
+        && manifest.execution == Some(CapsuleExecution::NativeProvider)
+        && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ProviderStdioV1);
+    if is_provider && !native_provider {
+        return Err(BundleRefusal::NotAComponent(
+            "provider shape is not native-provider".into(),
+        ));
+    }
     manifest.validate().map_err(invalid)?;
     // An ask names something under its scheme. One that, read as the bridge
     // reads a pattern, covers two different names directly under the scheme
@@ -642,7 +671,25 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     // pins its viewer; so it has no asks, and its entrypoint is a plain path.
     // A page is a viewer that is a web projection; it asks for nothing.
     // Whatever is neither is held to the program contract.
-    let kind = if manifest.role == CapsuleRole::Content {
+    let kind = if native_provider {
+        let provides = manifest.provides.as_deref().unwrap_or_default();
+        if !provides.starts_with("elastos://") || (covers(provides, "a") && covers(provides, "b")) {
+            return Err(invalid(format!(
+                "provides {provides:?} must name a scoped elastos resource"
+            )));
+        }
+        for ask in &manifest.asks {
+            if is_system_only_backend_resource(&ask.resource)
+                || is_runtime_system_service_resource(&ask.resource)
+            {
+                return Err(invalid(format!(
+                    "provider ask {:?} belongs to the Runtime",
+                    ask.resource
+                )));
+            }
+        }
+        BundleKind::Provider
+    } else if manifest.role == CapsuleRole::Content {
         let mut active = manifest.active_fields().into_iter();
         if let Some(field) = active.find(|field| *field != "requires") {
             return Err(BundleRefusal::ContentNotPassive(field.to_string()));
@@ -688,10 +735,24 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         BundleKind::Content | BundleKind::Page => walked
             .map(|it| (it.path.clone(), it.content.clone()))
             .collect(),
-        BundleKind::Program => BTreeMap::new(),
+        BundleKind::Program | BundleKind::Provider => BTreeMap::new(),
+    };
+    let surface = BundleAuthoritySurface {
+        needs: manifest.asks.clone(),
+        provides: (kind == BundleKind::Provider)
+            .then(|| manifest.provides.clone())
+            .flatten(),
+        authority: (kind == BundleKind::Provider)
+            .then(|| manifest.authority.clone())
+            .flatten(),
     };
     Ok(AdmittedBundle {
-        component: component.to_vec(),
+        surface,
+        component: if kind == BundleKind::Provider {
+            Vec::new()
+        } else {
+            component.to_vec()
+        },
         manifest,
         kind,
         files,
