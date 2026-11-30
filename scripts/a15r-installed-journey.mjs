@@ -39,6 +39,7 @@ import {
   redactDidAndAddress,
   redactInstall,
   removeStaleReceipt,
+  shellFailNotice,
   throwawayAllowed,
   unitRowCommand,
   unitRowFailureReason,
@@ -1415,6 +1416,24 @@ function gitFields() {
   };
 }
 
+// The last bytes of a file, as text ("" if it cannot be read).
+function readTail(file, bytes) {
+  try {
+    const size = fs.statSync(file).size;
+    const length = Math.min(size, bytes);
+    const buffer = Buffer.alloc(length);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, buffer, 0, length, size - length);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return buffer.toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
 function coveredByUnitRow() {
   const row = "a_panicking_host_call_leaves_the_session_and_home_up";
   const mid = "a_stop_while_the_effect_is_held";
@@ -1423,8 +1442,9 @@ function coveredByUnitRow() {
   const env = {
     ...process.env,
     CARGO_NET_OFFLINE: "1",
-    // Lab note: a CARGO_TARGET_DIR equal to the repo build-dir (target-build) can deadlock cargo.
-    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(repoRoot, "target-build"),
+    // Same default as the .sh. The repo build-dir (target-build) as the
+    // target dir can deadlock cargo.
+    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(repoRoot, "target"),
   };
   const fixed = {
     "mid-step stop covered by a unit row, not installed": mid,
@@ -1432,17 +1452,27 @@ function coveredByUnitRow() {
     "host-call panic on the installed Home": "not run: a release build has no panic switch",
   };
   // Compile first with no time limit; only the test run below is timed.
+  // The compile streams live into $OUT/cargo-unit-row.log, so a slow or stuck
+  // compile leaves a trace that survives killing the run.
+  const prepareLog = path.join(out, "cargo-unit-row.log");
+  console.error(`a15r-installed-journey: compiling the unit row (${cmd.bin} ${cmd.prepareArgs.join(" ")}, no time limit); see ${prepareLog}`);
   const prepareStarted = Date.now();
-  const built = spawnSync(cmd.bin, cmd.prepareArgs, {
-    cwd: cmd.cwd,
-    env,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  const prepareOutput = `${built.stdout || ""}\n${built.stderr || ""}`.slice(-6000);
+  const logFd = fs.openSync(prepareLog, "w");
+  let built;
+  try {
+    built = spawnSync(cmd.bin, cmd.prepareArgs, {
+      cwd: cmd.cwd,
+      env,
+      stdio: ["ignore", logFd, logFd],
+    });
+  } finally {
+    fs.closeSync(logFd);
+  }
+  const prepareOutput = readTail(prepareLog, 6000);
   const prepareReason = unitRowFailureReason(built, prepareOutput, []);
   const prepare = {
     command: `${cmd.bin} ${cmd.prepareArgs.join(" ")}`,
+    log: "cargo-unit-row.log",
     time_limit: "none",
     exit: built.status ?? null,
     signal: built.signal || "",
@@ -1948,7 +1978,7 @@ async function main() {
   // all, and it lands with no Stop in its way. Stop races a second step,
   // agent B's, after this step's rows.
   try {
-    const approved = await pageInboxPost(state.card.action_id, "step_up_approve", 120000, { before: "plan-card", after: "plan-approved" });
+    const approved = await pageInboxPost(state.card.action_id, "step_up_approve", 120000);
     state.approveBody = approved.body;
     keep("step_up_approve", approved.status === 200 && Boolean(state.approveBody), approved.text.slice(0, 300));
   } catch (error) {
@@ -2716,18 +2746,13 @@ function inboxFrame() {
   return shellFrame().frameLocator("#inbox-rail-frame");
 }
 
-// soft: throw instead of failing failName, for best-effort screenshots.
-async function openInboxRail(failName, soft = false) {
-  const stop = (detail) => {
-    if (soft) throw new Error(detail);
-    halt(failName, detail);
-  };
+async function openInboxRail(failName) {
   const shell = shellFrame();
   const button = shell.locator("#toolbar-inbox");
   try {
     await button.waitFor({ state: "visible", timeout: 20000 });
   } catch (error) {
-    stop(productFault(`Inbox #toolbar-inbox (${error.message})`));
+    halt(failName, productFault(`Inbox #toolbar-inbox (${error.message})`));
   }
   const already = (await button.getAttribute("aria-expanded")) === "true";
   if (!already) await button.click();
@@ -2735,7 +2760,7 @@ async function openInboxRail(failName, soft = false) {
   try {
     await frame.waitFor({ state: "visible", timeout: 20000 });
   } catch (error) {
-    stop(productFault(`Inbox rail (${error.message})`));
+    halt(failName, productFault(`Inbox rail (${error.message})`));
   }
   if (already) {
     const refresh = shell.locator("#inbox-rail-refresh");
@@ -2744,61 +2769,13 @@ async function openInboxRail(failName, soft = false) {
   return inboxFrame();
 }
 
-// Inbox rail screenshots. The rail must be open and the desktop layout is
-// already 1280x800 when this runs. Switching form factors closes every open
-// shell layer, so the rail is reopened for the phone shot and left closed
-// for the desktop layout at the end; the caller reopens it if needed.
-// Best effort: a shot that cannot be taken is recorded as skipped and never
-// fails the step that asked for it.
-async function shotInbox(name, waitForActionId = "") {
-  const dir = path.join(out, "screenshots");
-  fs.mkdirSync(dir, { recursive: true });
-  const rail = shellFrame().locator("#inbox-rail");
-  const take = async (label, file) => {
-    try {
-      await adminPage.screenshot({ path: file });
-      screenshots.push({ name: `${name}-${label}`, status: "taken", path: file });
-    } catch (error) {
-      screenshots.push({ name: `${name}-${label}`, status: "skipped", detail: clip(String(error)) });
-    }
-  };
-  await take("desktop", path.join(dir, `${name}-desktop.png`));
-  await adminPage.setViewportSize({ width: 390, height: 844 }).catch(() => {});
-  await rail.waitFor({ state: "hidden", timeout: 1000 }).catch(() => {});
-  let inbox = null;
-  try {
-    inbox = await openInboxRail(name, true);
-  } catch (error) {
-    screenshots.push({ name: `${name}-phone`, status: "skipped", detail: clip(`Inbox rail did not open: ${error.message}`) });
-  }
-  if (inbox && waitForActionId) {
-    await inbox.locator(`[data-action-id="${waitForActionId}"]`).first()
-      .waitFor({ state: "visible", timeout: 10000 }).catch(() => {});
-  }
-  if (inbox) await take("phone", path.join(dir, `${name}-phone.png`));
-  await adminPage.setViewportSize({ width: 1280, height: 800 }).catch(() => {});
-  await rail.waitFor({ state: "hidden", timeout: 1000 }).catch(() => {});
-}
-
-async function pageInboxPost(actionId, failName, timeout = 60000, shots = null) {
-  let inbox = await openInboxRail(failName);
-  let button = inbox.locator(`[data-action-id="${actionId}"]`);
+async function pageInboxPost(actionId, failName, timeout = 60000) {
+  const inbox = await openInboxRail(failName);
+  const button = inbox.locator(`[data-action-id="${actionId}"]`);
   try {
     await button.first().waitFor({ state: "visible", timeout: 90000 });
   } catch (error) {
     halt(failName, `${actionId} was not on the Inbox page: ${error.message}`);
-  }
-  if (shots?.before) {
-    // The rail is open on the desktop layout: capture the card, then reopen
-    // the rail that the form-factor switch closed.
-    await shotInbox(shots.before, actionId);
-    inbox = await openInboxRail(failName);
-    button = inbox.locator(`[data-action-id="${actionId}"]`);
-    try {
-      await button.first().waitFor({ state: "visible", timeout: 90000 });
-    } catch (error) {
-      halt(failName, `${actionId} was not on the Inbox page after the screenshots: ${error.message}`);
-    }
   }
   const pending = adminPage.waitForResponse((response) => (
     response.request().method() === "POST"
@@ -2810,12 +2787,6 @@ async function pageInboxPost(actionId, failName, timeout = 60000, shots = null) 
   let body = null;
   try { body = JSON.parse(response.request().postData() || ""); } catch { body = null; }
   const result = await readBrowserResponse(response);
-  if (shots?.after) {
-    // approveAgentPlan reloads the inbox after the POST answers; wait until
-    // the pending card is gone so the shot shows the post-approval inbox.
-    await button.first().waitFor({ state: "detached", timeout: 15000 }).catch(() => {});
-    await shotInbox(shots.after);
-  }
   return { ...result, body };
 }
 
@@ -3506,9 +3477,11 @@ function shellFailReceipt() {
   const receipt = {
     mode: "full",
     proof: false,
-    notice: reason.includes("agents-in-gateway")
-      ? FULL_MODE_NOTICE
-      : `Full mode failed at ${failed || "setup"}: ${clip(reason)}`,
+    notice: shellFailNotice({
+      failed,
+      reason: clip(reason),
+      agentsInGatewayMissing: process.env.A15R_AGENTS_IN_GATEWAY_MISSING === "1",
+    }),
     route: "POST /api/apps/system/agents/launch",
     step_up_operation: "agent.start",
     plan_step_up_operation: "agent_plan.approve",

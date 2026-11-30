@@ -454,6 +454,14 @@ export function fullModeNotice({ assertions = [], unitRow = null, agentsInGatewa
   return `Full mode failed at ${firstFailure}${stoppedPart}${unitTail}.`;
 }
 
+// The shell-fail receipt notice. The agents-in-gateway notice is only right
+// when the .sh says that gate failed (A15R_AGENTS_IN_GATEWAY_MISSING=1);
+// anything else names the failed row and its reason.
+export function shellFailNotice({ failed = "", reason = "", agentsInGatewayMissing = false } = {}) {
+  if (agentsInGatewayMissing) return FULL_MODE_NOTICE;
+  return `Full mode failed at ${failed || "setup"}: ${reason}`;
+}
+
 // The installed path contains a space (Application Support). Splitting the
 // command on whitespace would read that space as the subcommand.
 export function elastosSubcommand(command, binaries) {

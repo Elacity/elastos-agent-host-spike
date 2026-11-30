@@ -82,6 +82,7 @@ fi
 if [[ -z "$ONLY" ]]; then
   if ! node_proof --agents-in-gateway; then
     echo "Full mode needs the agents-in-gateway change. It is not proof of anything until that change is in the gateway."
+    export A15R_AGENTS_IN_GATEWAY_MISSING=1
     fail release_signed "full mode refuses to run: the agents-in-gateway route is not in this tree"
   fi
 fi
