@@ -25,6 +25,7 @@ on:
       - elastos/crates/elastos-server/src/gateway_entry.rs
       - elastos/crates/elastos-server/src/gateway_cmd.rs
       - scripts/holder-idle-ci.py
+      - scripts/holder-idle-ci-test.py
       - scripts/holder-canary-fixture.py
       - scripts/update-hop-compare.py
       - scripts/seed-kubo-cache.sh
@@ -78,6 +79,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -euo pipefail
+          python3 -I scripts/holder-idle-ci-test.py
           cargo test --locked --manifest-path capsules/ipfs-provider/Cargo.toml
           for filter in runtime_host_role_init browser_home_public_mode_refuses_before_provider_setup public_gateway_ipfs_refresh; do
             cargo test --locked --manifest-path elastos/Cargo.toml -p elastos-server --lib "$filter"
@@ -145,7 +147,9 @@ jobs:
               return {'pid': pid, 'start_time': (path / 'stat').read_text().rsplit(')', 1)[1].split()[19],
                       'exe': os.readlink(path / 'exe')}
           def provider_identity(host, provider):
-              matches = [row for row in observer.cli_census() if row['group'] == host.pid
+              rows = observer.cli_census()
+              descendants = observer.cli_descendant_pids(rows, {host.pid})
+              matches = [row for row in rows if row['pid'] in descendants
                          and holder_fixture.runs_provider(row, provider)]
               assert len(matches) == 1, 'exact single native provider generation required'
               return child_identity(matches[0]['pid'])
