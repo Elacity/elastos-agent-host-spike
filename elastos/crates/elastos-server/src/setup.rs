@@ -2659,7 +2659,7 @@ fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
             libraries += 1;
         }
         anyhow::ensure!(libraries > 0, "ARM64 model engine libraries are missing");
-        let mut command = Command::new(path);
+        let mut command = std::process::Command::new(path);
         command
             .arg("--version")
             .env_clear()
