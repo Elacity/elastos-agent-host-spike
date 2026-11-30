@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::RwLock as StdRwLock;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::local_http::LoopbackHttpBaseUrl;
@@ -545,13 +545,52 @@ pub(crate) const MAX_CONCURRENT_PLAN_WAITS: usize = 2;
 pub(crate) const PLAN_PARK_SECS: u64 = 30;
 pub(crate) const PLAN_WAIT_FULL: &str = "too many agents are waiting for a plan decision";
 
-struct PlanWaitState {
-    held: HashMap<PathBuf, usize>,
-    generation: HashMap<PathBuf, u64>,
+/// One key per Home, even when the same directory is spelled two ways
+/// (`/var` and `/private/var` on macOS). The deepest existing ancestor is
+/// canonicalized and the rest of the path is re-appended, so a key matches
+/// before and after `create_dir_all` and a synthetic test path keeps its
+/// own name.
+pub(crate) fn canonical_home_key(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut key = canonical;
+            for part in tail.drain(..).rev() {
+                key.push(part);
+            }
+            return key;
+        }
+        match current.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !current.pop() {
+                    return path.to_path_buf();
+                }
+            }
+            None => return path.to_path_buf(),
+        }
+    }
 }
 
-static PLAN_WAITS: OnceLock<Mutex<PlanWaitState>> = OnceLock::new();
-static PLAN_WAIT_CV: Condvar = Condvar::new();
+/// One Home's parked plan waits: how many waits are held and how many
+/// notifies this Home has seen. The state and its condition variable are
+/// per Home, so a notify for another Home cannot wake this one.
+struct HomePlanWaitState {
+    held: usize,
+    generation: u64,
+}
+
+struct HomePlanWait {
+    state: Mutex<HomePlanWaitState>,
+    cv: Condvar,
+}
+
+/// Live plan waits per Home. Entries hold `Weak` refs, so a Home with no
+/// parked wait leaves no entry behind. The map lock is never held while a
+/// `HomePlanWait` state lock is taken.
+static PLAN_WAITS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<HomePlanWait>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PlanUseKey {
@@ -568,56 +607,109 @@ fn plan_one_use(
     PLAN_ONE_USE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn plan_waits() -> std::sync::MutexGuard<'static, PlanWaitState> {
-    PLAN_WAITS
-        .get_or_init(|| {
-            Mutex::new(PlanWaitState {
-                held: HashMap::new(),
-                generation: HashMap::new(),
-            })
-        })
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
+fn plan_waits() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Weak<HomePlanWait>>> {
+    PLAN_WAITS.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 pub(crate) fn plan_waits_block_another_start(home: &Path) -> bool {
-    plan_waits().held.get(home).copied().unwrap_or(0) >= MAX_CONCURRENT_PLAN_WAITS
+    let key = canonical_home_key(home);
+    let wait = {
+        let map = plan_waits();
+        map.get(&key).and_then(|weak| weak.upgrade())
+    };
+    let Some(wait) = wait else {
+        return false;
+    };
+    let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+    state.held >= MAX_CONCURRENT_PLAN_WAITS
 }
 
-pub(crate) fn notify_plan_waiters() {
-    {
-        let mut waits = plan_waits();
-        for generation in waits.generation.values_mut() {
-            *generation = generation.wrapping_add(1);
+/// Wake the parked plan waits of one Home. `None` wakes every Home's waits,
+/// for a caller that cannot name its Home.
+pub(crate) fn notify_plan_waiters(home: Option<&Path>) {
+    match home {
+        Some(home) => {
+            let key = canonical_home_key(home);
+            let wait = {
+                let map = plan_waits();
+                map.get(&key).and_then(|weak| weak.upgrade())
+            };
+            if let Some(wait) = wait {
+                wake_plan_wait(&wait);
+            }
+        }
+        None => {
+            let waits: Vec<Arc<HomePlanWait>> = {
+                let map = plan_waits();
+                map.values().filter_map(|weak| weak.upgrade()).collect()
+            };
+            for wait in &waits {
+                wake_plan_wait(wait);
+            }
         }
     }
-    PLAN_WAIT_CV.notify_all();
+}
+
+fn wake_plan_wait(wait: &Arc<HomePlanWait>) {
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+    }
+    wait.cv.notify_all();
 }
 
 struct PlanWaitPermit {
-    home: PathBuf,
+    key: PathBuf,
+    wait: Arc<HomePlanWait>,
 }
 
 impl Drop for PlanWaitPermit {
     fn drop(&mut self) {
-        let mut waits = plan_waits();
-        if let Some(held) = waits.held.get_mut(&self.home) {
-            *held = held.saturating_sub(1);
+        {
+            let mut state = self
+                .wait
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            state.held = state.held.saturating_sub(1);
+        }
+        let mut map = plan_waits();
+        if map
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            map.remove(&self.key);
         }
     }
 }
 
 fn try_acquire_plan_wait(home: &Path) -> Option<PlanWaitPermit> {
-    let mut waits = plan_waits();
-    let held = waits.held.entry(home.to_path_buf()).or_insert(0);
-    if *held >= MAX_CONCURRENT_PLAN_WAITS {
-        return None;
+    let key = canonical_home_key(home);
+    let wait = {
+        let mut map = plan_waits();
+        match map.get(&key).and_then(|weak| weak.upgrade()) {
+            Some(wait) => wait,
+            None => {
+                let wait = Arc::new(HomePlanWait {
+                    state: Mutex::new(HomePlanWaitState {
+                        held: 0,
+                        generation: 0,
+                    }),
+                    cv: Condvar::new(),
+                });
+                map.insert(key.clone(), Arc::downgrade(&wait));
+                wait
+            }
+        }
+    };
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.held >= MAX_CONCURRENT_PLAN_WAITS {
+            return None;
+        }
+        state.held += 1;
     }
-    *held += 1;
-    waits.generation.entry(home.to_path_buf()).or_insert(0);
-    Some(PlanWaitPermit {
-        home: home.to_path_buf(),
-    })
+    Some(PlanWaitPermit { key, wait })
 }
 
 #[cfg(test)]
@@ -640,10 +732,11 @@ fn plan_park_waiting_homes() -> &'static Mutex<HashMap<PathBuf, usize>> {
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn plan_park_is_waiting(home: &Path) -> bool {
+    let key = canonical_home_key(home);
     plan_park_waiting_homes()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .get(home)
+        .get(&key)
         .copied()
         .unwrap_or(0)
         > 0
@@ -651,18 +744,19 @@ pub(crate) fn plan_park_is_waiting(home: &Path) -> bool {
 
 #[cfg(test)]
 fn set_plan_park_waiting(home: &Path, waiting: bool) {
+    let key = canonical_home_key(home);
     let mut homes = plan_park_waiting_homes()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     if waiting {
-        *homes.entry(home.to_path_buf()).or_insert(0) += 1;
+        *homes.entry(key).or_insert(0) += 1;
         return;
     }
-    let left = homes.get(home).copied().unwrap_or(0).saturating_sub(1);
+    let left = homes.get(&key).copied().unwrap_or(0).saturating_sub(1);
     if left == 0 {
-        homes.remove(home);
+        homes.remove(&key);
     } else {
-        homes.insert(home.to_path_buf(), left);
+        homes.insert(key, left);
     }
 }
 
@@ -776,6 +870,56 @@ fn two_plan_waits_refuse_a_third_start() {
     assert!(!plan_waits_block_another_start(home));
 }
 
+/// The notify generation this Home's parked waits sit behind.
+#[cfg(test)]
+fn plan_wait_generation_for_test(home: &Path) -> u64 {
+    let key = canonical_home_key(home);
+    let map = plan_waits();
+    map.get(&key)
+        .and_then(|weak| weak.upgrade())
+        .map(|wait| {
+            wait.state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .generation
+        })
+        .unwrap_or(0)
+}
+
+/// Whether no live wait names this Home any more, so its entry is pruned.
+#[cfg(test)]
+fn plan_wait_entry_is_pruned_for_test(home: &Path) -> bool {
+    let key = canonical_home_key(home);
+    let map = plan_waits();
+    !map.contains_key(&key)
+}
+
+/// A notify for another Home leaves this Home's wait and its generation
+/// alone; a notify for this Home wakes it, and a dropped permit prunes the
+/// Home's entry.
+#[cfg(test)]
+#[test]
+fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
+    let home = std::path::Path::new("/plan-notify-home");
+    let other = std::path::Path::new("/plan-notify-other");
+    let permit = hold_plan_wait_for_test(home).expect("held wait");
+    let before = plan_wait_generation_for_test(home);
+    notify_plan_waiters(Some(other));
+    assert_eq!(
+        plan_wait_generation_for_test(home),
+        before,
+        "another Home's notify must not wake this Home's wait"
+    );
+    notify_plan_waiters(Some(home));
+    assert_eq!(
+        plan_wait_generation_for_test(home),
+        before.wrapping_add(1),
+        "this Home's notify wakes its own wait"
+    );
+    drop(permit);
+    assert!(plan_wait_entry_is_pruned_for_test(home));
+}
+
 fn plan_result_value(
     data_dir: &Path,
     request_id: &str,
@@ -842,12 +986,17 @@ fn park_for_agent_plan_result(
         }
         return resource_error_response("stopped", "the agent was stopped");
     }
-    let Some(_permit) = try_acquire_plan_wait(data_dir) else {
+    let Some(permit) = try_acquire_plan_wait(data_dir) else {
         return resource_error_response("plan_wait_full", PLAN_WAIT_FULL);
     };
+    let wait = &permit.wait;
     let deadline = Instant::now() + plan_park_limit(data_dir);
     loop {
-        let generation = plan_waits().generation.get(data_dir).copied().unwrap_or(0);
+        let generation = wait
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation;
         let current = read();
         if !plan_result_is_unsettled(&current) {
             return current;
@@ -868,20 +1017,22 @@ fn park_for_agent_plan_result(
         if now >= deadline {
             return current;
         }
-        let waits = plan_waits();
-        if waits.generation.get(data_dir).copied().unwrap_or(0) != generation {
+        let remaining = deadline.saturating_duration_since(now);
+        let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.generation != generation {
+            drop(state);
             continue;
         }
-        let remaining = deadline.saturating_duration_since(now);
         #[cfg(test)]
         set_plan_park_waiting(data_dir, true);
-        let (guard, wait) = PLAN_WAIT_CV
-            .wait_timeout(waits, remaining)
+        let (guard, waited) = wait
+            .cv
+            .wait_timeout(state, remaining)
             .unwrap_or_else(|err| err.into_inner());
         #[cfg(test)]
         set_plan_park_waiting(data_dir, false);
         drop(guard);
-        if wait.timed_out() {
+        if waited.timed_out() {
             return read();
         }
     }
