@@ -1855,7 +1855,9 @@ pub(crate) mod tests {
             );
             let provider = Arc::new(CapturingLocalhostProvider::default());
             let registry = Arc::new(ProviderRegistry::new());
-            registry.register(provider.clone()).await;
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
             runtime
                 .set_provider_registry(
                     registry.clone(),
@@ -7884,8 +7886,12 @@ pub(crate) mod tests {
         let agent = home.create_agent_for_host("model", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -8367,8 +8373,12 @@ pub(crate) mod tests {
         let b = home.create_agent_for_host("model-b", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -8590,8 +8600,12 @@ pub(crate) mod tests {
         let b = home.create_agent_for_host("model-b", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -8722,7 +8736,9 @@ pub(crate) mod tests {
         let model = Arc::new(CapturingModelProvider::default());
         model.watch(runtime.clone());
         let registry = Arc::new(ProviderRegistry::new());
-        registry.register(model.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,

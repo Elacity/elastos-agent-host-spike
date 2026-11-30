@@ -680,7 +680,7 @@ pub trait Provider: Send + Sync {
 
 /// Reserved sub-provider names for `elastos://` hierarchical dispatch.
 /// Only these names can be registered as sub-providers (guards against typos).
-const RESERVED_SUB_NAMES: &[&str] = &[
+pub const RESERVED_SUB_NAMES: &[&str] = &[
     "peer",
     "did",
     "model",
@@ -709,7 +709,7 @@ const RESERVED_SUB_NAMES: &[&str] = &[
 ];
 
 /// Reserved names for provider targets that only Runtime invocation can reach.
-const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
+pub const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "protect",
     "media",
     "custody",
@@ -718,10 +718,12 @@ const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "collaboration.shared",
 ];
 
+type SchemeClaim = (String, Arc<dyn Provider>);
+
 /// Registry of providers
 pub struct ProviderRegistry {
-    /// Map of scheme -> provider
-    providers: RwLock<HashMap<String, Arc<dyn Provider>>>,
+    /// Map of normalized scheme -> owner and provider
+    providers: RwLock<HashMap<String, SchemeClaim>>,
     /// Sub-providers for elastos:// hierarchical dispatch (e.g., elastos://peer/...)
     sub_providers: RwLock<HashMap<String, SubProviderRegistration>>,
     /// Optional Carrier transport for Runtime-mediated provider invocation.
@@ -891,35 +893,73 @@ impl ProviderRegistry {
         invoker.remember_peer_ticket(peer_did, ticket).await
     }
 
-    /// Register a provider for its schemes
-    pub async fn register(&self, provider: Arc<dyn Provider>) {
+    /// Claim every scheme atomically; replacement requires the same owner.
+    pub async fn register(
+        &self,
+        owner: &str,
+        provider: Arc<dyn Provider>,
+        replace_own: bool,
+    ) -> Result<(), ProviderError> {
+        let schemes: Vec<String> = provider
+            .schemes()
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
         let mut providers = self.providers.write().await;
-        for scheme in provider.schemes() {
-            tracing::info!(
-                "Registered provider '{}' for scheme '{}'",
-                provider.name(),
-                scheme
-            );
-            providers.insert(scheme.to_string(), provider.clone());
+        let mut seen = std::collections::HashSet::new();
+        for scheme in &schemes {
+            if owner.trim().is_empty()
+                || scheme.trim().is_empty()
+                || scheme != scheme.trim()
+                || !seen.insert(scheme)
+            {
+                return Err(ProviderError::PermissionDenied(format!(
+                    "invalid claim '{scheme}'"
+                )));
+            }
+            if let Some((held, _)) = providers.get(scheme) {
+                if !replace_own || held != owner {
+                    return Err(ProviderError::PermissionDenied(format!(
+                        "scheme '{scheme}' is held by '{held}'"
+                    )));
+                }
+            }
         }
+        if schemes.is_empty() {
+            return Err(ProviderError::PermissionDenied("empty scheme claim".into()));
+        }
+        let displaced: Vec<_> = schemes
+            .into_iter()
+            .filter_map(|scheme| providers.insert(scheme, (owner.to_string(), provider.clone())))
+            .collect();
+        drop(providers);
+        drop(displaced);
+        Ok(())
     }
 
-    /// Unregister a provider
-    pub async fn unregister(&self, scheme: &str) {
+    /// Only the recorded owner may withdraw a claim; absent claims are settled.
+    pub async fn unregister(&self, owner: &str, scheme: &str) -> Result<(), ProviderError> {
         let mut providers = self.providers.write().await;
-        if let Some(provider) = providers.remove(scheme) {
-            tracing::info!(
-                "Unregistered provider '{}' for scheme '{}'",
-                provider.name(),
-                scheme
-            );
+        let scheme = scheme.to_ascii_lowercase();
+        if let Some((held, _)) = providers.get(&scheme) {
+            if held != owner {
+                return Err(ProviderError::PermissionDenied(format!(
+                    "scheme '{scheme}' is owned by '{held}'"
+                )));
+            }
         }
+        let displaced = providers.remove(&scheme);
+        drop(providers);
+        drop(displaced);
+        Ok(())
     }
 
     /// Get a provider for a scheme
     pub async fn get(&self, scheme: &str) -> Option<Arc<dyn Provider>> {
         let providers = self.providers.read().await;
-        providers.get(scheme).cloned()
+        providers
+            .get(&scheme.to_ascii_lowercase())
+            .map(|(_, provider)| provider.clone())
     }
 
     /// Register a sub-provider for `elastos://` hierarchical dispatch.
@@ -1230,7 +1270,7 @@ impl ProviderRegistry {
         }
 
         if let Some(pos) = uri.find("://") {
-            let scheme = uri[..pos].to_string();
+            let scheme = uri[..pos].to_ascii_lowercase();
             let path = uri[pos + 3..].to_string();
             Ok((scheme, path))
         } else {
@@ -1259,7 +1299,7 @@ impl ProviderRegistry {
     /// Check if a scheme has a registered provider
     pub async fn has_provider(&self, scheme: &str) -> bool {
         let providers = self.providers.read().await;
-        providers.contains_key(scheme)
+        providers.contains_key(&scheme.to_ascii_lowercase())
     }
 
     /// Check whether a Runtime-only provider target is ready for invocation.
@@ -1283,7 +1323,7 @@ impl ProviderRegistry {
         let sub_providers = self.sub_providers.read().await;
         let mut registrations = providers
             .iter()
-            .map(|(route, provider)| ProviderRegistration {
+            .map(|(route, (_, provider))| ProviderRegistration {
                 route_kind: "scheme".to_string(),
                 route: route.clone(),
                 provider: provider.name().to_string(),
@@ -1683,6 +1723,8 @@ impl ProviderRegistry {
         request: &serde_json::Value,
         include_runtime_only: bool,
     ) -> Result<serde_json::Value, ProviderError> {
+        let normalized = scheme.to_ascii_lowercase();
+        let scheme = normalized.as_str();
         if private_provider_configuration(scheme, request["op"].as_str().unwrap_or_default()) {
             return Err(ProviderError::Provider(
                 "provider configuration is Runtime-owned".into(),
@@ -1702,7 +1744,10 @@ impl ProviderRegistry {
                 .is_some_and(Self::is_webspaces_localhost_path)
         {
             let providers = self.providers.read().await;
-            if let Some(provider) = providers.get("webspace").cloned() {
+            if let Some(provider) = providers
+                .get("webspace")
+                .map(|(_, provider)| provider.clone())
+            {
                 drop(providers);
                 return provider
                     .send_raw_fenced(request, super::dispatch::current())
@@ -1713,7 +1758,7 @@ impl ProviderRegistry {
         // Try main providers first (clone Arc to avoid holding lock across await)
         {
             let providers = self.providers.read().await;
-            if let Some(provider) = providers.get(scheme).cloned() {
+            if let Some(provider) = providers.get(scheme).map(|(_, provider)| provider.clone()) {
                 drop(providers);
                 return provider
                     .send_raw_fenced(request, super::dispatch::current())
@@ -1722,9 +1767,8 @@ impl ProviderRegistry {
         }
         // Try sub-providers (case-insensitive)
         {
-            let key = scheme.to_lowercase();
             let sub = self.sub_providers.read().await;
-            if let Some(provider) = sub.get(&key).and_then(|entry| {
+            if let Some(provider) = sub.get(scheme).and_then(|entry| {
                 if include_runtime_only {
                     entry.ready_provider()
                 } else {
@@ -3753,24 +3797,111 @@ mod tests {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
 
-        registry.register(provider).await;
+        registry.register("test", provider, true).await.unwrap();
 
         assert!(registry.has_provider("localhost").await);
         assert!(!registry.has_provider("unknown").await);
     }
 
     #[tokio::test]
+    async fn normalized_schemes_keep_webspace_redirect_and_sub_dispatch() {
+        struct Routed(&'static str);
+        #[async_trait::async_trait]
+        impl Provider for Routed {
+            fn schemes(&self) -> Vec<&'static str> {
+                vec![self.0]
+            }
+            fn name(&self) -> &'static str {
+                self.0
+            }
+            async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                Ok(ResourceResponse::Data(self.0.as_bytes().to_vec()))
+            }
+            async fn send_raw(
+                &self,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                Ok(serde_json::json!({"route":self.0}))
+            }
+        }
+        let registry = ProviderRegistry::new();
+        for scheme in ["localhost", "webspace", "elastos"] {
+            registry
+                .register("fixture", Arc::new(Routed(scheme)), false)
+                .await
+                .unwrap();
+        }
+        registry
+            .register_sub_provider_unchecked("ipfs", Arc::new(Routed("ipfs")))
+            .await;
+        for scheme in ["localhost", "LOCALHOST", "LocalHost"] {
+            let uri = format!("{scheme}://WebSpaces/x");
+            let ResourceResponse::Data(data) = registry
+                .route(&uri, "fixture", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!("data required")
+            };
+            assert_eq!(data, b"webspace", "route: {scheme}");
+            assert_eq!(
+                registry.registration_for_uri(&uri).await.unwrap().route,
+                "webspace",
+                "registration: {scheme}"
+            );
+            assert_eq!(
+                registry
+                    .send_raw(
+                        scheme,
+                        &serde_json::json!({"op":"read", "path":"WebSpaces/x"})
+                    )
+                    .await
+                    .unwrap()["route"],
+                "webspace",
+                "raw: {scheme}"
+            );
+            assert_eq!(
+                registry
+                    .send_raw(
+                        scheme,
+                        &serde_json::json!({"op":"read", "path":"Users/self/x"})
+                    )
+                    .await
+                    .unwrap()["route"],
+                "localhost"
+            );
+        }
+        for scheme in ["elastos", "ELASTOS", "Elastos"] {
+            let uri = format!("{scheme}://ipfs/x");
+            let ResourceResponse::Data(data) = registry
+                .route(&uri, "fixture", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!("data required")
+            };
+            assert_eq!(data, b"ipfs");
+            assert_eq!(
+                registry.registration_for_uri(&uri).await.unwrap().route,
+                "ipfs"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn registration_snapshot_uses_live_runtime_routes() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("ipfs", Arc::new(RawMockProvider))
             .await;
-        registry
-            .providers
-            .write()
-            .await
-            .insert("webspace".to_string(), Arc::new(RawMockProvider));
+        registry.providers.write().await.insert(
+            "webspace".to_string(),
+            ("test".into(), Arc::new(RawMockProvider)),
+        );
 
         let ipfs = registry
             .registration_for_uri("elastos://ipfs/*")
@@ -3792,7 +3923,7 @@ mod tests {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
 
-        registry.register(provider).await;
+        registry.register("test", provider, true).await.unwrap();
 
         // Write via registry
         let response = registry
@@ -3843,7 +3974,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_routes_raw_request() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let response = registry
             .invoke_provider(ProviderInvocation {
@@ -4267,7 +4401,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_attaches_range_progress_transfer_receipt() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let response = registry
             .invoke_provider(ProviderInvocation {
@@ -4318,7 +4455,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_rejects_invalid_range_contract() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let err = registry
             .invoke_provider(ProviderInvocation {
@@ -4343,7 +4483,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_stream_normalizes_range_progress_transfer_receipt() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let response = registry
             .invoke_provider(ProviderInvocation {
@@ -4418,7 +4561,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_stream_session_reads_partially_and_cancels() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let mut session = registry
             .open_provider_stream(
@@ -4471,7 +4617,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_rejects_malformed_stream_payload() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let err = registry
             .invoke_provider(ProviderInvocation {
@@ -4513,7 +4662,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_rejects_predeclared_runtime_metadata() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
         let err = registry
             .invoke_provider(ProviderInvocation {
                 source: "content-provider".to_string(),
@@ -5252,7 +5404,10 @@ mod tests {
         let provider = Arc::new(MockProvider::new());
 
         // Register under both localhost:// and elastos://mock/
-        registry.register(provider.clone()).await;
+        registry
+            .register("test", provider.clone(), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("mock", provider)
             .await;
@@ -5343,7 +5498,10 @@ mod tests {
     async fn test_e2e_write_native_read_elastos_and_vice_versa() {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
-        registry.register(provider.clone()).await;
+        registry
+            .register("test", provider.clone(), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("mock", provider)
             .await;
@@ -5401,7 +5559,10 @@ mod tests {
     async fn test_e2e_delete_via_either_uri_form() {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
-        registry.register(provider.clone()).await;
+        registry
+            .register("test", provider.clone(), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("mock", provider)
             .await;
@@ -5434,5 +5595,154 @@ mod tests {
             )
             .await;
         assert!(matches!(result, Err(ProviderError::NotFound(_))));
+    }
+}
+
+#[cfg(test)]
+mod claim_guard_tests {
+    use super::*;
+    struct Claims(Vec<&'static str>);
+    #[async_trait::async_trait]
+    impl Provider for Claims {
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Ok(ResourceResponse::Data(vec![]))
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            self.0.clone()
+        }
+        fn name(&self) -> &'static str {
+            "same-provider-name"
+        }
+    }
+    fn claim(schemes: Vec<&'static str>) -> Arc<dyn Provider> {
+        Arc::new(Claims(schemes))
+    }
+    struct DropProbe(std::sync::Weak<ProviderRegistry>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            assert!(
+                self.0.upgrade().unwrap().providers.try_write().is_ok(),
+                "provider dropped under claim lock"
+            );
+        }
+    }
+    #[async_trait::async_trait]
+    impl Provider for DropProbe {
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            unreachable!()
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["http"]
+        }
+        fn name(&self) -> &'static str {
+            "drop-probe"
+        }
+    }
+    #[tokio::test]
+    async fn claim_guard_drops_displaced_provider_after_unlock() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register(
+                "owner",
+                Arc::new(DropProbe(Arc::downgrade(&registry))),
+                false,
+            )
+            .await
+            .unwrap();
+        registry
+            .register(
+                "owner",
+                Arc::new(DropProbe(Arc::downgrade(&registry))),
+                true,
+            )
+            .await
+            .unwrap();
+        registry.unregister("owner", "http").await.unwrap();
+    }
+    #[tokio::test]
+    async fn claim_guard_atomic_replacement_and_owner_withdrawal() {
+        let registry = ProviderRegistry::new();
+        let first = claim(vec!["http"]);
+        registry
+            .register("owner", first.clone(), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .register("owner", claim(vec!["http"]), false)
+            .await
+            .is_err());
+        let error = registry
+            .register("other", claim(vec!["fresh", "HTTP"]), true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"));
+        assert!(registry.get("fresh").await.is_none());
+        assert!(registry.unregister("other", "HTTP").await.is_err());
+        assert!(Arc::ptr_eq(&registry.get("HTTP").await.unwrap(), &first));
+        let second = claim(vec!["http"]);
+        registry
+            .register("owner", second.clone(), true)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &second));
+        registry.unregister("owner", "http").await.unwrap();
+        registry.unregister("owner", "http").await.unwrap();
+    }
+    #[tokio::test]
+    async fn registry_claim_guard_invalid_claims_are_atomic() {
+        let registry = ProviderRegistry::new();
+        for (owner, schemes) in [
+            ("", vec!["http"]),
+            ("  ", vec!["http"]),
+            ("owner", vec![]),
+            ("owner", vec!["fresh", ""]),
+            ("owner", vec!["http", "HTTP"]),
+        ] {
+            assert!(registry
+                .register(owner, claim(schemes), false)
+                .await
+                .is_err());
+            assert!(registry.schemes().await.is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn claim_guard_whitespace_padded_scheme_is_refused_by_name() {
+        let registry = ProviderRegistry::new();
+        let first = claim(vec!["http"]);
+        registry
+            .register("owner", first.clone(), false)
+            .await
+            .unwrap();
+        for scheme in [" http ", "http ", " http", "\thttp\n"] {
+            let error = registry
+                .register("other", claim(vec!["fresh", scheme]), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::PermissionDenied(_)));
+            assert!(error
+                .to_string()
+                .contains(&format!("invalid claim '{scheme}'")));
+            assert_eq!(registry.schemes().await, vec!["http"]);
+            assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_guard_concurrent_claim_has_one_winner() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut tasks = Vec::new();
+        for owner in ["a", "b"] {
+            let registry = registry.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                registry.register(owner, claim(vec!["http"]), false).await
+            }));
+        }
+        barrier.wait().await;
+        let a = tasks.remove(0).await.unwrap();
+        let b = tasks.remove(0).await.unwrap();
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(registry.schemes().await, vec!["http"]);
     }
 }
