@@ -300,11 +300,11 @@ static CARRIER_REPLY_BUDGET: tokio::sync::Semaphore =
 static CARRIER_CONTENT_REPLY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// One whole-object content reply per peer at a time.
 static CARRIER_CONTENT_REPLY_PEERS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<iroh::PublicKey, Arc<tokio::sync::Semaphore>>>,
+    std::sync::Mutex<HashMap<[u8; 32], Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 async fn acquire_content_reply_peer_slot(
-    peer: iroh::PublicKey,
+    peer: [u8; 32],
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
     let peer_slot = {
         let mut peers = CARRIER_CONTENT_REPLY_PEERS
@@ -320,7 +320,7 @@ async fn acquire_content_reply_peer_slot(
 }
 
 async fn acquire_content_reply_slots(
-    peer: iroh::PublicKey,
+    peer: [u8; 32],
 ) -> Result<(
     tokio::sync::OwnedSemaphorePermit,
     tokio::sync::SemaphorePermit<'static>,
@@ -8589,12 +8589,16 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
     ) -> Result<CarrierClient> {
         CarrierClient::connect_known_endpoint(endpoint, addr, timeout_secs).await
     }
-    async fn call(
-        client: &CarrierClient,
-        invocation: &ProviderInvocation,
-        request: serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        client.invoke_provider(invocation, request).await
+    type Send = iroh::endpoint::SendStream;
+    type Recv = iroh::endpoint::RecvStream;
+    fn client_key(client: &CarrierClient) -> [u8; 32] {
+        *client.conn.remote_id().as_bytes()
+    }
+    async fn open(client: &CarrierClient) -> Result<(Self::Send, Self::Recv)> {
+        Ok(client.conn.open_bi().await?)
+    }
+    fn finish(send: &mut Self::Send) -> Result<()> {
+        Ok(send.finish()?)
     }
 }
 
@@ -8642,7 +8646,9 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
         peer_did: &str,
         ticket: &str,
     ) -> std::result::Result<(), ProviderError> {
-        self.remember_ticket_route(peer_did, ticket).await
+        peer_route::Route(self)
+            .remember_ticket_route(peer_did, ticket)
+            .await
     }
     async fn invoke_carrier_provider(
         &self,
@@ -8665,7 +8671,8 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
                 reply_wait_ms,
                 ..
             } => {
-                self.invoke_peer_did(peer_did, reply_wait_ms, timeout_secs, invocation, request)
+                peer_route::Route(self)
+                    .invoke_peer_did(peer_did, reply_wait_ms, timeout_secs, invocation, request)
                     .await
             }
         }
@@ -8754,7 +8761,7 @@ pub async fn open_browser_carrier_stream_on_endpoint(
 
 #[cfg(test)]
 fn carrier_endpoint_matches_peer(endpoint: &iroh::EndpointAddr, peer_did: &str) -> bool {
-    CarrierProviderInvoker::endpoint_matches_peer(endpoint, peer_did)
+    peer_route::Route::<CarrierProviderInvoker>::endpoint_matches_peer(endpoint, peer_did)
 }
 
 fn carrier_route_timeout_secs(route: &ProviderCarrierRoute) -> u64 {
@@ -9258,19 +9265,7 @@ impl CarrierClient {
         invocation: &ProviderInvocation,
         request: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let (whole_content, reply_bound) = peer_wire::provider_reply_bound(invocation, &request);
-        let _content_slots = if whole_content {
-            Some(acquire_content_reply_slots(self.conn.remote_id()).await?)
-        } else {
-            None
-        };
-        let (mut send, recv) = self.conn.open_bi().await.context(CarrierTransportFailure)?;
-        let bytes = peer_wire::provider_invoke_line(invocation, request)?;
-        send.write_all(&bytes)
-            .await
-            .context(CarrierTransportFailure)?;
-        send.finish().context(CarrierTransportFailure)?;
-        peer_wire::read_provider_reply(recv, reply_bound).await
+        peer_wire::exchange::<CarrierProviderInvoker>(self, invocation, request).await
     }
 
     pub async fn open_browser_exit_stream(
@@ -9459,10 +9454,16 @@ pub(crate) mod tests {
             },
         );
 
-        let endpoints = invoker.remembered_ticket_endpoints(&peer).await.unwrap();
+        let endpoints = peer_route::Route::<CarrierProviderInvoker>(&invoker)
+            .remembered_ticket_endpoints(&peer)
+            .await
+            .unwrap();
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].id, peer);
-        assert!(invoker.remembered_ticket_endpoints(&other).await.is_none());
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
+            .remembered_ticket_endpoints(&other)
+            .await
+            .is_none());
     }
 
     #[test]
@@ -9586,11 +9587,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn whole_content_replies_run_one_per_peer() {
         let peer = iroh::SecretKey::from_bytes(&[77u8; 32]).public();
-        let first = acquire_content_reply_peer_slot(peer).await.unwrap();
+        let first = acquire_content_reply_peer_slot(*peer.as_bytes())
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                acquire_content_reply_peer_slot(peer)
+                acquire_content_reply_peer_slot(*peer.as_bytes())
             )
             .await
             .is_err(),
@@ -9599,7 +9602,7 @@ pub(crate) mod tests {
         drop(first);
         let again = tokio::time::timeout(
             Duration::from_secs(1),
-            acquire_content_reply_peer_slot(peer),
+            acquire_content_reply_peer_slot(*peer.as_bytes()),
         )
         .await
         .unwrap()
@@ -13766,7 +13769,7 @@ pub(crate) mod tests {
             let timeout_secs = attempt.as_secs().max(1);
             match tokio::time::timeout(
                 attempt,
-                invoker.connected_client(endpoint, addr.clone(), timeout_secs),
+                peer_route::Route(invoker).connected_client(endpoint, addr.clone(), timeout_secs),
             )
             .await
             {
@@ -14304,11 +14307,12 @@ pub(crate) mod tests {
             .unwrap()
             .remembered_at
             + REMEMBERED_PEER_TICKET_TTL;
-        assert!(fixture
-            .local_invoker
-            .remembered_ticket_endpoints_at(&peer, after_expiry)
-            .await
-            .is_none());
+        assert!(
+            peer_route::Route::<CarrierProviderInvoker>(&fixture.local_invoker)
+                .remembered_ticket_endpoints_at(&peer, after_expiry)
+                .await
+                .is_none()
+        );
 
         let response = fixture
             .local_registry
@@ -14350,11 +14354,11 @@ pub(crate) mod tests {
             .unwrap()
             .remembered_at
             + REMEMBERED_PEER_TICKET_TTL;
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints_at(&peer, deadline - Duration::from_nanos(1))
             .await
             .is_some());
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints_at(&peer, deadline)
             .await
             .is_none());
@@ -14421,9 +14425,13 @@ pub(crate) mod tests {
             .remember_peer_ticket(&did, &encode_ticket_for(fresh.clone()))
             .await
             .unwrap();
-        invoker.forget_peer_ticket(peer, &[old]).await;
+        peer_route::Route::<CarrierProviderInvoker>(&invoker)
+            .forget_peer_ticket(peer, &[old])
+            .await;
         assert_eq!(
-            invoker.remembered_ticket_endpoints(&peer).await,
+            peer_route::Route::<CarrierProviderInvoker>(&invoker)
+                .remembered_ticket_endpoints(&peer)
+                .await,
             Some(vec![fresh])
         );
     }
@@ -20825,7 +20833,7 @@ pub(crate) mod tests {
             "{response}"
         );
         assert!(
-            invoker
+            peer_route::Route::<CarrierProviderInvoker>(&invoker)
                 .remembered_ticket_endpoints(&address.id)
                 .await
                 .is_some(),
@@ -20865,7 +20873,7 @@ pub(crate) mod tests {
             .remember_peer_ticket(&holder_did, &encode_ticket_for(stale))
             .await
             .unwrap();
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints(&holder.id())
             .await
             .is_some());
@@ -20877,7 +20885,7 @@ pub(crate) mod tests {
             .unwrap()
             .remembered_at
             + REMEMBERED_PEER_TICKET_TTL;
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints_at(&holder.id(), after_expiry)
             .await
             .is_none());

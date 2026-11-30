@@ -1,12 +1,33 @@
 //! The one provider-invoke exchange on a Carrier peer stream: the request
 //! line, the reply bound that applies to it, and the bounded reply read. A
-//! backend opens the stream, writes the line and finishes; it copies none of it.
+//! backend supplies stream primitives; this module owns the complete exchange.
 
 use super::*;
 
+/// Every backend exchanges provider messages through this policy-owned path.
+pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
+    client: &B::Client,
+    invocation: &ProviderInvocation,
+    request: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let (whole_content, reply_bound) = provider_reply_bound(invocation, &request);
+    let _content_slots = if whole_content {
+        Some(acquire_content_reply_slots(B::client_key(client)).await?)
+    } else {
+        None
+    };
+    let (mut send, recv) = B::open(client).await.context(CarrierTransportFailure)?;
+    let bytes = provider_invoke_line(invocation, request)?;
+    send.write_all(&bytes)
+        .await
+        .context(CarrierTransportFailure)?;
+    B::finish(&mut send).context(CarrierTransportFailure)?;
+    read_provider_reply(recv, reply_bound).await
+}
+
 /// Whether one invocation is a whole-object content reply, which must hold the
 /// shared content reply slots, and the bound its reply is read under.
-pub(super) fn provider_reply_bound(
+fn provider_reply_bound(
     invocation: &ProviderInvocation,
     request: &serde_json::Value,
 ) -> (bool, Option<u64>) {
@@ -42,7 +63,7 @@ pub(super) fn provider_reply_bound(
 }
 
 /// The request line of one invocation; the backend writes it and finishes.
-pub(super) fn provider_invoke_line(
+fn provider_invoke_line(
     invocation: &ProviderInvocation,
     request: serde_json::Value,
 ) -> Result<Vec<u8>> {
@@ -52,7 +73,7 @@ pub(super) fn provider_invoke_line(
     Ok(bytes)
 }
 
-pub(super) async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
+async fn read_provider_reply<R: tokio::io::AsyncRead + Unpin>(
     recv: R,
     reply_bound: Option<u64>,
 ) -> Result<serde_json::Value> {

@@ -1055,10 +1055,11 @@ fn production_source(path: &Path) -> String {
 }
 
 // P2-9 S0: the iroh backend reaches peers, the provider wire and topic reads
-// only through the shared seams, and each rule lives once, in its seam. A
-// second backend that copies a rule instead of delegating turns this red.
+// through the shared seams. This source guard pins the production delegation
+// and rejects early topic dispatch, overridable policy and an unbound reply read.
 #[test]
 fn carrier_contract_iroh_path_uses_shared_seams() {
+    let compact = |source: &str| source.split_whitespace().collect::<String>();
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let carrier = production_source(&crates.join("elastos-server/src/carrier.rs"));
     let section = |start: &str, end: &str| {
@@ -1072,8 +1073,14 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         "impl ProviderCarrierInvoker for CarrierProviderInvoker {",
         "\n}\n",
     );
-    for call in [".remember_ticket_route(", ".invoke_peer_did("] {
-        assert!(invoker.contains(call), "the iroh invoker must call {call}");
+    for call in [
+        "peer_route::Route(self).remember_ticket_route(",
+        "peer_route::Route(self).invoke_peer_did(",
+    ] {
+        assert!(
+            compact(&invoker).contains(&compact(call)),
+            "the iroh invoker must call {call}"
+        );
     }
     for own in [
         "tokio::time::timeout",
@@ -1087,15 +1094,58 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         );
     }
     let client = section("    pub async fn invoke_provider(", "\n    }\n");
-    for call in [
-        "peer_wire::provider_reply_bound(",
-        "peer_wire::provider_invoke_line(",
-        "peer_wire::read_provider_reply(",
+    assert_eq!(
+        compact(&client),
+        compact(
+            r#"
+        pub async fn invoke_provider(
+            &self,
+            invocation: &ProviderInvocation,
+            request: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            peer_wire::exchange::<CarrierProviderInvoker>(self, invocation, request).await
+    "#
+        ),
+        "the Iroh client must delegate the complete exchange"
+    );
+    let route = production_source(&crates.join("elastos-server/src/carrier_peer_route.rs"));
+    assert_eq!(
+        route.matches("peer_wire::exchange::<B>(").count(),
+        2,
+        "both ticket and key routes must use the shared exchange"
+    );
+    let wire = production_source(&crates.join("elastos-server/src/carrier_peer_wire.rs"));
+    for required in [
+        "let (whole_content, reply_bound) = provider_reply_bound(invocation, &request);",
+        "let _content_slots = if whole_content {",
+        "Some(acquire_content_reply_slots(B::client_key(client)).await?)",
+        "B::open(client).await.context(CarrierTransportFailure)?",
+        "send.write_all(&bytes).await.context(CarrierTransportFailure)?",
+        "B::finish(&mut send).context(CarrierTransportFailure)?",
+        "read_provider_reply(recv, reply_bound).await",
     ] {
-        assert!(client.contains(call), "the iroh client must call {call}");
+        assert!(
+            compact(&wire).contains(&compact(required)),
+            "wire exchange lost {required}"
+        );
+    }
+    let gossip = section("impl Provider for CarrierGossipProvider {", "\n}\n");
+    for op in [
+        "gossip_recv",
+        "gossip_peek",
+        "gossip_ack",
+        "list_peers",
+        "list_topics",
+        "list_topic_peers",
+        "gossip_topic_health",
+    ] {
+        assert!(
+            !gossip.contains(&format!("\"{op}\"")),
+            "topic read {op} bypasses topic_store"
+        );
     }
     assert!(
-        carrier.contains("_ => topic_store::read_topic(state.topic_store(), op, request).await,"),
+        gossip.contains("_ => topic_store::read_topic(state.topic_store(), op, request).await,"),
         "the gossip provider must read topics through the shared topic store"
     );
 
@@ -1131,5 +1181,45 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(holders, [home], "{marker:?} must live only in {home}");
+    }
+}
+
+// A backend can implement transport primitives; inherent policy is outside its trait.
+#[test]
+fn carrier_contract_backend_supplies_transport_only() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let route = production_source(&crates.join("elastos-server/src/carrier_peer_route.rs"));
+    let backend_trait = route
+        .split("pub(super) trait CarrierPeerRoute")
+        .nth(1)
+        .unwrap()
+        .split("/// Policy belongs")
+        .next()
+        .unwrap();
+    assert_eq!(
+        backend_trait.matches('{').count(),
+        1,
+        "backend primitives must have no overridable policy bodies"
+    );
+    assert!(
+        !backend_trait.contains("fn call("),
+        "backend supplies streams, not provider calls"
+    );
+    for rule in [
+        "endpoint_matches_peer",
+        "connected_client",
+        "forget_peer",
+        "remembered_ticket_endpoints",
+        "remembered_ticket_endpoints_at",
+        "forget_peer_ticket",
+        "invoke_loopback_provider",
+        "invoke_ticket_endpoints",
+        "remember_ticket_route",
+        "invoke_peer_did",
+    ] {
+        assert!(
+            !backend_trait.contains(&format!("fn {rule}(")),
+            "backend owns policy {rule}"
+        );
     }
 }
