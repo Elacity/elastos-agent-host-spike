@@ -656,8 +656,8 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
 async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_install() {
     let publisher = key(44);
     let home = Home::trusting(&[&publisher]).await;
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/components/bus-v2");
+    let folder =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v2");
 
     // The resident path: dev mode admits the unsigned folder, the guest
     // drains its event stream, and a user stop ends it cleanly.

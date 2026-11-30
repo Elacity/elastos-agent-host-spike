@@ -1635,7 +1635,10 @@ mod tests {
             .await
             .expect("the fixture timed out after its stop");
         assert!(
-            matches!(outcome, ActivationOutcome::Returned | ActivationOutcome::Stopped),
+            matches!(
+                outcome,
+                ActivationOutcome::Returned | ActivationOutcome::Stopped
+            ),
             "the stopped resident ends well: {outcome:?}"
         );
     }
