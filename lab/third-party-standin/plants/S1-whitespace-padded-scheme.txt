@@ -1,6 +1,6 @@
 id: S1-whitespace-padded-scheme
 file: elastos/crates/elastos-runtime/src/provider/registry.rs
-test: claim_guard_whitespace_padded_scheme_is_refused_by_name
+test: whitespace_padded_scheme_is_refused_by_name
 --- old
                 || scheme != scheme.trim()
 --- new

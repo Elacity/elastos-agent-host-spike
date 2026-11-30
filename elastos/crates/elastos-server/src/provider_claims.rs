@@ -171,6 +171,34 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn whitespace_padded_scheme_is_refused_by_name() {
+        let registry = ProviderRegistry::new();
+        let first = provider(vec!["http"]);
+        registry
+            .register("owner", first.clone(), false)
+            .await
+            .unwrap();
+        for scheme in [
+            " http ",
+            "http ",
+            " http",
+            "\thttp\n",
+            "\u{00a0}http",
+            " wallet ",
+        ] {
+            let error = registry
+                .register("other", provider(vec!["fresh", scheme]), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::PermissionDenied(_)));
+            assert!(error
+                .to_string()
+                .contains(&format!("invalid claim '{scheme}'")));
+            assert_eq!(registry.schemes().await, vec!["http"]);
+            assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        }
+    }
+    #[tokio::test]
     async fn builtin_once_duplicate_refused_and_localhost_transitions() {
         let registry = ProviderRegistry::new();
         register_builtin(&registry, "localhost", provider(vec!["localhost"]))

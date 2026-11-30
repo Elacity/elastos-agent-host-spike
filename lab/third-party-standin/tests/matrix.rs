@@ -209,7 +209,7 @@ fn hook1_registration_and_provides_sites_are_the_known_set_today() {
                 && site.label == join(&["reg", "ister"])
                 && site.count == 1
         }),
-        "register_content_plane still registers one provider"
+        "provider_claims::register_builtin registers built-in providers"
     );
     let readers = provides_readers();
     assert!(
