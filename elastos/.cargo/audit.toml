@@ -24,7 +24,7 @@ ignore = [
   # k256, p256 and hpke replaces 0.13 in these locks. That upgrade is a change of its own.
   # re-review by 2026-12-09 at the latest.
   "RUSTSEC-2026-0387",
-  # Reviewed 2026-11-30 (Sash approved this entry). RUSTSEC-2026-0620 (scalar multiplication
+  # Reviewed 2026-11-30 (Sash approved this entry). Advisory below (scalar multiplication
   # arithmetic bug in the AVX-512 backend). The 5.x copies are bumped to the patched 5.1.0 in
   # every lock (they came in through ed25519-dalek 3.0.0-rc.0: iroh, distributed-topic-tracker,
   # elastos-server). This entry is only for the 4.1.3 copies, which have no 4.x fix (patched is
