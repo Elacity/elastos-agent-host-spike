@@ -3,11 +3,11 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
-use hpke::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
 #[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
 #[cfg(unix)]
 use nix::unistd::geteuid;
+use rand09::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
 use rand09::SeedableRng as _;
 use sha2::{Digest as _, Sha256};
 
@@ -1159,7 +1159,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use ed25519_dalek::SigningKey;
-    use hpke::rand_core::{CryptoRng, RngCore};
+    use rand09::rand_core::{CryptoRng, RngCore};
     use rand09::{rngs::StdRng, SeedableRng as _};
 
     use super::*;

@@ -168,7 +168,7 @@ pub fn sign_capsule(
 
 /// Generate a new signing keypair
 pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
-    let signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let signing_key = SigningKey::generate(&mut rand10::rng());
     let verifying_key = signing_key.verifying_key();
     (signing_key, verifying_key)
 }
