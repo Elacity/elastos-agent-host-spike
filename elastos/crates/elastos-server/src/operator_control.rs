@@ -1973,7 +1973,7 @@ mod tests {
         }
     }
 
-    use crate::carrier::start_carrier_node;
+    use crate::carrier::start_isolated_carrier_node_with_registry;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::post;
@@ -2660,9 +2660,10 @@ mod tests {
         let key = [13u8; 32];
         write_test_device_key(dir.path(), &key);
         let (sk, did) = elastos_identity::derive_did(&key);
-        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let ticket = local_endpoint_ticket(&node.endpoint).unwrap();
         let addr = decode_ticket_endpoints(&ticket).remove(0);
         let client = OperatorClient::connect_endpoint_addr(addr, 10)
@@ -2709,9 +2710,10 @@ mod tests {
         let key = [14u8; 32];
         write_test_device_key(dir.path(), &key);
         let (sk, did) = elastos_identity::derive_did(&key);
-        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let ticket = local_endpoint_ticket(&node.endpoint).unwrap();
         let addr = decode_ticket_endpoints(&ticket).remove(0);
         let client = OperatorClient::connect_endpoint_addr(addr, 10)
@@ -2841,9 +2843,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = [25u8; 32];
         let (sk, did) = elastos_identity::derive_did(&key);
-        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let ticket = local_endpoint_ticket(&node.endpoint).unwrap();
         let peer = OperatorPeer {
             did,
@@ -2864,9 +2867,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let other_key = [17u8; 32];
         let (other_sk, other_did) = elastos_identity::derive_did(&other_key);
-        let other_node = start_carrier_node(&other_sk, &other_did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let other_node = start_isolated_carrier_node_with_registry(
+            &other_sk,
+            &other_did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let other_ticket = local_endpoint_ticket(&other_node.endpoint).unwrap();
 
         let (_, peer_did) = elastos_identity::derive_did(&[18u8; 32]);
@@ -2903,9 +2911,10 @@ mod tests {
         let key = [21u8; 32];
         write_test_device_key(dir.path(), &key);
         let (sk, did) = elastos_identity::derive_did(&key);
-        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let ticket = local_endpoint_ticket(&node.endpoint).unwrap();
         let addr = decode_ticket_endpoints(&ticket).remove(0);
         // The product dial binds a short-lived ephemeral key, so the
@@ -2956,12 +2965,14 @@ mod tests {
         let (sk1, did1) = elastos_identity::derive_did(&key1);
         let (sk2, did2) = elastos_identity::derive_did(&key2);
 
-        let _node1 = start_carrier_node(&sk1, &did1, dir1.path().to_path_buf())
-            .await
-            .unwrap();
-        let node2 = start_carrier_node(&sk2, &did2, dir2.path().to_path_buf())
-            .await
-            .unwrap();
+        let _node1 =
+            start_isolated_carrier_node_with_registry(&sk1, &did1, dir1.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let node2 =
+            start_isolated_carrier_node_with_registry(&sk2, &did2, dir2.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let ticket2 = local_endpoint_ticket(&node2.endpoint).unwrap();
 
         upsert_peer(
