@@ -2,7 +2,16 @@
 //! line, the reply bound that applies to it, and the bounded reply read. A
 //! backend supplies stream primitives; this module owns the complete exchange.
 
-use super::*;
+use super::{
+    acquire_content_reply_slots, carrier_answer_read_error, carrier_provider_invoke_message,
+    carrier_provider_invoke_result, peer_route, read_budgeted_reply, read_peer_line,
+    whole_content_reply_bound, CarrierTransportFailure, ProviderInvocation, ProviderTransfer,
+    CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES, CARRIER_PROVIDER_REPLY_MAX_BYTES,
+    CARRIER_PROVIDER_REPLY_WAIT, CARRIER_REPLY_BUDGET, CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES,
+};
+use anyhow::{Context, Result};
+use tokio::io::AsyncWriteExt as _;
+use tokio::io::BufReader;
 
 /// Every backend exchanges provider messages through this policy-owned path.
 pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
