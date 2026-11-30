@@ -30,20 +30,45 @@ const includes = (text, value, message = `${value} missing`) => {
   assert.ok(text.includes(value), message);
 };
 
-// Extracts every string literal inside the `const <tableName>` slice literal.
-// It deliberately does not pre-filter entries by shape: any literal an author
-// adds to an allowlist must reach the caller's comparison, so a smuggled
-// authority fails the check instead of being silently skipped.
+// Parse the complete named Rust slice. Each entry owns one non-empty string
+// literal; identifiers, expressions and unparsed syntax fail with the table name.
 export const extractTable = (source, tableName) => {
-  const start = source.indexOf(`const ${tableName}`);
-  assert.ok(start >= 0, `${tableName} table must exist`);
-  const open = source.indexOf("= &[", start);
-  assert.ok(open > start, `${tableName} table must be a slice literal`);
-  const end = source.indexOf("];", open);
-  assert.ok(end > open, `${tableName} table must end with ];`);
-  return [...source.slice(open, end).matchAll(/"([^"]+)"/g)]
-    .map((match) => match[1])
-    .sort();
+  assert.match(tableName, /^[A-Za-z_]\w*$/, "table name must be a Rust identifier");
+  const declarations = [...source.matchAll(new RegExp(`\\bconst\\s+${tableName}\\b`, "g"))];
+  assert.equal(declarations.length, 1, `${tableName} table must exist exactly once`);
+  let cursor = declarations[0].index + declarations[0][0].length;
+  const prefix = /^\s*:\s*&\s*\[\s*&str\s*\]\s*=\s*&\s*\[/;
+  const shape = prefix.exec(source.slice(cursor));
+  assert.ok(shape, `${tableName} table must be a slice literal of type &[&str]`);
+  cursor += shape[0].length;
+  const skipSpace = () => {
+    const ignored = /^(?:\s|\/\/[^\n]*)*/.exec(source.slice(cursor))[0];
+    cursor += ignored.length;
+  };
+  const entries = [];
+  skipSpace();
+  while (source[cursor] !== "]") {
+    const literal = /^"(?:[^"\\\r\n]|\\.)*"/.exec(source.slice(cursor));
+    assert.ok(literal, `${tableName} entry must be a plain string literal near ${JSON.stringify(source.slice(cursor, cursor + 60))}`);
+    let entry;
+    try {
+      entry = JSON.parse(literal[0]);
+    } catch {
+      assert.fail(`${tableName} entry must be a plain string literal: ${literal[0]}`);
+    }
+    assert.ok(entry.length > 0, `${tableName} entry must be a non-empty string literal`);
+    entries.push(entry);
+    cursor += literal[0].length;
+    skipSpace();
+    if (source[cursor] === "]") break;
+    assert.equal(source[cursor], ",", `${tableName} entries must be separated by commas`);
+    cursor += 1;
+    skipSpace();
+  }
+  cursor += 1;
+  skipSpace();
+  assert.equal(source[cursor], ";", `${tableName} table must end with ];`);
+  return entries.sort();
 };
 
 function checkBusWit() {

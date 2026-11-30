@@ -53,3 +53,45 @@ test("extractTable refuses a table that is not a slice literal", () => {
     /must be a slice literal/,
   );
 });
+
+for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"]) {
+  const valid = rustTableSource(v2AuthorityTable).replaceAll("ALLOWED_BUS_V2_INTERFACES", tableName);
+  const refuses = (source) => assert.throws(() => extractTable(source, tableName),
+    (error) => error.message.includes(tableName), `${tableName} must name the refused table`);
+
+  for (const entry of ["EXTRA", '""', 'concat!("wasi:", "filesystem/types@0.2.0")',
+    'r"wasi:filesystem/types@0.2.0"', 'b"wasi:filesystem/types@0.2.0"',
+    '"wasi:filesystem/types@0.2.0".trim()', "42", '"bad\\q"']) {
+    test(`${tableName} refuses planted entry ${entry}`, () => {
+      const planted = `const EXTRA: &str = "wasi:filesystem/types@0.2.0";\n${valid}`
+        .replace("];", `    ${entry},\n];`);
+      refuses(planted);
+      assert.deepEqual(extractTable(valid, tableName), v2AuthorityTable);
+    });
+  }
+
+  const malformed = {
+    "non-literal binding followed by unrelated slice": valid.replace("= &[", "= OTHER;\nconst UNRELATED: &[&str] = &["),
+    "unexpected type": valid.replace(": &[&str]", ": Vec<&str>"),
+    "missing terminator": valid.replace("];", "]"),
+    "missing closing bracket": valid.replace("];", ";"),
+    "missing comma": valid.replace('",', '"'),
+    "empty entry": valid.replace("= &[", "= &[,"),
+    "extra comma": valid.replace("];", ",];"),
+    "unparsed tail": valid.replace("];", "] EXTRA;"),
+    "duplicate binding": valid + valid,
+    "prefix name only": valid.replaceAll(tableName, `${tableName}_OTHER`),
+  };
+  for (const [shape, planted] of Object.entries(malformed)) {
+    test(`${tableName} refuses ${shape}`, () => {
+      refuses(planted);
+      assert.deepEqual(extractTable(valid, tableName), v2AuthorityTable);
+    });
+  }
+
+  test(`${tableName} permits line comments and a final entry without a comma`, () => {
+    const source = valid.replace("= &[", '= &[ // "comment is not an entry",\n')
+      .replace(/,\n\];/, " // final entry\n];");
+    assert.deepEqual(extractTable(source, tableName), v2AuthorityTable);
+  });
+}
