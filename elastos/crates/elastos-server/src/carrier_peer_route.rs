@@ -1,0 +1,457 @@
+//! The one peer-DID route rule above every Carrier backend: the remembered
+//! ticket cache, the dial order and the error taxonomy. A backend supplies
+//! keys, addresses, an address book, a dial and one call; it never copies the rule.
+
+use super::*;
+
+pub(super) const MAX_REMEMBERED_PEER_TICKETS: usize = 128;
+pub(super) const REMEMBERED_PEER_TICKET_TTL: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+pub(super) struct RememberedPeerTicket<A> {
+    pub(super) endpoints: Vec<A>,
+    pub(super) remembered_at: std::time::Instant,
+}
+
+/// Where a backend's dial resolves a plain key to remembered addresses.
+pub(super) trait PeerAddressBook<K, A> {
+    fn forget_addrs(&self, key: K);
+    fn remember_addrs(&self, key: K, endpoints: &[A]);
+}
+
+#[async_trait::async_trait]
+pub(super) trait CarrierPeerRoute: Send + Sync {
+    type Endpoint: Send + Sync;
+    type Key: Copy + Ord + Send + Sync;
+    type Addr: Clone + PartialEq + From<Self::Key> + Send + Sync;
+    type Book: PeerAddressBook<Self::Key, Self::Addr> + Send + Sync;
+    type Client: Send + Sync;
+
+    fn did_key(did: &str) -> Option<Self::Key>;
+    fn ticket_addrs(ticket: &str) -> Vec<Self::Addr>;
+    fn addr_key(addr: &Self::Addr) -> Self::Key;
+    fn endpoint_key(endpoint: &Self::Endpoint) -> Self::Key;
+    fn observation(endpoint: &Self::Endpoint) -> Result<CarrierTransportObservation>;
+    fn endpoint(&self) -> Option<&Self::Endpoint>;
+    fn book(&self) -> Option<&Self::Book>;
+    fn registry(&self) -> &Weak<ProviderRegistry>;
+    fn clients(&self) -> &Mutex<BTreeMap<Self::Key, Arc<Self::Client>>>;
+    fn routes(&self) -> &Mutex<BTreeMap<Self::Key, RememberedPeerTicket<Self::Addr>>>;
+    async fn dial(
+        endpoint: &Self::Endpoint,
+        addr: Self::Addr,
+        timeout_secs: u64,
+    ) -> Result<Self::Client>;
+    async fn call(
+        client: &Self::Client,
+        invocation: &ProviderInvocation,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value>;
+
+    fn endpoint_matches_peer(endpoint: &Self::Addr, peer_did: &str) -> bool {
+        Self::did_key(peer_did).is_some_and(|public_key| Self::addr_key(endpoint) == public_key)
+    }
+
+    async fn connected_client(
+        &self,
+        peer_endpoint: &Self::Endpoint,
+        addr: Self::Addr,
+        timeout_secs: u64,
+    ) -> Result<Arc<Self::Client>> {
+        let peer = Self::addr_key(&addr);
+        if let Some(client) = self.clients().lock().await.get(&peer).cloned() {
+            return Ok(client);
+        }
+        let client = Arc::new(Self::dial(peer_endpoint, addr, timeout_secs).await?);
+        let mut peers = self.clients().lock().await;
+        Ok(peers.entry(peer).or_insert_with(|| client.clone()).clone())
+    }
+
+    async fn forget_peer(&self, peer: Self::Key) {
+        self.clients().lock().await.remove(&peer);
+    }
+
+    async fn remembered_ticket_endpoints(&self, peer: &Self::Key) -> Option<Vec<Self::Addr>> {
+        self.remembered_ticket_endpoints_at(peer, std::time::Instant::now())
+            .await
+    }
+
+    async fn remembered_ticket_endpoints_at(
+        &self,
+        peer: &Self::Key,
+        now: std::time::Instant,
+    ) -> Option<Vec<Self::Addr>> {
+        let mut routes = self.routes().lock().await;
+        routes.retain(|key, route| {
+            let current = now.duration_since(route.remembered_at) < REMEMBERED_PEER_TICKET_TTL;
+            if !current {
+                if let Some(lookup) = self.book() {
+                    lookup.forget_addrs(*key);
+                }
+            }
+            current
+        });
+        routes.get(peer).map(|route| route.endpoints.clone())
+    }
+
+    async fn forget_peer_ticket(&self, peer: Self::Key, attempted: &[Self::Addr]) {
+        let mut routes = self.routes().lock().await;
+        if routes
+            .get(&peer)
+            .is_none_or(|route| route.endpoints != attempted)
+        {
+            return;
+        }
+        routes.remove(&peer);
+        if let Some(lookup) = self.book() {
+            lookup.forget_addrs(peer);
+        }
+    }
+
+    async fn invoke_loopback_provider(
+        &self,
+        peer_endpoint: &Self::Endpoint,
+        invocation: &ProviderInvocation,
+        request: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, ProviderError> {
+        let registry = self.registry().upgrade().ok_or_else(|| {
+            ProviderError::Unavailable(
+                "Carrier loopback provider registry is unavailable".to_string(),
+            )
+        })?;
+        let message: CarrierMessage = serde_json::from_value(carrier_provider_invoke_message(
+            invocation, request,
+        ))
+        .map_err(|err| {
+            ProviderError::Provider(format!(
+                "Carrier loopback invocation encoding failed: {err}"
+            ))
+        })?;
+        let response = carrier_provider_invoke_registry(
+            &registry,
+            &message.data,
+            &Self::observation(peer_endpoint).map_err(|err| {
+                ProviderError::Provider(format!("Carrier loopback identity is invalid: {err}"))
+            })?,
+            CarrierProviderCaller::Loopback,
+            None,
+        )
+        .await
+        .map_err(|err| {
+            ProviderError::Provider(format!(
+                "Carrier loopback provider invocation failed: {err}"
+            ))
+        })?;
+        carrier_provider_invoke_result(response).map_err(carrier_loopback_provider_error)
+    }
+
+    async fn invoke_ticket_endpoints(
+        &self,
+        endpoints: Vec<Self::Addr>,
+        peer_did: Option<&str>,
+        timeout_secs: u64,
+        reply_wait_ms: Option<u64>,
+        invocation: &ProviderInvocation,
+        request: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, ProviderError> {
+        let peer_endpoint = self.endpoint().ok_or_else(|| {
+            ProviderError::Unavailable(
+                "Carrier peer routing is not available on this Runtime".to_string(),
+            )
+        })?;
+        let mut endpoints = endpoints;
+        if endpoints.is_empty() {
+            return Err(ProviderError::Provider(
+                "Carrier provider invocation connect_ticket has no endpoints".to_string(),
+            ));
+        }
+        if let Some(peer_did) = peer_did {
+            endpoints.retain(|endpoint| Self::endpoint_matches_peer(endpoint, peer_did));
+            if endpoints.is_empty() {
+                return Err(ProviderError::Provider(
+                    "Carrier provider invocation peer_did does not match connect_ticket"
+                        .to_string(),
+                ));
+            }
+        }
+        if endpoints
+            .iter()
+            .any(|endpoint| Self::addr_key(endpoint) == Self::endpoint_key(peer_endpoint))
+        {
+            return self
+                .invoke_loopback_provider(peer_endpoint, invocation, request)
+                .await;
+        }
+
+        let mut errors = Vec::new();
+        // An effect-free bounded read whose every endpoint failed only
+        // in transit reports a typed I/O error, so its caller may repeat it.
+        let bounded = bounded_content_fetch(invocation, &request);
+        let mut transit_kind = Some(std::io::ErrorKind::ConnectionAborted);
+        let mut connected = false;
+        for (index, endpoint) in endpoints.into_iter().enumerate() {
+            let peer = Self::addr_key(&endpoint);
+            match self
+                .connected_client(peer_endpoint, endpoint, timeout_secs)
+                .await
+            {
+                Ok(client) => {
+                    connected = true;
+                    // A later stream failure is different from a ticket that
+                    // never connected. Only the latter needs plain-key lookup.
+                    transit_kind = transit_kind.map(|_| std::io::ErrorKind::ConnectionReset);
+                    let invoke = Self::call(&client, invocation, request.clone());
+                    // A bounded Content read carries no effect, so its answer
+                    // gets the same budget as the connect and a silent holder
+                    // yields to the next one. PeerDid also honors the caller's
+                    // answer wait. Other operations keep an open-ended answer
+                    // because cutting it could discard a completed receipt.
+                    let result = if let Some(wait) =
+                        carrier_ticket_answer_wait(timeout_secs, reply_wait_ms, bounded)
+                    {
+                        match tokio::time::timeout(wait, invoke).await {
+                            Ok(result) => result,
+                            Err(_)
+                                if reply_wait_ms.is_some_and(|wait_ms| {
+                                    !bounded || wait_ms <= timeout_secs.saturating_mul(1_000)
+                                }) =>
+                            {
+                                // A PeerDid answer deadline ends the call even
+                                // when the peer address came from a ticket.
+                                self.forget_peer(peer).await;
+                                return Err(ProviderError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "Carrier provider answer wait passed",
+                                )));
+                            }
+                            Err(_) => {
+                                self.forget_peer(peer).await;
+                                errors.push(format!(
+                                    "ticket[{index}] response deadline of {timeout_secs}s passed"
+                                ));
+                                transit_kind = transit_kind.map(|_| std::io::ErrorKind::TimedOut);
+                                continue;
+                            }
+                        }
+                    } else {
+                        invoke.await
+                    };
+                    match result {
+                        Ok(response) => return Ok(response),
+                        Err(err) => {
+                            self.forget_peer(peer).await;
+                            errors.push(carrier_provider_public_invoke_error(index, &err));
+                            if err.downcast_ref::<CarrierTransportFailure>().is_none() {
+                                transit_kind = None;
+                            }
+                            // A lost create reply may hide accepted work. A later
+                            // endpoint's refusal cannot settle that first attempt.
+                            if invocation.target == "model" && invocation.op == "runs_create" {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => errors.push(carrier_provider_public_connect_error(index, &err)),
+            }
+        }
+
+        if !connected && !bounded {
+            return Err(ProviderError::Unavailable(
+                "no verified Carrier route to the requested peer".to_string(),
+            ));
+        }
+        let message = format!("Carrier provider invocation failed: {}", errors.join(" | "));
+        Err(match transit_kind.filter(|_| bounded) {
+            Some(kind) => ProviderError::Io(std::io::Error::new(kind, message)),
+            None => ProviderError::Provider(message),
+        })
+    }
+
+    async fn remember_ticket_route(
+        &self,
+        peer_did: &str,
+        ticket: &str,
+    ) -> std::result::Result<(), ProviderError> {
+        let peer = Self::did_key(peer_did).ok_or_else(|| {
+            ProviderError::Provider("Carrier provider invocation peer_did is invalid".into())
+        })?;
+        let endpoints = Self::ticket_addrs(ticket);
+        if endpoints.is_empty() {
+            return Err(ProviderError::Provider(
+                "Carrier provider invocation connect_ticket has no endpoints".into(),
+            ));
+        }
+        if endpoints.iter().any(|addr| Self::addr_key(addr) != peer) {
+            return Err(ProviderError::Provider(
+                "Carrier provider invocation peer_did does not match connect_ticket".into(),
+            ));
+        }
+        let lookup = self.book().ok_or_else(|| {
+            ProviderError::Unavailable(
+                "Carrier peer routing is not available on this Runtime".into(),
+            )
+        })?;
+        let mut routes = self.routes().lock().await;
+        let now = std::time::Instant::now();
+        routes.retain(|key, route| {
+            let current = now.duration_since(route.remembered_at) < REMEMBERED_PEER_TICKET_TTL;
+            if !current {
+                lookup.forget_addrs(*key);
+            }
+            current
+        });
+        if !routes.contains_key(&peer) && routes.len() >= MAX_REMEMBERED_PEER_TICKETS {
+            let oldest = routes
+                .iter()
+                .min_by_key(|(_, route)| route.remembered_at)
+                .map(|(key, _)| *key)
+                .expect("a full ticket cache has an oldest entry");
+            routes.remove(&oldest);
+            lookup.forget_addrs(oldest);
+        }
+        lookup.remember_addrs(peer, &endpoints);
+        routes.insert(
+            peer,
+            RememberedPeerTicket {
+                endpoints,
+                remembered_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    async fn invoke_peer_did(
+        &self,
+        peer_did: &str,
+        reply_wait_ms: &Option<u64>,
+        timeout_secs: u64,
+        invocation: &ProviderInvocation,
+        request: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, ProviderError> {
+        let public_key = Self::did_key(peer_did).ok_or_else(|| {
+            ProviderError::Provider("Carrier provider invocation peer_did is invalid".to_string())
+        })?;
+        // Runtime owns peer resolution. Without the long-lived Carrier
+        // endpoint there is no verified route, so report the peer as
+        // unavailable before any provider effect.
+        let peer_endpoint = self.endpoint().ok_or_else(|| {
+            ProviderError::Unavailable(
+                "Carrier peer routing is not available on this Runtime".to_string(),
+            )
+        })?;
+        if public_key == Self::endpoint_key(peer_endpoint) {
+            return self
+                .invoke_loopback_provider(peer_endpoint, invocation, request)
+                .await;
+        }
+        let bounded = bounded_content_fetch(invocation, &request);
+        if let Some(endpoints) = self.remembered_ticket_endpoints(&public_key).await {
+            let ticket_result = self
+                .invoke_ticket_endpoints(
+                    endpoints.clone(),
+                    Some(peer_did),
+                    timeout_secs,
+                    *reply_wait_ms,
+                    invocation,
+                    request.clone(),
+                )
+                .await;
+            let undialable = matches!(&ticket_result, Err(ProviderError::Unavailable(_)))
+                || (bounded
+                    && matches!(&ticket_result, Err(ProviderError::Io(err)) if err.kind() == std::io::ErrorKind::ConnectionAborted));
+            if !undialable {
+                return ticket_result;
+            }
+            // A remembered address can outlive its holder. Remove it
+            // from the address lookup before resolving the plain key.
+            self.forget_peer_ticket(public_key, &endpoints).await;
+        }
+        let client = self
+            .connected_client(peer_endpoint, Self::Addr::from(public_key), timeout_secs)
+            .await
+            .map_err(|err| {
+                // Keep the cause. A message that will not send is
+                // hard enough to diagnose without the Runtime
+                // throwing away the reason on its way out.
+                tracing::debug!(
+                    peer = %peer_did,
+                    error = %err,
+                    "Carrier peer connect failed"
+                );
+                if bounded {
+                    ProviderError::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "no verified Carrier route to the requested peer",
+                    ))
+                } else {
+                    ProviderError::Unavailable(
+                        "no verified Carrier route to the requested peer".to_string(),
+                    )
+                }
+            })?;
+        // A bounded Content read carries no effect, so a silent peer
+        // gets the same budget as the connect, as on ticket routes.
+        let invoke = Self::call(&client, invocation, request);
+        let result = if bounded {
+            let wait =
+                reply_wait_ms.map_or(std::time::Duration::from_secs(timeout_secs), |wait_ms| {
+                    std::time::Duration::from_secs(timeout_secs)
+                        .min(std::time::Duration::from_millis(wait_ms))
+                });
+            match tokio::time::timeout(wait, invoke).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.forget_peer(public_key).await;
+                    return Err(ProviderError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Carrier provider answer wait passed",
+                    )));
+                }
+            }
+        } else if let Some(wait_ms) = reply_wait_ms {
+            // The caller bounded its wait: dropping the call closes the stream.
+            match tokio::time::timeout(std::time::Duration::from_millis(*wait_ms), invoke).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.forget_peer(public_key).await;
+                    return Err(ProviderError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Carrier provider answer wait passed",
+                    )));
+                }
+            }
+        } else {
+            invoke.await
+        };
+        match result {
+            Ok(response) => Ok(response),
+            Err(err) => {
+                self.forget_peer(public_key).await;
+                tracing::debug!(
+                    peer = %peer_did,
+                    error = %err,
+                    "Carrier peer invocation failed"
+                );
+                // Only the peer's fixed decision token or the transit
+                // marker travels on; never its free text.
+                let cause = match err.downcast_ref::<CarrierProviderDecision>() {
+                    Some(decision) => decision.code,
+                    None if err.downcast_ref::<CarrierTransportFailure>().is_some() => {
+                        if bounded {
+                            return Err(ProviderError::Io(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "Carrier peer stream failed in transit",
+                            )));
+                        }
+                        PEER_ROUTE_IN_TRANSIT
+                    }
+                    None => "failed",
+                };
+                Err(ProviderError::Provider(format!(
+                    "Carrier provider invocation peer_did route failed: {cause}"
+                )))
+            }
+        }
+    }
+}

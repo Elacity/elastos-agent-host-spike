@@ -1041,3 +1041,95 @@ fn carrier_contract_connect_ticket_construction_inventory() {
         "production route construction inventory changed"
     );
 }
+
+fn production_source(path: &Path) -> String {
+    let source = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    source
+        .split("#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap()
+        .split("#[cfg(test)]\npub(crate) mod tests")
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+// P2-9 S0: the iroh backend reaches peers, the provider wire and topic reads
+// only through the shared seams, and each rule lives once, in its seam. A
+// second backend that copies a rule instead of delegating turns this red.
+#[test]
+fn carrier_contract_iroh_path_uses_shared_seams() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let carrier = production_source(&crates.join("elastos-server/src/carrier.rs"));
+    let section = |start: &str, end: &str| {
+        let from = carrier
+            .find(start)
+            .unwrap_or_else(|| panic!("carrier.rs lost {start}"));
+        let to = from + carrier[from..].find(end).unwrap();
+        carrier[from..to].to_string()
+    };
+    let invoker = section(
+        "impl ProviderCarrierInvoker for CarrierProviderInvoker {",
+        "\n}\n",
+    );
+    for call in [".remember_ticket_route(", ".invoke_peer_did("] {
+        assert!(invoker.contains(call), "the iroh invoker must call {call}");
+    }
+    for own in [
+        "tokio::time::timeout",
+        ".lock()",
+        "connected_client",
+        "invoke_provider",
+    ] {
+        assert!(
+            !invoker.contains(own),
+            "the iroh invoker routes itself: {own}"
+        );
+    }
+    let client = section("    pub async fn invoke_provider(", "\n    }\n");
+    for call in [
+        "peer_wire::provider_reply_bound(",
+        "peer_wire::provider_invoke_line(",
+        "peer_wire::read_provider_reply(",
+    ] {
+        assert!(client.contains(call), "the iroh client must call {call}");
+    }
+    assert!(
+        carrier.contains("_ => topic_store::read_topic(state.topic_store(), op, request).await,"),
+        "the gossip provider must read topics through the shared topic store"
+    );
+
+    let rules = [
+        ("carrier_peer_route.rs", "< REMEMBERED_PEER_TICKET_TTL"),
+        (
+            "carrier_peer_route.rs",
+            "Carrier peer stream failed in transit",
+        ),
+        ("carrier_peer_route.rs", "peer_did route failed: {cause}"),
+        (
+            "carrier_peer_wire.rs",
+            "bounded Carrier provider response exceeds",
+        ),
+        ("carrier_topic.rs", "\"peek_limit_conflict\""),
+        ("carrier_topic.rs", "\"unobserved_ack_range\""),
+    ];
+    let mut files = Vec::new();
+    walk_rust(crates, &mut files);
+    let sources = files
+        .iter()
+        .map(|file| {
+            (
+                file.file_name().unwrap().to_string_lossy().to_string(),
+                production_source(file),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (home, marker) in rules {
+        let holders = sources
+            .iter()
+            .filter(|(_, source)| source.contains(marker))
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(holders, [home], "{marker:?} must live only in {home}");
+    }
+}
