@@ -24,6 +24,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Mutex};
+use tracing::{instrument::WithSubscriber, Instrument};
 
 use super::checked_executable::PreparedExecutable;
 use super::registry::{
@@ -52,6 +53,10 @@ fn swap_after_verify() {}
 
 /// Timeout for provider requests (30 seconds)
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Above this, a provider call is slow enough to be worth a DEBUG line even
+/// when it succeeded: it is the kind of thing someone asking "where did the
+/// time go" needs, and it is rare enough not to drown the log.
+const SLOW_PROVIDER_REQUEST_MS: u64 = 1_000;
 /// How often a still-pending raw provider request is named at warn.
 const PENDING_REQUEST_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -438,7 +443,9 @@ fn model_file_policy(
     Ok(policy)
 }
 
-pub use super::bridge_protocol::{BridgeError, ProviderConfig, ProviderRequest, ProviderResponse};
+pub use super::bridge_protocol::{
+    is_bridge_transport_failure, BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
+};
 
 // === ProviderBridge ===
 
@@ -448,6 +455,40 @@ struct ProviderIo {
     reader: Box<dyn AsyncBufRead + Unpin + Send>,
 }
 
+/// Lifecycle state of the child process (if any) behind a `ProviderBridge`.
+///
+/// Single source of truth for shutdown: previously the bridge tracked
+/// `child: Mutex<Option<Child>>` alongside a separate `shutdown_completed`
+/// flag, and the two could disagree (e.g. a reaped child leaving `None`
+/// while the flag was still unset). Collapsing both into one state removes
+/// that possibility.
+enum ChildState {
+    /// No child process was ever spawned (bridge built via `from_io`); the
+    /// protocol shutdown still must be delivered to stop the provider.
+    Attached,
+    /// A child process is running and owned by this bridge.
+    Spawned(Child),
+    /// A forked confined provider whose pid this process owns. Its blocking
+    /// `waitpid` task is the only reaper.
+    Forked(ForkChild),
+    /// Shutdown has completed: the protocol shutdown was delivered exactly
+    /// once, and any child has been reaped. Later `shutdown()` calls are
+    /// idempotent no-ops.
+    ShutDown,
+}
+
+impl ChildState {
+    /// The running child's process id, when there is a running child.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Spawned(child) => child.id(),
+            Self::Forked(fork) => u32::try_from(fork.pid).ok(),
+            Self::Attached | Self::ShutDown => None,
+        }
+    }
+}
+
 /// Bridge to a provider capsule process.
 ///
 /// Manages serial request/response communication over stdin/stdout.
@@ -455,10 +496,10 @@ struct ProviderIo {
 /// them one at a time).
 pub struct ProviderBridge {
     io: Arc<Mutex<ProviderIo>>,
-    child: Arc<Mutex<Option<Child>>>,
-    /// A forked provider whose pid this process owns. At most one of `child`
-    /// and `fork` is set. The blocking `waitpid` task is the only reaper.
-    fork: Mutex<Option<ForkChild>>,
+    /// The provider process behind this bridge: none (built by `from_io`), a
+    /// spawned child, or a forked confined child. The macOS copy watcher
+    /// shares it, so the verified copy outlives the bridge until the reap.
+    child: Arc<Mutex<ChildState>>,
     /// The private verified copy the provider was started from. The bridge's
     /// exit watcher takes it as soon as the child is reaped, even if a Runtime
     /// registry still holds the bridge.
@@ -474,10 +515,6 @@ pub struct ProviderBridge {
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
 #[derive(Default)]
 pub struct BridgeTail {
-    /// True once a shutdown attempt has completed (child reaped, or the
-    /// protocol shutdown was delivered on a childless bridge). Later
-    /// shutdown() calls are idempotent no-ops.
-    shutdown_completed: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
     shutdown_timeout: std::time::Duration,
@@ -1750,11 +1787,13 @@ impl ProviderBridge {
     }
 
     async fn terminate_child_for_init_failure(
-        child_mutex: &Mutex<Option<Child>>,
+        child_mutex: &Mutex<ChildState>,
         shutdown_timeout: std::time::Duration,
     ) {
-        let mut child_guard = child_mutex.lock().await;
-        let Some(mut child) = child_guard.take() else {
+        let mut state_guard = child_mutex.lock().await;
+        let ChildState::Spawned(mut child) =
+            std::mem::replace(&mut *state_guard, ChildState::ShutDown)
+        else {
             return;
         };
 
@@ -1806,8 +1845,7 @@ impl ProviderBridge {
                     from_child,
                 ))),
             })),
-            child: Arc::new(Mutex::new(None)),
-            fork: Mutex::new(Some(fork)),
+            child: Arc::new(Mutex::new(ChildState::Forked(fork))),
             #[cfg(target_os = "macos")]
             executable_copy: Arc::new(Mutex::new(executable_copy)),
             #[cfg(unix)]
@@ -2069,9 +2107,13 @@ impl ProviderBridge {
     /// Kill the forked helper without a protocol shutdown. A call that is
     /// already on the pipe then ends, and the caller retries.
     pub(super) async fn abandon_child_for_restart(&self) {
-        let mut slot = self.fork.lock().await;
-        let Some(mut child) = slot.take() else {
-            return;
+        let mut state_guard = self.child.lock().await;
+        let mut child = match std::mem::replace(&mut *state_guard, ChildState::ShutDown) {
+            ChildState::Forked(child) => child,
+            other => {
+                *state_guard = other;
+                return;
+            }
         };
         child.force_kill();
         match tokio::time::timeout(self.shutdown_timeout, &mut child.status).await {
@@ -2080,8 +2122,6 @@ impl ProviderBridge {
                 child.reaped = (&mut child.status).await.is_ok();
             }
         }
-        self.shutdown_completed
-            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Admit only Runtime-selected private engine sockets for the native model provider.
@@ -2231,8 +2271,7 @@ impl ProviderBridge {
             .child
             .lock()
             .await
-            .as_ref()
-            .and_then(tokio::process::Child::id)
+            .pid()
             .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
         let birth = match super::local_model_broker::process_birth(pid) {
             Some(birth) => birth,
@@ -2327,8 +2366,7 @@ impl ProviderBridge {
             .child
             .lock()
             .await
-            .as_ref()
-            .and_then(tokio::process::Child::id)
+            .pid()
             .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
         let birth = match super::local_model_broker::process_birth(pid) {
             Some(birth) => birth,
@@ -2725,7 +2763,7 @@ impl ProviderBridge {
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
-                let child = Mutex::new(Some(child));
+                let child = Mutex::new(ChildState::Spawned(child));
                 Self::terminate_child_for_init_failure(&child, shutdown_timeout).await;
                 return Err(BridgeError::InitFailed(
                     "spawned provider missing piped stdin".to_string(),
@@ -2735,7 +2773,7 @@ impl ProviderBridge {
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                let child = Mutex::new(Some(child));
+                let child = Mutex::new(ChildState::Spawned(child));
                 Self::terminate_child_for_init_failure(&child, shutdown_timeout).await;
                 return Err(BridgeError::InitFailed(
                     "spawned provider missing piped stdout".to_string(),
@@ -2748,8 +2786,7 @@ impl ProviderBridge {
                 writer: Box::new(stdin),
                 reader: Box::new(tokio::io::BufReader::new(stdout)),
             })),
-            child: Arc::new(Mutex::new(Some(child))),
-            fork: Mutex::new(None),
+            child: Arc::new(Mutex::new(ChildState::Spawned(child))),
             #[cfg(target_os = "macos")]
             executable_copy: Arc::new(Mutex::new(Some(prepared))),
             #[cfg(unix)]
@@ -2774,8 +2811,8 @@ impl ProviderBridge {
                 }
                 let reaped = {
                     let mut guard = child.lock().await;
-                    match guard.as_mut() {
-                        Some(process) => {
+                    match &mut *guard {
+                        ChildState::Spawned(process) => {
                             // Dropping a bridge ends its provider. Hold the copy
                             // until the child is reaped, even across that drop.
                             if Arc::strong_count(&child) == 1 {
@@ -2783,7 +2820,9 @@ impl ProviderBridge {
                             }
                             matches!(process.try_wait(), Ok(Some(_)))
                         }
-                        None => true,
+                        // Its own waitpid task reaps a forked child.
+                        ChildState::Forked(fork) => fork.exited.load(Ordering::Acquire),
+                        ChildState::Attached | ChildState::ShutDown => true,
                     }
                 };
                 if reaped {
@@ -2799,12 +2838,10 @@ impl ProviderBridge {
     /// been reaped, including when the bridge stays held after the exit.
     #[cfg(target_os = "macos")]
     fn watch_confined_executable_copy(&self) {
-        let Some(exited) = self
-            .fork
-            .try_lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|fork| Arc::clone(&fork.exited)))
-        else {
+        let Some(exited) = self.child.try_lock().ok().and_then(|guard| match &*guard {
+            ChildState::Forked(fork) => Some(Arc::clone(&fork.exited)),
+            _ => None,
+        }) else {
             return;
         };
         let copy = Arc::clone(&self.executable_copy);
@@ -2909,8 +2946,7 @@ impl ProviderBridge {
                 writer: Box::new(writer),
                 reader: Box::new(reader),
             })),
-            child: Arc::new(Mutex::new(None)),
-            fork: Mutex::new(None),
+            child: Arc::new(Mutex::new(ChildState::Attached)),
             #[cfg(target_os = "macos")]
             executable_copy: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
@@ -3034,6 +3070,18 @@ impl ProviderBridge {
         }
         #[cfg(target_os = "macos")]
         self.retire_terminal_model_run(&response);
+        // A raw Init is the Runtime's chain refresh. It names only the keys
+        // it changes and the helper keeps the rest, so the resolver merges it
+        // into the accepted config a restart uses, never replaces it.
+        if response["status"] == "ok" && request["op"] == "init" {
+            if let Some(resolver) = self.chain_resolver() {
+                if let Ok(config) =
+                    serde_json::from_value::<ProviderConfig>(request["config"].clone())
+                {
+                    resolver.record_refreshed(config);
+                }
+            }
+        }
         Ok(response)
     }
 
@@ -3105,6 +3153,12 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
+        // Cancellation still detaches the whole write/drain transaction. Carry
+        // only its diagnostic context across that task boundary.
+        let request_span = tracing::Span::current();
+        let action_traced = request_span
+            .metadata()
+            .is_some_and(|metadata| metadata.name() == "action_trace");
         #[cfg(target_os = "macos")]
         let bindings = Arc::clone(&self.hosted_run_bindings);
         tokio::spawn(async move {
@@ -3127,36 +3181,71 @@ impl ProviderBridge {
             // wait while it lasts instead of only after it ends.
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
             let pending_op = op.clone();
+            // MAX means the serial pipe is still queued. Once acquired, keep
+            // that fixed wait separately from the subsequent fence/write/read
+            // duration. This is timing only; it never controls dispatch.
+            let queue_wait = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+            let pending_queue_wait = queue_wait.clone();
+            if action_traced {
+                tracing::info!(op = %op, bridge_role = "provider", phase = "queued", "provider request queued");
+            }
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = &mut stop_rx => break,
                         _ = tokio::time::sleep(PENDING_REQUEST_WARN_INTERVAL) => {
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let acquired_ms = pending_queue_wait.load(std::sync::atomic::Ordering::Acquire);
+                            let (phase, queue_wait_ms, execution_ms) = if acquired_ms == u64::MAX {
+                                ("queued", elapsed_ms, 0)
+                            } else {
+                                ("executing", acquired_ms, elapsed_ms.saturating_sub(acquired_ms))
+                            };
                             tracing::warn!(
                                 op = %pending_op,
+                                bridge_role = "provider",
+                                phase,
+                                queue_wait_ms,
+                                execution_ms,
                                 elapsed_secs = started.elapsed().as_secs(),
                                 "provider request still pending"
                             );
                         }
                     }
                 }
-            });
+            }.instrument(tracing::Span::current()).with_current_subscriber());
             let mut io = io.lock().await;
-            tracing::debug!(
-                op = %op,
-                lock_wait_ms = started.elapsed().as_millis() as u64,
-                "provider request sent"
-            );
+            let queue_wait_ms = started.elapsed().as_millis() as u64;
+            queue_wait.store(queue_wait_ms, std::sync::atomic::Ordering::Release);
+            // Give frequent polling operations their own filter without hiding
+            // mint diagnostics or the long-wait warnings above.
+            let polling = matches!(op.as_str(), "events" | "wallet_contract");
+            // TRACE: everything this line carries, the settled line below
+            // repeats with the outcome and the duration attached. Two lines per
+            // request doubles the cost of every polled wait and tells a reader
+            // nothing the second line does not.
+            if polling {
+                tracing::trace!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op,
+                    lock_wait_ms = started.elapsed().as_millis() as u64,
+                    "provider request sent"
+                );
+            } else {
+                tracing::trace!(
+                    op = %op,
+                    lock_wait_ms = started.elapsed().as_millis() as u64,
+                    "provider request sent"
+                );
+            }
             let result: Result<String, BridgeError> = async {
                 let dispatch_guard = match fence {
-                    Some(fence) => Some(fence.enter().await.map_err(|message| {
-                        BridgeError::Io(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            message,
-                        ))
-                    })?),
+                    Some(fence) => Some(fence.enter().await.map_err(BridgeError::DispatchRefused)?),
                     None => None,
                 };
+                if action_traced {
+                    tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
+                }
                 io.writer
                     .write_all(json.as_bytes())
                     .await
@@ -3188,20 +3277,45 @@ impl ProviderBridge {
             }
             .await;
             let _ = stop_tx.send(());
-            tracing::debug!(
-                op = %op,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                ok = result.is_ok(),
-                "provider request settled"
-            );
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            // Includes dispatch-fence wait, write/flush and response read,
+            // not a claim about the child provider's CPU execution time.
+            let execution_ms = elapsed_ms.saturating_sub(queue_wait_ms);
+            let ok = result.is_ok();
+            if action_traced {
+                tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, execution_ms, elapsed_ms, ok, "provider request completed");
+            }
+            // A request that succeeded quickly is noise. The long waits here
+            // are polled, so the same op settles every few seconds for minutes
+            // and buries the calls that happened once. Worth DEBUG is a call
+            // that failed, or one slow enough to explain where the time went --
+            // which is exactly what a reader chasing a stalled mint is looking
+            // for. The rest stays at TRACE for whoever wants the transcript.
+            let noteworthy = !ok || elapsed_ms >= SLOW_PROVIDER_REQUEST_MS;
+            match (polling, noteworthy) {
+                (true, true) => tracing::debug!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op, elapsed_ms, ok, "provider request settled"
+                ),
+                (true, false) => tracing::trace!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op, elapsed_ms, ok, "provider request settled"
+                ),
+                (false, true) => {
+                    tracing::debug!(op = %op, elapsed_ms, ok, "provider request settled");
+                }
+                (false, false) => {
+                    tracing::trace!(op = %op, elapsed_ms, ok, "provider request settled");
+                }
+            }
             result
-        })
+        }.instrument(request_span).with_current_subscriber())
         .await
         .map_err(|err| BridgeError::TaskJoin(err.to_string()))?
     }
 
-    /// Deliver the protocol shutdown on the transport alone.
-    async fn protocol_shutdown(&self) -> Result<(), BridgeError> {
+    /// Deliver the protocol `Shutdown` request and interpret the response.
+    async fn deliver_protocol_shutdown(&self) -> Result<(), BridgeError> {
         tokio::time::timeout(
             self.shutdown_timeout,
             self.request_raw(ProviderRequest::Shutdown),
@@ -3218,142 +3332,154 @@ impl ProviderBridge {
     }
 
     /// Gracefully shut down the provider.
+    ///
+    /// Idempotent: the protocol shutdown is delivered exactly once, on the
+    /// call that observes `Attached`, `Spawned` or `Forked`. Every later call
+    /// finds `ShutDown` and returns immediately. A `Spawned` reap failure
+    /// leaves the state as `Spawned` (not `ShutDown`) so a later call retries
+    /// it. A `Forked` child is always reaped before this returns, so a caller
+    /// never removes its storage root while the child still lives.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         if let Some(resolver) = self.chain_resolver() {
             resolver.shutdown_replacement().await;
         }
         #[cfg(unix)]
         self.helper_owner.lock().await.take();
-        if let Some(mut fork) = self.fork.lock().await.take() {
-            let protocol_error = self.protocol_shutdown().await.err();
-            let status_error =
-                match tokio::time::timeout(self.shutdown_timeout, &mut fork.status).await {
-                    Ok(status) => {
-                        fork.reaped = status.is_ok();
-                        match status {
-                            Ok(0) => None,
-                            _ => Some(BridgeError::ProcessExited),
+        let mut state_guard = self.child.lock().await;
+        let prior_state = std::mem::replace(&mut *state_guard, ChildState::ShutDown);
+        match prior_state {
+            ChildState::ShutDown => {
+                // Already shut down: state_guard already holds ShutDown
+                // (mem::replace above put it there); this is a no-op.
+                Ok(())
+            }
+            ChildState::Attached => {
+                // Never had a child process: the transport is the only
+                // handle on the provider, so the protocol shutdown must
+                // still be delivered for an attached provider to stop
+                // cleanly.
+                let result = self.deliver_protocol_shutdown().await;
+                tracing::debug!(
+                    from = "Attached",
+                    to = "ShutDown",
+                    "provider child state transition"
+                );
+                result
+            }
+            ChildState::Forked(mut fork) => {
+                let protocol_error = self.deliver_protocol_shutdown().await.err();
+                let status_error =
+                    match tokio::time::timeout(self.shutdown_timeout, &mut fork.status).await {
+                        Ok(status) => {
+                            fork.reaped = status.is_ok();
+                            match status {
+                                Ok(0) => None,
+                                _ => Some(BridgeError::ProcessExited),
+                            }
+                        }
+                        Err(_) => {
+                            fork.force_kill();
+                            match tokio::time::timeout(self.shutdown_timeout, &mut fork.status)
+                                .await
+                            {
+                                Ok(status) => {
+                                    fork.reaped = status.is_ok();
+                                    Some(BridgeError::Timeout)
+                                }
+                                Err(_) => {
+                                    // The signal has been sent and the reaper has
+                                    // not collected the child. Wait for that
+                                    // collection before returning, so the caller
+                                    // does not remove the root while the child is
+                                    // still live.
+                                    fork.reaped = (&mut fork.status).await.is_ok();
+                                    Some(BridgeError::Timeout)
+                                }
+                            }
+                        }
+                    };
+                drop(fork);
+                tracing::debug!(
+                    from = "Forked",
+                    to = "ShutDown",
+                    "provider child state transition"
+                );
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                self.stop_local_brokers().await;
+                // The fork is reaped. The verified copy the confined start held
+                // goes here, including when the child was already found exited.
+                #[cfg(target_os = "macos")]
+                self.executable_copy.lock().await.take();
+                match (protocol_error, status_error) {
+                    (Some(error), _) => Err(error),
+                    (None, Some(error)) => Err(error),
+                    (None, None) => Ok(()),
+                }
+            }
+            ChildState::Spawned(mut child) => {
+                let protocol_error = self.deliver_protocol_shutdown().await.err();
+                let result = match tokio::time::timeout(self.shutdown_timeout, child.wait()).await {
+                    Ok(Ok(status)) => {
+                        tracing::debug!(
+                            from = "Spawned",
+                            to = "ShutDown",
+                            "provider child state transition"
+                        );
+                        if let Some(error) = protocol_error {
+                            Err(error)
+                        } else if status.success() {
+                            Ok(())
+                        } else {
+                            Err(BridgeError::ProcessExited)
                         }
                     }
-                    Err(_) => {
-                        fork.force_kill();
-                        match tokio::time::timeout(self.shutdown_timeout, &mut fork.status).await {
-                            Ok(status) => {
-                                fork.reaped = status.is_ok();
-                                Some(BridgeError::Timeout)
+                    Ok(Err(error)) => {
+                        match Self::force_child_reap(&mut child, self.shutdown_timeout).await {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    from = "Spawned",
+                                    to = "ShutDown",
+                                    "provider child state transition"
+                                );
+                                Err(protocol_error.unwrap_or(BridgeError::Io(error)))
                             }
-                            Err(_) => {
-                                // The signal has been sent and the reaper has not
-                                // collected the child. Wait for that collection
-                                // before returning, so the caller does not remove
-                                // the root while the child is still live.
-                                fork.reaped = (&mut fork.status).await.is_ok();
-                                Some(BridgeError::Timeout)
+                            Err(reap_error) => {
+                                // Reap failed: leave the child in place so a
+                                // later shutdown() call can retry.
+                                *state_guard = ChildState::Spawned(child);
+                                Err(reap_error)
                             }
                         }
                     }
+                    Err(_) => match Self::force_child_reap(&mut child, self.shutdown_timeout).await
+                    {
+                        Ok(()) => {
+                            tracing::debug!(
+                                from = "Spawned",
+                                to = "ShutDown",
+                                "provider child state transition"
+                            );
+                            Err(protocol_error.unwrap_or(BridgeError::Timeout))
+                        }
+                        Err(reap_error) => {
+                            *state_guard = ChildState::Spawned(child);
+                            Err(reap_error)
+                        }
+                    },
                 };
-            self.shutdown_completed
-                .store(true, std::sync::atomic::Ordering::Release);
-            drop(fork);
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            self.stop_local_brokers().await;
-            // The fork is reaped. The verified copy the confined start held
-            // goes here, including when the child was already found exited.
-            #[cfg(target_os = "macos")]
-            self.executable_copy.lock().await.take();
-            return match (protocol_error, status_error) {
-                (Some(error), _) => Err(error),
-                (None, Some(error)) => Err(error),
-                (None, None) => Ok(()),
-            };
+                // A reaped child has no further use for the brokers that served
+                // it. One whose reap failed is still `Spawned` and keeps them for
+                // the retry, exactly as the child itself is kept.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if matches!(*state_guard, ChildState::ShutDown) {
+                    self.stop_local_brokers().await;
+                    // The provider has exited and been reaped: its path may go.
+                    #[cfg(target_os = "macos")]
+                    self.executable_copy.lock().await.take();
+                }
+                result
+            }
         }
-        let mut child_guard = self.child.lock().await;
-        let Some(child) = child_guard.as_mut() else {
-            if self
-                .shutdown_completed
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                // The child was already reaped (or the protocol shutdown was
-                // already delivered): shutdown is idempotent.
-                return Ok(());
-            }
-            // Never had a child process: the transport is the only handle on
-            // the provider, so the protocol shutdown must still be delivered
-            // for an attached provider to stop cleanly.
-            let result = tokio::time::timeout(
-                self.shutdown_timeout,
-                self.request_raw(ProviderRequest::Shutdown),
-            )
-            .await
-            .map_err(|_| BridgeError::Timeout)
-            .and_then(|result| result)
-            .and_then(|response| match response {
-                ProviderResponse::Ok { .. } => Ok(()),
-                ProviderResponse::Error { code, message } => {
-                    Err(BridgeError::Provider { code, message })
-                }
-            });
-            self.shutdown_completed
-                .store(true, std::sync::atomic::Ordering::Release);
-            return result;
-        };
-
-        let shutdown_result = tokio::time::timeout(
-            self.shutdown_timeout,
-            self.request_raw(ProviderRequest::Shutdown),
-        )
-        .await
-        .map_err(|_| BridgeError::Timeout)
-        .and_then(|result| result)
-        .and_then(|response| match response {
-            ProviderResponse::Ok { .. } => Ok(()),
-            ProviderResponse::Error { code, message } => {
-                Err(BridgeError::Provider { code, message })
-            }
-        });
-
-        let protocol_error = shutdown_result.err();
-        let result = match tokio::time::timeout(self.shutdown_timeout, child.wait()).await {
-            Ok(Ok(status)) => {
-                child_guard.take();
-                self.shutdown_completed
-                    .store(true, std::sync::atomic::Ordering::Release);
-                if let Some(error) = protocol_error {
-                    Err(error)
-                } else if status.success() {
-                    Ok(())
-                } else {
-                    Err(BridgeError::ProcessExited)
-                }
-            }
-            Ok(Err(error)) => match Self::force_child_reap(child, self.shutdown_timeout).await {
-                Ok(()) => {
-                    child_guard.take();
-                    self.shutdown_completed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    Err(protocol_error.unwrap_or(BridgeError::Io(error)))
-                }
-                Err(reap_error) => Err(reap_error),
-            },
-            Err(_) => match Self::force_child_reap(child, self.shutdown_timeout).await {
-                Ok(()) => {
-                    child_guard.take();
-                    self.shutdown_completed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    Err(protocol_error.unwrap_or(BridgeError::Timeout))
-                }
-                Err(reap_error) => Err(reap_error),
-            },
-        };
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if child_guard.is_none() {
-            self.stop_local_brokers().await;
-            // The provider has exited and been reaped: its path may go.
-            #[cfg(target_os = "macos")]
-            self.executable_copy.lock().await.take();
-        }
-        result
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4090,6 +4216,246 @@ mod tests {
         assert_eq!(call.await.unwrap().unwrap()["status"], "ok");
     }
 
+    #[derive(Clone, Default)]
+    struct BridgeTraceCapture(
+        Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    );
+
+    #[derive(Default)]
+    struct BridgeTraceFields(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for BridgeTraceFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for BridgeTraceCapture
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = BridgeTraceFields::default();
+            attrs.record(&mut fields);
+            ctx.span(id).unwrap().extensions_mut().insert(fields);
+        }
+
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = BridgeTraceFields::default();
+            if let Some(span) = ctx.event_span(event) {
+                for ancestor in span.scope().from_root() {
+                    if let Some(parent) = ancestor.extensions().get::<BridgeTraceFields>() {
+                        fields.0.extend(parent.0.clone());
+                    }
+                }
+            }
+            event.record(&mut fields);
+            fields
+                .0
+                .insert("level".into(), event.metadata().level().to_string());
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn action_trace_bridge_detached_queue_and_execution_keep_correlation_without_payloads() {
+        use tracing::{instrument::WithSubscriber, Instrument};
+        use tracing_subscriber::prelude::*;
+        let capture = BridgeTraceCapture::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let (span, sibling) = tracing::dispatcher::with_default(&dispatch, || {
+            let root = tracing::info_span!(
+                "action_trace",
+                action_id = "fixture-action",
+                request_id = "fixture-request"
+            );
+            let chain = tracing::info_span!(parent: &root, "action_trace", stage = "chain_lookup", provider_id = "chain");
+            let object = tracing::info_span!(parent: &root, "action_trace", stage = "persist", provider_id = "object");
+            (chain, object)
+        });
+        let (read, mut provider_write) = tokio::io::duplex(4096);
+        let (provider_read, write) = tokio::io::duplex(4096);
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::BufReader::new(read),
+            write,
+        ));
+        // Hold the actual serial I/O lock, so this request has not reached the provider.
+        let queue_guard = bridge.io.lock().await;
+        let caller_bridge = bridge.clone();
+        let caller = tokio::spawn(async move {
+            caller_bridge.send_raw(&serde_json::json!({
+                "op":"resolve_market_item", "token":"NEVER_LOG_TOKEN", "path":"NEVER_LOG_PATH", "body":"NEVER_LOG_BODY"
+            })).await
+        }.instrument(span).with_subscriber(dispatch.clone()));
+        // Poll the caller, detached send, and slow-warning task before advancing.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Production timing uses the monotonic wall clock, independently of
+        // Tokio's paused warning clock. Make the controlled queue nonzero.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        tokio::time::advance(PENDING_REQUEST_WARN_INTERVAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // An overlapping sibling stage must not relabel the queued chain
+        // operation: both inherit root IDs, each owns its provider fields.
+        async {
+            tracing::info!("sibling stage probe");
+        }
+        .instrument(sibling)
+        .with_subscriber(dispatch)
+        .await;
+        let queued = capture.0.lock().unwrap().clone();
+        assert!(
+            queued
+                .iter()
+                .any(|e| e.get("phase").is_some_and(|v| v == "\"queued\"")
+                    && e.get("request_id")
+                        .is_some_and(|v| v == "\"fixture-request\"")),
+            "queued warning must retain the HTTP action/request span: {queued:?}"
+        );
+        drop(queue_guard);
+        let mut reader = tokio::io::BufReader::new(provider_read);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await.unwrap();
+        assert!(
+            request_line.contains("NEVER_LOG_TOKEN"),
+            "the actual request is preserved"
+        );
+        tokio::time::advance(PENDING_REQUEST_WARN_INTERVAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        provider_write
+            .write_all(b"{\"status\":\"ok\"}\n")
+            .await
+            .unwrap();
+        provider_write.flush().await.unwrap();
+        assert_eq!(caller.await.unwrap().unwrap()["status"], "ok");
+        let events = capture.0.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.get("phase").is_some_and(|v| v == "\"executing\"")
+                    && e.contains_key("queue_wait_ms")
+                    && e.contains_key("execution_ms")),
+            "execution warning must separate queue and provider wait: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e
+                .get("message")
+                .is_some_and(|v| v == "provider request dispatched")
+                && e.get("level").is_some_and(|v| v == "INFO")
+                && e.contains_key("queue_wait_ms")),
+            "traced dispatch timing must be visible at INFO: {events:?}"
+        );
+        for event in events.iter().filter(|e| {
+            e.get("message")
+                .is_some_and(|m| m.starts_with("provider request"))
+        }) {
+            assert_eq!(
+                event.get("action_id").map(String::as_str),
+                Some("\"fixture-action\"")
+            );
+            assert_eq!(
+                event.get("request_id").map(String::as_str),
+                Some("\"fixture-request\"")
+            );
+            assert_eq!(
+                event.get("provider_id").map(String::as_str),
+                Some("\"chain\"")
+            );
+        }
+        let completed = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("message")
+                    .is_some_and(|message| message == "provider request completed")
+            })
+            .expect("a traced completion has separate timings");
+        let millis = |key: &str| completed.get(key).unwrap().parse::<u64>().unwrap();
+        assert!(
+            millis("queue_wait_ms") >= 10,
+            "the controlled queue wait must be measured"
+        );
+        assert_eq!(
+            millis("elapsed_ms"),
+            millis("queue_wait_ms") + millis("execution_ms"),
+            "execution duration must exclude the separately measured queue wait"
+        );
+        let sibling = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("message")
+                    .is_some_and(|message| message == "sibling stage probe")
+            })
+            .unwrap();
+        assert_eq!(
+            sibling.get("provider_id").map(String::as_str),
+            Some("\"object\"")
+        );
+        assert_eq!(
+            sibling.get("action_id").map(String::as_str),
+            Some("\"fixture-action\"")
+        );
+        assert_eq!(
+            sibling.get("request_id").map(String::as_str),
+            Some("\"fixture-request\"")
+        );
+        let rendered = format!("{events:?}");
+        for secret in ["NEVER_LOG_TOKEN", "NEVER_LOG_PATH", "NEVER_LOG_BODY"] {
+            assert!(!rendered.contains(secret), "trace leaked request data");
+        }
+    }
+
+    #[tokio::test]
+    async fn action_trace_bridge_untraced_calls_do_not_add_info_events() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+        let capture = BridgeTraceCapture::default();
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let (read, mut provider_write) = tokio::io::duplex(4096);
+        let (provider_read, write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(read), write);
+        let provider = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(provider_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            provider_write
+                .write_all(b"{\"status\":\"ok\"}\n")
+                .await
+                .unwrap();
+            provider_write.flush().await.unwrap();
+        });
+        bridge
+            .send_raw(&serde_json::json!({"op":"read_part"}))
+            .with_subscriber(dispatch)
+            .await
+            .unwrap();
+        provider.await.unwrap();
+        assert!(
+            !capture
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
+            "background and playback calls must not gain per-call INFO noise"
+        );
+    }
+
     #[tokio::test]
     async fn test_bridge_request_response() {
         // Simulate a provider using DuplexStream
@@ -4259,6 +4625,27 @@ mod tests {
         );
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::rename(&staged, path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_bridge_shutdown_delivers_protocol_shutdown_once_and_is_idempotent() {
+        let (client_reader, server_writer) = tokio::io::duplex(4096);
+        let (server_reader, client_writer) = tokio::io::duplex(4096);
+        let bridge =
+            ProviderBridge::from_io(tokio::io::BufReader::new(client_reader), client_writer);
+        let server = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(server_reader).lines();
+            let first = lines.next_line().await.unwrap().unwrap();
+            let mut writer = server_writer;
+            // Matches the real wire protocol: ProviderResponse::Ok tagged by
+            // "status" (bridge.rs:88-99), not the sketch's ad hoc {"id","ok"}.
+            writer.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+            first
+        });
+        bridge.shutdown().await.unwrap();
+        bridge.shutdown().await.unwrap(); // idempotent
+        assert!(server.await.unwrap().contains("\"shutdown\""));
+        assert!(matches!(*bridge.child.lock().await, ChildState::ShutDown));
     }
 
     #[cfg(unix)]
@@ -4583,7 +4970,7 @@ mod tests {
             .unwrap()
             .to_path_buf();
         assert!(copy_dir.exists(), "a running provider retains its copy");
-        let pid = bridge.child.lock().await.as_ref().unwrap().id().unwrap();
+        let pid = bridge.child.lock().await.pid().unwrap();
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while copy_dir.exists() {
@@ -5580,9 +5967,7 @@ int main(void) {
             .child
             .lock()
             .await
-            .as_ref()
-            .unwrap()
-            .id()
+            .pid()
             .expect("egress-filtered provider pid");
         // One `name=value` line per kernel observation, each asserted alone.
         let report = std::fs::read_to_string(&observed)
@@ -5669,13 +6054,14 @@ int main(void) {
 
     #[cfg(target_os = "linux")]
     fn fork_pid(bridge: &ProviderBridge) -> libc::pid_t {
-        bridge
-            .fork
+        match &*bridge
+            .child
             .try_lock()
             .expect("no live request holds the fork handle")
-            .as_ref()
-            .expect("a confined start keeps its fork handle")
-            .pid
+        {
+            ChildState::Forked(fork) => fork.pid,
+            _ => panic!("a confined start keeps its fork handle"),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -6414,7 +6800,7 @@ int main(void) {
             tokio::io::BufReader::new(tokio::io::empty()),
             tokio::io::sink(),
         );
-        *bridge.fork.lock().await = Some(fork);
+        *bridge.child.lock().await = ChildState::Forked(fork);
         let start = ConfinedStart {
             bridge: Some(bridge),
             root: created,
@@ -6496,7 +6882,7 @@ int main(void) {
             tokio::io::sink(),
         );
         bridge.tail.shutdown_timeout = std::time::Duration::from_millis(40);
-        *bridge.fork.lock().await = Some(fork);
+        *bridge.child.lock().await = ChildState::Forked(fork);
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(500));
             if REAP_HOLD_PID.load(std::sync::atomic::Ordering::Acquire) == pid {
@@ -6842,5 +7228,48 @@ int main(void) {
             .unwrap();
         let body = &function[..function.find("\nfn ").unwrap_or(function.len())];
         assert!(!body.contains("tracing") && !body.contains("eprintln") && !body.contains("log::"));
+    }
+
+    #[test]
+    fn transport_failure_is_only_an_exited_process_or_pipe_io() {
+        let carried = |error: BridgeError| ProviderError::Provider(error.to_string());
+        assert!(is_bridge_transport_failure(&carried(
+            BridgeError::ProcessExited
+        )));
+        assert!(is_bridge_transport_failure(&carried(BridgeError::Io(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+        ))));
+        assert!(!is_bridge_transport_failure(&carried(BridgeError::Timeout)));
+        assert!(!is_bridge_transport_failure(&carried(
+            BridgeError::Provider {
+                code: "not_ready".into(),
+                message: "I/O error: inside the provider".into(),
+            }
+        )));
+        assert!(!is_bridge_transport_failure(&ProviderError::NoProvider(
+            "public-ipfs".into()
+        )));
+        assert!(!is_bridge_transport_failure(&carried(
+            BridgeError::DispatchRefused("Browser internet access has stopped".into())
+        )));
+    }
+
+    /// A request its dispatch fence refuses leaves the provider untouched, so
+    /// it is never a transport failure (no respawn).
+    #[tokio::test]
+    async fn a_dispatch_fence_refusal_is_not_a_transport_failure() {
+        let (client_read, _server_write) = tokio::io::duplex(4096);
+        let (_server_read, client_write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+        let fence = super::super::dispatch::DispatchFence::new(|| Ok(()));
+        fence.revoke().await;
+        let error = fence
+            .scope(bridge.send_raw(&serde_json::json!({"op": "ensure_started"})))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BridgeError::DispatchRefused(_)), "{error}");
+        // As CapsuleProvider carries it.
+        let carried = ProviderError::Provider(error.to_string());
+        assert!(!is_bridge_transport_failure(&carried), "{carried}");
     }
 }

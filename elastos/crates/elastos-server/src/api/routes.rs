@@ -33,6 +33,64 @@ pub async fn health() -> Json<HealthResponse> {
     })
 }
 
+/// One authenticated Runtime status route for managed Home and gateway control.
+pub(crate) fn community_status_router(
+    registry: Option<Arc<elastos_runtime::provider::ProviderRegistry>>,
+    sessions: Arc<elastos_runtime::session::SessionRegistry>,
+) -> axum::Router {
+    let detach_sessions = sessions.clone();
+    axum::Router::new()
+        .route(
+            "/api/community/status",
+            axum::routing::get(move || community_status(registry.clone())),
+        )
+        .route(
+            "/api/auth/detach",
+            axum::routing::post(
+                move |Extension(session): Extension<elastos_runtime::session::Session>| {
+                    let sessions = detach_sessions.clone();
+                    async move {
+                        // The authenticated caller can release only its own token.
+                        sessions.invalidate_session(&session.token).await;
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        )
+        .layer(axum::middleware::from_fn(
+            super::middleware::shell_only_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            super::middleware::ApiState {
+                session_registry: sessions,
+            },
+            super::middleware::auth_middleware,
+        ))
+}
+
+pub(crate) async fn community_status(
+    registry: Option<Arc<elastos_runtime::provider::ProviderRegistry>>,
+) -> Json<serde_json::Value> {
+    Json(
+        match registry {
+            Some(registry) => registry
+                .send_runtime_provider_target_raw(
+                    "collaboration.link.status",
+                    &serde_json::json!({"op":"status"}),
+                )
+                .await
+                .ok(),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "state": "isolated", "connected": false,
+                "detail": "Community is unavailable on this Home.", "next_retry_seconds": null,
+            })
+        }),
+    )
+}
+
 // Capsule management
 
 #[derive(Serialize)]
@@ -1081,6 +1139,75 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn launch_route_passes_the_authorized_name_to_runtime() {
+        use std::future::Future;
+        use std::task::Poll;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let capsule_dir = write_test_capsule(dir.path(), "chat-wasm");
+                let context =
+                    gateway::bind_device_session_grant(dir.path(), &["chat-wasm"]).unwrap();
+                let grant = gateway::issue_home_launch_token_with_context(
+                    dir.path(),
+                    "chat-wasm",
+                    &context,
+                )
+                .unwrap();
+                let storage = Arc::new(
+                    elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                        .await
+                        .unwrap(),
+                );
+                let runtime =
+                    Arc::new(Runtime::with_providers_and_component(storage, vec![], None));
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                });
+                started_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let mut launch = Box::pin(launch_capsule(
+                    Extension(runtime),
+                    Extension(Arc::new(AuditLog::new())),
+                    Extension(Some(dir.path().to_path_buf())),
+                    None,
+                    Json(LaunchRequest {
+                        path: capsule_dir.to_str().unwrap().to_string(),
+                        principal_id: None,
+                        launch_grant: Some(grant),
+                        agent_id: None,
+                    }),
+                ));
+                // Hold the blocking worker so the edit below is applied before
+                // the launch continues.
+                std::future::poll_fn(|cx| {
+                    assert!(matches!(launch.as_mut().poll(cx), Poll::Pending));
+                    Poll::Ready(())
+                })
+                .await;
+                let manifest_path = capsule_dir.join("capsule.json");
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+                manifest["name"] = serde_json::json!("another-capsule");
+                std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                release_tx.send(()).unwrap();
+                blocker.await.unwrap();
+                let (status, message) =
+                    launch.await.err().expect("the authorized name is required");
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert!(message.contains("launch grant mismatch"), "{message}");
+            });
+    }
+
     #[test]
     fn principal_launch_rejects_grant_without_runtime_data_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -3169,6 +3296,7 @@ pub(crate) mod tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data_dir.clone(),
             data_dir: data_dir.clone(),
@@ -4640,6 +4768,7 @@ pub(crate) mod tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
             cache_dir: home.data_dir.clone(),
             data_dir: home.data_dir.clone(),

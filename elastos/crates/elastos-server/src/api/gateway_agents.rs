@@ -384,6 +384,27 @@ impl AgentsOwner {
     }
 }
 
+/// The refusal every agent route gives a wallet sign-in. A wallet session has
+/// no passkey, and no wallet step-up policy for agent routes exists yet.
+pub(in crate::api) const WALLET_SESSION_AGENT_REFUSAL: &str =
+    "admin passkey required: a wallet sign-in cannot manage agents";
+
+/// Agent routes act only for a passkey-rooted person. `agents_owner` runs
+/// this before every route stops, starts or launches anything, so a wallet
+/// session (a synthetic admin with no passkey) is refused on all of them.
+fn require_passkey_person(
+    proof_binding_id: &str,
+    principal: &crate::auth::PrincipalRecord,
+) -> anyhow::Result<()> {
+    if proof_binding_id.starts_with("proof:signin-wallet:")
+        || principal.kind != crate::auth::PrincipalKind::Human
+        || principal.proof_binding.passkey.is_none()
+    {
+        anyhow::bail!(WALLET_SESSION_AGENT_REFUSAL);
+    }
+    Ok(())
+}
+
 fn agents_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<AgentsOwner> {
     crate::agents::require_build()?;
     let sign_in_store = home_launch_auth_data_dir(&state.data_dir);
@@ -395,6 +416,7 @@ fn agents_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<Age
     let principal =
         crate::auth::load_principal_for_proof_binding(&state.data_dir, proof_binding_id)?;
     crate::auth::ensure_proof_binding_not_revoked(&principal)?;
+    require_passkey_person(proof_binding_id, &principal)?;
     if !crate::auth::is_admin(&principal) {
         anyhow::bail!("admin passkey required");
     }
@@ -2156,6 +2178,36 @@ async fn stop_agent(
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
+    #[test]
+    fn a_wallet_signed_in_admin_is_refused_at_the_agent_owner_gate() {
+        use crate::auth::wallet_signin::tests as wallet_fixture;
+        let f = wallet_fixture::fixture();
+        wallet_fixture::enabled(&f);
+        let session = wallet_fixture::signin(&f);
+        let wallet =
+            crate::auth::load_principal_for_proof_binding(f.data.path(), &session.proof_binding_id)
+                .unwrap();
+        // The wallet principal is a synthetic admin, so the admin check alone
+        // would let it disable, enable, deactivate and launch agents.
+        assert!(crate::auth::is_admin(&wallet));
+        let refused = super::require_passkey_person(&session.proof_binding_id, &wallet)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(refused, super::WALLET_SESSION_AGENT_REFUSAL);
+        // Every agent route reaches the owner gate first, so it gives this
+        // same refusal before anything stops, starts or launches.
+        let source = include_str!("gateway_agents.rs");
+        let gate = source.find("fn agents_owner(").unwrap();
+        let body = &source[gate..gate + source[gate..].find("\n}\n").unwrap()];
+        assert!(body.contains("require_passkey_person(proof_binding_id, &principal)?;"));
+        let passkey = crate::auth::load_principal_for_proof_binding(
+            f.data.path(),
+            &f.actor.proof_binding_id,
+        )
+        .unwrap();
+        super::require_passkey_person(&f.actor.proof_binding_id, &passkey).unwrap();
+    }
+
     #[test]
     fn the_next_agent_audit_failure_is_named() {
         let name: fn(&std::path::Path) = super::fail_next_agent_audit;

@@ -23,7 +23,9 @@ fn refuse_checked(binary_path: &CheckedExecutable) -> BridgeError {
 /// Keep registry request deadlines available when the Windows bridge refuses a start.
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub use super::bridge_protocol::{BridgeError, ProviderConfig, ProviderRequest, ProviderResponse};
+pub use super::bridge_protocol::{
+    is_bridge_transport_failure, BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
+};
 
 /// A confined provider handle. Windows cannot construct one through a start.
 pub struct Confined {

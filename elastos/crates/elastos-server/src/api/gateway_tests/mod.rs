@@ -183,6 +183,7 @@ fn test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -356,6 +357,116 @@ async fn gateway_allows_opaque_capsule_preflight_without_granting_unrelated_orig
         .is_none());
 }
 
+#[tokio::test]
+async fn opaque_capsule_step_up_preflight_keeps_approval_routes_and_origins_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    for path in [
+        "/api/apps/system/access/guest-registration",
+        "/api/apps/system/community/presence",
+        "/api/auth/passkeys/proof:test/promote-admin",
+        "/api/auth/passkeys/proof:test/demote-guest",
+        "/api/auth/passkeys/proof:test/revoke",
+        "/api/apps/chat-room/requests/test/approve",
+    ] {
+        for (origin, allowed) in [("null", true), ("https://evil.example", false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri(path)
+                        .header("origin", origin)
+                        .header("access-control-request-method", "POST")
+                        .header(
+                            "access-control-request-headers",
+                            "content-type,x-elastos-home-token,x-elastos-step-up-token",
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if allowed {
+                assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+                let headers = response.headers()["access-control-allow-headers"]
+                    .to_str()
+                    .unwrap();
+                assert!(
+                    headers
+                        .split(',')
+                        .any(|header| header.trim() == "x-elastos-step-up-token"),
+                    "{path}: {headers}"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+                assert!(
+                    response
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .is_none(),
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_delivery_profile_preflight_keeps_the_released_header_names_and_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let path = "/api/apps/chat-room/direct/conversations/fixture/messages?retry_details=true";
+    let requested = ["content-type", "x-elastos-home-token"];
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri(path)
+                .header("origin", "null")
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", requested.join(","))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers()["access-control-allow-origin"], "null");
+    let allowed = response.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap();
+    for name in requested {
+        assert!(
+            allowed
+                .split(',')
+                .any(|item| item.trim().eq_ignore_ascii_case(name)),
+            "missing requested header {name}"
+        );
+    }
+    // Accept's token-only media parameter is CORS-safelisted. It changes the
+    // requested representation and carries no Home authority of its own.
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("origin", "null")
+                .header(
+                    "accept",
+                    "application/json;elastos-direct-delivery-details=1",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_client_error(),
+        "content negotiation cannot grant authority"
+    );
+}
+
 async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
@@ -372,6 +483,7 @@ async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -409,6 +521,7 @@ async fn library_external_provider_test_state(cache_dir: &std::path::Path) -> Ga
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -443,6 +556,7 @@ async fn library_webspace_test_state(cache_dir: &std::path::Path) -> GatewayStat
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -513,6 +627,7 @@ async fn library_unmounted_operator_webspace_state(cache_dir: &std::path::Path) 
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
     }
 }
 
@@ -545,6 +660,7 @@ async fn library_test_state_with_content(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -565,6 +681,7 @@ async fn chain_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -585,6 +702,7 @@ async fn content_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -605,6 +723,7 @@ async fn net_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -629,6 +748,7 @@ async fn net_exit_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -756,6 +876,7 @@ async fn browser_engine_reconciliation_test_state(
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: granted_browser_internet(cache_dir),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: cache_dir.to_path_buf(),
             data_dir: cache_dir.to_path_buf(),
@@ -841,6 +962,7 @@ async fn browser_engine_retrying_close_test_state(
         carrier_endpoint,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -870,6 +992,7 @@ async fn browser_engine_policy_blocked_test_state(cache_dir: &std::path::Path) -
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -934,6 +1057,7 @@ async fn browser_engine_remote_carrier_exit_test_state_with_close_failures(
         ),
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -995,6 +1119,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
         ),
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1026,6 +1151,7 @@ async fn malformed_browser_summary_test_state(cache_dir: &std::path::Path) -> Ga
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1067,6 +1193,7 @@ async fn browser_engine_attached_test_state_with_relay(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1116,6 +1243,7 @@ async fn wallet_test_state_with_shared_provider(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1155,6 +1283,9 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
     wallet_provider: Arc<dyn Provider>,
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
+    // The mock private store here cannot export a CAR, so a mint's public
+    // metadata step is stood in; the `public_` creator-tail tests clear it.
+    crate::public_metadata_publisher::test_seams::stand_in(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("wallet", wallet_provider)
@@ -1171,6 +1302,7 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1205,9 +1337,14 @@ mod agent_same_id;
 mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
+mod buy_offer;
 mod cli_mint;
 mod collaboration_presence;
 mod content_sandbox;
+mod creator_channels;
+pub(in crate::api) mod cs_child_saves;
+#[cfg(unix)]
+mod custody;
 mod documents;
 mod esp;
 mod frontdoor;
@@ -1223,10 +1360,14 @@ mod inspect;
 mod launch_open;
 mod launch_reads;
 mod library;
+mod listing_object;
+mod market_directory;
 mod marketplace;
 mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
+#[cfg(unix)]
+mod public_ipfs;
 mod r3_stored_roots;
 mod r8c_child_rows;
 pub(in crate::api) mod r8d_passkey_rows;
@@ -1239,7 +1380,15 @@ mod s5_fences;
 #[cfg(test)]
 pub(crate) mod seams;
 mod site_publication;
+// AUDIT-REPRO J2 (red tests, no fix).
+mod audit_j2_catalog;
+mod stab_s2_member_share_link_import;
+mod stab_s2_share_link_import;
+mod stab_s3_listing_access;
+mod stab_s4_cover_reads;
+mod stab_s5_buy_offer_no_wallet_account;
 mod wallet;
+mod wallet_signin;
 
 #[path = "../gateway_home_update/tests.rs"]
 mod home_update;

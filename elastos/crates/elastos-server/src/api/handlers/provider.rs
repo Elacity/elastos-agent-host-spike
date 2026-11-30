@@ -88,7 +88,7 @@ pub async fn provider_proxy(
     request["op"] = Value::String(op.clone());
     // This route has no principal to stamp a model run binding from; runs go
     // through the gateway or the in-Runtime Bus, which stamp one.
-    if scheme == "model" && op != "offers_list" {
+    if scheme.eq_ignore_ascii_case("model") && op != "offers_list" {
         return Err((
             StatusCode::FORBIDDEN,
             "principal_context_required: model runs require a principal-scoped launch context"
@@ -136,13 +136,12 @@ pub async fn provider_proxy(
                 "principal_context_required: Agent journals are reachable only through the in-Runtime protected storage bridge".to_string(),
             ));
         }
-        // A shell can still use ordinary localhost documents. Capsule and
-        // attached-bridge sessions have no principal-bound provider route.
-        if !session.is_shell() || headers.contains_key("X-Elastos-Capsule-Id") {
-            if let Some(path) = request.get("path").and_then(Value::as_str) {
-                reject_localhost_user_area_path(path)
-                    .map_err(|message| (StatusCode::FORBIDDEN, message))?;
-            }
+        // No session reaches a user area on this route, the owner's shell
+        // included: the plain localhost provider has no principal-root
+        // protection. The Agents rule above runs first so its codes stay.
+        if let Some(path) = request.get("path").and_then(Value::as_str) {
+            reject_localhost_user_area_path(path)
+                .map_err(|message| (StatusCode::FORBIDDEN, message))?;
         }
         // Forward the path the rule checked, not the raw text.
         request["path"] = Value::String(resource.clone());
@@ -247,6 +246,11 @@ fn private_carrier_forward_body(op: &str, request: &Value) -> Result<Value, (Sta
                 }
                 if key == "exported" && value.as_bool() == Some(true) {
                     forwarded.insert("exported".to_string(), Value::Bool(true));
+                    continue;
+                }
+                // The ticket `elastos chat` shares beyond this host (#336).
+                if key == "shared" && value.as_bool() == Some(true) {
+                    forwarded.insert("shared".to_string(), Value::Bool(true));
                     continue;
                 }
                 return Err(rejected());
@@ -455,7 +459,7 @@ mod tests {
             Extension(Session::new(SessionType::Shell, None)),
             Path(("localhost".to_string(), "read".to_string())),
             HeaderMap::new(),
-            r#"{"path":"Users/secret.bin"}"#.to_string(),
+            r#"{"path":"MyWebSite/secret.bin"}"#.to_string(),
         )
         .await;
         match forwarded {
@@ -548,73 +552,46 @@ mod tests {
 
     #[tokio::test]
     async fn session_proxy_http_refuses_entire_localhost_user_areas() {
-        let shell_registry = Arc::new(ProviderRegistry::new());
-        let shell_provider = Arc::new(CapturingSchemeProvider::new("localhost"));
-        shell_registry.register(shell_provider.clone()).await;
-        let shell_app = Router::new()
-            .route("/api/provider/:scheme/:op", post(provider_proxy))
-            .layer(Extension(Session::new(SessionType::Shell, None)))
-            .with_state(ProviderProxyState {
-                data_dir: std::path::PathBuf::new(),
-                registry: shell_registry,
-                capability_manager: None,
-            });
-        let own_path = "Users/self/Documents/a.md";
-        let response = shell_app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/provider/localhost/read")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({"path": own_path}).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{own_path}");
-        assert_eq!(
-            shell_provider.requests.lock().await[0]["path"],
-            "localhost://Users/self/Documents/a.md"
-        );
-
-        let registry = Arc::new(ProviderRegistry::new());
-        let provider = Arc::new(CapturingSchemeProvider::new("localhost"));
-        registry.register(provider.clone()).await;
-        let app = Router::new()
-            .route("/api/provider/:scheme/:op", post(provider_proxy))
-            .layer(Extension(Session::new(SessionType::Capsule, None)))
-            .with_state(ProviderProxyState {
-                data_dir: std::path::PathBuf::new(),
-                registry,
-                capability_manager: None,
-            });
-        for path in [
-            "Users/self/Documents/a.md",
-            "Users/other/Documents/a.md",
-            "Users",
-            "UsersAI",
-            "UsersAI/agent/Documents/a.md",
-            " Users/self/Documents/a.md",
-            "Users/link/../Documents/a.md",
-            "Users/dangling",
-        ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/provider/localhost/read")
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::json!({"path": path}).to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        // Every session is refused, the owner's shell too: this route reaches
+        // the plain localhost provider, which has no principal-root protection.
+        for kind in [SessionType::Shell, SessionType::Capsule] {
+            let registry = Arc::new(ProviderRegistry::new());
+            let provider = Arc::new(CapturingSchemeProvider::new("localhost"));
+            registry.register(provider.clone()).await;
+            let app = Router::new()
+                .route("/api/provider/:scheme/:op", post(provider_proxy))
+                .layer(Extension(Session::new(kind, None)))
+                .with_state(ProviderProxyState {
+                    data_dir: std::path::PathBuf::new(),
+                    registry,
+                    capability_manager: None,
+                });
+            for path in [
+                "Users/self/Documents/a.md",
+                "Users/other/Documents/a.md",
+                "Users",
+                "UsersAI",
+                "UsersAI/agent/Documents/a.md",
+                " Users/self/Documents/a.md",
+                "Users/link/../Documents/a.md",
+                "Users/dangling",
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/provider/localhost/read")
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::json!({"path": path}).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{kind:?} {path}");
+            }
+            assert!(provider.requests.lock().await.is_empty(), "{kind:?}");
         }
-        assert!(provider.requests.lock().await.is_empty());
     }
 
     // These routes have no principal-bound provider entrance for a launched
@@ -951,6 +928,20 @@ mod tests {
         );
 
         let (provider, result) =
+            proxy_as_shell("peer", "get_ticket", HeaderMap::new(), r#"{"shared":true}"#).await;
+        assert!(result.is_ok());
+        assert_eq!(
+            provider.requests.lock().await.clone(),
+            vec![serde_json::json!({"op": "get_ticket", "shared": true})]
+        );
+        let (_, result) =
+            proxy_as_shell("peer", "get_ticket", HeaderMap::new(), r#"{"shared":"yes"}"#).await;
+        assert_eq!(
+            result.expect_err("only shared: true is accepted").1,
+            "private Carrier request is not accepted"
+        );
+
+        let (provider, result) =
             proxy_as_shell("peer", "connect", HeaderMap::new(), r#"{"ticket":"abc"}"#).await;
         assert!(result.is_ok());
         assert_eq!(
@@ -1067,9 +1058,11 @@ mod tests {
             );
             assert!(provider.requests.lock().await.is_empty(), "{op} {path:?}");
         }
-        // Outside the area the request still reaches the provider, with the
-        // path the rule checked (rooted, trimmed), not the raw text.
-        let body = serde_json::json!({ "path": " Users/self/Documents/old.txt " }).to_string();
+        // Outside the Agents area and the user areas the request still
+        // reaches the provider, with the path the rule checked (rooted,
+        // trimmed), not the raw text. A user-area path is refused on this
+        // route for every session (`session_proxy_http_refuses_entire_localhost_user_areas`).
+        let body = serde_json::json!({ "path": " MyWebSite/Documents/old.txt " }).to_string();
         let (provider, result) =
             proxy_as_shell("localhost", "delete", HeaderMap::new(), &body).await;
         assert!(result.is_ok());
@@ -1077,8 +1070,86 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0]["path"],
-            "localhost://Users/self/Documents/old.txt"
+            "localhost://MyWebSite/Documents/old.txt"
         );
+    }
+
+    #[tokio::test]
+    async fn session_proxy_http_refuses_ipfs_operations() {
+        let app = Router::new()
+            .route("/api/provider/:scheme/:op", post(provider_proxy))
+            .layer(Extension(Session::new(SessionType::Shell, None)))
+            .with_state(ProviderProxyState {
+                data_dir: std::path::PathBuf::new(),
+                registry: Arc::new(ProviderRegistry::new()),
+                capability_manager: None,
+            });
+        for op in ["cat_to_path", "download_directory"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/api/provider/ipfs/{op}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"cid":"fixture-cid", "dest":"/fixture/dest"})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{op}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains(IPFS_SESSION_PROXY_DENIED),
+                "{op}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_proxy_refuses_user_area_roots_before_dispatch() {
+        for area in ["Users", "UsersAI"] {
+            for suffix in ["", "/", "/.", "/./", "//.", "/./.", "/x/..", "/self/.."] {
+                for op in ["list", "delete"] {
+                    let path = format!("localhost://{area}{suffix}");
+                    let (provider, result) = proxy_as_shell(
+                        "localhost",
+                        op,
+                        HeaderMap::new(),
+                        &serde_json::json!({"path": path, "recursive": true}).to_string(),
+                    )
+                    .await;
+                    let error = result.expect_err(&path);
+                    assert_eq!(error.0, StatusCode::FORBIDDEN, "{path}");
+                    assert_eq!(
+                        error.1,
+                        if suffix.ends_with("/..") {
+                            "localhost paths cannot contain .."
+                        } else {
+                            "Capsules cannot access a localhost user area root"
+                        },
+                        "{path}"
+                    );
+                    assert!(provider.requests.lock().await.is_empty(), "{path}");
+                }
+            }
+        }
+        for path in ["UsersAI/.", "Users/."] {
+            let (provider, result) = proxy_as_shell(
+                "localhost",
+                "list",
+                HeaderMap::new(),
+                &serde_json::json!({"path": path}).to_string(),
+            )
+            .await;
+            assert_eq!(result.expect_err(path).0, StatusCode::FORBIDDEN, "{path}");
+            assert!(provider.requests.lock().await.is_empty(), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -1724,6 +1795,22 @@ mod tests {
         let Json(reply) = result.expect("offers_list still dispatches");
         assert_eq!(reply["status"], "ok", "{reply}");
         assert_eq!(provider.requests.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn model_session_authority_check_ignores_scheme_case() {
+        for scheme in ["model", "Model", "MODEL", "mOdEl"] {
+            for op in ["runs_create", "runs_get", "runs_events", "runs_cancel"] {
+                let (provider, result) = proxy_as_shell(scheme, op, HeaderMap::new(), "{}").await;
+                let (status, message) = result.expect_err(op);
+                assert_eq!(status, StatusCode::FORBIDDEN, "{scheme}/{op}: {message}");
+                assert!(
+                    message.starts_with("principal_context_required"),
+                    "{message}"
+                );
+                assert!(provider.requests.lock().await.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

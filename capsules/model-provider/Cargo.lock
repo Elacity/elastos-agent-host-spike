@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-bundle-identity"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "elastos-bundle-identity-windows-handle",
  "elastos-common",
@@ -415,17 +415,19 @@ dependencies = [
 
 [[package]]
 name = "elastos-bundle-identity-windows-handle"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "elastos-common"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
+ "errno",
  "hex",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -434,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "elastos-identity"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1373,7 +1375,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1637,7 +1639,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

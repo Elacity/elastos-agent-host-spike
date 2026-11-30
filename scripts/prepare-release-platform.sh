@@ -245,6 +245,15 @@ else
 fi
 [[ "$CARGO_TARGET_DIR" == /* ]] || die "Cargo target directory must resolve to an absolute path"
 export CARGO_TARGET_DIR ELASTOS_RELEASE_VERSION="$VERSION"
+unset ELASTOS_RELEASE_RELAY_URL ELASTOS_RELEASE_RELAY_CERT_SHA256 ELASTOS_RELEASE_RELAY_SPKI_SHA256
+if [[ -n "${RELEASE_CARRIER_RELAY_URL:-}" ]]; then
+  export ELASTOS_RELEASE_RELAY_URL="$RELEASE_CARRIER_RELAY_URL"
+  # The same repository pin file supplies the build and the artifact receipt.
+  python3 - <<'PINS'
+import os, runpy
+runpy.run_path("scripts/release-platform-input.py")["relay_build_identity"](os.environ)
+PINS
+fi
 # Read the whole list first: with pipefail, `grep -q` can exit on the first
 # match and rustup then fails writing to the closed pipe, which reads as a
 # missing target on a loaded machine.

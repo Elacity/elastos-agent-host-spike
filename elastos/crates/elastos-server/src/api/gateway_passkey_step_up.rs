@@ -38,19 +38,35 @@ const PASSKEY_STEP_UP_MAX_TOKEN_BYTES: usize = 32 * 1024;
 const PASSKEY_STEP_UP_STAGING_PREFIX: &str = ".passkey-step-up-stage-";
 const PASSKEY_STEP_UP_STAGING_SUFFIX: &str = ".tmp";
 const PASSKEY_STEP_UP_ACTORS: &[&str] = &[
+    CUSTODY_CAPSULE_ID,
     HOME_CAPSULE_ID,
     INBOX_CAPSULE_ID,
     SYSTEM_CAPSULE_ID,
     WALLET_CAPSULE_ID,
+    CHAT_ROOM_CAPSULE_ID,
 ];
 
 static PASSKEY_STEP_UP_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Debug)]
+struct StaleStepUp(&'static str);
+impl std::fmt::Display for StaleStepUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for StaleStepUp {}
+pub(super) fn step_up_is_stale(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<StaleStepUp>().is_some()
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PasskeyStepUpBeginRequest {
     schema: String,
     app_token: String,
+    #[serde(default)]
+    approving_passkey_id: Option<String>,
     operation: String,
     request: serde_json::Value,
 }
@@ -102,6 +118,8 @@ struct PasskeyStepUpPayload {
     principal_id: String,
     session_id: String,
     proof_binding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approving_passkey_id: Option<String>,
     grant_id: String,
     operation: String,
     request_sha256: String,
@@ -128,6 +146,8 @@ struct PendingPasskeyStepUp {
     principal_id: String,
     session_id: String,
     proof_binding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approving_passkey_id: Option<String>,
     grant_id: String,
     credential_id: String,
     credential_public_key_sha256: String,
@@ -227,12 +247,28 @@ async fn passkey_step_up_begin_inner(
             "Browser internet request has changed; review the current request"
         );
         stored
+    } else if matches!(
+        operation.as_str(),
+        gateway_walletconnect::GRANT | gateway_walletconnect::REVOKE
+    ) {
+        let stored = gateway_walletconnect::step_up_request(state, &launch, &operation).await?;
+        if input.request != stored {
+            return Err(gateway_walletconnect::ConsentConflict.into());
+        }
+        stored
+    } else if operation == crate::auth::wallet_signin::OPERATION {
+        gateway_wallet_signin::approval_for_launch(state, &launch, &input.request)?
     } else {
         input.request
     };
     let request_sha256 = canonical_request_sha256(&request)?;
-    let passkey = passkey_for_launch(&state.data_dir, &launch)?;
     let rp = super::super::handlers::identity::derive_rp(headers)?;
+    let passkey = passkey_for_launch_selected(
+        &state.data_dir,
+        &launch,
+        input.approving_passkey_id.as_deref(),
+        Some(&rp.id),
+    )?;
     if passkey.rp_id != rp.id {
         anyhow::bail!("passkey step-up relying party mismatch");
     }
@@ -249,7 +285,16 @@ async fn passkey_step_up_begin_inner(
         launch_context: launch.launch_context,
         principal_id,
         session_id,
-        proof_binding_id: passkey_proof_binding_id(&passkey),
+        proof_binding_id: launch
+            .context
+            .proof_binding_id()
+            .map(ToString::to_string)
+            .ok_or_else(|| anyhow::anyhow!("missing session proof"))?,
+        approving_passkey_id: (!launch
+            .context
+            .proof_binding_id()
+            .is_some_and(|id| id.starts_with("proof:passkey:")))
+        .then(|| passkey_proof_binding_id(&passkey)),
         grant_id,
         credential_id: passkey.credential_id.clone(),
         credential_public_key_sha256: hex::encode(Sha256::digest(passkey.public_key.as_bytes())),
@@ -354,7 +399,10 @@ async fn passkey_step_up_complete_inner(
             created_at: 0,
             last_used_at: 0,
             revoked_at: None,
-        }) != pending.proof_binding_id
+        }) != pending
+            .approving_passkey_id
+            .as_deref()
+            .unwrap_or(&pending.proof_binding_id)
     {
         anyhow::bail!("passkey step-up used a different registered passkey");
     }
@@ -410,6 +458,24 @@ pub(in crate::api) fn consume_passkey_step_up_token(
         (false, |_| Ok(())),
     )
     .map(|_| ())
+}
+
+/// Return the verified approver separately from the original sign-in session.
+pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
+    data_dir: &Path,
+    token: &str,
+    launch: &RequiredHomeLaunchToken,
+    max_age_secs: u64,
+    operation: &str,
+    request: &serde_json::Value,
+) -> anyhow::Result<String> {
+    consume_passkey_step_up_token(data_dir, token, launch, max_age_secs, operation, request)?;
+    let envelope: PasskeyStepUpEnvelope =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.trim())?)?;
+    Ok(envelope
+        .payload
+        .approving_passkey_id
+        .unwrap_or(envelope.payload.proof_binding_id))
 }
 
 pub(in crate::api) fn consume_or_recover_passkey_step_up_effect(
@@ -532,10 +598,16 @@ pub(in crate::api) fn consume_passkey_step_up_for_effect(
     }
     let principal = crate::auth::load_principal_for_proof_binding(
         &auth_data_dir,
-        &envelope.payload.proof_binding_id,
+        envelope
+            .payload
+            .approving_passkey_id
+            .as_deref()
+            .unwrap_or(&envelope.payload.proof_binding_id),
     )?;
     crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-    if principal.proof_binding.passkey.is_none() {
+    if principal.principal_id != envelope.payload.principal_id
+        || principal.proof_binding.passkey.is_none()
+    {
         anyhow::bail!("passkey step-up proof binding is not a passkey");
     }
 
@@ -576,7 +648,7 @@ pub(in crate::api) fn consume_passkey_step_up_for_effect(
             prepare(&effect)?;
             return Ok(effect);
         }
-        anyhow::bail!("passkey step-up token has already been used");
+        return Err(StaleStepUp("passkey step-up token has already been used").into());
     }
     prepare_consumed_capacity(data_dir, now)?;
     let effect = PasskeyStepUpEffectIdentity {
@@ -596,12 +668,22 @@ pub(in crate::api) fn consume_passkey_step_up_for_effect(
             .downcast_ref::<std::io::Error>()
             .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists)
         {
-            anyhow::anyhow!("passkey step-up token has already been used")
+            anyhow::Error::from(StaleStepUp("passkey step-up token has already been used"))
         } else {
             err
         }
     })?;
     Ok(effect)
+}
+
+/// Test seam: how many step-up approvals `data_dir` has spent.
+#[cfg(test)]
+pub(crate) fn consumed_passkey_step_up_count_for_test(data_dir: &Path) -> usize {
+    consumed_root(data_dir)
+        .ok()
+        .and_then(|root| std::fs::read_dir(root).ok())
+        .map(|entries| entries.count())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -642,7 +724,17 @@ pub(crate) fn issue_passkey_step_up_token_at_for_test(
             launch_context: launch.launch_context,
             principal_id: launch.context.principal_id().to_string(),
             session_id: launch.context.session_id,
-            proof_binding_id: passkey_proof_binding_id(&passkey),
+            proof_binding_id: launch
+                .context
+                .proof_binding_id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing session proof"))?,
+            approving_passkey_id: (!launch
+                .context
+                .proof_binding_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("proof:passkey:")))
+            .then(|| passkey_proof_binding_id(&passkey)),
             grant_id: launch.context.grant_id,
             credential_id: passkey.credential_id,
             credential_public_key_sha256: hex::encode(Sha256::digest(
@@ -673,8 +765,7 @@ pub(in crate::api) fn require_hosted_step_up_launch(
     let Some(proof_binding_id) = launch.context.proof_binding_id() else {
         anyhow::bail!("passkey step-up requires a proof-bound original launch");
     };
-    if !proof_binding_id.starts_with("proof:passkey:")
-        || host_context.principal_id() != launch.context.principal_id()
+    if host_context.principal_id() != launch.context.principal_id()
         || host_context.session_id() != launch.context.session_id()
         || host_context.proof_binding_id() != Some(proof_binding_id)
         || host_context.grant_id() != launch.context.grant_id()
@@ -684,28 +775,79 @@ pub(in crate::api) fn require_hosted_step_up_launch(
     Ok(())
 }
 
+#[cfg(test)]
 fn passkey_for_launch(
     data_dir: &Path,
     launch: &RequiredHomeLaunchToken,
 ) -> anyhow::Result<PasskeyWebAuthnBinding> {
-    let proof_binding_id = launch
+    passkey_for_launch_selected(data_dir, launch, None, None)
+}
+
+/// The passkey that approves a step-up: the session's own passkey, or for a
+/// wallet session one active passkey of the same person. Both records are
+/// read through `load_principal_for_proof_binding`, which refuses a
+/// quarantined record, and both must be a stored person: an agent or other
+/// non-human record never approves.
+fn passkey_for_launch_selected(
+    data_dir: &Path,
+    launch: &RequiredHomeLaunchToken,
+    selected: Option<&str>,
+    rp_id: Option<&str>,
+) -> anyhow::Result<PasskeyWebAuthnBinding> {
+    let session_proof = launch
         .context
         .proof_binding_id()
-        .ok_or_else(|| anyhow::anyhow!("passkey step-up requires a proof-bound original launch"))?;
-    if !proof_binding_id.starts_with("proof:passkey:") {
-        anyhow::bail!("passkey step-up requires the original registered passkey");
-    }
+        .ok_or_else(|| anyhow::anyhow!("missing session proof"))?;
     let auth_data_dir = home_launch_auth_data_dir(data_dir);
-    let principal =
-        crate::auth::load_principal_for_proof_binding(&auth_data_dir, proof_binding_id)?;
-    crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-    if principal.principal_id != launch.context.principal_id() {
-        anyhow::bail!("passkey step-up principal binding mismatch");
-    }
+    let session_principal =
+        crate::auth::load_principal_for_proof_binding(&auth_data_dir, session_proof)?;
+    crate::auth::ensure_proof_binding_not_revoked(&session_principal)?;
+    anyhow::ensure!(
+        session_principal.principal_id == launch.context.principal_id(),
+        "passkey step-up principal binding mismatch"
+    );
+    anyhow::ensure!(
+        session_principal.kind == crate::auth::PrincipalKind::Human,
+        "passkey step-up requires a person"
+    );
+    let principal = if session_proof.starts_with("proof:passkey:") {
+        anyhow::ensure!(
+            selected.is_none_or(|id| id == session_proof),
+            "original passkey required"
+        );
+        session_principal
+    } else {
+        anyhow::ensure!(
+            session_proof.starts_with("proof:signin-wallet:"),
+            "passkey authority required"
+        );
+        let chosen = crate::auth::active_passkey_principals(&auth_data_dir)?
+            .into_iter()
+            .find(|p| {
+                p.principal_id == launch.context.principal_id()
+                    && selected.is_none_or(|id| id == p.proof_binding_id)
+                    && rp_id.is_none_or(|rp| {
+                        p.proof_binding
+                            .passkey
+                            .as_ref()
+                            .is_some_and(|key| key.rp_id == rp)
+                    })
+            })
+            .ok_or_else(|| anyhow::anyhow!("this account's passkey is unavailable"))?;
+        let chosen =
+            crate::auth::load_principal_for_proof_binding(&auth_data_dir, &chosen.proof_binding_id)?;
+        crate::auth::ensure_proof_binding_not_revoked(&chosen)?;
+        anyhow::ensure!(
+            chosen.principal_id == launch.context.principal_id()
+                && chosen.kind == crate::auth::PrincipalKind::Human,
+            "this account's passkey is unavailable"
+        );
+        chosen
+    };
     principal
         .proof_binding
         .passkey
-        .ok_or_else(|| anyhow::anyhow!("original proof binding is not a registered passkey"))
+        .ok_or_else(|| anyhow::anyhow!("approving proof is not a passkey"))
 }
 
 fn issue_step_up_token(
@@ -722,7 +864,8 @@ fn issue_step_up_token(
         Some(&pending.proof_binding_id),
         &pending.grant_id,
         pending.launch_context.authority_actor.as_str(),
-    )?;
+    )
+    .map_err(gateway_home_token::GrantLookup::into_error)?;
     let payload = PasskeyStepUpPayload {
         schema: PASSKEY_STEP_UP_SCHEMA.to_string(),
         step_up_id: step_up_id.clone(),
@@ -731,6 +874,7 @@ fn issue_step_up_token(
         principal_id: pending.principal_id.clone(),
         session_id: pending.session_id.clone(),
         proof_binding_id: pending.proof_binding_id.clone(),
+        approving_passkey_id: pending.approving_passkey_id.clone(),
         grant_id: pending.grant_id.clone(),
         operation: pending.operation.clone(),
         request_sha256: pending.request_sha256.clone(),
@@ -829,7 +973,7 @@ fn require_step_up_binding(
         anyhow::bail!("passkey step-up original launch binding mismatch");
     }
     if payload.operation != operation || payload.request_sha256 != request_sha256 {
-        anyhow::bail!("passkey step-up intent mismatch");
+        return Err(StaleStepUp("passkey step-up intent mismatch").into());
     }
     Ok(())
 }
@@ -848,7 +992,12 @@ impl PasskeyStepUpPayload {
         validate_authority_value(&self.grant_id, "grant")?;
         validate_step_up_operation(&self.operation)?;
         validate_sha256(&self.request_sha256)?;
-        if !self.proof_binding_id.starts_with("proof:passkey:") {
+        if !self
+            .approving_passkey_id
+            .as_deref()
+            .unwrap_or(&self.proof_binding_id)
+            .starts_with("proof:passkey:")
+        {
             anyhow::bail!("passkey step-up is not bound to a registered passkey");
         }
         if !self.non_delegatable
@@ -858,12 +1007,12 @@ impl PasskeyStepUpPayload {
             anyhow::bail!("passkey step-up token lifetime is invalid");
         }
         if self.exp <= now {
-            anyhow::bail!("passkey step-up token expired");
+            return Err(StaleStepUp("passkey step-up token expired").into());
         }
         if self.iat > now.saturating_add(60)
             || now.saturating_sub(self.iat) > max_age_secs.min(PASSKEY_STEP_UP_TTL_SECS)
         {
-            anyhow::bail!("passkey step-up token is too old");
+            return Err(StaleStepUp("passkey step-up token is too old").into());
         }
         Ok(())
     }
@@ -1420,6 +1569,9 @@ fn sync_directory(_path: &Path) -> anyhow::Result<()> {
 }
 
 fn passkey_step_up_error_response(err: anyhow::Error) -> Response {
+    if let Some(response) = gateway_walletconnect::consent_conflict_response(&err) {
+        return response;
+    }
     let text = err.to_string();
     let status = if text.contains("missing home launch token")
         || text.contains("original launch authority")
@@ -1542,6 +1694,7 @@ mod tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(OnceLock::new()),
             cache_dir: data_dir.path().join("cache"),
             data_dir: data_dir.path().to_path_buf(),
@@ -1560,6 +1713,7 @@ mod tests {
     fn begin_request(fixture: &StepUpFixture) -> PasskeyStepUpBeginRequest {
         PasskeyStepUpBeginRequest {
             schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
+            approving_passkey_id: None,
             app_token: fixture.app_token.clone(),
             operation: "inspect.approve".to_string(),
             request: serde_json::json!({ "request_id": "inspect-action-1" }),
@@ -1579,6 +1733,7 @@ mod tests {
             principal_id: fixture.context.principal_id().to_string(),
             session_id: fixture.context.session_id.clone(),
             proof_binding_id: fixture.context.proof_binding_id.clone().unwrap(),
+            approving_passkey_id: None,
             grant_id: fixture.context.grant_id.clone(),
             credential_id: fixture.credential_id.clone(),
             credential_public_key_sha256: hex::encode(Sha256::digest(b"step-up-test-public-key")),
@@ -1719,6 +1874,67 @@ mod tests {
         .await
         .unwrap_err();
         assert!(replay.to_string().contains("unavailable"));
+    }
+
+    /// A4 (R3): the admin's passkey for public metadata sharing is asked from
+    /// Inbox, over the request the server built. The Creator is no longer a
+    /// step-up actor, so its launch cannot begin one. The name is kept from
+    /// the Creator flow it replaces.
+    #[tokio::test]
+    async fn public_ipfs_enable_step_up_begins_for_the_creator() {
+        let fixture = fixture();
+        let creator_token = issue_home_projection_launch_token_with_context(
+            fixture.data_dir.path(),
+            CREATOR_CAPSULE_ID,
+            CREATOR_CAPSULE_ID,
+            &fixture.context,
+        )
+        .unwrap();
+        let refused = passkey_step_up_begin_inner(
+            &fixture.state,
+            &fixture.host_headers,
+            PasskeyStepUpBeginRequest {
+                schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
+                app_token: creator_token,
+                approving_passkey_id: None,
+                operation: crate::public_metadata_consent::ENABLE_OPERATION.to_string(),
+                request: crate::public_metadata_consent::enable_step_up_request(),
+            },
+        )
+        .await;
+        assert!(refused.is_err(), "the Creator is not a step-up actor");
+
+        let inbox_token = issue_home_projection_launch_token_with_context(
+            fixture.data_dir.path(),
+            INBOX_CAPSULE_ID,
+            INBOX_CAPSULE_ID,
+            &fixture.context,
+        )
+        .unwrap();
+        let begin = passkey_step_up_begin_inner(
+            &fixture.state,
+            &fixture.host_headers,
+            PasskeyStepUpBeginRequest {
+                schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.to_string(),
+                app_token: inbox_token,
+                approving_passkey_id: None,
+                operation: crate::public_metadata_consent::ENABLE_OPERATION.to_string(),
+                request: crate::public_metadata_consent::enable_step_up_request(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(begin.schema, PASSKEY_STEP_UP_BEGIN_RESULT_SCHEMA);
+        passkey_step_up_cancel_inner(
+            &fixture.state,
+            &fixture.host_headers,
+            PasskeyStepUpCancelRequest {
+                schema: PASSKEY_STEP_UP_CANCEL_REQUEST_SCHEMA.to_string(),
+                ceremony_id: begin.ceremony_id,
+            },
+        )
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]

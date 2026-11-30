@@ -72,17 +72,19 @@ mod seccomp_list;
 mod seccomp_program;
 
 pub use bridge::{
-    CapsuleProvider, Confined, ProviderBridge, ProviderConfig as BridgeProviderConfig,
+    is_bridge_transport_failure, CapsuleProvider, Confined, ProviderBridge,
+    ProviderConfig as BridgeProviderConfig,
 };
 #[cfg(any(windows, target_os = "macos"))]
 pub use checked_executable::recover_verified_copies;
-pub use checked_executable::CheckedExecutable;
+pub use checked_executable::{CheckedExecutable, PreparedExecutable};
+pub use registry::STAGED_CONTENT_PUBLISH_OP;
 pub use registry::{
     decode_provider_stream_payload, EntryType, LocalIpfsCapacityObservation, Provider,
     ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError,
     ProviderInvocation, ProviderInvocationTransport, ProviderProgress, ProviderRegistration,
     ProviderRegistry, ProviderStreamOptions, ProviderStreamRead, ProviderStreamSession,
-    ProviderTransfer, ResourceAction, ResourceResponse,
+    ProviderTransfer, PublicIpfsOp, ResourceAction, ResourceResponse, PUBLIC_IPFS_TARGET,
 };
 
 // Re-export for use by external provider implementations

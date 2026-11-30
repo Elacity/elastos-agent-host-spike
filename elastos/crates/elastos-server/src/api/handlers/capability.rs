@@ -101,11 +101,12 @@ pub async fn request_capability(
         "delete" => Action::Delete,
         "message" => Action::Message,
         "admin" => Action::Admin,
+        "buy" => Action::Buy,
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "Invalid action: {}. Expected: read, write, execute, delete, message, admin",
+                    "Invalid action: {}. Expected: read, write, execute, delete, message, admin, buy",
                     input.action
                 ),
             ));
@@ -139,7 +140,7 @@ pub async fn request_capability(
             request_id: None,
             token: None,
             reason: Some(
-                "The Home owner grants Browser internet access from its current Inbox request."
+                "An admin of this Home can allow Browser to use the internet from its request in Inbox."
                     .into(),
             ),
         }));
@@ -1030,7 +1031,28 @@ mod tests {
     async fn capability_route_refuses_user_area_roots_before_pending() {
         let state = test_state();
         for area in ["Users", "UsersAI"] {
-            for suffix in ["", "/", "/.", "/./", "//.", "/./.", "/x/..", "/self/.."] {
+            for suffix in [
+                "",
+                "/",
+                "/.",
+                "/./",
+                "//.",
+                "/./.",
+                "/x/..",
+                "/self/..",
+                "/ /",
+                "/\t/",
+                "/\u{a0}/",
+                "// /",
+                "/. /",
+                "/.\t/",
+                "/.\u{a0}/",
+                "//.\u{a0}/",
+                "/.\u{3000}/",
+                "/.\u{2028}/",
+                "//. /",
+                "/. //",
+            ] {
                 let resource = format!("localhost://{area}{suffix}");
                 let error = request_capability(
                     State(state.clone()),

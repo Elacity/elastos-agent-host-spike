@@ -12,19 +12,6 @@ use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::{bootstrap, session};
 use sha2::Digest as _;
 
-#[cfg(unix)]
-async fn load_microvm_capsule(
-    provider: &dyn ComputeProvider,
-    capsule_dir: &Path,
-    manifest: elastos_common::CapsuleManifest,
-) -> anyhow::Result<elastos_compute::CapsuleHandle> {
-    check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
-    provider
-        .load(capsule_dir, manifest)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to load capsule: {}", e))
-}
-
 #[rustfmt::skip]
 fn refuse_bounded_v2(manifest: &elastos_common::CapsuleManifest) -> anyhow::Result<()> {
     if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) { anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL); } Ok(())
@@ -138,7 +125,8 @@ pub async fn run_serve(
                 let tls_config = infra.tls_config;
 
                 let handle =
-                    load_microvm_capsule(&vm_provider, &capsule_dir, manifest.clone()).await?;
+                    load_serve_microvm(&runtime, &vm_provider, &capsule_dir, manifest.clone())
+                        .await?;
 
                 if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
                     let vm_session = create_initial_vm_session(&session_registry, &vm_id).await;
@@ -599,6 +587,23 @@ async fn create_initial_vm_session(
         .await
 }
 
+/// A MicroVM capsule given to `elastos serve` passes the contained, regular
+/// entrypoint check and the Runtime's signature admission before compute loads it.
+#[cfg(unix)]
+async fn load_serve_microvm(
+    runtime: &elastos_server::runtime::Runtime,
+    provider: &dyn ComputeProvider,
+    capsule_dir: &Path,
+    manifest: elastos_common::CapsuleManifest,
+) -> anyhow::Result<elastos_compute::CapsuleHandle> {
+    check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
+    runtime.check_capsule_signature(&manifest, capsule_dir).await?;
+    provider
+        .load(capsule_dir, manifest)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to load capsule: {}", e))
+}
+
 fn current_binary_sha256() -> anyhow::Result<String> {
     let self_exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
@@ -664,6 +669,98 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[derive(Default)]
+    struct LoadCounter(std::sync::atomic::AtomicUsize);
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl ComputeProvider for LoadCounter {
+        async fn load(
+            &self,
+            _: &std::path::Path,
+            manifest: elastos_common::CapsuleManifest,
+        ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(elastos_compute::CapsuleHandle {
+                id: elastos_common::CapsuleId::new("serve-test"),
+                manifest,
+                args: vec![],
+            })
+        }
+        async fn start(&self, _: &elastos_compute::CapsuleHandle) -> elastos_common::Result<()> {
+            unreachable!()
+        }
+        async fn stop(&self, _: &elastos_compute::CapsuleHandle) -> elastos_common::Result<()> {
+            unreachable!()
+        }
+        async fn status(
+            &self,
+            _: &elastos_compute::CapsuleHandle,
+        ) -> elastos_common::Result<elastos_common::CapsuleStatus> {
+            unreachable!()
+        }
+        async fn info(
+            &self,
+            _: &elastos_compute::CapsuleHandle,
+        ) -> elastos_common::Result<elastos_compute::CapsuleInfo> {
+            unreachable!()
+        }
+        fn supports(&self, _: &elastos_common::CapsuleType) -> bool {
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_checks_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(temp.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let provider = Arc::new(LoadCounter::default());
+        let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
+        runtime
+            .configure_capsule_admission(temp.path(), &[], false)
+            .await
+            .unwrap();
+        let mut manifest: elastos_common::CapsuleManifest =
+            serde_json::from_value(serde_json::json!({
+                "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "serve-test",
+                "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4"
+            }))
+            .unwrap();
+        manifest.validate().unwrap();
+        let error = load_serve_microvm(&runtime, provider.as_ref(), temp.path(), manifest.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("is unsigned"), "{error}");
+        assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[29; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let image = b"isolated VM test image";
+        std::fs::write(temp.path().join("rootfs.ext4"), image).unwrap();
+        elastos_runtime::signature::sign_capsule(
+            &key,
+            &mut manifest,
+            &elastos_runtime::signature::hash_content(image),
+        )
+        .unwrap();
+        load_serve_microvm(&runtime, provider.as_ref(), temp.path(), manifest)
+            .await
+            .unwrap();
+        assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn serve_microvm_refuses_outside_entrypoint_before_compute_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -675,7 +772,15 @@ mod tests {
         let manifest: elastos_common::CapsuleManifest =
             serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
 
-        let error = load_microvm_capsule(&LoadMustNotRun, &capsule, manifest)
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let provider = Arc::new(LoadMustNotRun);
+        let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
+
+        let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest)
             .await
             .unwrap_err();
         assert!(
@@ -684,6 +789,45 @@ mod tests {
                 .contains("Entrypoint rootfs.ext4 leads out of the capsule directory"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_requires_a_regular_contained_entrypoint_before_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(temp.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let provider = Arc::new(LoadCounter::default());
+        let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
+        let capsule = temp.path().join("capsule");
+        std::fs::create_dir(&capsule).unwrap();
+        std::fs::create_dir(capsule.join("directory")).unwrap();
+        std::fs::write(temp.path().join("image"), b"VM image").unwrap();
+        std::os::unix::fs::symlink(temp.path().join("image"), capsule.join("linked")).unwrap();
+        let fifo = std::ffi::CString::new(capsule.join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        for (entrypoint, requirement) in [
+            ("directory", "is not a regular file"),
+            ("linked", "leads out of the capsule directory"),
+            ("pipe", "is not a regular file"),
+        ] {
+            let manifest = serde_json::from_value(serde_json::json!({
+                "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "serve-test",
+                "role": "app", "type": "microvm", "entrypoint": entrypoint
+            }))
+            .unwrap();
+            let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(requirement),
+                "{entrypoint}: {error}"
+            );
+            assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
     }
 
     async fn shell_route_status(

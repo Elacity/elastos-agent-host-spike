@@ -23,6 +23,7 @@ wasmtime = { version = "=48.0.9", default-features = false, features = [
     "std",
 ] }
 uuid = { version = "1.0", features = ["v4"] }
+# Our Bus v2 engine logs guest-thread and revoke events (providers/component.rs).
 tracing = "0.1"
 
 [features]
