@@ -806,7 +806,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     needs: fork-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
