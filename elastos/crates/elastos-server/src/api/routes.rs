@@ -2799,6 +2799,26 @@ pub(crate) mod tests {
             .expect("B's route task stays alive")
             .unwrap()
             .0;
+        // B's launch returned while A still runs: A is registered, has not
+        // recorded an end, and its first bridge call is still pending.
+        let b_returned = std::time::Instant::now();
+        let a_at_b_return = home
+            .runtime
+            .get_capsule(&a_id)
+            .await
+            .expect("A is registered when B's launch returns");
+        assert!(
+            a_at_b_return.ended_at.is_none(),
+            "B's launch must return before A ends: {a_at_b_return:?}"
+        );
+        assert!(
+            home.pending_store
+                .list_pending()
+                .await
+                .iter()
+                .any(|request| request.id.as_str() == a_pending.id.as_str()),
+            "A must still be held in its first bridge call when B's launch returns"
+        );
         let a_launch = tokio::time::timeout(PROBE_HANG_BOUND, a_task)
             .await
             .expect("A's launch returns while its guest runs")
@@ -2850,6 +2870,11 @@ pub(crate) mod tests {
         let grants =
             grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
         let a_end = home.wait_ended(&a_launch.id).await;
+        let a_ended_at = a_end.ended_at.expect("A recorded an end instant");
+        assert!(
+            b_returned <= a_ended_at,
+            "B's launch returned after A ended"
+        );
         let b_end = home.wait_ended(&b_launch.id).await;
         grants.abort();
         for end in [&a_end, &b_end] {

@@ -17,14 +17,54 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-/// Per-Home mutexes for one process: one map of them per caller.
+/// Per-Home mutexes for one process: one map of them per caller. The map
+/// keeps one entry per distinct Home the process opens, for the life of the
+/// process, like the other per-Home state maps.
 pub(crate) type HomeMutexes = OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>>;
+
+/// The stable per-Home key: the canonical data folder. A folder that does not
+/// exist yet resolves through its deepest existing ancestor, so one Home keeps
+/// one key across its creation, and two spellings of one folder (a symlink,
+/// `dir/.`) share one key. This only reads the path; it never creates one.
+pub(crate) fn home_key(data_dir: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(data_dir) {
+        return canonical;
+    }
+    let absolute = if data_dir.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(data_dir))
+            .unwrap_or_else(|_| data_dir.to_path_buf())
+    } else {
+        data_dir.to_path_buf()
+    };
+    let mut parts: Vec<std::path::Component<'_>> = absolute.components().collect();
+    let mut suffix = Vec::new();
+    while !parts.is_empty() {
+        let prefix: PathBuf = parts.iter().collect();
+        if let Ok(mut canonical) = std::fs::canonicalize(&prefix) {
+            for component in suffix.into_iter().rev() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        canonical.pop();
+                    }
+                    other => canonical.push(other.as_os_str()),
+                }
+            }
+            return canonical;
+        }
+        if let Some(last) = parts.pop() {
+            suffix.push(last);
+        }
+    }
+    absolute
+}
 
 /// This Home's mutex in `locks`, keyed by the canonical data folder. It is
 /// leaked so a held guard can be `'static`. A process that opens many Homes,
 /// as the test suite does, keeps one Home's writers out of another's queue.
 pub(crate) fn home_mutex(locks: &'static HomeMutexes, data_dir: &Path) -> &'static Mutex<()> {
-    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let key = home_key(data_dir);
     let mut homes = locks
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -575,33 +615,149 @@ mod tests {
     }
 
     /// An auth-state mutation held in one Home leaves another Home's
-    /// mutation free, and the held Home's own mutation waits for it. With one
-    /// process mutex for every Home, each Home's sign-in writes queued behind
-    /// every other Home's. The 60 s receive only bounds a hang on the old code.
+    /// mutation free, and the held Home's own mutation waits for it: the
+    /// writer signals that it reached its mutation, stays unfinished while
+    /// the lock is held, and finishes once it is released. With one process
+    /// mutex for every Home, each Home's sign-in writes queued behind every
+    /// other Home's. The 60 s receives only bound a hang on the old code.
     #[test]
     fn a_held_auth_mutation_in_one_home_leaves_another_home_free() {
-        use std::sync::mpsc::{channel, TryRecvError};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
         let (held_home, free_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let held = super::auth_state_mutation_lock(held_home.path())
             .lock()
             .unwrap();
         let mutate = |dir: std::path::PathBuf| {
             let (sent, answer) = channel();
+            let (reached, reached_rx) = channel();
             let writer = std::thread::spawn(move || {
+                let _ = reached.send(());
                 let done = crate::auth::set_guest_registration_enabled(&dir, true, 20);
                 let _ = sent.send(done.map(drop).map_err(|err| err.to_string()));
             });
-            (writer, answer)
+            (writer, answer, reached_rx)
         };
-        let (same, same_answer) = mutate(held_home.path().to_path_buf());
-        let (other, other_answer) = mutate(free_home.path().to_path_buf());
+        let (same, same_answer, same_reached) = mutate(held_home.path().to_path_buf());
+        same_reached
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the held Home's writer reached its mutation");
+        let (other, other_answer, _) = mutate(free_home.path().to_path_buf());
         let other_home = other_answer.recv_timeout(std::time::Duration::from_secs(60));
-        let same_while_held = same_answer.try_recv();
+        assert_eq!(
+            same_answer.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "the held Home's mutation stays unfinished while the lock is held"
+        );
+        assert!(
+            !held_home
+                .path()
+                .join("ElastOS/System/Auth/auth-state.json")
+                .exists(),
+            "the held Home's mutation has not run while the lock is held"
+        );
         drop(held);
-        same.join().unwrap();
         other.join().unwrap();
+        same.join().unwrap();
         assert_eq!(other_home, Ok(Ok(())));
-        assert_eq!(same_while_held, Err(TryRecvError::Empty));
-        assert_eq!(same_answer.recv(), Ok(Ok(())));
+        assert_eq!(
+            same_answer.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(Ok(()))
+        );
+    }
+
+    /// One Home keeps one mutex key before and after its folder exists: the
+    /// key resolves through the deepest existing ancestor, so creating the
+    /// folder does not move the key, and a symlinked parent resolves to the
+    /// same key as the real one. Without the stable key, the writer below
+    /// runs while the lock is still held.
+    #[test]
+    fn home_mutex_keeps_one_key_before_and_after_folder_creation() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let real_parent = tempfile::tempdir().unwrap();
+        let alias_parent = real_parent.path().join("alias-parent");
+        std::os::unix::fs::symlink(real_parent.path(), &alias_parent).unwrap();
+        let home_alias = alias_parent.join("new-home");
+        let held = super::auth_state_mutation_lock(&home_alias).lock().unwrap();
+        fs::create_dir(&home_alias).unwrap();
+        assert!(
+            super::auth_state_mutation_lock(&home_alias)
+                .try_lock()
+                .is_err(),
+            "the created folder resolves to the held key"
+        );
+        assert!(
+            super::auth_state_mutation_lock(&real_parent.path().join("new-home"))
+                .try_lock()
+                .is_err(),
+            "the real folder resolves to the held key"
+        );
+        let (sent, answer) = channel();
+        let writer = std::thread::spawn(move || {
+            let done = crate::auth::set_guest_registration_enabled(&home_alias, true, 20);
+            let _ = sent.send(done.map(drop).map_err(|err| err.to_string()));
+        });
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "the writer waits while the lock is held"
+        );
+        drop(held);
+        writer.join().unwrap();
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(Ok(()))
+        );
+
+        // A deeper uncreated suffix keeps its key across its creation too.
+        let deep = alias_parent.join("a/b/home");
+        let held_deep = super::auth_state_mutation_lock(&deep).lock().unwrap();
+        fs::create_dir_all(&deep).unwrap();
+        assert!(
+            super::auth_state_mutation_lock(&deep).try_lock().is_err(),
+            "the deep folder resolves to its pre-creation key"
+        );
+        drop(held_deep);
+    }
+
+    /// Every spelling of one Home's folder shares one mutex: a writer holding
+    /// the lock through a symlink keeps another writer out through the real
+    /// folder, and `dir/.` is the same folder. Comparing paths as written
+    /// would call these different keys; the canonical key does not.
+    #[test]
+    fn symlink_and_dot_spellings_share_one_auth_mutation_mutex() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let real_home = tempfile::tempdir().unwrap();
+        let alias_home = real_home.path().join("alias-home");
+        std::os::unix::fs::symlink(real_home.path(), &alias_home).unwrap();
+        let held = super::auth_state_mutation_lock(&alias_home).lock().unwrap();
+        assert!(
+            super::auth_state_mutation_lock(real_home.path())
+                .try_lock()
+                .is_err(),
+            "the real folder resolves to the held key"
+        );
+        assert!(
+            super::auth_state_mutation_lock(&real_home.path().join("."))
+                .try_lock()
+                .is_err(),
+            "the dot spelling resolves to the held key"
+        );
+        let real_path = real_home.path().to_path_buf();
+        let (sent, answer) = channel();
+        let writer = std::thread::spawn(move || {
+            let done = crate::auth::set_guest_registration_enabled(&real_path, true, 20);
+            let _ = sent.send(done.map(drop).map_err(|err| err.to_string()));
+        });
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "the writer waits while the lock is held"
+        );
+        drop(held);
+        writer.join().unwrap();
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(Ok(()))
+        );
     }
 }

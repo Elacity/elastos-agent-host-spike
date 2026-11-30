@@ -33,9 +33,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::auth_state_files::{
-    ensure_regular_auth_parent, observe_optional_regular_file_identity, open_regular_lock_file,
-    regular_file_identity_from_metadata, sync_parent_directory, write_secret_bytes_atomic,
-    write_secret_json_atomic, RegularFileIdentity,
+    ensure_regular_auth_parent, home_key, home_mutex, observe_optional_regular_file_identity,
+    open_regular_lock_file, regular_file_identity_from_metadata, sync_parent_directory,
+    write_secret_bytes_atomic, write_secret_json_atomic, HomeMutexes, RegularFileIdentity,
 };
 use crate::host_lock::FileLock;
 
@@ -182,10 +182,8 @@ const MAX_MIGRATION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PRINCIPAL_ROOT_SCAN_PROBE_BYTES: u64 =
     MAX_MIGRATION_TOTAL_BYTES + MAX_MIGRATION_OBJECT_BYTES;
 
-static AUDIT_CHAIN_ACTIVATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
-    OnceLock::new();
-static PRINCIPAL_ROOT_OBJECT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
-    OnceLock::new();
+static AUDIT_CHAIN_ACTIVATION_LOCKS: HomeMutexes = OnceLock::new();
+static PRINCIPAL_ROOT_OBJECT_LOCKS: HomeMutexes = OnceLock::new();
 static VERIFIED_AUTH_STATE_CACHE: OnceLock<Mutex<HashMap<PathBuf, VerifiedAuthStateCacheEntry>>> =
     OnceLock::new();
 
@@ -445,25 +443,6 @@ fn maybe_inject_principal_root_migration_indexed_fault(
     Ok(())
 }
 
-/// One mutex per Home. The mutex is leaked so a held guard can be `'static`.
-/// The process keeps one entry for each data directory it opens.
-fn home_mutex(
-    locks: &'static OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>>,
-    data_dir: &Path,
-) -> &'static Mutex<()> {
-    let key = auth_state_cache_key(data_dir);
-    let mut locks = locks
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(mutex) = locks.get(&key).copied() {
-        return mutex;
-    }
-    let mutex: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
-    locks.insert(key, mutex);
-    mutex
-}
-
 fn audit_chain_activation_mutex(data_dir: &Path) -> &'static Mutex<()> {
     home_mutex(&AUDIT_CHAIN_ACTIVATION_LOCKS, data_dir)
 }
@@ -548,7 +527,7 @@ fn verified_auth_state_cache() -> &'static Mutex<HashMap<PathBuf, VerifiedAuthSt
 }
 
 fn auth_state_cache_key(data_dir: &Path) -> PathBuf {
-    std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    home_key(data_dir)
 }
 
 #[cfg(not(unix))]
