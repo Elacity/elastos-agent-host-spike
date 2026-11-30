@@ -615,13 +615,107 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
         "a folder start does not write the bundle store"
     );
 
+    // KT3 b. The signed v2 bundle is admitted as a program by its manifest,
+    // whose pinned WIT hash `manifest.validate()` has already checked; a
+    // start by its CID is then refused by the one named refusal of a
+    // resident, before anything is loaded, and nothing is left running.
+    // (The test's own walk goes by another name, as the others here do, so
+    // the server's census of its walks counts only the server's.)
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let walked = walk(&folder, BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
     let cid = home.stage(&folder, &publisher).await;
-    assert!(matches!(
-        home.run(&cid, None).await,
-        Err(BundleRefusal::NotAComponent(why))
-            if why.contains("elastos:bus@2.0.0")
-    ));
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_start_failed");
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
     assert!(home.calls().is_empty());
+    // The one entry listed is the folder start's, which has ended.
+    let listed = home.runtime.list_capsules().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, handle.id.as_str());
+    assert_eq!(listed[0].status, crate::runtime::CAPSULE_STOPPED);
+    // A v2 bundle needs a trusted signer as a v1 one does: the same check,
+    // before its manifest is read.
+    home.trust(&[&key(43)]).await;
+    assert_eq!(
+        code(home.run(&cid, None).await),
+        "bundle_signature_not_accepted"
+    );
+}
+
+/// KT3 b. A v2 component whose WIT hash is wrong, missing or upper case is
+/// refused where that rule lives, `manifest.validate()`, which the walk of a
+/// start by CID runs: by the walk's existing code and the manifest's own
+/// sentence. The admission adds no second copy of the rule.
+#[test]
+fn a_v2_component_without_its_pinned_wit_hash_is_refused_by_the_walk() {
+    use crate::bundle_admission::walk_refusal;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = elastos_common::elastos_bus_v2_wit_sha256();
+    let wrong = elastos_common::elastos_bus_v1_wit_sha256();
+    let must = format!(
+        "component capsules must declare wit_world_sha256=\"{pinned}\" for {}",
+        elastos_common::ELASTOS_BUS_V2_WORLD
+    );
+    let upper = "wit_world_sha256 must use lowercase SHA-256 hex".to_string();
+    let rows = [
+        ("wrong", serde_json::json!(wrong), must.clone()),
+        ("missing", serde_json::Value::Null, must),
+        ("upper", serde_json::json!(pinned.to_uppercase()), upper),
+    ];
+    for (name, hash, why) in rows {
+        let mut json: serde_json::Value = serde_json::from_str(&manifest(name)).unwrap();
+        json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let keys = json.as_object_mut().unwrap();
+        match hash {
+            serde_json::Value::Null => keys.remove("wit_world_sha256"),
+            hash => keys.insert("wit_world_sha256".into(), hash),
+        };
+        let folder = dir.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("capsule.json"), json.to_string()).unwrap();
+        fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
+        let refusal = walk_refusal(walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err());
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "bundle_walk_manifest_invalid: the Runtime's CapsuleManifest::validate() \
+                 refused capsule.json: {why}"
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// KT3 b. A page whose core is a v2 component is refused by the same named
+/// refusal as a v2 component asked for by its own CID, before the core is
+/// loaded; nothing is left running.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_whose_core_is_a_v2_component_is_refused_by_name() {
+    let publisher = key(44);
+    let bridge = RealBridge::trusting(&[&publisher]).await;
+    let mut json: serde_json::Value = serde_json::from_str(&manifest("core")).unwrap();
+    json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+    json["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v2_wit_sha256());
+    let v2_component = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let content = stage_content(&bridge, &publisher, "v2", &json.to_string(), &v2_component).await;
+    let refusal = bridge.run(&content).await.unwrap_err();
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
+    assert!(bridge.runtime.list_capsules().await.is_empty());
 }
 
 /// R-run, R-nogrant, R-presentation. A staged component starts by its CID and

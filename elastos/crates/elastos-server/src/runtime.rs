@@ -4620,6 +4620,16 @@ impl Runtime {
                 "no program was found under the viewer".to_string(),
             ));
         };
+        // A v2 component is a Home resident: it stays up after its start
+        // returns, and a start by CID gives a resident no lifecycle yet. So
+        // it is refused here, by name, before anything is loaded: asked for
+        // by its own CID or as the core under a page alike.
+        let resident = |it: &VerifiedBundle| {
+            it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        };
+        if resident(&starts) {
+            return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
+        }
         let (manifest, bytes) = starts.into_component();
         let loaded = match manifest.asks.is_empty() {
             true => component.load_admitted_sealed(bytes, manifest).await,
