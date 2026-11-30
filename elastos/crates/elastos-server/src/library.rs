@@ -1,3 +1,4 @@
+use crate::object_store::LibraryContext;
 use std::collections::BTreeSet;
 #[cfg(not(test))]
 use std::fs;
@@ -446,6 +447,45 @@ enum ObjectProviderRequest {
         #[serde(default)]
         grant_id: Option<String>,
     },
+}
+impl ObjectProviderRequest {
+    fn principal_id(&self) -> &str {
+        match self {
+            Self::Roots { principal_id, .. }
+            | Self::List { principal_id, .. }
+            | Self::Stat { principal_id, .. }
+            | Self::Read { principal_id, .. }
+            | Self::Download { principal_id, .. }
+            | Self::ExtractArchive { principal_id, .. }
+            | Self::ArchiveEntries { principal_id, .. }
+            | Self::ArchivePreviewEntry { principal_id, .. }
+            | Self::ArchiveExtractEntries { principal_id, .. }
+            | Self::CompressArchive { principal_id, .. }
+            | Self::Write { principal_id, .. }
+            | Self::Mkdir { principal_id, .. }
+            | Self::Rename { principal_id, .. }
+            | Self::Move { principal_id, .. }
+            | Self::Copy { principal_id, .. }
+            | Self::Trash { principal_id, .. }
+            | Self::Restore { principal_id, .. }
+            | Self::DeletePermanently { principal_id, .. }
+            | Self::EmptyTrash { principal_id, .. }
+            | Self::Status { principal_id, .. }
+            | Self::Sync { principal_id, .. }
+            | Self::Events { principal_id, .. }
+            | Self::Publish { principal_id, .. }
+            | Self::Unpublish { principal_id, .. }
+            | Self::Repair { principal_id, .. }
+            | Self::Share { principal_id, .. }
+            | Self::SharedAccess { principal_id, .. }
+            | Self::ListRuntimeCustody { principal_id, .. }
+            | Self::ImportRuntimeCustody { principal_id, .. }
+            | Self::Buy { principal_id, .. }
+            | Self::OpenViewer { principal_id, .. }
+            | Self::ReadViewer { principal_id, .. }
+            | Self::CloseViewer { principal_id, .. } => principal_id,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1327,15 +1367,31 @@ fn handle_library_request(
     data_dir: &Path,
     request: ObjectProviderRequest,
 ) -> anyhow::Result<Value> {
+    let context = LibraryContext::existing(data_dir, request.principal_id())?;
+    handle_library_request_in_context(data_dir, &context, request)
+}
+
+/// Every arm uses this admitted context except those marked "slice 4a",
+/// which still resolve Auth through their wrappers: the five archive ops, a
+/// directory download, Status, Share and SharedAccess. Every arm that can
+/// change storage asks the store's mutation guard before touching anything.
+fn handle_library_request_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    request: ObjectProviderRequest,
+) -> anyhow::Result<Value> {
+    if request.principal_id() != context.principal_id() {
+        bail!("Library context principal does not match the request");
+    }
     match request {
-        ObjectProviderRequest::Roots { principal_id } => {
-            Ok(json!({ "roots": library_roots(data_dir, &principal_id)? }))
+        ObjectProviderRequest::Roots { principal_id: _ } => {
+            Ok(json!({ "roots": library_roots_in_context(data_dir, context)? }))
         }
-        ObjectProviderRequest::List { principal_id, uri } => {
-            let root =
-                crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)?
-                    .localhost_root()
-                    .to_string();
+        ObjectProviderRequest::List {
+            principal_id: _,
+            uri,
+        } => {
+            let root = context.root().to_string();
             let uri = uri.unwrap_or_else(|| root.clone());
             let target = library_target_from_root(data_dir, &root, &uri)
                 .with_context(|| format!("Library list at {uri}"))?;
@@ -1355,12 +1411,7 @@ fn handle_library_request(
                     continue;
                 }
                 let child_uri = format!("{}/{}", target.uri.trim_end_matches('/'), name);
-                objects.push(library_object_from_root(
-                    data_dir,
-                    &principal_id,
-                    &root,
-                    &child_uri,
-                )?);
+                objects.push(library_object_in_context(data_dir, context, &child_uri)?);
             }
             objects.sort_by(|a, b| {
                 a.kind
@@ -1369,25 +1420,32 @@ fn handle_library_request(
             });
             Ok(json!({ "uri": target.uri, "objects": objects }))
         }
-        ObjectProviderRequest::Stat { principal_id, uri } => {
-            Ok(json!({ "object": library_object(data_dir, &principal_id, &uri)? }))
-        }
-        ObjectProviderRequest::Read { principal_id, uri } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
+        ObjectProviderRequest::Stat {
+            principal_id: _,
+            uri,
+        } => Ok(json!({ "object": library_object_in_context(data_dir, context, &uri)? })),
+        ObjectProviderRequest::Read {
+            principal_id: _,
+            uri,
+        } => {
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if !target.path.is_file() {
                 bail!("library read target must be a file");
             }
-            let bytes = read_library_file_bytes(data_dir, &principal_id, &target)?;
+            let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
             Ok(json!({
-                "object": library_object(data_dir, &principal_id, &target.uri)?,
+                "object": library_object_in_context(data_dir, context, &target.uri)?,
                 "encoding": "base64",
                 "data": base64::engine::general_purpose::STANDARD.encode(bytes),
             }))
         }
-        ObjectProviderRequest::Download { principal_id, uri } => {
-            let (object, filename, bytes) = library_download_object(
+        ObjectProviderRequest::Download {
+            principal_id: _,
+            uri,
+        } => {
+            let (object, filename, bytes) = library_download_object_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 &uri,
                 LibraryArchiveFormat::TarGz,
             )?;
@@ -1403,6 +1461,8 @@ fn handle_library_request(
             uri,
             if_revision,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             let extracted_uri = extract_library_archive(data_dir, &principal_id, &target)?;
@@ -1423,6 +1483,7 @@ fn handle_library_request(
             }))
         }
         ObjectProviderRequest::ArchiveEntries { principal_id, uri } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             Ok(library_archive_entries(data_dir, &principal_id, &target)?)
         }
@@ -1432,6 +1493,7 @@ fn handle_library_request(
             entry,
             if_revision,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             archive_preview_entry(data_dir, &principal_id, &target, &entry)
@@ -1445,6 +1507,8 @@ fn handle_library_request(
             if_revision,
             cancel,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let target = library_target(data_dir, &principal_id, &uri)?;
             check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
             extract_library_archive_entries(
@@ -1463,6 +1527,8 @@ fn handle_library_request(
             uris,
             if_revision,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let object = compress_library_archive(
                 data_dir,
                 &principal_id,
@@ -1473,23 +1539,24 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Write {
-            principal_id,
+            principal_id: _,
             uri,
             data,
             mime,
             if_revision,
             create_only,
         } => {
+            context.guard_mutation()?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data.trim())
                 .context("library write data must be base64")?;
-            let target = library_target(data_dir, &principal_id, &uri)?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library Trash accepts objects only through delete");
             }
-            let object = write_library_file_bytes(
+            let object = write_library_file_bytes_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 &target.uri,
                 mime.as_deref(),
                 if_revision.as_deref(),
@@ -1499,11 +1566,12 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Mkdir {
-            principal_id,
+            principal_id: _,
             parent_uri,
             name,
         } => {
-            let parent = library_target(data_dir, &principal_id, &parent_uri)?;
+            context.guard_mutation()?;
+            let parent = library_target_in_context(data_dir, context, &parent_uri)?;
             if parent.path.exists() && !parent.path.is_dir() {
                 bail!("library mkdir parent must be a directory");
             }
@@ -1511,13 +1579,13 @@ fn handle_library_request(
                 bail!("library Trash accepts objects only through delete");
             }
             let child_uri = child_uri(&parent.uri, &name)?;
-            let child = library_target(data_dir, &principal_id, &child_uri)?;
+            let child = library_target_in_context(data_dir, context, &child_uri)?;
             StartWalkRule::new(data_dir, &child.localhost_root).folder(&child.uri)?;
             fs::create_dir_all(&child.path)?;
-            let object = library_object(data_dir, &principal_id, &child.uri)?;
-            append_library_event(
+            let object = library_object_in_context(data_dir, context, &child.uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "mkdir",
                 &child.uri,
                 json!({
@@ -1527,13 +1595,14 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Rename {
-            principal_id,
+            principal_id: _,
             uri,
             name,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library Trash objects can be restored or deleted permanently");
             }
@@ -1543,11 +1612,11 @@ fn handle_library_request(
                 .map(|(parent, _)| parent)
                 .ok_or_else(|| anyhow!("library rename target has no parent"))?;
             let new_uri = child_uri(parent_uri, &name)?;
-            move_library_object(data_dir, &principal_id, &target.uri, &new_uri)?;
-            let object = library_object(data_dir, &principal_id, &new_uri)?;
-            append_library_event(
+            move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
+            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "rename",
                 &new_uri,
                 json!({
@@ -1558,14 +1627,15 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Move {
-            principal_id,
+            principal_id: _,
             uri,
             target_parent_uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let parent = library_target(data_dir, &principal_id, &target_parent_uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
             if parent.path.exists() && !parent.path.is_dir() {
                 bail!("library move target parent must be a directory");
             }
@@ -1583,12 +1653,12 @@ fn handle_library_request(
                 .next()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library move target has no name"))?;
-            let new_uri = unique_child_uri(data_dir, &principal_id, &parent.uri, name)?;
-            move_library_object(data_dir, &principal_id, &target.uri, &new_uri)?;
-            let object = library_object(data_dir, &principal_id, &new_uri)?;
-            append_library_event(
+            let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
+            move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
+            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "move",
                 &new_uri,
                 json!({
@@ -1600,14 +1670,15 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Copy {
-            principal_id,
+            principal_id: _,
             uri,
             target_parent_uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let parent = library_target(data_dir, &principal_id, &target_parent_uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
             if parent.path.exists() && !parent.path.is_dir() {
                 bail!("library copy target parent must be a directory");
             }
@@ -1625,12 +1696,12 @@ fn handle_library_request(
                 .next()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library copy target has no name"))?;
-            let new_uri = unique_child_uri(data_dir, &principal_id, &parent.uri, name)?;
-            copy_library_object(data_dir, &principal_id, &target.uri, &new_uri)?;
-            let object = library_object(data_dir, &principal_id, &new_uri)?;
-            append_library_event(
+            let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
+            copy_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
+            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "copy",
                 &new_uri,
                 json!({
@@ -1642,19 +1713,20 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Trash {
-            principal_id,
+            principal_id: _,
             uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library object is already in Trash");
             }
             if is_runtime_private_uri(&target.localhost_root, &target.uri) {
                 bail!("runtime-private Library objects cannot be moved to Trash");
             }
-            refuse_deleting_published(data_dir, &principal_id, &target.uri)?;
+            refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             let name = target
                 .uri
                 .rsplit('/')
@@ -1662,11 +1734,11 @@ fn handle_library_request(
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library trash target has no name"))?;
             let trash_root = format!("{}/.Trash", target.localhost_root);
-            let trash_uri = unique_child_uri(data_dir, &principal_id, &trash_root, name)?;
-            move_library_object(data_dir, &principal_id, &target.uri, &trash_uri)?;
-            write_trash_record(
+            let trash_uri = unique_child_uri_in_context(data_dir, context, &trash_root, name)?;
+            move_library_object_in_context(data_dir, context, &target.uri, &trash_uri)?;
+            write_trash_record_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 &LibraryTrashRecord {
                     schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
                     trash_uri: trash_uri.clone(),
@@ -1675,10 +1747,10 @@ fn handle_library_request(
                     trashed_at: now_ts(),
                 },
             )?;
-            let object = library_object(data_dir, &principal_id, &trash_uri)?;
-            append_library_event(
+            let object = library_object_in_context(data_dir, context, &trash_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "trash",
                 &trash_uri,
                 json!({
@@ -1692,17 +1764,18 @@ fn handle_library_request(
             }))
         }
         ObjectProviderRequest::Restore {
-            principal_id,
+            principal_id: _,
             uri,
             target_uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if !is_trash_child_uri(&target.localhost_root, &target.uri) {
                 bail!("library restore target must be in Trash");
             }
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let trash_record = read_trash_record(data_dir, &principal_id, &target.uri).ok();
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let trash_record = read_trash_record_in_context(data_dir, context, &target.uri).ok();
             let restore_uri = target_uri
                 .as_deref()
                 .filter(|uri| !uri.trim().is_empty())
@@ -1710,23 +1783,23 @@ fn handle_library_request(
                 .transpose()?
                 .map(Ok)
                 .unwrap_or_else(|| {
-                    restore_uri_from_trash_record(
+                    restore_uri_from_trash_record_in_context(
                         data_dir,
-                        &principal_id,
+                        context,
                         &target,
                         trash_record.as_ref(),
                     )
                 })?;
-            let restore_target = library_target(data_dir, &principal_id, &restore_uri)?;
+            let restore_target = library_target_in_context(data_dir, context, &restore_uri)?;
             if is_trash_uri(&restore_target.localhost_root, &restore_target.uri) {
                 bail!("library restore target cannot be inside Trash");
             }
-            move_library_object(data_dir, &principal_id, &target.uri, &restore_target.uri)?;
-            remove_trash_record(data_dir, &principal_id, &target.uri)?;
-            let object = library_object(data_dir, &principal_id, &restore_target.uri)?;
-            append_library_event(
+            move_library_object_in_context(data_dir, context, &target.uri, &restore_target.uri)?;
+            remove_trash_record_in_context(data_dir, context, &target.uri)?;
+            let object = library_object_in_context(data_dir, context, &restore_target.uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "restore",
                 &restore_target.uri,
                 json!({
@@ -1738,40 +1811,39 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::DeletePermanently {
-            principal_id,
+            principal_id: _,
             uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if !is_trash_child_uri(&target.localhost_root, &target.uri) {
                 bail!("library delete_permanently target must be in Trash");
             }
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            refuse_deleting_published(data_dir, &principal_id, &target.uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             if target.path.is_dir() {
                 fs::remove_dir_all(&target.path)?;
             } else {
                 fs::remove_file(&target.path)?;
             }
-            remove_trash_record(data_dir, &principal_id, &target.uri)?;
-            append_library_event(
+            remove_trash_record_in_context(data_dir, context, &target.uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "delete_permanently",
                 &target.uri,
                 json!({}),
             )?;
             Ok(json!({ "deleted_uri": target.uri }))
         }
-        ObjectProviderRequest::EmptyTrash { principal_id } => {
-            let root =
-                crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)?
-                    .localhost_root()
-                    .to_string();
+        ObjectProviderRequest::EmptyTrash { principal_id: _ } => {
+            context.guard_mutation()?;
+            let root = context.root().to_string();
             let trash_root = format!("{root}/.Trash");
             let target = library_target_from_root(data_dir, &root, &trash_root)
                 .with_context(|| format!("Library empty Trash at {trash_root}"))?;
-            refuse_deleting_published_with_root(data_dir, &principal_id, &root, &target.uri)?;
+            refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             let mut deleted_uris = Vec::new();
             if target.path.exists() {
                 if !target.path.is_dir() {
@@ -1789,15 +1861,14 @@ fn handle_library_request(
                     } else {
                         fs::remove_file(&child.path)?;
                     }
-                    remove_trash_record_with_root(data_dir, &principal_id, &root, &child.uri)?;
+                    remove_trash_record_in_context(data_dir, context, &child.uri)?;
                     deleted_uris.push(child.uri);
                 }
             }
             let deleted_count = deleted_uris.len();
-            append_library_event_with_root(
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
-                &root,
+                context,
                 "empty_trash",
                 &target.uri,
                 json!({
@@ -1808,6 +1879,7 @@ fn handle_library_request(
             Ok(json!({ "deleted_count": deleted_count }))
         }
         ObjectProviderRequest::Status { principal_id, uri } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
             let object = library_object(data_dir, &principal_id, &uri)?;
             let record = read_publish_record(data_dir, &principal_id, &uri).ok();
             Ok(json!({
@@ -1820,13 +1892,13 @@ fn handle_library_request(
             bail!("library sync is only supported for Spaces objects")
         }
         ObjectProviderRequest::Events {
-            principal_id,
+            principal_id: _,
             uri,
             since,
             limit,
         } => Ok(json!({
             "schema": "elastos.library.events/v1",
-            "events": library_events(data_dir, &principal_id, uri.as_deref(), since, limit)?,
+            "events": library_events_in_context(data_dir, context, uri.as_deref(), since, limit)?,
         })),
         ObjectProviderRequest::Share {
             principal_id,
@@ -1835,6 +1907,8 @@ fn handle_library_request(
             policy,
             key_release_policy,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let object = library_object(data_dir, &principal_id, &uri)?;
             let mut record = read_publish_record(data_dir, &principal_id, &uri)
                 .context("library share requires a published object")?;
@@ -1904,6 +1978,8 @@ fn handle_library_request(
             recipient,
             recipient_proof,
         } => {
+            // Slice 4a: still resolves Auth through the wrappers, not `context`.
+            context.guard_mutation()?;
             let object = library_object(data_dir, &principal_id, &uri)?;
             let record = read_publish_record(data_dir, &principal_id, &uri)
                 .context("library shared_access requires a published object")?;
@@ -2523,10 +2599,9 @@ fn write_runtime_json(
     write_runtime_json_with_root(data_dir, principal_id, &root, uri, value)
 }
 
-fn write_runtime_json_with_root(
+fn write_runtime_json_with_root_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     value: &impl Serialize,
 ) -> anyhow::Result<()> {
@@ -2535,13 +2610,12 @@ fn write_runtime_json_with_root(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
+    context.write(
         data_dir,
-        principal_id,
-        root,
         uri,
         &path,
         &serde_json::to_vec_pretty(value)?,
+        false,
     )
 }
 
@@ -2556,23 +2630,21 @@ fn read_runtime_json<T: serde::de::DeserializeOwned>(
     read_runtime_json_with_root(data_dir, principal_id, &root, uri)
 }
 
-fn read_runtime_json_with_root<T: serde::de::DeserializeOwned>(
+fn read_runtime_json_with_root_in_context<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<T> {
     let path =
         rooted_localhost_fs_path(data_dir, uri).ok_or_else(|| anyhow!("invalid Library path"))?;
-    let bytes = crate::auth::read_principal_root_object(data_dir, principal_id, root, uri, &path)?;
+    let bytes = context.read(data_dir, uri, &path)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Every readable `.json` entry of one Runtime Library folder.
-fn read_runtime_json_dir<T: serde::de::DeserializeOwned>(
+fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     dir_uri: &str,
 ) -> Vec<T> {
     let Some(dir) = rooted_localhost_fs_path(data_dir, dir_uri) else {
@@ -2588,51 +2660,31 @@ fn read_runtime_json_dir<T: serde::de::DeserializeOwned>(
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .filter(|name| name.ends_with(".json"))
         .filter_map(|name| {
-            read_runtime_json_with_root(data_dir, principal_id, root, &format!("{dir_uri}/{name}"))
+            read_runtime_json_with_root_in_context(data_dir, context, &format!("{dir_uri}/{name}"))
                 .ok()
         })
         .collect()
 }
 
 /// Every publish record of this person, active or not.
-fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
-    let root = match crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id) {
-        Ok(root) => root.localhost_root().to_string(),
-        Err(error) => {
-            tracing::warn!(%error, "library: skipping unresolved publish-record principal");
-            return Vec::new();
-        }
-    };
-    publish_records_with_root(data_dir, principal_id, &root)
-}
-
-fn publish_records_with_root(
+fn publish_records_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
 ) -> Vec<LibraryPublishRecord> {
-    read_runtime_json_dir::<LibraryPublishRecord>(
+    let root = context.root();
+    read_runtime_json_dir_in_context::<LibraryPublishRecord>(
         data_dir,
-        principal_id,
-        root,
+        context,
         &format!("{root}/{LIBRARY_RUNTIME_DIR}/Published"),
     )
 }
 
 /// Every plain (not protected) publish record of this person, active or not.
-fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
-    publish_records(data_dir, principal_id)
-        .into_iter()
-        .filter(|record| !record_is_runtime_custody(record))
-        .collect()
-}
-
-fn plain_publish_records_with_root(
+fn plain_publish_records_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
 ) -> Vec<LibraryPublishRecord> {
-    publish_records_with_root(data_dir, principal_id, root)
+    publish_records_in_context(data_dir, context)
         .into_iter()
         .filter(|record| !record_is_runtime_custody(record))
         .collect()
@@ -3974,16 +4026,299 @@ fn inferred_webspace_target_uri(uri: &str) -> Option<String> {
     }
 }
 
+// Slice 4 callers retain these admission adapters. Local operations pass their context.
 fn library_target(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryTarget> {
-    let localhost_root =
-        crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-            .localhost_root()
-            .to_string();
-    crate::auth_state_files::refuse_object_helper_recovery_key_create(
+    library_target_in_context(
         data_dir,
-        principal_id,
-        &localhost_root,
-    )?;
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+    )
+}
+
+fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryObject> {
+    library_object_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+    )
+}
+
+fn read_library_file_bytes(
+    data_dir: &Path,
+    principal_id: &str,
+    target: &LibraryTarget,
+) -> anyhow::Result<Vec<u8>> {
+    read_library_file_bytes_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        target,
+    )
+}
+
+fn write_library_file_bytes(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    _mime: Option<&str>,
+    if_revision: Option<&str>,
+    create_only: bool,
+    bytes: &[u8],
+) -> anyhow::Result<LibraryObject> {
+    write_library_file_bytes_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+        _mime,
+        if_revision,
+        create_only,
+        bytes,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn copy_library_directory(
+    data_dir: &Path,
+    principal_id: &str,
+    rule: &StartWalkRule,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+) -> anyhow::Result<()> {
+    copy_library_directory_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        rule,
+        from,
+        to,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn move_library_directory(
+    data_dir: &Path,
+    principal_id: &str,
+    rule: &StartWalkRule,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+) -> anyhow::Result<()> {
+    move_library_directory_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        rule,
+        from,
+        to,
+    )
+}
+
+fn check_revision(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    expected: Option<&str>,
+) -> anyhow::Result<()> {
+    check_revision_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+        expected,
+    )
+}
+
+fn unique_child_uri(
+    data_dir: &Path,
+    principal_id: &str,
+    parent_uri: &str,
+    name: &str,
+) -> anyhow::Result<String> {
+    unique_child_uri_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        parent_uri,
+        name,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn read_trash_record(
+    data_dir: &Path,
+    principal_id: &str,
+    trash_uri: &str,
+) -> anyhow::Result<LibraryTrashRecord> {
+    read_trash_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        trash_uri,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn write_trash_record(
+    data_dir: &Path,
+    principal_id: &str,
+    record: &LibraryTrashRecord,
+) -> anyhow::Result<()> {
+    write_trash_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        record,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn remove_trash_record(data_dir: &Path, principal_id: &str, trash_uri: &str) -> anyhow::Result<()> {
+    remove_trash_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        trash_uri,
+    )
+}
+
+fn read_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    object_uri: &str,
+) -> anyhow::Result<LibraryPublishRecord> {
+    read_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        object_uri,
+    )
+}
+
+fn write_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    record: &LibraryPublishRecord,
+) -> anyhow::Result<()> {
+    write_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        record,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn remove_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    object_uri: &str,
+) -> anyhow::Result<()> {
+    remove_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        object_uri,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn move_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    from_uri: &str,
+    to_uri: &str,
+) -> anyhow::Result<()> {
+    move_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        from_uri,
+        to_uri,
+    )
+}
+
+fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
+    publish_records(data_dir, principal_id)
+        .into_iter()
+        .filter(|record| !record_is_runtime_custody(record))
+        .collect()
+}
+
+fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
+    let context = match LibraryContext::existing(data_dir, principal_id) {
+        Ok(context) => context,
+        Err(error) => {
+            tracing::warn!(%error, "library: skipping unresolved publish-record principal");
+            return Vec::new();
+        }
+    };
+    publish_records_in_context(data_dir, &context)
+}
+
+fn write_runtime_json_with_root(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+    uri: &str,
+    value: &impl Serialize,
+) -> anyhow::Result<()> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    write_runtime_json_with_root_in_context(data_dir, &context, uri, value)
+}
+
+fn read_runtime_json_with_root<T: serde::de::DeserializeOwned>(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+    uri: &str,
+) -> anyhow::Result<T> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    read_runtime_json_with_root_in_context(data_dir, &context, uri)
+}
+
+fn append_library_event(
+    data_dir: &Path,
+    principal_id: &str,
+    op: &str,
+    uri: &str,
+    details: Value,
+) -> anyhow::Result<LibraryEvent> {
+    append_library_event_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        op,
+        uri,
+        details,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn read_library_events_with_root(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+) -> anyhow::Result<Vec<LibraryEvent>> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    read_library_events_with_root_in_context(data_dir, &context)
+}
+
+#[cfg(all(test, unix))]
+fn write_library_events_with_root(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+    events: &[LibraryEvent],
+) -> anyhow::Result<()> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    write_library_events_with_root_in_context(data_dir, &context, events)
+}
+
+fn library_target_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+) -> anyhow::Result<LibraryTarget> {
+    let localhost_root = context.root().to_string();
+    context.store.guard_target(data_dir, &context.authority)?;
     library_target_from_root(data_dir, &localhost_root, uri)
 }
 
@@ -4013,7 +4348,19 @@ pub(crate) fn refuse_linked_library_object(
     principal_id: &str,
     uri: &str,
 ) -> anyhow::Result<()> {
-    let target = library_target(data_dir, principal_id, uri)?;
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    refuse_linked_library_object_in_context(data_dir, &context, uri)
+}
+
+/// Link inspection reads no content and needs no recovery key, so it skips
+/// the store's target guard (which refuses recovery-key creation in the
+/// object helper).
+fn refuse_linked_library_object_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+) -> anyhow::Result<()> {
+    let target = library_target_from_root(data_dir, context.root(), uri)?;
     crate::auth::ensure_no_symlink_components(data_dir, &target.path).map_err(|_| {
         anyhow!("This file is a link or is in a linked folder, so it is not viewable in Home.")
     })
@@ -4219,26 +4566,19 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
     }
 }
 
-fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryObject> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    library_object_from_root(data_dir, principal_id, &root, uri)
-}
-
-fn library_object_from_root(
+fn library_object_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<LibraryObject> {
+    let localhost_root = context.root();
     let target = library_target_from_root(data_dir, localhost_root, uri)?;
     // A place with no directory yet is the empty folder `list` already shows;
     // its times are unknown (0).
     let metadata = match fs::metadata(&target.path) {
         Ok(metadata) => Some(metadata),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if library_roots(data_dir, principal_id)?
+            if library_roots_in_context(data_dir, context)?
                 .iter()
                 .any(|root| root.uri == target.uri)
             {
@@ -4274,7 +4614,7 @@ fn library_object_from_root(
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
     } else {
-        match read_library_file_bytes(data_dir, principal_id, &target) {
+        match read_library_file_bytes_in_context(data_dir, context, &target) {
             Ok(bytes) => {
                 let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
                 let content_cid = raw_sha256_cid(&bytes)?;
@@ -4291,7 +4631,7 @@ fn library_object_from_root(
             Err(err) => return Err(err),
         }
     };
-    let record = read_publish_record(data_dir, principal_id, &target.uri).ok();
+    let record = read_publish_record_in_context(data_dir, context, &target.uri).ok();
     let active_record = record.as_ref().filter(|record| record_is_published(record));
     let published_cid = active_record.map(|record| record.cid.clone());
     let is_trash_root = is_trash_root_uri(&target.localhost_root, &target.uri);
@@ -4386,7 +4726,7 @@ fn library_object_from_root(
         local_metadata["protected_content"] = protected_content;
     }
     if in_trash && !is_trash_root {
-        if let Ok(record) = read_trash_record(data_dir, principal_id, &target.uri) {
+        if let Ok(record) = read_trash_record_in_context(data_dir, context, &target.uri) {
             local_metadata["trash"] = json!({
                 "schema": LIBRARY_TRASH_RECORD_SCHEMA,
                 "trash_uri": record.trash_uri,
@@ -4532,66 +4872,38 @@ fn blocked_object_projection(
     )
 }
 
-fn read_library_file_bytes(
+fn read_library_file_bytes_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
-    match crate::auth::read_principal_root_object(
-        data_dir,
-        principal_id,
-        &target.localhost_root,
-        &target.uri,
-        &target.path,
-    ) {
-        Ok(bytes) => Ok(bytes),
-        Err(err) if is_unencrypted_principal_root_object(&err) => {
-            protect_legacy_plaintext_library_file(data_dir, principal_id, target)
-        }
-        Err(err) => Err(err),
-    }
+    context
+        .store
+        .read_file(data_dir, &context.authority, &target.uri, &target.path)
 }
 
-fn write_library_file_bytes(
+fn write_library_file_bytes_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     _mime: Option<&str>,
     if_revision: Option<&str>,
     create_only: bool,
     bytes: &[u8],
 ) -> anyhow::Result<LibraryObject> {
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     if is_trash_uri(&target.localhost_root, &target.uri) {
         bail!("library Trash accepts objects only through delete");
     }
     if create_only && if_revision.is_some_and(|value| !value.trim().is_empty()) {
         bail!("library create-only write does not accept if_revision");
     }
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
     StartWalkRule::new(data_dir, &target.localhost_root).file(&target.uri)?;
     if let Some(parent) = target.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let write = if create_only {
-        crate::auth::create_principal_root_object(
-            data_dir,
-            principal_id,
-            &target.localhost_root,
-            &target.uri,
-            &target.path,
-            bytes,
-        )
-    } else {
-        crate::auth::write_principal_root_object(
-            data_dir,
-            principal_id,
-            &target.localhost_root,
-            &target.uri,
-            &target.path,
-            bytes,
-        )
-    };
+    let write = context.write(data_dir, &target.uri, &target.path, bytes, create_only);
     match write {
         Ok(()) => {}
         Err(err)
@@ -4604,10 +4916,10 @@ fn write_library_file_bytes(
         }
         Err(err) => return Err(err),
     }
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "write",
         &target.uri,
         json!({
@@ -4623,17 +4935,34 @@ fn library_download_object(
     uri: &str,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<(LibraryObject, String, Vec<u8>)> {
-    let target = library_target(data_dir, principal_id, uri)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
+    library_download_object_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+        archive_format,
+    )
+}
+
+fn library_download_object_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+    archive_format: LibraryArchiveFormat,
+) -> anyhow::Result<(LibraryObject, String, Vec<u8>)> {
+    let target = library_target_in_context(data_dir, context, uri)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
     if target.path.is_file() {
-        let bytes = read_library_file_bytes(data_dir, principal_id, &target)?;
+        let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
         let filename = object.name.clone();
         return Ok((object, filename, bytes));
     }
     if !target.path.is_dir() {
         bail!("library download target must be a file or directory");
     }
-    let bytes = archive_library_directory(data_dir, principal_id, &target, archive_format)?;
+    // Slice 4a: a directory download still resolves Auth through the
+    // archive wrappers (budget, protection, per-file reads), not `context`.
+    let bytes =
+        archive_library_directory(data_dir, context.principal_id(), &target, archive_format)?;
     let filename = format!(
         "{}.{}",
         safe_archive_name(&object.name),
@@ -4745,20 +5074,6 @@ fn compress_library_archive(
         }),
     )?;
     Ok(object)
-}
-
-fn protect_legacy_plaintext_library_file(
-    data_dir: &Path,
-    principal_id: &str,
-    target: &LibraryTarget,
-) -> anyhow::Result<Vec<u8>> {
-    crate::auth::protect_legacy_plaintext_principal_root_object(
-        data_dir,
-        principal_id,
-        &target.localhost_root,
-        &target.uri,
-        &target.path,
-    )
 }
 
 fn archive_library_directory(
@@ -7925,10 +8240,11 @@ fn shared_access_open_contract(
     })
 }
 
-fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<LibraryRoot>> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+fn library_roots_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+) -> anyhow::Result<Vec<LibraryRoot>> {
+    let root = context.root().to_string();
     let mut roots: Vec<_> = [
         ("home", "Home", root.clone(), "principal-root"),
         ("desktop", "Desktop", format!("{root}/Desktop"), "directory"),
@@ -7964,7 +8280,7 @@ fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<Libr
         // The Public place says whether it holds items, so Library can list
         // it only while it does.
         let metadata = (id == "public").then(|| {
-            let (empty, item_count) = root_item_state(data_dir, principal_id, &uri);
+            let (empty, item_count) = root_item_state_in_context(data_dir, context, &uri);
             json!({
                 "schema": "elastos.library.public-root/v1",
                 "empty": empty,
@@ -7982,7 +8298,7 @@ fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<Libr
     })
     .collect();
     let trash_uri = format!("{root}/.Trash");
-    let (empty, item_count) = root_item_state(data_dir, principal_id, &trash_uri);
+    let (empty, item_count) = root_item_state_in_context(data_dir, context, &trash_uri);
     roots.push(LibraryRoot {
         schema: LIBRARY_ROOT_SCHEMA,
         id: "trash",
@@ -7998,8 +8314,12 @@ fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<Libr
     Ok(roots)
 }
 
-fn root_item_state(data_dir: &Path, principal_id: &str, uri: &str) -> (bool, usize) {
-    let Ok(target) = library_target(data_dir, principal_id, uri) else {
+fn root_item_state_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+) -> (bool, usize) {
+    let Ok(target) = library_target_in_context(data_dir, context, uri) else {
         return (true, 0);
     };
     let Ok(entries) = fs::read_dir(&target.path) else {
@@ -8009,14 +8329,14 @@ fn root_item_state(data_dir: &Path, principal_id: &str, uri: &str) -> (bool, usi
     (count == 0, count)
 }
 
-fn move_library_object(
+fn move_library_object_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
 ) -> anyhow::Result<()> {
-    let from = library_target(data_dir, principal_id, from_uri)?;
-    let to = library_target(data_dir, principal_id, to_uri)?;
+    let from = library_target_in_context(data_dir, context, from_uri)?;
+    let to = library_target_in_context(data_dir, context, to_uri)?;
     if !from.path.exists() {
         bail!("library source object not found");
     }
@@ -8026,21 +8346,21 @@ fn move_library_object(
     let rule = StartWalkRule::new(data_dir, &to.localhost_root);
     rule.tree(&from.path, &to.uri)?;
     if from.path.is_dir() {
-        move_library_directory(data_dir, principal_id, &rule, &from, &to)?;
+        move_library_directory_in_context(data_dir, context, &rule, &from, &to)?;
     } else {
-        move_library_file(data_dir, principal_id, &rule, &from, &to)?;
+        move_library_file_in_context(data_dir, context, &rule, &from, &to)?;
     }
     Ok(())
 }
 
-fn copy_library_object(
+fn copy_library_object_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
 ) -> anyhow::Result<()> {
-    let from = library_target(data_dir, principal_id, from_uri)?;
-    let to = library_target(data_dir, principal_id, to_uri)?;
+    let from = library_target_in_context(data_dir, context, from_uri)?;
+    let to = library_target_in_context(data_dir, context, to_uri)?;
     if !from.path.exists() {
         bail!("library source object not found");
     }
@@ -8050,9 +8370,9 @@ fn copy_library_object(
     let rule = StartWalkRule::new(data_dir, &to.localhost_root);
     rule.tree(&from.path, &to.uri)?;
     if from.path.is_dir() {
-        copy_library_directory(data_dir, principal_id, &rule, &from, &to)?;
+        copy_library_directory_in_context(data_dir, context, &rule, &from, &to)?;
     } else {
-        copy_library_file(data_dir, principal_id, &rule, &from, &to)?;
+        copy_library_file_in_context(data_dir, context, &rule, &from, &to)?;
     }
     Ok(())
 }
@@ -8060,9 +8380,9 @@ fn copy_library_object(
 /// The copy and move writers check every path they create with `rule`, so a
 /// file or folder added to the source after `StartWalkRule::tree` cannot land
 /// deeper than Home starts with (#449).
-fn copy_library_directory(
+fn copy_library_directory_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
@@ -8074,43 +8394,36 @@ fn copy_library_directory(
         let name = entry.file_name().to_string_lossy().to_string();
         let child_from_uri = format!("{}/{}", from.uri, name);
         let child_to_uri = format!("{}/{}", to.uri, name);
-        let child_from = library_target(data_dir, principal_id, &child_from_uri)?;
-        let child_to = library_target(data_dir, principal_id, &child_to_uri)?;
+        let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
+        let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
         if child_from.path.is_dir() {
-            copy_library_directory(data_dir, principal_id, rule, &child_from, &child_to)?;
+            copy_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
         } else {
-            copy_library_file(data_dir, principal_id, rule, &child_from, &child_to)?;
+            copy_library_file_in_context(data_dir, context, rule, &child_from, &child_to)?;
         }
     }
     Ok(())
 }
 
-fn copy_library_file(
+fn copy_library_file_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
 ) -> anyhow::Result<()> {
     rule.file(&to.uri)?;
-    let bytes = read_library_file_bytes(data_dir, principal_id, from)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
     if let Some(parent) = to.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &to.localhost_root,
-        &to.uri,
-        &to.path,
-        &bytes,
-    )?;
+    context.write(data_dir, &to.uri, &to.path, &bytes, false)?;
     Ok(())
 }
 
-fn move_library_directory(
+fn move_library_directory_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
@@ -8122,52 +8435,45 @@ fn move_library_directory(
         let name = entry.file_name().to_string_lossy().to_string();
         let child_from_uri = format!("{}/{}", from.uri, name);
         let child_to_uri = format!("{}/{}", to.uri, name);
-        let child_from = library_target(data_dir, principal_id, &child_from_uri)?;
-        let child_to = library_target(data_dir, principal_id, &child_to_uri)?;
+        let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
+        let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
         if child_from.path.is_dir() {
-            move_library_directory(data_dir, principal_id, rule, &child_from, &child_to)?;
+            move_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
         } else {
-            move_library_file(data_dir, principal_id, rule, &child_from, &child_to)?;
+            move_library_file_in_context(data_dir, context, rule, &child_from, &child_to)?;
         }
     }
     fs::remove_dir(&from.path)?;
     Ok(())
 }
 
-fn move_library_file(
+fn move_library_file_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
 ) -> anyhow::Result<()> {
     rule.file(&to.uri)?;
-    let bytes = read_library_file_bytes(data_dir, principal_id, from)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
     if let Some(parent) = to.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &to.localhost_root,
-        &to.uri,
-        &to.path,
-        &bytes,
-    )?;
+    context.write(data_dir, &to.uri, &to.path, &bytes, false)?;
     fs::remove_file(&from.path)?;
-    move_publish_record(data_dir, principal_id, &from.uri, &to.uri)
+    move_publish_record_in_context(data_dir, context, &from.uri, &to.uri)
 }
 
-fn check_revision(
+fn check_revision_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     expected: Option<&str>,
 ) -> anyhow::Result<()> {
     let Some(expected) = expected.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
-    let object = library_object(data_dir, principal_id, uri)?;
+    let object = library_object_in_context(data_dir, context, uri)?;
     if object.revision != expected {
         bail!("library object revision precondition failed");
     }
@@ -8179,14 +8485,14 @@ fn child_uri(parent_uri: &str, name: &str) -> anyhow::Result<String> {
     Ok(format!("{}/{}", parent_uri.trim_end_matches('/'), name))
 }
 
-fn unique_child_uri(
+fn unique_child_uri_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     parent_uri: &str,
     name: &str,
 ) -> anyhow::Result<String> {
     let mut candidate = child_uri(parent_uri, name)?;
-    if !library_target(data_dir, principal_id, &candidate)?
+    if !library_target_in_context(data_dir, context, &candidate)?
         .path
         .exists()
     {
@@ -8206,7 +8512,7 @@ fn unique_child_uri(
             format!("{stem} ({suffix}).{ext}")
         };
         candidate = child_uri(parent_uri, &fallback)?;
-        if !library_target(data_dir, principal_id, &candidate)?
+        if !library_target_in_context(data_dir, context, &candidate)?
             .path
             .exists()
         {
@@ -8250,9 +8556,9 @@ fn is_trash_child_uri(localhost_root: &str, uri: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
-fn restore_uri_from_trash_record(
+fn restore_uri_from_trash_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     trash_target: &LibraryTarget,
     trash_record: Option<&LibraryTrashRecord>,
 ) -> anyhow::Result<String> {
@@ -8265,7 +8571,7 @@ fn restore_uri_from_trash_record(
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or(record.original_name.as_str());
-    unique_child_uri(data_dir, principal_id, parent_uri, name)
+    unique_child_uri_in_context(data_dir, context, parent_uri, name)
 }
 
 fn trash_record_uri(localhost_root: &str, trash_uri: &str) -> String {
@@ -8273,35 +8579,25 @@ fn trash_record_uri(localhost_root: &str, trash_uri: &str) -> String {
     format!("{localhost_root}/.AppData/LocalHost/.Runtime/Library/Trash/{digest}.json")
 }
 
-fn read_trash_record(
+fn read_trash_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     trash_uri: &str,
 ) -> anyhow::Result<LibraryTrashRecord> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     let record_uri = trash_record_uri(&root, trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
-    let bytes = crate::auth::read_principal_root_object(
-        data_dir,
-        principal_id,
-        &root,
-        &record_uri,
-        &record_path,
-    )?;
+    let bytes = context.read(data_dir, &record_uri, &record_path)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn write_trash_record(
+fn write_trash_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     record: &LibraryTrashRecord,
 ) -> anyhow::Result<()> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     let record_uri = trash_record_uri(&root, &record.trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
@@ -8309,29 +8605,15 @@ fn write_trash_record(
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(record)?;
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &root,
-        &record_uri,
-        &record_path,
-        &bytes,
-    )
+    context.write(data_dir, &record_uri, &record_path, &bytes, false)
 }
 
-fn remove_trash_record(data_dir: &Path, principal_id: &str, trash_uri: &str) -> anyhow::Result<()> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    remove_trash_record_with_root(data_dir, principal_id, &root, trash_uri)
-}
-
-fn remove_trash_record_with_root(
+fn remove_trash_record_in_context(
     data_dir: &Path,
-    _principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     trash_uri: &str,
 ) -> anyhow::Result<()> {
+    let root = context.root();
     let record_uri = trash_record_uri(root, trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
@@ -8350,25 +8632,22 @@ fn publish_record_uri(localhost_root: &str, object_uri: &str) -> String {
     format!("{localhost_root}/.AppData/LocalHost/.Runtime/Library/Published/{digest}.json")
 }
 
-fn read_publish_record(
+fn read_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     object_uri: &str,
 ) -> anyhow::Result<LibraryPublishRecord> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    read_runtime_json_with_root(
+    let root = context.root().to_string();
+    read_runtime_json_with_root_in_context(
         data_dir,
-        principal_id,
-        &root,
+        context,
         &publish_record_uri(&root, object_uri),
     )
 }
 
-fn write_publish_record(
+fn write_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     record: &LibraryPublishRecord,
 ) -> anyhow::Result<()> {
     // No public Library operation calls this for an unstored principal;
@@ -8376,23 +8655,20 @@ fn write_publish_record(
     // for that principal. A publication that ends leaves the index before
     // its record changes, and one that starts joins it after, so a crash
     // in between serves less, never more.
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     let active = record_is_published(record);
     if !active {
-        set_published_index_entry(data_dir, principal_id, record, false)?;
+        set_published_index_entry(data_dir, context.principal_id(), record, false)?;
     }
-    write_runtime_json_with_root(
+    write_runtime_json_with_root_in_context(
         data_dir,
-        principal_id,
-        &root,
+        context,
         &publish_record_uri(&root, &record.object_uri),
         record,
     )?;
     if active {
         stop_before_publish_index()?;
-        set_published_index_entry(data_dir, principal_id, record, true)?;
+        set_published_index_entry(data_dir, context.principal_id(), record, true)?;
     }
     Ok(())
 }
@@ -8641,14 +8917,12 @@ pub(crate) fn withdraw_cid_for_test(data_dir: &Path, cid: &str) {
     .unwrap();
 }
 
-fn remove_publish_record(
+fn remove_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     object_uri: &str,
 ) -> anyhow::Result<()> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     remove_runtime_file(data_dir, &publish_record_uri(&root, object_uri))
 }
 
@@ -8657,28 +8931,28 @@ fn remove_publish_record(
 ///
 /// The old record goes before the new one, and the index names the new place
 /// only inside that write. A crash in between leaves one record or none.
-fn move_publish_record(
+fn move_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
 ) -> anyhow::Result<()> {
-    let Ok(mut record) = read_publish_record(data_dir, principal_id, from_uri) else {
+    let Ok(mut record) = read_publish_record_in_context(data_dir, context, from_uri) else {
         return Ok(());
     };
     if record_is_runtime_custody(&record) {
         return Ok(());
     }
     if record_is_published(&record) {
-        set_published_index_entry(data_dir, principal_id, &record, false)?;
+        set_published_index_entry(data_dir, context.principal_id(), &record, false)?;
     }
-    remove_publish_record(data_dir, principal_id, from_uri)?;
+    remove_publish_record_in_context(data_dir, context, from_uri)?;
     stop_before_new_publish_record()?;
     record.object_uri = to_uri.to_string();
     if let Some(object_uri) = record.content_security.get_mut("object_uri") {
         *object_uri = Value::String(to_uri.to_string());
     }
-    write_publish_record(data_dir, principal_id, &record)
+    write_publish_record_in_context(data_dir, context, &record)
 }
 
 #[cfg(test)]
@@ -8729,20 +9003,17 @@ fn stop_before_publish_index() -> anyhow::Result<()> {
 
 /// Refuses to delete `uri` (a file, or a folder and everything in it) while it
 /// holds an active plain publication: Unpublish withdraws it first.
-fn refuse_deleting_published(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<()> {
-    refuse_published_records(uri, &plain_publish_records(data_dir, principal_id))
-}
-
-fn refuse_deleting_published_with_root(
+fn refuse_deleting_published_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<()> {
-    refuse_published_records(
-        uri,
-        &plain_publish_records_with_root(data_dir, principal_id, root),
-    )
+    // A store that refuses this authority would read no records and so treat
+    // published files as unpublished: its refusal stops the delete here. The
+    // existing store refuses nothing, so a missing records folder still means
+    // nothing is published.
+    context.guard_mutation()?;
+    refuse_published_records(uri, &plain_publish_records_in_context(data_dir, context))
 }
 
 fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyhow::Result<()> {
@@ -8767,6 +9038,7 @@ fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyh
     Ok(())
 }
 
+#[cfg(all(test, unix))]
 fn library_events(
     data_dir: &Path,
     principal_id: &str,
@@ -8774,14 +9046,22 @@ fn library_events(
     since: Option<u64>,
     limit: Option<usize>,
 ) -> anyhow::Result<Vec<LibraryEvent>> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    library_events_in_context(data_dir, &context, uri_filter, since, limit)
+}
+
+fn library_events_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri_filter: Option<&str>,
+    since: Option<u64>,
+    limit: Option<usize>,
+) -> anyhow::Result<Vec<LibraryEvent>> {
     let uri_filter = uri_filter
-        .map(|uri| clean_library_uri(&root, uri))
+        .map(|uri| clean_library_uri(context.root(), uri))
         .transpose()?;
     let limit = limit.unwrap_or(64).clamp(1, MAX_LIBRARY_EVENTS);
-    let mut events = read_library_events_with_root(data_dir, principal_id, &root)?;
+    let mut events = read_library_events_with_root_in_context(data_dir, context)?;
     events.retain(|event| {
         since.map(|since| event.at > since).unwrap_or(true)
             && uri_filter
@@ -8796,28 +9076,14 @@ fn library_events(
     Ok(events)
 }
 
-fn append_library_event(
+fn append_library_event_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     op: &str,
     uri: &str,
     details: Value,
 ) -> anyhow::Result<LibraryEvent> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    append_library_event_with_root(data_dir, principal_id, &root, op, uri, details)
-}
-
-fn append_library_event_with_root(
-    data_dir: &Path,
-    principal_id: &str,
-    root: &str,
-    op: &str,
-    uri: &str,
-    details: Value,
-) -> anyhow::Result<LibraryEvent> {
-    let mut events = read_library_events_with_root(data_dir, principal_id, root)?;
+    let mut events = read_library_events_with_root_in_context(data_dir, context)?;
     let event = LibraryEvent {
         schema: LIBRARY_EVENT_SCHEMA.to_string(),
         event_id: library_event_id(op, uri, &details),
@@ -8831,16 +9097,16 @@ fn append_library_event_with_root(
         let keep_from = events.len() - MAX_LIBRARY_EVENTS;
         events.drain(0..keep_from);
     }
-    write_library_events_with_root(data_dir, principal_id, root, &events)?;
+    write_library_events_with_root_in_context(data_dir, context, &events)?;
     library_event_notifier().notify_waiters();
     Ok(event)
 }
 
-fn read_library_events_with_root(
+fn read_library_events_with_root_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
 ) -> anyhow::Result<Vec<LibraryEvent>> {
+    let root = context.root();
     let event_uri = library_event_log_uri(root);
     let event_path = rooted_localhost_fs_path(data_dir, &event_uri)
         .ok_or_else(|| anyhow!("invalid library event log path"))?;
@@ -8850,13 +9116,7 @@ fn read_library_events_with_root(
     if !event_path.exists() {
         return Ok(Vec::new());
     }
-    let bytes = crate::auth::read_principal_root_object(
-        data_dir,
-        principal_id,
-        root,
-        &event_uri,
-        &event_path,
-    )?;
+    let bytes = context.read(data_dir, &event_uri, &event_path)?;
     let text = String::from_utf8(bytes).context("library event log must be utf-8 jsonl")?;
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -8864,12 +9124,12 @@ fn read_library_events_with_root(
         .collect()
 }
 
-fn write_library_events_with_root(
+fn write_library_events_with_root_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     events: &[LibraryEvent],
 ) -> anyhow::Result<()> {
+    let root = context.root();
     let event_uri = library_event_log_uri(root);
     let event_path = rooted_localhost_fs_path(data_dir, &event_uri)
         .ok_or_else(|| anyhow!("invalid library event log path"))?;
@@ -8881,14 +9141,7 @@ fn write_library_events_with_root(
         serde_json::to_writer(&mut bytes, event)?;
         bytes.push(b'\n');
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        root,
-        &event_uri,
-        &event_path,
-        &bytes,
-    )
+    context.write(data_dir, &event_uri, &event_path, &bytes, false)
 }
 
 fn library_event_log_uri(localhost_root: &str) -> String {
@@ -12678,3 +12931,6 @@ mod windows_published_index_refusal {
         assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
     }
 }
+
+#[cfg(all(test, unix))]
+mod context_tests;
