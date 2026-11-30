@@ -35,6 +35,9 @@
     "elastos/crates/elastos-server/src/api/handlers/supervisor_api.rs",
     "elastos/crates/elastos-server/src/auth.rs",
     "elastos/crates/elastos-server/src/auth_state_files.rs",
+    "elastos/crates/elastos-server/src/object_authority.rs",
+    "elastos/crates/elastos-server/src/object_store.rs",
+    "elastos/crates/elastos-server/src/auth/object_adapter.rs",
     "elastos/crates/elastos-server/src/crypto.rs",
     "elastos/crates/elastos-server/src/auth/envelope_bound.rs",
     "elastos/crates/elastos-server/src/auth/verified_launch_token_signer.rs",
@@ -97,7 +100,9 @@
     "elastos/crates/elastos-server/src/api/auth_passkey_limits.rs",
     "elastos/crates/elastos-server/src/api/gateway_browser_remote.rs",
     "elastos/crates/elastos-server/src/api/gateway_browser_stream.rs",
-    "elastos/crates/elastos-server/src/api/gateway_browser_transport.rs"
+    "elastos/crates/elastos-server/src/api/gateway_browser_transport.rs",
+    "elastos/crates/elastos-server/src/local_apps.rs",
+    "elastos/crates/elastos-server/src/localhost_file_migration.rs"
   ],
   "absent_candidates": [],
   "libraries": [
