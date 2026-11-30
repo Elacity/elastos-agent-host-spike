@@ -56,11 +56,13 @@ pub enum RuntimeResponse {
     /// Error response
     Error { code: String, message: String },
 
-    /// Capability token received (capsule requested, shell approved)
+    /// Capability token received (capsule requested, shell approved).
+    /// `max_uses` and `expires_at_ms` are absent on a v1 grant.
     CapabilityToken {
         token: String,
-        /// Unix expiry in milliseconds, when the token has one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
+        max_uses: Option<u32>,
+        #[serde(default)]
         expires_at_ms: Option<u64>,
     },
 
@@ -69,9 +71,6 @@ pub enum RuntimeResponse {
         result: serde_json::Value,
         #[serde(default)]
         audit: Option<String>,
-        /// Unix expiry in milliseconds of the grant this read used.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expires_at_ms: Option<u64>,
     },
 
     /// Runtime info
@@ -377,6 +376,7 @@ impl RuntimeClient {
                                 if let Some(tok) = status.get("token").and_then(|t| t.as_str()) {
                                     return Ok(RuntimeResponse::CapabilityToken {
                                         token: tok.to_string(),
+                                        max_uses: None,
                                         expires_at_ms: None,
                                     });
                                 }
@@ -412,6 +412,7 @@ impl RuntimeClient {
                 } else if let Some(tok) = resp_json.get("token").and_then(|t| t.as_str()) {
                     Ok(RuntimeResponse::CapabilityToken {
                         token: tok.to_string(),
+                        max_uses: None,
                         expires_at_ms: None,
                     })
                 } else {
@@ -424,7 +425,6 @@ impl RuntimeClient {
             RuntimeRequest::ResourceInvoke { .. } => Ok(RuntimeResponse::ResourceResult {
                 result: resp_json,
                 audit: None,
-                expires_at_ms: None,
             }),
             RuntimeRequest::Ping | RuntimeRequest::GetRuntimeInfo => Ok(RuntimeResponse::Ok {
                 data: Some(resp_json),
@@ -995,7 +995,6 @@ mod tests {
         let resp = RuntimeResponse::ResourceResult {
             result: serde_json::json!({"status": "ok"}),
             audit: None,
-            expires_at_ms: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("resource_result"));

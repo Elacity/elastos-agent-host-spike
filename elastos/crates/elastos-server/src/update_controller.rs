@@ -52,6 +52,8 @@ const MAX_REFUSED: usize = 8;
 #[cfg(unix)]
 const LEASE_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_LEASE";
 const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
+#[cfg(unix)]
+const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
 // Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
 // bounded by a candidate start plus one rollback start.
@@ -1316,8 +1318,14 @@ impl Controller {
                     !path_present(&self.directory.join(ACTIVE_REQUEST))?,
                     "An earlier update requires recovery."
                 );
+                // The walk holds this lock across a file replace and the marker write.
+                let Some(move_guard) = try_claim_file_move(&self.receipt.data_dir)? else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
                 fs::rename(&path, self.directory.join(ACTIVE_REQUEST))?;
                 File::open(&self.directory)?.sync_all()?;
+                drop(move_guard);
                 self.request = Some(request);
                 self.publish("staging", "Checking the signed update.")?;
                 let result = self.apply().await;
@@ -1914,6 +1922,106 @@ fn prepare_controller(
         Err(error) if controller_space_error(&error) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Held while pass two replaces localhost files. `None` means that pass holds it.
+pub struct FileMoveGuard {
+    #[cfg(unix)]
+    _lock: FileLock,
+}
+
+/// Takes the lock pass two holds. `Ok(None)` means pass two holds it now.
+pub fn try_claim_file_move(data_dir: &Path) -> Result<Option<FileMoveGuard>> {
+    #[cfg(unix)]
+    {
+        claim_file_move_unix(data_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        Ok(Some(FileMoveGuard {}))
+    }
+}
+
+/// An update prepare refuses with this sentence while pass two holds the file-move claim.
+pub const UPDATE_DURING_LOCALHOST_FILE_MOVE: &str = "Local app files are moving to the new key. Run this update again when that move finishes; this installation was not changed.";
+
+/// Takes the claim pass two holds. A busy claim refuses so this prepare does not overlap a file replace.
+pub fn claim_file_move_for_update(data_dir: &Path) -> Result<FileMoveGuard> {
+    match try_claim_file_move(data_dir)? {
+        Some(guard) => Ok(guard),
+        None => bail!("{UPDATE_DURING_LOCALHOST_FILE_MOVE}"),
+    }
+}
+
+#[cfg(unix)]
+fn claim_file_move_unix(data_dir: &Path) -> Result<Option<FileMoveGuard>> {
+    let data_dir = fs::canonicalize(data_dir)?;
+    let identity = data_dir.join("identity");
+    match fs::symlink_metadata(&identity) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => anyhow::bail!("identity is not a directory"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(&identity)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let path = identity.join(FILE_MOVE_LOCK);
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        anyhow::bail!("localhost file-move lock is a link");
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    if !(meta.is_file() && meta.nlink() == 1) {
+        anyhow::bail!("localhost file-move lock is linked from another path");
+    }
+    match FileLock::try_exclusive(file) {
+        Ok(lock) => Ok(Some(FileMoveGuard { _lock: lock })),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// In progress only: a journal beside the installed binary, or an active request with the lease
+/// held. A damaged or copied receipt is not one, and this read does not hash the controller binary.
+pub fn update_can_roll_back(data_dir: &Path) -> bool {
+    let dir = data_dir.join(DIRECTORY);
+    let journal =
+        rollback_binary(data_dir).is_some_and(|bin| InstallTransaction::has_pending_recovery(&bin));
+    journal
+        || (fs::symlink_metadata(dir.join(ACTIVE_REQUEST)).is_ok() && controller_lease_held(&dir))
+}
+
+fn rollback_binary(data_dir: &Path) -> Option<PathBuf> {
+    if let Ok(receipt) = read_private_json::<Receipt>(&data_dir.join(DIRECTORY).join(RECEIPT)) {
+        if fs::canonicalize(data_dir).is_ok_and(|dir| dir == receipt.data_dir) {
+            return Some(receipt.binary);
+        }
+    }
+    crate::install_transaction::installed_binary(data_dir, None)
+        .ok()
+        .flatten()
+}
+
+#[cfg(unix)]
+fn controller_lease_held(directory: &Path) -> bool {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join("controller.lock"))
+        .is_ok_and(|file| FileLock::try_exclusive(file).is_err())
+}
+
+#[cfg(not(unix))]
+fn controller_lease_held(_: &Path) -> bool {
+    false
 }
 
 /// The retained receipt locates the writer lock even during an interrupted sources rename.

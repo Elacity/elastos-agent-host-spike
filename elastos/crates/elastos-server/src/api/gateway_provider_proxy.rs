@@ -1543,6 +1543,7 @@ pub(super) async fn gateway_library_events_stream(
 
     let stream_state = LibraryEventsStreamState {
         registry,
+        data_dir: state.data_dir.clone(),
         principal_id: context.principal_id().to_string(),
         cursor: String::new(),
         initialized: false,
@@ -1551,6 +1552,7 @@ pub(super) async fn gateway_library_events_stream(
         loop {
             match library_events_since_cursor(
                 &stream_state.registry,
+                &stream_state.data_dir,
                 &stream_state.principal_id,
                 &stream_state.cursor,
             )
@@ -1609,6 +1611,7 @@ pub(super) async fn gateway_provider_proxy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let scheme = crate::api::handlers::provider::inspect_name(scheme);
     let allowed_apps: &[&str] = match scheme.as_str() {
         "documents" => match op.as_str() {
             "summary" | "get" => &[DOCUMENTS_CAPSULE_ID, LIBRARY_CAPSULE_ID],
@@ -1772,8 +1775,12 @@ pub(super) async fn gateway_provider_proxy(
                 Ok(value) => value,
                 Err((status, message)) => return (status, message).into_response(),
             };
-        if op == "runs_create" && !hosted_run_allowed(&state.data_dir, &context, &request) {
-            return (StatusCode::FORBIDDEN, HOSTED_RUN_ADMIN_ONLY).into_response();
+        if op == "runs_create" {
+            if let Some((_, message)) =
+                hosted_run_refusal(&state.data_dir, &context, &request, false)
+            {
+                return (StatusCode::FORBIDDEN, message).into_response();
+            }
         }
         // Approved remote model grants route new runs to the granting Runtime.
         // A grant lookup failure keeps the local path; it cannot widen
@@ -2059,6 +2066,17 @@ pub(super) async fn gateway_provider_proxy(
             }),
         }
     };
+    if scheme == "inspect" && launch_principal_is_admin(&state.data_dir, &context) {
+        if let Some(sentence) = crate::local_apps::local_apps_refusal(&state.data_dir) {
+            crate::inspect_provider::reveal_localhost_file_name(&mut response, &sentence);
+        }
+    }
+    // The fenced object helper cannot read components.json, capsules, or
+    // config.toml. The Runtime fills viewer, viewers, and protect from those
+    // files. Other object fields stay the helper's.
+    if scheme == "object" {
+        crate::library::fill_fenced_library_fields(&state.data_dir, &mut response);
+    }
     let mut response_status = StatusCode::OK;
     if scheme == "model" {
         if let Some(refusal) = local_model_request_expiry_refusal(&request, &response) {
@@ -3999,17 +4017,7 @@ pub(super) fn provider_proxy_runtime_metadata_field(request: &serde_json::Value)
 const HOSTED_RUN_ADMIN_ONLY: &str =
     "Hosted AI on this Home is for admins. Local models are still available.";
 
-/// Hosted AI spends this Home's paid connection, so in 0.8.0 only an admin's
-/// run may use a hosted offer. Other offers are not affected.
-fn hosted_run_allowed(
-    data_dir: &std::path::Path,
-    context: &HomeLaunchTokenContext,
-    request: &serde_json::Value,
-) -> bool {
-    let offer_id = request["offer_id"].as_str().unwrap_or_default();
-    if !crate::api::model_provider_config::is_hosted_offer_id(offer_id) {
-        return true;
-    }
+fn launch_principal_is_admin(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
     context
         .proof_binding_id()
         .and_then(|proof| crate::auth::load_principal_for_proof_binding(data_dir, proof).ok())
@@ -4018,6 +4026,120 @@ fn hosted_run_allowed(
                 && principal.principal_id == context.principal_id()
                 && crate::auth::is_admin(&principal)
         })
+}
+
+/// Bus code for an agent whose stored owner is not an admin with a current
+/// approval of this offer.
+pub(crate) const HOSTED_AGENT_RUN_REFUSED: &str = "hosted_agent_run_refused";
+
+pub(crate) const HOSTED_AGENT_RUN_SENTENCE: &str =
+    "An agent's hosted run needs its stored owner to be an admin with a current approval of this offer.";
+
+/// `None` when the hosted run is allowed. An admin's own hosted run is
+/// allowed. An admitted agent whose stored owner is an admin and has
+/// approved that offer is allowed only when `reserving_bus` is the Bus
+/// path that reserves the signed ceiling. An agent principal gets
+/// `HOSTED_AGENT_RUN_REFUSED`. A person who is not an admin keeps
+/// `hosted_run_admin_only`.
+pub(crate) fn hosted_run_refusal(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    request: &serde_json::Value,
+    reserving_bus: bool,
+) -> Option<(&'static str, &'static str)> {
+    let offer_id = request["offer_id"].as_str().unwrap_or_default();
+    if !crate::api::model_provider_config::is_hosted_offer_id(offer_id) {
+        return None;
+    }
+    let Some(principal) = context
+        .proof_binding_id()
+        .and_then(|proof| crate::auth::load_principal_for_proof_binding(data_dir, proof).ok())
+    else {
+        return Some(admin_hosted_refusal());
+    };
+    let refusal = refusal_for_principal(&principal);
+    if crate::auth::ensure_proof_binding_not_revoked(&principal).is_err()
+        || principal.principal_id != context.principal_id()
+    {
+        return Some(refusal);
+    }
+    if crate::auth::is_admin(&principal)
+        || (reserving_bus && agent_owner_approved(data_dir, &principal, offer_id))
+    {
+        return None;
+    }
+    Some(refusal)
+}
+
+fn admin_hosted_refusal() -> (&'static str, &'static str) {
+    ("hosted_run_admin_only", HOSTED_RUN_ADMIN_ONLY)
+}
+
+fn refusal_for_principal(principal: &crate::auth::PrincipalRecord) -> (&'static str, &'static str) {
+    if principal.kind == crate::auth::PrincipalKind::Agent {
+        (HOSTED_AGENT_RUN_REFUSED, HOSTED_AGENT_RUN_SENTENCE)
+    } else {
+        admin_hosted_refusal()
+    }
+}
+
+/// A hosted offer is charged only while its stored owner is still an admin
+/// with a current approval. Any other offer id stays with the caller.
+pub(crate) fn hosted_charge_still_approved(
+    data_dir: &std::path::Path,
+    agent_id: &str,
+    offer_id: &str,
+) -> bool {
+    if !crate::api::model_provider_config::is_hosted_offer_id(offer_id) {
+        return true;
+    }
+    let Some(agent) = crate::auth::stored_principal_record(data_dir, agent_id)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    agent_owner_approved(data_dir, &agent, offer_id)
+}
+
+pub(crate) fn agent_owner_approved(
+    data_dir: &std::path::Path,
+    agent: &crate::auth::PrincipalRecord,
+    offer_id: &str,
+) -> bool {
+    if agent.kind != crate::auth::PrincipalKind::Agent {
+        return false;
+    }
+    let Some(owner_id) = agent.owner.as_deref() else {
+        return false;
+    };
+    if crate::agents::stored_agent(data_dir, owner_id, &agent.principal_id).is_err() {
+        return false;
+    }
+    let Ok(owners) = crate::auth::active_passkey_principals(data_dir) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        owners.iter().any(|owner| {
+            owner.principal_id == owner_id
+                && crate::auth::is_admin(owner)
+                && crate::auth::ensure_proof_binding_not_revoked(owner).is_ok()
+                && crate::api::model_provider_egress_decision::approved_for_owner(
+                    data_dir,
+                    offer_id,
+                    &owner.proof_binding_id,
+                )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (owners, owner_id);
+        let _ =
+            crate::api::model_provider_config::offer_uses_connection_authority(data_dir, offer_id);
+        let _ = crate::api::model_provider_config::load_hosted_validate_fixtures(data_dir);
+        false
+    }
 }
 
 pub(super) fn normalize_model_provider_request(
@@ -4169,8 +4291,10 @@ pub(crate) fn bus_model_provider_request(
     }
     let request = normalize_model_provider_request(op, &body, &context, capsule_id)
         .map_err(|(_, message)| ("invalid_model_request", message))?;
-    if op == "runs_create" && !hosted_run_allowed(data_dir, &context, &request) {
-        return Err(("hosted_run_admin_only", HOSTED_RUN_ADMIN_ONLY.to_string()));
+    if op == "runs_create" {
+        if let Some((code, message)) = hosted_run_refusal(data_dir, &context, &request, true) {
+            return Err((code, message.to_string()));
+        }
     }
     Ok(request)
 }
@@ -4382,6 +4506,7 @@ fn library_request_targets_webspace(request: &serde_json::Value) -> bool {
 
 struct LibraryEventsStreamState {
     registry: Arc<ProviderRegistry>,
+    data_dir: std::path::PathBuf,
     principal_id: String,
     cursor: String,
     initialized: bool,
@@ -4389,6 +4514,7 @@ struct LibraryEventsStreamState {
 
 async fn library_events_since_cursor(
     registry: &ProviderRegistry,
+    data_dir: &std::path::Path,
     principal_id: &str,
     cursor: &str,
 ) -> anyhow::Result<(Vec<serde_json::Value>, String)> {
@@ -4403,6 +4529,8 @@ async fn library_events_since_cursor(
         )
         .await
         .map_err(|err| anyhow::anyhow!("object provider unavailable: {err}"))?;
+    let mut response = response;
+    crate::library::fill_fenced_library_fields(data_dir, &mut response);
     if response.get("status").and_then(|value| value.as_str()) == Some("error") {
         let message = response
             .get("message")

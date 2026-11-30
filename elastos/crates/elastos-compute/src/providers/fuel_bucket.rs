@@ -24,6 +24,38 @@ const V2_INSTANCES: usize = 16;
 const V2_MEMORIES: usize = 4;
 const V2_TABLES: usize = 32;
 
+/// One host wait. It parks only after a tick with no guest code.
+#[derive(Default)]
+struct GuestWait {
+    since: Option<Instant>,
+    ran: bool,
+}
+impl GuestWait {
+    fn begin(&mut self, now: Instant) {
+        if self.since.is_none() {
+            self.since = Some(now);
+            self.ran = false;
+        }
+    }
+    fn note(&mut self) {
+        if self.since.is_some() {
+            self.ran = true;
+        }
+    }
+    fn parks(&mut self, now: Instant, tick: Duration) -> bool {
+        let Some(since) = self.since.take() else {
+            return false;
+        };
+        let ran = self.ran;
+        self.ran = false;
+        !ran && now.saturating_duration_since(since) > tick
+    }
+    fn clear(&mut self) {
+        self.since = None;
+        self.ran = false;
+    }
+}
+
 pub(crate) struct FuelBucket {
     capacity: u64,
     balance: u64,
@@ -31,13 +63,24 @@ pub(crate) struct FuelBucket {
     at: Instant,
     /// This suspension was already charged. A spurious poll must not read fuel again.
     pub(crate) open: bool,
-    /// Sleep or a stream wait. The guest cannot run, so ticks do not count.
+    /// The guest is suspended. [`Self::wake_from_park`] is the one place that
+    /// refills `window_ticks`, and only while this is set.
     pub(crate) parked: bool,
+    /// Ticks since the last wake from a parked wait. An event that arrives
+    /// while the guest is executing does not refill this.
+    pub(crate) window_ticks: u64,
+    event_wait: GuestWait,
+    sleep_wait: GuestWait,
+    /// Store fuel right after a host wait armed the deadline. A tick with
+    /// no burn since that arm is host or scheduler time, not guest time.
+    pub(crate) host_arm: Option<u64>,
     /// Refill below one fuel unit, kept across wakes.
     remainder: u64,
     /// `get_fuel` or `set_fuel` failed. The run ends with this name.
     pub(crate) fault: Option<&'static str>,
     clock_ms: u64,
+    #[cfg(test)]
+    pub(crate) wall_origin: Option<Instant>,
 }
 
 impl FuelBucket {
@@ -49,10 +92,26 @@ impl FuelBucket {
             at: now,
             open: false,
             parked: false,
+            window_ticks: 0,
+            event_wait: GuestWait::default(),
+            sleep_wait: GuestWait::default(),
+            host_arm: None,
             remainder: 0,
             fault: None,
             clock_ms: 0,
+            #[cfg(test)]
+            wall_origin: None,
         }
+    }
+
+    /// Record the loan after a host wait. The next unburned tick is not guest time.
+    pub(crate) fn arm_after_host(&mut self, fuel: u64) {
+        self.host_arm = Some(fuel);
+    }
+
+    /// True when the deadline fired with no guest burn since [`Self::arm_after_host`].
+    pub(crate) fn take_host_arm_if_unburned(&mut self, remaining: u64) -> bool {
+        matches!(self.host_arm.take(), Some(armed) if remaining >= armed)
     }
 
     /// Charge `lent - remaining`, refill, and lend again. `None` means the
@@ -77,13 +136,48 @@ impl FuelBucket {
         Some(self.lent)
     }
 
-    pub(crate) fn resume(&mut self) {
-        self.open = false;
+    /// Idle time counts only while the guest is suspended (`parked`).
+    /// This is the one place a parked wait refills `window_ticks`.
+    pub(crate) fn wake_from_park(&mut self) {
+        if self.parked {
+            self.window_ticks = 0;
+        }
         self.parked = false;
     }
 
+    pub(crate) fn resume(&mut self) {
+        self.wake_from_park();
+        self.open = false;
+    }
+
+    #[cfg(test)]
     pub(crate) fn park(&mut self) {
         self.parked = true;
+    }
+
+    pub(crate) fn begin_event_wait(&mut self, now: Instant) {
+        self.event_wait.begin(now);
+    }
+    pub(crate) fn begin_sleep_wait(&mut self, now: Instant) {
+        self.sleep_wait.clear();
+        self.sleep_wait.begin(now);
+    }
+    pub(crate) fn note_guest_ran(&mut self) {
+        self.event_wait.note();
+        self.sleep_wait.note();
+    }
+    pub(crate) fn end_event_wait(&mut self, now: Instant, tick: Duration) {
+        if self.event_wait.parks(now, tick) {
+            self.parked = true;
+        }
+    }
+    pub(crate) fn end_sleep_wait(&mut self, now: Instant, tick: Duration) {
+        if self.sleep_wait.parks(now, tick) {
+            self.parked = true;
+        }
+    }
+    pub(crate) fn clear_sleep_wait(&mut self) {
+        self.sleep_wait.clear();
     }
 
     /// The store-level burn sets the gap to zero so the assertion is the
@@ -102,7 +196,10 @@ impl FuelBucket {
     pub(crate) fn sleep_for(&mut self, deadline_ms: u64) -> Duration {
         let wait = deadline_ms.saturating_sub(self.clock_ms);
         self.clock_ms = self.clock_ms.max(deadline_ms);
-        Duration::from_millis(wait)
+        // `from_millis` panics past this. A guest that asks for the end of
+        // time waits this long; the deadline itself is still recorded above.
+        const MAX_SLEEP_MS: u64 = u64::MAX / 1_000_000;
+        Duration::from_millis(wait.min(MAX_SLEEP_MS))
     }
 }
 
@@ -293,5 +390,98 @@ mod tests {
         );
         assert_eq!(memory.memories(), 4);
         assert_eq!(memory.instances(), 16);
+    }
+
+    #[test]
+    fn a_parked_wake_refills_the_window_and_a_burn_does_not() {
+        let mut bucket = FuelBucket::full(10, Instant::now());
+        for _ in 0..2_000 {
+            bucket.window_ticks = 9;
+            bucket.park();
+            bucket.wake_from_park();
+            assert_eq!(bucket.window_ticks, 0);
+            assert!(!bucket.parked);
+        }
+        bucket.window_ticks = 9;
+        bucket.wake_from_park();
+        assert_eq!(bucket.window_ticks, 9, "an executing guest keeps its ticks");
+    }
+
+    #[test]
+    fn an_unburned_arm_after_a_host_wait_is_not_guest_time() {
+        let mut bucket = FuelBucket::full(10_000, Instant::now());
+        bucket.window_ticks = 9;
+        bucket.arm_after_host(10_000);
+        assert!(
+            bucket.take_host_arm_if_unburned(10_000),
+            "no burn since the arm is not a guest tick"
+        );
+        assert!(bucket.host_arm.is_none());
+        assert_eq!(bucket.window_ticks, 9);
+
+        bucket.arm_after_host(10_000);
+        assert!(
+            !bucket.take_host_arm_if_unburned(9_000),
+            "a burn since the arm is guest time"
+        );
+        assert!(bucket.host_arm.is_none());
+    }
+
+    #[test]
+    fn a_wait_parks_only_after_a_quiet_tick() {
+        let tick = Duration::from_millis(10);
+        let start = Instant::now();
+        let mut bucket = FuelBucket::full(10, start);
+        bucket.window_ticks = 9;
+        bucket.begin_sleep_wait(start);
+        assert!(!bucket.parked, "starting a sleep is not a park");
+        bucket.clear_sleep_wait();
+        bucket.wake_from_park();
+        assert_eq!(bucket.window_ticks, 9, "a cancelled sleep keeps its ticks");
+
+        bucket.begin_sleep_wait(start);
+        bucket.end_sleep_wait(start + Duration::from_millis(1), tick);
+        bucket.wake_from_park();
+        assert_eq!(bucket.window_ticks, 9, "a short sleep keeps its ticks");
+
+        bucket.begin_sleep_wait(start);
+        bucket.note_guest_ran();
+        bucket.end_sleep_wait(start + Duration::from_secs(1), tick);
+        bucket.wake_from_park();
+        assert_eq!(
+            bucket.window_ticks, 9,
+            "guest code during the sleep keeps its ticks"
+        );
+
+        bucket.begin_event_wait(start);
+        bucket.end_event_wait(start + Duration::from_millis(1), tick);
+        bucket.wake_from_park();
+        assert_eq!(bucket.window_ticks, 9, "a short event read keeps its ticks");
+
+        bucket.begin_sleep_wait(start);
+        bucket.end_sleep_wait(start + tick + Duration::from_millis(1), tick);
+        assert!(bucket.parked);
+        bucket.wake_from_park();
+        assert_eq!(
+            bucket.window_ticks, 0,
+            "a quiet sleep longer than a tick refills"
+        );
+
+        bucket.window_ticks = 9;
+        bucket.begin_event_wait(start);
+        bucket.note_guest_ran();
+        bucket.end_event_wait(start + tick + Duration::from_millis(1), tick);
+        bucket.wake_from_park();
+        assert_eq!(
+            bucket.window_ticks, 9,
+            "guest code during the read keeps its ticks"
+        );
+        bucket.begin_event_wait(start);
+        bucket.end_event_wait(start + tick + Duration::from_millis(1), tick);
+        bucket.wake_from_park();
+        assert_eq!(
+            bucket.window_ticks, 0,
+            "a quiet event read longer than a tick refills"
+        );
     }
 }

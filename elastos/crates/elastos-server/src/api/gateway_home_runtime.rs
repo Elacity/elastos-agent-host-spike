@@ -694,6 +694,13 @@ pub(super) async fn launch_runtime_agent(
             }
             .into());
         }
+        if trimmed == crate::runtime::Runtime::AGENT_ALREADY_RUNNING {
+            return Err(crate::agents::CodedRefusal {
+                code: "agent_already_running",
+                reason: "this agent is already running",
+            }
+            .into());
+        }
         return Err(crate::agents::Refused(trimmed.to_string()).into());
     }
     if !status.is_success() {
@@ -717,9 +724,16 @@ pub(super) struct StoppedRuntimeAgent {
 
 /// What the Runtime's stop route answered. `already` is set when the route
 /// found the sessions already ending and stopped nothing further.
+pub(super) struct UnknownRuntimeStep {
+    pub(super) session_id: String,
+    pub(super) request_id: String,
+    pub(super) outcome: String,
+}
+
 pub(super) struct RuntimeAgentStop {
     pub(super) stopped: Vec<StoppedRuntimeAgent>,
     pub(super) stopping: Vec<StoppedRuntimeAgent>,
+    pub(super) unknown: Vec<UnknownRuntimeStep>,
     pub(super) already: Option<String>,
 }
 
@@ -730,6 +744,8 @@ struct RuntimeAgentStopResponse {
     #[serde(default)]
     stopping: Vec<RuntimeStoppedSession>,
     #[serde(default)]
+    unknown: Vec<RuntimeUnknownStep>,
+    #[serde(default)]
     already: Option<String>,
 }
 
@@ -737,6 +753,18 @@ struct RuntimeAgentStopResponse {
 struct RuntimeStoppedSession {
     session_id: String,
     status: String,
+}
+
+#[derive(Deserialize)]
+struct RuntimeUnknownStep {
+    session_id: String,
+    request_id: String,
+    #[serde(default = "unknown_step_outcome")]
+    outcome: String,
+}
+
+fn unknown_step_outcome() -> String {
+    "unknown".to_string()
 }
 
 fn stopped_agent(session: RuntimeStoppedSession) -> StoppedRuntimeAgent {
@@ -792,6 +820,15 @@ pub(super) async fn stop_runtime_agent(
     Ok(RuntimeAgentStop {
         stopped: payload.stopped.into_iter().map(stopped_agent).collect(),
         stopping: payload.stopping.into_iter().map(stopped_agent).collect(),
+        unknown: payload
+            .unknown
+            .into_iter()
+            .map(|step| UnknownRuntimeStep {
+                session_id: step.session_id,
+                request_id: step.request_id,
+                outcome: step.outcome,
+            })
+            .collect(),
         already: payload.already,
     })
 }
@@ -2066,30 +2103,6 @@ pub(super) async fn home_attach_shell(
     gateway_attach_runtime_token(client, api_url, attach_secret, "shell").await
 }
 
-pub(super) async fn home_attach_frame_shell(
-    client: &reqwest::Client,
-    api_url: &str,
-    attach_secret: &str,
-    context: &HomeLaunchTokenContext,
-) -> anyhow::Result<String> {
-    // The mint names the principal this verified launch resolved. A caller
-    // cannot pass a different one into this function.
-    let principal = context.principal_id();
-    Ok(client
-        .post(format!("{}/api/auth/attach", api_url))
-        .json(&serde_json::json!({
-            "secret": attach_secret,
-            "scope": "shell",
-            "principal": principal,
-        }))
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<HomeAttachResponse>()
-        .await?
-        .token)
-}
-
 pub(in crate::api) async fn gateway_attach_runtime_token(
     client: &reqwest::Client,
     api_url: &str,
@@ -2496,7 +2509,7 @@ mod tests {
     #[test]
     fn append_home_launch_token_keeps_authority_out_of_the_request_url() {
         let dir = tempfile::tempdir().unwrap();
-        let context = local_home_launch_token_context(dir.path()).unwrap();
+        let context = bind_device_session_grant(dir.path(), &[HOME_CAPSULE_ID]).unwrap();
         let mut query = BTreeMap::new();
         query.insert("home_token".to_string(), "attacker".to_string());
         query.insert("capsule".to_string(), "documents".to_string());

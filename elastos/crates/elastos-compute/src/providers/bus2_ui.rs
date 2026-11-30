@@ -13,6 +13,9 @@
 //! A picture goes when the grant is revoked or the app stops. A token's own
 //! expiry is honoured when it has one, and today's read grants have none.
 //! An old bridge answer without `expires_at_ms` is a grant with no time limit.
+//! The picture is a named empty place from the next frame read after either.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -60,7 +63,6 @@ pub enum Block {
         alt: String,
         resource: String,
         empty: bool,
-        expires_at_ms: Option<u64>,
     },
 }
 
@@ -77,7 +79,6 @@ impl Block {
             alt: String::new(),
             resource: resource.into(),
             empty: false,
-            expires_at_ms: None,
         }
     }
 }
@@ -97,7 +98,10 @@ pub struct GrantBook {
     /// Ids no longer held: pushed out of `revoked`, or evicted from `grants`.
     dropped: Vec<String>,
     /// Set by [`GrantBook::clear`]. A later read or present stays denied.
-    closed: bool,
+    pub(crate) closed: bool,
+    /// Bumped when every held grant is revoked together. An in-flight request
+    /// captured the previous value and will not record its token.
+    epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,33 +109,58 @@ struct HeldGrant {
     id: String,
     resource: String,
     actions: Vec<String>,
-    image: bool,
+    /// What a finished read of this grant found: an image or not. `None`
+    /// until a read finishes. A present can spend a once grant's only use,
+    /// so a picture is not required to have been read first.
+    image: Option<bool>,
+    uses_left: Option<u32>,
     expires_at_ms: Option<u64>,
 }
 
+/// Unix wall time in milliseconds.
+pub fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 impl GrantBook {
-    pub fn hold(&mut self, id: &str, resource: &str, action: &str) {
-        self.hold_until(id, resource, action, None);
+    /// Records a grant the host just gave. A closed book, or an id already
+    /// revoked, is refused: a late hold must not undo that revoke.
+    pub fn hold(&mut self, id: &str, resource: &str, action: &str) -> bool {
+        self.hold_limited(id, resource, action, None, None)
     }
 
-    /// `expires_at_ms` is the token's unix expiry in milliseconds, when the
-    /// token has one. A picture goes when the grant is revoked or the app
-    /// stops. A token's own expiry is honoured when it has one, and today's
-    /// read grants have none. An old bridge answer without `expires_at_ms`
-    /// is a grant with no time limit. The monotonic half of a token expiry
-    /// does not cross the bridge, so the picture can blank at the start of
-    /// the expiry second.
-    pub fn hold_until(
+    #[cfg(test)]
+    pub fn testing_expire(&mut self, id: &str) {
+        if let Some(held) = self.grants.iter_mut().find(|grant| grant.id == id) {
+            held.expires_at_ms = Some(1);
+        }
+    }
+
+    /// `uses_left` is the grant's remaining uses. `None` does not run out.
+    /// `expires_at_ms` is the token's unix expiry in milliseconds. `None`
+    /// does not expire. A second hold of a held id keeps the earlier of the
+    /// two expiries, so a later answer cannot lengthen a grant.
+    pub fn hold_limited(
         &mut self,
         id: &str,
         resource: &str,
         action: &str,
+        uses_left: Option<u32>,
         expires_at_ms: Option<u64>,
-    ) {
-        elastos_frame_rules::forget(&mut self.revoked, &mut self.dropped, id);
-        if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == id) {
-            grant.expires_at_ms = expires_at_ms;
-            return;
+    ) -> bool {
+        if self.closed || self.revoked.iter().any(|kept| kept == id) {
+            return false;
+        }
+        self.dropped.retain(|kept| kept != id);
+        if let Some(held) = self.grants.iter_mut().find(|grant| grant.id == id) {
+            held.expires_at_ms = match (held.expires_at_ms, expires_at_ms) {
+                (Some(old), Some(new)) => Some(old.min(new)),
+                (old, new) => old.or(new),
+            };
+            return true;
         }
         if self.grants.len() == MAX_HELD_GRANTS {
             let old = self.grants.remove(0);
@@ -144,15 +173,54 @@ impl GrantBook {
             id: id.to_string(),
             resource: resource.to_string(),
             actions: vec![action.to_string()],
-            image: false,
+            image: None,
+            uses_left,
             expires_at_ms,
         });
+        true
     }
 
     /// The bytes of a read this guest finished. An image is PNG, JPEG, or WebP.
     pub fn note_bytes(&mut self, id: &str, bytes: &[u8]) {
         if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == id) {
-            grant.image = is_image(bytes);
+            grant.image = Some(is_image(bytes));
+        }
+    }
+
+    /// A successful read spends one use. An unlimited grant stays unlimited.
+    pub fn spend(&mut self, id: &str) {
+        if let Some(held) = self.grants.iter_mut().find(|grant| grant.id == id) {
+            if let Some(left) = held.uses_left.as_mut() {
+                *left = left.saturating_sub(1);
+            }
+        }
+    }
+
+    /// `spent`, `expired`, or `missing`. A live grant is `None`.
+    fn refusal(&self, id: &str) -> Option<&'static str> {
+        let Some(held) = self.grants.iter().find(|grant| grant.id == id) else {
+            return Some("missing");
+        };
+        if held.uses_left == Some(0) {
+            return Some("spent");
+        }
+        if held.expires_at_ms.is_some_and(|exp| wall_ms() >= exp) {
+            return Some("expired");
+        }
+        None
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Revokes every grant this guest holds and bumps [`Self::epoch`].
+    /// A stop uses [`Self::clear`] instead, which closes the book.
+    pub fn revoke_all_held(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let ids: Vec<String> = self.grants.iter().map(|grant| grant.id.clone()).collect();
+        for id in ids {
+            self.revoke(&id);
         }
     }
 
@@ -164,20 +232,17 @@ impl GrantBook {
         {
             return;
         }
+        // A change moves the epoch. A repeated revoke does not, so a late
+        // event cannot refuse a grant requested after the real change.
+        self.epoch = self.epoch.wrapping_add(1);
         if let Some(pos) = held {
             self.grants.remove(pos);
         }
         elastos_frame_rules::push_revoke(&mut self.revoked, &mut self.dropped, id);
     }
 
-    pub fn due(&self, now_ms: u64) -> Vec<String> {
-        self.grants
-            .iter()
-            .filter(|grant| grant.expires_at_ms.is_some_and(|at| now_ms >= at))
-            .map(|grant| grant.id.clone())
-            .collect()
-    }
-
+    /// Drops every grant this guest holds, including the revoked ids. A stop
+    /// does this. A revoke of one grant does not.
     pub fn clear(&mut self) {
         self.grants.clear();
         self.revoked.clear();
@@ -185,39 +250,41 @@ impl GrantBook {
         self.closed = true;
     }
 
-    /// A revoked, forgotten, or closed grant cannot back a read.
+    /// A revoked, forgotten, or closed grant cannot back a read. An id that
+    /// is not one of the grants this guest holds cannot either, including an
+    /// id that has fallen out of the dropped ring.
     pub fn blocks_read(&self, id: &str) -> bool {
-        self.closed
-            || self.revoked.iter().any(|kept| kept == id)
-            || self.dropped.iter().any(|kept| kept == id)
+        self.closed || self.refusal(id).is_some()
     }
 
-    /// The same refusal as a revoked, dropped, or expired grant on a read.
-    /// A grant this book does not hold yet has no expiry here, so the first
-    /// read still reaches the bridge. Today's read grants carry no expiry.
-    pub fn read_refusal(&self, id: &str, now_ms: u64) -> Option<String> {
-        let expires_at_ms = self
-            .grants
-            .iter()
-            .find(|grant| grant.id == id)
-            .and_then(|grant| grant.expires_at_ms);
-        elastos_frame_rules::read_refusal(id, &self.revoked, &self.dropped, expires_at_ms, now_ms)
-    }
-
-    /// A read grant for `resource` that a finished read marked as an image,
-    /// still held, and not past its own expiry. A closed book has none.
-    /// Today's grants carry no expiry, so they stay until revoke.
-    pub fn live_picture(&self, resource: &str, now_ms: u64) -> Option<String> {
-        if self.closed || resource.is_empty() {
-            return None;
+    /// A live guest still uses this grant: it is held and unexpired.
+    /// Spending its last use does not end that. Revoke, eviction, expiry, or a
+    /// closed book does. A presented image and an open WindowRead use this.
+    pub fn holds_unexpired(&self, id: &str) -> bool {
+        if self.closed {
+            return false;
         }
-        self.grants.iter().find_map(|grant| {
-            let live = grant.resource == resource
-                && grant.image
-                && grant.actions.iter().any(|action| action == "read")
-                && grant.expires_at_ms.is_none_or(|at| now_ms < at);
-            live.then(|| grant.id.clone())
-        })
+        let Some(held) = self.grants.iter().find(|grant| grant.id == id) else {
+            return false;
+        };
+        held.expires_at_ms.is_none_or(|exp| wall_ms() < exp)
+    }
+
+    /// A presented image stays while [`Self::holds_unexpired`] is true.
+    pub fn blocks_presented_image(&self, id: &str) -> bool {
+        !self.holds_unexpired(id)
+    }
+
+    /// `id` still backs a picture of `resource`: held unexpired, with read,
+    /// for that resource, and no finished read of it found other bytes.
+    pub fn backs_picture(&self, id: &str, resource: &str) -> bool {
+        self.holds_unexpired(id)
+            && self.grants.iter().any(|grant| {
+                grant.id == id
+                    && grant.resource == resource
+                    && grant.image != Some(false)
+                    && grant.actions.iter().any(|action| action == "read")
+            })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -345,14 +412,13 @@ fn check_block(
         Block::Rule => Ok(Block::Rule),
         Block::Image { grant, alt, .. } => {
             count_text(&alt, counts)?;
-            let (resource, expires_at_ms) = image_grant(&grant, book, now_ms)?;
+            let resource = image_grant(&grant, book, now_ms)?;
             count_text(&resource, counts)?;
             Ok(Block::Image {
                 grant,
                 alt,
                 resource,
                 empty: false,
-                expires_at_ms,
             })
         }
     }
@@ -395,16 +461,15 @@ fn count_text(text: &str, counts: &mut Counts) -> Result<(), PresentError> {
     Ok(())
 }
 
-fn image_grant(
-    grant: &str,
-    book: &GrantBook,
-    now_ms: u64,
-) -> Result<(String, Option<u64>), PresentError> {
+fn image_grant(grant: &str, book: &GrantBook, now_ms: u64) -> Result<String, PresentError> {
     let found = book.grants.iter().find(|item| item.id == grant);
+    if found.is_some_and(|item| item.uses_left == Some(0)) {
+        return Err(PresentError::Denied(format!("{grant} is spent")));
+    }
     let held = found.map(|item| elastos_frame_rules::ImageGrant {
         resource: item.resource.as_str(),
         read: item.actions.iter().any(|action| action == "read"),
-        image: item.image,
+        image: item.image != Some(false),
         expires_at_ms: item.expires_at_ms,
     });
     if let Some(refusal) =
@@ -416,7 +481,7 @@ fn image_grant(
         });
     }
     let found = found.expect("a grant that passed");
-    Ok((found.resource.clone(), found.expires_at_ms))
+    Ok(found.resource.clone())
 }
 
 /// The named place stays. The picture is gone.
@@ -429,36 +494,6 @@ pub fn blank_grant(frame: &mut Frame, grant: &str) -> bool {
         }
     });
     hit
-}
-
-/// An image whose grant time has passed becomes a named empty place.
-pub fn blank_expired(frame: &mut Frame, now_ms: u64) -> Vec<String> {
-    let mut due = Vec::new();
-    fn walk(nodes: &mut [Block], now_ms: u64, due: &mut Vec<String>) {
-        for node in nodes {
-            match node {
-                Block::List { items, .. } => {
-                    for item in items {
-                        if let Item::Blocks(nested) = item {
-                            walk(nested, now_ms, due);
-                        }
-                    }
-                }
-                Block::Image {
-                    grant,
-                    empty,
-                    expires_at_ms,
-                    ..
-                } if expires_at_ms.is_some_and(|at| now_ms >= at) && !*empty => {
-                    *empty = true;
-                    due.push(grant.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    walk(&mut frame.nodes, now_ms, &mut due);
-    due
 }
 
 fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
@@ -477,20 +512,51 @@ fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
     }
 }
 
-/// The frame still shows `resource` as a picture.
-pub fn shows_picture(nodes: &[Block], resource: &str) -> bool {
-    !resource.is_empty()
-        && nodes.iter().any(|node| match node {
-            Block::Image {
-                resource: named,
-                empty,
-                ..
-            } => !empty && named == resource,
-            Block::List { items, .. } => items.iter().any(
-                |item| matches!(item, Item::Blocks(nested) if shows_picture(nested, resource)),
-            ),
-            _ => false,
-        })
+/// The grant id of a picture the frame still shows for `resource`. An
+/// empty place names none.
+pub fn presented_image_grant<'a>(nodes: &'a [Block], resource: &str) -> Option<&'a str> {
+    if resource.is_empty() {
+        return None;
+    }
+    nodes.iter().find_map(|node| match node {
+        Block::Image {
+            grant,
+            resource: named,
+            empty: false,
+            ..
+        } if named == resource => Some(grant.as_str()),
+        Block::List { items, .. } => items.iter().find_map(|item| match item {
+            Item::Blocks(nested) => presented_image_grant(nested, resource),
+            Item::Spans(_) => None,
+        }),
+        _ => None,
+    })
+}
+
+/// Each picture's grant and resource, once each, in document order.
+pub fn image_grants(frame: &Frame) -> Vec<(String, String)> {
+    let mut grants: Vec<(String, String)> = Vec::new();
+    fn walk(nodes: &[Block], grants: &mut Vec<(String, String)>) {
+        for node in nodes {
+            match node {
+                Block::List { items, .. } => {
+                    for item in items {
+                        if let Item::Blocks(nested) = item {
+                            walk(nested, grants);
+                        }
+                    }
+                }
+                Block::Image {
+                    grant, resource, ..
+                } if grants.iter().all(|(id, _)| id != grant) => {
+                    grants.push((grant.clone(), resource.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(&frame.nodes, &mut grants);
+    grants
 }
 
 pub fn image_grant_ids(frame: &Frame) -> Vec<String> {
@@ -746,17 +812,6 @@ fn clean_item(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
     Some(json!({ "blocks": nested }))
 }
 
-/// Wall time when the test clock is unset. `0` on the provider clock means this.
-pub fn host_now(set: u64) -> u64 {
-    if set != 0 {
-        return set;
-    }
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,7 +848,7 @@ mod tests {
             "read",
         );
         book.note_bytes("g-text", b"note");
-        book.hold_until("g-old", photo, "read", Some(5));
+        book.hold_limited("g-old", photo, "read", None, Some(5));
         book.note_bytes("g-old", b"\x89PNG\r\n\x1a\n");
         let now = 10;
         let show = present_blocks(vec![Block::image("g1", "")], &book, now).unwrap();
@@ -822,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn revoke_and_expiry_leave_a_named_empty_place() {
+    fn a_revoke_leaves_a_named_empty_place() {
         let mut frame = Frame {
             nodes: vec![
                 Block::text("stay"),
@@ -831,7 +886,6 @@ mod tests {
                     alt: "a cat".into(),
                     resource: "localhost://Users/self/Pictures/a.png".into(),
                     empty: false,
-                    expires_at_ms: Some(10),
                 },
             ],
         };
@@ -850,15 +904,113 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(frame.nodes[0], Block::text("stay"));
-        frame.nodes[1] = Block::Image {
-            grant: "g1".into(),
-            alt: "a cat".into(),
-            resource: "localhost://Users/self/Pictures/a.png".into(),
-            empty: false,
-            expires_at_ms: Some(10),
-        };
-        assert_eq!(blank_expired(&mut frame, 10), vec!["g1".to_string()]);
-        assert!(matches!(frame.nodes[1], Block::Image { empty: true, .. }));
+        assert_eq!(
+            presented_image_grant(&frame.nodes, "localhost://Users/self/Pictures/a.png"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_second_hold_keeps_the_earlier_expiry() {
+        let mut book = GrantBook::default();
+        let photo = "localhost://Users/self/Pictures/a.png";
+        assert!(book.hold("g1", photo, "read"));
+        assert!(book.hold_limited("g1", photo, "read", None, Some(1)));
+        assert!(book.blocks_read("g1"), "the tighter expiry applies");
+        assert!(book.hold("g1", photo, "read"));
+        assert!(
+            book.blocks_read("g1"),
+            "a later open hold does not clear it"
+        );
+    }
+
+    #[test]
+    fn a_repeat_revoke_does_not_move_the_epoch() {
+        let mut book = GrantBook::default();
+        book.hold("g1", "localhost://Local/a", "read");
+        book.revoke("g1");
+        let epoch = book.epoch();
+        book.revoke("g1");
+        book.revoke("g1");
+        assert_eq!(book.epoch(), epoch, "a repeated revoke changes nothing");
+        book.hold("g2", "localhost://Local/b", "read");
+        book.revoke("g2");
+        assert_ne!(book.epoch(), epoch, "a held grant still moves the epoch");
+        let again = book.epoch();
+        book.revoke("never-held");
+        assert_ne!(book.epoch(), again, "a new id is a change");
+        let parked = book.epoch();
+        book.revoke("never-held");
+        assert_eq!(book.epoch(), parked);
+        book.revoke("drop-0");
+        for n in 1..=32 {
+            book.revoke(&format!("drop-{n}"));
+        }
+        let parked = book.epoch();
+        book.revoke("drop-0");
+        assert_eq!(
+            book.epoch(),
+            parked,
+            "an id already in the dropped ring is not a change"
+        );
+    }
+
+    #[test]
+    fn a_spent_grant_still_backs_a_presented_image() {
+        let mut book = GrantBook::default();
+        book.hold_limited(
+            "once",
+            "localhost://Users/self/Pictures/a.png",
+            "read",
+            Some(1),
+            None,
+        );
+        book.spend("once");
+        assert!(book.blocks_read("once"), "the last use is spent");
+        assert!(
+            book.holds_unexpired("once"),
+            "holds_unexpired is the one hold rule"
+        );
+        assert!(
+            !book.blocks_presented_image("once"),
+            "spending the last use keeps the presented image"
+        );
+        book.hold_limited(
+            "old",
+            "localhost://Users/self/Pictures/a.png",
+            "read",
+            None,
+            Some(1),
+        );
+        assert!(
+            book.blocks_presented_image("old"),
+            "an expired grant drops it"
+        );
+        book.revoke("once");
+        assert!(
+            book.blocks_presented_image("once"),
+            "a revoke drops the presented image"
+        );
+    }
+
+    #[test]
+    fn an_id_that_left_the_dropped_ring_still_blocks_a_read() {
+        let mut book = GrantBook::default();
+        for n in 0..(MAX_HELD_GRANTS + elastos_frame_rules::MAX_REVOKED + 1) {
+            book.hold(
+                &format!("g{n}"),
+                "localhost://Users/self/Pictures/a.png",
+                "read",
+            );
+        }
+        assert!(
+            book.dropped.iter().all(|id| id != "g0"),
+            "g0 has left the dropped ring"
+        );
+        assert!(
+            book.blocks_read("g0"),
+            "an id that is not a held grant cannot be read"
+        );
     }
 
     #[test]
@@ -1048,7 +1200,6 @@ mod tests {
                     alt: "a cat".into(),
                     resource: String::new(),
                     empty: false,
-                    expires_at_ms: None,
                 },
             ],
             &book,
@@ -1100,9 +1251,12 @@ mod tests {
         let many = "[".repeat(16 * 1024);
         assert!(accept_frame(many.as_bytes(), usize::MAX).is_empty());
         let read_err = crate::providers::bus2_stream::read_cap(many.as_bytes()).unwrap_err();
-        assert!(read_err.contains("not JSON"), "{read_err}");
+        assert!(read_err.contains("over 256"), "{read_err}");
         let deep_read = crate::providers::bus2_stream::read_cap(deep.as_bytes()).unwrap_err();
-        assert!(deep_read.contains("not JSON"), "{deep_read}");
+        assert!(deep_read.contains("over 256"), "{deep_read}");
+        let nested = "[".repeat(100);
+        let nested_read = crate::providers::bus2_stream::read_cap(nested.as_bytes()).unwrap_err();
+        assert!(nested_read.contains("depth cap"), "{nested_read}");
         let wide: Vec<_> = (0..1000).map(|_| json!({ "kind": "rule" })).collect();
         assert!(accept_frame(
             &serde_json::to_vec(&json!({ "nodes": wide })).unwrap(),

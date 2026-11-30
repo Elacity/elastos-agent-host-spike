@@ -284,6 +284,29 @@ async fn start(
     .await
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unknown_steps_reach_the_owner() {
+    let world = world().await;
+    let session = "session-unknown-hop";
+    let request = "request-unknown-hop";
+    world
+        .runtime
+        .runtime
+        .remember_unknown_for_test(session, &world.agent_a, request);
+    let (status, body) = stop(&world, &world.admin, &world.agent_a).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let named = parsed["unknown"]
+        .as_array()
+        .and_then(|steps| steps.first())
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(named["session_id"], session, "{body}");
+    assert_eq!(named["request_id"], request, "{body}");
+    assert_eq!(named["outcome"], "unknown", "{body}");
+}
+
 async fn stop(world: &World, person: &Person, agent_id: &str) -> (StatusCode, String) {
     call(
         &world.app,
@@ -487,6 +510,7 @@ async fn serve_runtime(data: &std::path::Path) -> RuntimeHost {
         addr: "127.0.0.1:0".to_string(),
         capsule_dir: None,
         data_dir: Some(data.to_path_buf()),
+        local_apps_dir: Some(data.to_path_buf()),
         tls_config: None,
         supervisor: None,
         ready_tx: None,
@@ -1361,5 +1385,31 @@ async fn stop_that_does_not_end_says_stopping_and_start_is_refused() {
             && after_stop == 1
             && after_start == 1,
         "today Stop says stopped and Start adds a session: runtime {runtime_status} {runtime_body}; gateway {gateway_status} {gateway_body}; after stop {after_stop}; start {start_status} {start_body}; after start {after_start}"
+    );
+}
+
+/// A second Start while this agent has a live row is the running refusal.
+/// The planted row stays the one live row.
+#[tokio::test]
+async fn a_second_start_is_agent_already_running() {
+    let world = world().await;
+    let agent = world.agent_a.clone();
+    world
+        .runtime
+        .runtime
+        .plant_open_agent_stop_for_test(&agent, "session-held")
+        .await;
+    let before = live_principal(&live(&world).await, &agent);
+    let token = step_up(&world.app, &world.admin, &agent).await;
+    let (status, body) = start(&world, &world.admin, &agent, &token).await;
+    let after = live_principal(&live(&world).await, &agent);
+    let json: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        status == StatusCode::CONFLICT
+            && json["code"] == "agent_already_running"
+            && json["reason"] == "this agent is already running"
+            && before == 1
+            && after == 1,
+        "a second start was not the running refusal: {status} {body} before={before} after={after}"
     );
 }

@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::pin::Pin;
 #[cfg(test)]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex, OnceLock,
 };
 use std::task::{Context, Poll};
@@ -30,9 +30,11 @@ use elastos_guest::{
     runtime::{ResponseEnvelope, RuntimeRequest, RuntimeResponse},
 };
 
+use crate::providers::bus2_ui::{Block, Frame};
 use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider};
 
-use super::BridgeHostcall;
+type HostAnswer = std::result::Result<String, String>;
+use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridgeLeg};
 
 bindgen!({
     path: "../../wit",
@@ -59,6 +61,10 @@ const COMPONENT_COMPILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// One deadline tick. Wasmtime calls this the engine "epoch"; this code says
 /// "tick", because "epoch" already names the capability revocation epoch.
 const DEADLINE_TICK: Duration = Duration::from_millis(10);
+/// Shortest positive sleep. The guest clock is whole milliseconds, so a 1 ms
+/// loop parks for at least this long: the thread yields, and the bucket
+/// refills for that parked time.
+const V2_SLEEP_FLOOR: Duration = Duration::from_millis(1);
 /// How long one activation's own code may run. Time inside Bus calls is not
 /// counted, so a run that waits on the Runtime is not ended for waiting.
 /// Two things this is not: it is not exact (a ticker thread that is starved
@@ -72,9 +78,17 @@ const COMPONENT_RUN_DEADLINE: Duration = Duration::from_secs(10);
 const V2_STOP_GRACE: Duration = Duration::from_millis(200);
 #[cfg(test)]
 const V2_STOP_GRACE: Duration = Duration::from_millis(20);
-/// Every blocking bridge call and the invoke trailer. The guest thread waits
-/// this long, then the call is named a timeout. A stop joins within this too.
+/// Every v2 read and every v2 bridge call that is not a person's approval.
+/// The guest waits this long, then the call is a timeout. A stop joins within
+/// this too. Host code that blocks cannot be cut, the same limit
+/// `COMPONENT_RUN_DEADLINE` carries: the timeout lands on the next yield.
 const V2_HOST_DEADLINE: Duration = Duration::from_secs(2);
+/// How long the frame route's client waits. A frame read that cannot check
+/// the book in this time answers empty, never the stored frame.
+pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
+/// A person's approval. The bridge polls the shell for 30 s; this is that
+/// same limit, so an answer inside it still reaches the guest.
+const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
 #[cfg(test)]
@@ -92,6 +106,49 @@ const V2_RESIDENT_CAP: usize = 8;
 const ENDING_FUEL_EXHAUSTED: &str = "fuel-exhausted";
 /// The named ending of a run that a stop request ended.
 const ENDING_STOPPED: &str = "stopped";
+
+/// A test blocks one thread here and releases it from another.
+#[cfg(test)]
+pub struct TestGate {
+    entered: Mutex<bool>,
+    enter: Condvar,
+    release: Mutex<bool>,
+    go: Condvar,
+}
+
+#[cfg(test)]
+impl TestGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Mutex::new(false),
+            enter: Condvar::new(),
+            release: Mutex::new(false),
+            go: Condvar::new(),
+        })
+    }
+
+    fn wait(&self) {
+        let mut entered = self.entered.lock().expect("gate");
+        *entered = true;
+        self.enter.notify_all();
+        drop(entered);
+        let guard = self.release.lock().expect("gate");
+        let _guard = self.go.wait_while(guard, |open| !*open).expect("gate");
+    }
+
+    pub fn entered(&self) {
+        let guard = self.entered.lock().expect("gate");
+        let _guard = self
+            .enter
+            .wait_while(guard, |entered| !*entered)
+            .expect("gate");
+    }
+
+    pub fn open(&self) {
+        *self.release.lock().expect("gate") = true;
+        self.go.notify_all();
+    }
+}
 
 struct ComponentActivation {
     engine: Engine,
@@ -116,12 +173,45 @@ struct ComponentActivation {
     /// The one join of this guest's worker. A later stop waits on it and does
     /// not free the slot while the worker has not ended.
     join: Option<Arc<V2Join>>,
+    /// The join is stored and this slot counts toward the cap, before status
+    /// is Running. Set under the start lock, before that lock is dropped.
+    starting: bool,
     /// How long a stop waits for that join before it answers "still running".
     join_bound: Duration,
+    /// Wakes one clock sleep. Stop and cancel store the flag, then notify.
+    wake: Arc<tokio::sync::Notify>,
+    /// Set for the wait inside `sleep-until`. A test reads it.
+    #[cfg(test)]
+    in_clock_sleep: Arc<AtomicBool>,
+    /// Records a clock timer reaching its deadline, for cancellation tests.
+    #[cfg(test)]
+    clock_sleep_completed: Arc<AtomicBool>,
+    /// The test asks the next join to skip spawning its owner thread.
+    #[cfg(test)]
+    refuse_join_owner: bool,
+    /// The test holds start here until it has the task, before the worker is published.
+    #[cfg(test)]
+    publish_gate: Option<Arc<TestGate>>,
+    #[cfg(feature = "test-fixtures")]
+    publish_hold: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    #[cfg(test)]
+    attach_gate: Option<Arc<TestGate>>,
+    /// The test holds a natural exit here after the worker has signalled done.
+    #[cfg(test)]
+    exit_gate: Option<Arc<TestGate>>,
+    /// Present waits here while it still holds the book lock.
+    #[cfg(test)]
+    present_gate: Option<Arc<TestGate>>,
     #[cfg(test)]
     test_max_ticks: u64,
     #[cfg(test)]
     pending_read: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_wall_clock: bool,
+    /// After a host wait arms the deadline, sleep this many ms before the
+    /// guest runs. Proves an unburned tick is not charged.
+    #[cfg(test)]
+    host_deadline_tail_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Grants this activation's guest already holds. `capabilities.request`
     /// on the v1 seam and a successful v2 read record them. Present reads
     /// the record and does not ask for a new grant.
@@ -200,6 +290,10 @@ struct V2RunControl {
     fuel_slice: u64,
     #[cfg(test)]
     pending_read: Arc<AtomicBool>,
+    #[cfg(test)]
+    wall_clock: bool,
+    #[cfg(test)]
+    delivered_ticks: Option<Arc<Mutex<Vec<u64>>>>,
 }
 
 /// What a sealed component gets for any call to the bridge.
@@ -207,6 +301,11 @@ pub const SEALED_BRIDGE: &str = "this capsule was started with no authority: it 
 
 /// The start error of an activation whose stop interrupted its start function.
 pub const STOPPED_BEFORE_RUN: &str = "component was stopped before its run began";
+/// A v2 start that a stop interrupted before the guest was published.
+pub const STOPPED_DURING_START: &str = "v2 guest was stopped before it was published";
+/// A v2 start task that ended without answering. No stop was requested.
+const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
+const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
     /// A sealed activation's call to the bridge is refused here, before any
@@ -228,6 +327,14 @@ struct ComponentState {
     ended_by_stop: bool,
     /// The v2 activation's cancel flag. v1 leaves this unset.
     cancel_requested: Arc<AtomicBool>,
+    /// Wakes a v2 clock sleep. v1 does not wait on it.
+    wake: Arc<tokio::sync::Notify>,
+    /// Set while a v2 clock sleep is waiting.
+    #[cfg(test)]
+    in_clock_sleep: Arc<AtomicBool>,
+    /// Records a clock timer reaching its deadline, for cancellation tests.
+    #[cfg(test)]
+    clock_sleep_completed: Arc<AtomicBool>,
     /// The v2 token bucket. v1 has none.
     fuel_bucket: Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
     /// v2's own limiter. v1 keeps [`ComponentState::limits`].
@@ -238,27 +345,17 @@ struct ComponentState {
     frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
     /// This guest's provider budget. Guests of one provider share it.
     reads: Arc<super::bus2_stream::ReadBudget>,
-    /// The one sender for this guest. `stop` takes it after the closing
-    /// events, so the stream ends and the guest can finish.
-    ui_events: Arc<Mutex<Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>>>,
-    /// Shared with the provider. `0` means wall time.
-    ui_now: Arc<AtomicU64>,
-}
-
-/// How a stored frame tells its guest that a grant ended.
-#[derive(Clone)]
-struct UiPipe {
-    events: Arc<Mutex<Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>>>,
-    grants: Arc<Mutex<crate::providers::bus2_ui::GrantBook>>,
-}
-
-fn send_ui_event(
-    slot: &Mutex<Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>>,
-    event: v2::elastos::bus::types::Event,
-) {
-    if let Some(sender) = slot.lock().expect("events").as_ref() {
-        let _ = sender.send(event);
-    }
+    /// v2 bridge. Awaited on the guest runtime. v1 leaves this empty.
+    async_hostcall: Option<BridgeHostcallAsync>,
+    /// Present pauses here while it still holds the book lock.
+    #[cfg(test)]
+    present_gate: Option<Arc<TestGate>>,
+    /// See [`ComponentActivation::host_deadline_tail_ms`].
+    #[cfg(test)]
+    host_deadline_tail_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The guest's event stream, weakly: the first stored frame says
+    /// `opened`. It does not keep the stream open after stop drops it.
+    ui_events: Option<mpsc::WeakUnboundedSender<v2::elastos::bus::types::Event>>,
 }
 
 /// The host's copy of one presented frame. The principal is the caller the
@@ -279,24 +376,44 @@ pub struct ComponentProvider {
     #[cfg(test)]
     endings: Arc<RwLock<HashMap<CapsuleId, String>>>,
     bus_hostcall: std::sync::RwLock<Option<BridgeHostcall>>,
+    bus_hostcall_async: std::sync::RwLock<Option<BridgeHostcallAsync>>,
+    /// Revoke-all pauses here before it sweeps live guests.
+    #[cfg(test)]
+    revoke_gate: Mutex<Option<Arc<TestGate>>>,
     bridge_principals: Arc<RwLock<HashMap<CapsuleId, Option<String>>>>,
     frames: Arc<Mutex<HashMap<String, StoredFrame>>>,
-    /// The guest's event sender and grant book, so a paint can tell the guest
-    /// that an image grant expired without taking the async instance lock.
-    ui_pipes: Arc<Mutex<HashMap<String, UiPipe>>>,
-    /// `0` means wall time. A test stores the instant it wants expiry to use.
-    ui_now: Arc<AtomicU64>,
+    /// Test only: a frame read waits this long instead of the route deadline.
+    #[cfg(test)]
+    frame_read_bound: Mutex<Option<Duration>>,
     read_budget: Arc<super::bus2_stream::ReadBudget>,
     compile_slot: Arc<Semaphore>,
     /// Test only: holds the next compile job just after its worker has taken
     /// the compile slot, so a test can act while a compile is in progress.
     #[cfg(test)]
     worker_gate: std::sync::Mutex<Option<tests::WorkerGate>>,
-    #[cfg(test)]
-    panic_next_v2: AtomicBool,
+    /// The next v2 start task panics. Tests and the server's fixture feature set it.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub panic_next_v2: AtomicBool,
     /// v2 guest threads that have entered their run and not left it.
     #[cfg(test)]
     threads_live: Arc<AtomicUsize>,
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+pub struct TestingOpenRead {
+    window: crate::providers::bus2_stream::WindowRead,
+    trailer: tokio::sync::oneshot::Receiver<std::result::Result<(), String>>,
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl TestingOpenRead {
+    pub fn pull(&mut self, n: usize) -> Option<Vec<u8>> {
+        self.window.pull(n)
+    }
+
+    pub fn trailer(&mut self) -> Option<std::result::Result<(), String>> {
+        self.trailer.try_recv().ok()
+    }
 }
 
 impl ComponentProvider {
@@ -306,17 +423,20 @@ impl ComponentProvider {
             #[cfg(test)]
             endings: Arc::new(RwLock::new(HashMap::new())),
             bus_hostcall: std::sync::RwLock::new(None),
+            bus_hostcall_async: std::sync::RwLock::new(None),
+            #[cfg(test)]
+            revoke_gate: Mutex::new(None),
             bridge_principals: Arc::new(RwLock::new(HashMap::new())),
             frames: Arc::new(Mutex::new(HashMap::new())),
-            ui_pipes: Arc::new(Mutex::new(HashMap::new())),
-            ui_now: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            frame_read_bound: Mutex::new(None),
             read_budget: super::bus2_stream::ReadBudget::new(),
             // One compile at a time: a burst of loads queues instead of
             // starting competing compiler jobs.
             compile_slot: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             worker_gate: std::sync::Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-fixtures"))]
             panic_next_v2: AtomicBool::new(false),
             #[cfg(test)]
             threads_live: Arc::new(AtomicUsize::new(0)),
@@ -327,36 +447,170 @@ impl ComponentProvider {
         *self.bus_hostcall.write().unwrap() = Some(hostcall);
     }
 
-    /// The frame stored for `id` when `caller` is the principal who presented
-    /// it. A different person or app gets nothing. `None` matches a guest that
-    /// ran with no principal.
-    pub fn read_v2_frame(
+    /// v2 awaits this future on the guest runtime. No thread is started for the call.
+    pub fn set_bus_hostcall_async(&self, hostcall: BridgeHostcallAsync) {
+        *self.bus_hostcall_async.write().unwrap() = Some(hostcall);
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub async fn testing_hold_publish(
+        &self,
+        id: &elastos_common::CapsuleId,
+    ) -> Arc<(tokio::sync::Notify, tokio::sync::Notify)> {
+        let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        if let Some(instance) = self.instances.write().await.get_mut(id) {
+            instance.publish_hold = Some(hold.clone());
+        }
+        hold
+    }
+
+    /// Records `grant` on a loaded guest. A test uses this before the guest runs.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn testing_hold_grant(
+        &self,
+        id: &CapsuleId,
+        grant: &str,
+        resource: &str,
+        action: &str,
+    ) {
+        if let Some(instance) = self.instances.read().await.get(id) {
+            instance
+                .grants
+                .lock()
+                .expect("grant book")
+                .hold(grant, resource, action);
+        }
+    }
+
+    /// True when a live guest for `id` still holds `grant` unexpired in its
+    /// GrantBook. A spent once grant still counts while the book holds it.
+    pub async fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
+        let book = {
+            let instances = self.instances.read().await;
+            instances.get(id).map(|instance| instance.grants.clone())
+        };
+        let Some(book) = book else {
+            return false;
+        };
+        let held = book.lock().expect("grant book").holds_unexpired(grant);
+        held
+    }
+
+    /// Revokes every grant on every live v2 guest and drops that guest's frame.
+    /// Lock order is the book, then the frames. A grant recorded before this
+    /// sweep, including one recorded while the sweep waited, is included.
+    pub async fn deliver_revoke_all(&self) {
+        #[cfg(test)]
+        if let Some(gate) = self.revoke_gate.lock().expect("revoke gate").clone() {
+            gate.wait();
+        }
+        let guests: Vec<(String, Arc<Mutex<crate::providers::bus2_ui::GrantBook>>)> = {
+            let instances = self.instances.read().await;
+            instances
+                .iter()
+                .filter(|(_, instance)| {
+                    instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+                })
+                .map(|(id, instance)| (id.0.clone(), instance.grants.clone()))
+                .collect()
+        };
+        for (id, book) in guests {
+            let mut book = book.lock().expect("grant book");
+            book.revoke_all_held();
+            self.frames.lock().expect("frames").remove(&id);
+        }
+    }
+
+    /// The frame for `id` when `caller` presented it and the guest's book
+    /// still allows it. The wait is [`V2_FRAME_ROUTE_DEADLINE`], the frame
+    /// route's own deadline. On that deadline the answer is empty, never the
+    /// stored frame. A closed book answers nothing, text included. A frame
+    /// stored with no guest is not returned: the route calls this, and only
+    /// a live guest has a book to check.
+    pub async fn read_v2_frame(
         &self,
         caller: Option<&str>,
         id: &str,
     ) -> Option<crate::providers::bus2_ui::Frame> {
-        let now = crate::providers::bus2_ui::host_now(self.ui_now.load(Ordering::Acquire));
-        let (frame, due) = {
-            let mut frames = self.frames.lock().expect("frames");
-            let stored = frames.get_mut(id)?;
+        let bound = {
+            #[cfg(test)]
+            {
+                self.frame_read_bound
+                    .lock()
+                    .expect("frame bound")
+                    .unwrap_or(V2_FRAME_ROUTE_DEADLINE)
+            }
+            #[cfg(not(test))]
+            {
+                V2_FRAME_ROUTE_DEADLINE
+            }
+        };
+        let book = tokio::time::timeout(bound, self.instances.read())
+            .await
+            .ok()
+            .and_then(|instances| {
+                instances
+                    .get(&elastos_common::CapsuleId::new(id))
+                    .map(|instance| instance.grants.clone())
+            })?;
+        // Book, then frames: the same order as stop, forget, and the exit task.
+        let book = book.lock().expect("grant book");
+        if book.closed {
+            return None;
+        }
+        let stored = {
+            let frames = self.frames.lock().expect("frames");
+            let stored = frames.get(id)?;
             if stored.principal.as_deref() != caller {
                 return None;
             }
-            let due = crate::providers::bus2_ui::blank_expired(&mut stored.frame, now);
-            (stored.frame.clone(), due)
+            stored.frame.clone()
         };
-        if !due.is_empty() {
-            if let Some(pipe) = self.ui_pipes.lock().expect("ui").get(id).cloned() {
-                for grant in due {
-                    notify_grant_revoked(&pipe, &grant);
-                }
+        // Authorised at present. Spending the last use on that present
+        // leaves the picture. Revoke, eviction, and expiry leave its named
+        // empty place. The other blocks stay.
+        let mut frame = stored;
+        for (grant, _) in crate::providers::bus2_ui::image_grants(&frame) {
+            if book.blocks_presented_image(&grant) {
+                crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
             }
         }
         Some(frame)
     }
 
-    /// Stores one frame so a same-process Home test can read it back.
-    /// A guest present is the production writer.
+    /// The grant behind the picture of `resource` that `app` shows `caller`
+    /// now: the grant id written on that picture, checked in that app's own
+    /// live book. A stopped app has no book. Another app's book is not used.
+    /// This returns the grant id only. It reads no bytes.
+    pub async fn presented_picture_grant(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        resource: &str,
+    ) -> Option<String> {
+        let book = {
+            let instances = self.instances.read().await;
+            instances
+                .get(&elastos_common::CapsuleId::new(app))
+                .map(|instance| instance.grants.clone())
+        }?;
+        // Book, then frames: the same order as revoke and stop.
+        let book = book.lock().expect("grant book");
+        let frames = self.frames.lock().expect("frames");
+        let stored = frames.get(app)?;
+        if stored.principal.as_deref() != caller {
+            return None;
+        }
+        let grant =
+            crate::providers::bus2_ui::presented_image_grant(&stored.frame.nodes, resource)?;
+        book.backs_picture(grant, resource)
+            .then(|| grant.to_string())
+    }
+
+    /// Stores one frame so a same-process test can read it back through a
+    /// live guest. A guest present is the production writer. This store does
+    /// not answer a read: [`Self::read_v2_frame`] requires that guest's book.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn testing_store_v2_frame(
         &self,
         id: &str,
@@ -372,55 +626,41 @@ impl ComponentProvider {
         );
     }
 
-    /// The grant for a picture `app` is showing, taken from that app's live
-    /// book. A stopped app has no book. Another app's book is not consulted.
-    /// This returns the grant id only. It does not return the bytes.
-    pub fn presented_picture_grant(
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn testing_open_read(
         &self,
-        caller: Option<&str>,
-        app: &str,
-        resource: &str,
-    ) -> Option<String> {
-        let grants = {
-            let pipes = self.ui_pipes.lock().expect("ui");
-            pipes.get(app).map(|pipe| pipe.grants.clone())
-        }?;
-        let now = crate::providers::bus2_ui::host_now(self.ui_now.load(Ordering::Acquire));
-        let shown = {
-            let frames = self.frames.lock().expect("frames");
-            let stored = frames.get(app)?;
-            if stored.principal.as_deref() != caller {
-                return None;
-            }
-            crate::providers::bus2_ui::shows_picture(&stored.frame.nodes, resource)
-        };
-        if !shown {
-            return None;
-        }
-        let found = grants
-            .lock()
-            .expect("grant book")
-            .live_picture(resource, now);
-        found
-    }
-
-    /// A test clock. `0` returns this provider to wall time.
-    pub fn testing_set_now_ms(&self, now_ms: u64) {
-        self.ui_now.store(now_ms, Ordering::Release);
+        id: &CapsuleId,
+        grant: &str,
+        bytes: &[u8],
+    ) -> Option<TestingOpenRead> {
+        let instances = self.instances.read().await;
+        let instance = instances.get(id)?;
+        let stop = instance.stop_requested.clone();
+        let cancel = instance.cancel_requested.clone();
+        let grants = instance.grants.clone();
+        drop(instances);
+        use crate::providers::bus2_stream::{ReadHold, WindowRead};
+        let hold = ReadHold::try_reserve(&self.read_budget, bytes.len())?;
+        let (tx, trailer) = tokio::sync::oneshot::channel();
+        let grant = grant.to_string();
+        let end = Arc::new(move || v2_read_stopped(&stop, &cancel, &grants, &grant));
+        let window = WindowRead::new(bytes.to_vec(), tx, hold).stop_when(end);
+        Some(TestingOpenRead { window, trailer })
     }
 
     /// Revokes `grant` in the guest's book and blanks a picture that names it,
     /// then tells the guest. The book changes here, not when the guest polls.
-    /// Lock order is the book, then the frames. The other blocks stay. A guest
-    /// that is not running still loses the picture.
+    /// Lock order is the book, then the frames. The other blocks stay.
     pub async fn deliver_grant_revoked(&self, id: &CapsuleId, grant: &str) -> Result<()> {
-        let book = {
+        let found = {
             let instances = self.instances.read().await;
-            instances.get(id).map(|instance| instance.grants.clone())
+            instances
+                .get(id)
+                .map(|instance| (instance.grants.clone(), instance.events.clone()))
         };
-        let Some(book) = book else {
+        let Some((book, sender)) = found else {
             // A stored frame can outlive the guest. Blank the picture even
-            // when the book is already gone.
+            // when the book is already gone. There is no book to lock.
             blank_named(&self.frames, &id.0, grant);
             tracing::warn!(capsule_id = %id, "grant revoke delivery had no guest");
             return Err(ElastosError::CapsuleNotFound(id.0.clone()));
@@ -430,11 +670,6 @@ impl ComponentProvider {
             book.revoke(grant);
             blank_named(&self.frames, &id.0, grant);
         }
-        let Some(pipe) = self.ui_pipes.lock().expect("ui").get(&id.0).cloned() else {
-            tracing::warn!(capsule_id = %id, "grant revoke delivery had no event stream");
-            return Ok(());
-        };
-        let sender = pipe.events.lock().expect("events").clone();
         let Some(sender) = sender else {
             tracing::warn!(capsule_id = %id, "grant revoke delivery had no event stream");
             return Ok(());
@@ -448,6 +683,25 @@ impl ComponentProvider {
             ));
         }
         Ok(())
+    }
+
+    /// The hostcall a dependent's tests call. This crate's tests compile it,
+    /// and so does `test-hooks`, which only a dev-dependency enables.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn call_bus_hostcall_for_test(
+        &self,
+        line: &str,
+        capsule_id: &str,
+        principal_id: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        let hostcall = self
+            .bus_hostcall
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .ok_or_else(|| "component bridge is not configured".to_string())?;
+        hostcall(line, capsule_id, principal_id)
     }
 
     pub async fn set_bridge_principal(&self, capsule_id: &CapsuleId, principal_id: Option<String>) {
@@ -480,24 +734,13 @@ impl ComponentProvider {
             let mut instances = self.instances.write().await;
             let Some(instance) = instances.get_mut(capsule_id) else {
                 drop(instances);
-                self.ui_pipes.lock().expect("ui").remove(&capsule_id.0);
                 self.frames.lock().expect("frames").remove(&capsule_id.0);
                 self.clear_bridge_principal(capsule_id).await;
                 return;
             };
+            raise_flag(&instance.stop_requested, &instance.wake);
             instance.grants.lock().expect("grant book").clear();
-            instance.stop_requested.store(true, Ordering::Release);
-            // The pipe holds a second sender. Drop it or the guest stays in
-            // the event stream and the join never finishes.
-            if let Some(pipe) = self
-                .ui_pipes
-                .lock()
-                .expect("ui")
-                .get(&capsule_id.0)
-                .cloned()
-            {
-                pipe.events.lock().expect("events").take();
-            }
+            self.frames.lock().expect("frames").remove(&capsule_id.0);
             drop(instance.events.take());
             let join = begin_v2_join(instance);
             if join.is_none() {
@@ -507,7 +750,6 @@ impl ComponentProvider {
         };
         self.clear_bridge_principal(capsule_id).await;
         let Some(join) = join else {
-            self.ui_pipes.lock().expect("ui").remove(&capsule_id.0);
             self.frames.lock().expect("frames").remove(&capsule_id.0);
             return;
         };
@@ -521,21 +763,27 @@ impl ComponentProvider {
             .unwrap_or(V2_HOST_DEADLINE);
         if wait_v2_join(join, bound).await {
             self.instances.write().await.remove(&id);
-            self.ui_pipes.lock().expect("ui").remove(&id.0);
             self.frames.lock().expect("frames").remove(&id.0);
         } else {
             tracing::error!(capsule_id = %id, "forget left a guest thread running");
         }
     }
 
-    /// Sets the fuel a v2 resident starts with. A caller does this before start.
-    pub async fn set_v2_fuel(&self, id: &CapsuleId, fuel: u64) -> Result<()> {
+    /// A long fuel budget, and when `v2` the stop path that removes a running
+    /// v2 entry. Server tests reach this through the `test-hooks` feature.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn prepare_stop_target_for_test(&self, id: &CapsuleId, v2: bool) -> bool {
         let mut instances = self.instances.write().await;
-        let instance = instances
-            .get_mut(id)
-            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
-        instance.v2_fuel = fuel;
-        Ok(())
+        let Some(entry) = instances.get_mut(id) else {
+            return false;
+        };
+        entry.fuel = u64::MAX;
+        entry.run_deadline = Duration::from_secs(30);
+        if v2 {
+            entry.status = CapsuleStatus::Running;
+            entry.manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        }
+        true
     }
 
     /// The one engine every v1 component in this process compiles and runs on.
@@ -741,11 +989,33 @@ impl ComponentProvider {
                 task: None,
                 worker: None,
                 join: None,
+                starting: false,
                 join_bound: V2_HOST_DEADLINE,
+                wake: Arc::new(tokio::sync::Notify::new()),
+                #[cfg(test)]
+                in_clock_sleep: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                clock_sleep_completed: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                refuse_join_owner: false,
+                #[cfg(test)]
+                publish_gate: None,
+                #[cfg(feature = "test-fixtures")]
+                publish_hold: None,
+                #[cfg(test)]
+                attach_gate: None,
+                #[cfg(test)]
+                exit_gate: None,
+                #[cfg(test)]
+                present_gate: None,
                 #[cfg(test)]
                 test_max_ticks: V2_TEST_EPOCH_TICKS,
                 #[cfg(test)]
                 pending_read: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                test_wall_clock: false,
+                #[cfg(test)]
+                host_deadline_tail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 grants: Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default())),
             },
         );
@@ -787,30 +1057,38 @@ impl ComponentProvider {
         let instance = entries
             .get_mut(&handle.id)
             .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
-        if instance.status != CapsuleStatus::Loading {
+        if instance.status != CapsuleStatus::Loading || instance.starting || instance.join.is_some()
+        {
             return Err(ElastosError::Compute(
                 "v2 component is already running".into(),
             ));
         }
         let reads = self.read_budget.clone();
-        let events = Arc::new(Mutex::new(Some(sender.clone())));
-        self.ui_pipes.lock().expect("ui").insert(
-            handle.id.0.clone(),
-            UiPipe {
-                events: events.clone(),
-                grants: instance.grants.clone(),
-            },
-        );
+        let async_hostcall = self.bus_hostcall_async.read().unwrap().clone();
+        #[cfg(test)]
+        let publish_gate = instance.publish_gate.clone();
+        #[cfg(feature = "test-fixtures")]
+        let publish_hold = instance.publish_hold.take();
+        #[cfg(test)]
+        let exit_gate = instance.exit_gate.clone();
         let state = ComponentState {
             sealed: instance.sealed,
             grants: instance.grants.clone(),
             frames,
             reads,
-            ui_events: events,
-            ui_now: self.ui_now.clone(),
             stop_requested: instance.stop_requested.clone(),
             cancel_requested: instance.cancel_requested.clone(),
-            run_deadline: instance.run_deadline,
+            wake: instance.wake.clone(),
+            async_hostcall,
+            #[cfg(test)]
+            in_clock_sleep: instance.in_clock_sleep.clone(),
+            #[cfg(test)]
+            clock_sleep_completed: instance.clock_sleep_completed.clone(),
+            #[cfg(test)]
+            present_gate: instance.present_gate.clone(),
+            #[cfg(test)]
+            host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
+            ui_events: Some(sender.downgrade()),
             ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
         };
         let (engine, component) = (instance.engine.clone(), instance.component.clone());
@@ -825,11 +1103,15 @@ impl ComponentProvider {
             fuel_slice: V2_FUEL_SLICE,
             #[cfg(test)]
             pending_read: instance.pending_read.clone(),
+            #[cfg(test)]
+            wall_clock: instance.test_wall_clock,
+            #[cfg(test)]
+            delivered_ticks: None,
         };
         let ending_cancel = control.cancel_requested.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fixtures"))]
         let panic_now = self.panic_next_v2.swap(false, Ordering::AcqRel);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-fixtures")))]
         let panic_now = false;
         let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
         #[cfg(test)]
@@ -862,11 +1144,11 @@ impl ComponentProvider {
                 #[cfg(test)]
                 let _live = LiveGuard(threads_live);
                 let task = rt.spawn(async move {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-fixtures"))]
                     if panic_now {
                         panic!("injected v2 task panic");
                     }
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, feature = "test-fixtures")))]
                     let _ = panic_now;
                     Self::run_v2(engine, component, state, receiver, control, ready_tx).await
                 });
@@ -879,6 +1161,11 @@ impl ComponentProvider {
                     Err(error) => format!("panicked: {error}"),
                 };
                 let _ = done_tx.send(ending);
+                // The natural-exit task joins this thread before it frees the slot.
+                #[cfg(test)]
+                if let Some(gate) = exit_gate {
+                    gate.wait();
+                }
             });
         let worker = match spawned_worker {
             Ok(worker) => worker,
@@ -887,29 +1174,82 @@ impl ComponentProvider {
                 if let Some(instance) = self.instances.write().await.remove(&handle.id) {
                     instance.grants.lock().expect("grant book").clear();
                 }
-                self.ui_pipes.lock().expect("ui").remove(&handle.id.0);
                 self.frames.lock().expect("frames").remove(&handle.id.0);
                 return Err(ElastosError::Compute(format!("v2 guest thread: {err}")));
             }
         };
+        // The join owns the worker before this lock is dropped. A second start
+        // sees `starting`, and a stop in the gap joins this thread.
+        let join = {
+            let instance = entries.get_mut(&handle.id).expect("entry");
+            #[cfg(test)]
+            let refuse_spawn = instance.refuse_join_owner;
+            #[cfg(test)]
+            let attach_gate = instance.attach_gate.clone();
+            let join = V2Join::prepare(
+                None,
+                Some(worker),
+                instance.cancel_requested.clone(),
+                instance.wake.clone(),
+                #[cfg(test)]
+                refuse_spawn,
+                #[cfg(test)]
+                attach_gate,
+            );
+            instance.join = Some(join.clone());
+            instance.starting = true;
+            join
+        };
+        drop(entries);
+        let abort = match abort_rx.await {
+            Ok(abort) => abort,
+            Err(_) => {
+                join.start();
+                let join_for_wait = join.clone();
+                let _ = tokio::task::spawn_blocking(move || join_for_wait.wait_finished()).await;
+                drop(join);
+                self.instances.write().await.remove(&handle.id);
+                return Err(ElastosError::Compute(
+                    "v2 guest thread ended before it started".into(),
+                ));
+            }
+        };
+        join.attach_task(abort.clone());
+        #[cfg(test)]
+        if let Some(gate) = publish_gate {
+            gate.wait();
+        }
+        #[cfg(feature = "test-fixtures")]
+        if let Some(hold) = publish_hold {
+            hold.0.notify_one();
+            hold.1.notified().await;
+        }
         {
+            let mut entries = self.instances.write().await;
             let Some(instance) = entries.get_mut(&handle.id) else {
                 drop(entries);
+                join.abort_task(&abort);
                 drop(sender);
-                let _ = worker.join();
-                return Err(ElastosError::Compute(
-                    "v2 guest was removed before its thread was stored".into(),
-                ));
+                return Err(ElastosError::Compute(STOPPED_DURING_START.into()));
             };
+            if instance
+                .join
+                .as_ref()
+                .is_some_and(|held| held.was_started())
+            {
+                drop(entries);
+                join.abort_task(&abort);
+                drop(sender);
+                return Err(ElastosError::Compute(STOPPED_DURING_START.into()));
+            }
+            instance.task = Some(abort);
+            instance.starting = false;
             instance.status = CapsuleStatus::Running;
             instance.events = Some(sender);
-            instance.worker = Some(worker);
         }
-        drop(entries);
 
         let id_for_end = handle.id.clone();
         let frames_for_end = self.frames.clone();
-        let pipes_for_end = self.ui_pipes.clone();
         tokio::spawn(async move {
             let ending = done_rx
                 .await
@@ -921,39 +1261,51 @@ impl ComponentProvider {
                 _ => ActivationOutcome::Trapped(ending.clone()),
             };
             let _ = outcome_tx.send(Some(outcome));
-            if let Some(instance) = instances.write().await.remove(&id_for_end) {
-                instance.grants.lock().expect("grant book").clear();
+            // Publish the join under the same lock that takes the worker.
+            // A stop that arrives here waits on that join, so the slot stays
+            // until the worker has been joined.
+            let (join, exit_owns_slot) = {
+                let mut held = instances.write().await;
+                match held.get_mut(&id_for_end) {
+                    Some(instance)
+                        if instance
+                            .join
+                            .as_ref()
+                            .is_none_or(|join| !join.was_started()) =>
+                    {
+                        // The book and the frame go before the join wait, so a
+                        // read during that wait does not answer the old frame.
+                        instance.grants.lock().expect("grant book").clear();
+                        frames_for_end.lock().expect("frames").remove(&id_for_end.0);
+                        (begin_v2_join(instance), true)
+                    }
+                    _ => (None, false),
+                }
+            };
+            if let Some(join) = join {
+                let _ = tokio::task::spawn_blocking(move || join.wait_finished()).await;
             }
-            pipes_for_end.lock().expect("ui").remove(&id_for_end.0);
-            frames_for_end.lock().expect("frames").remove(&id_for_end.0);
+            if exit_owns_slot {
+                instances.write().await.remove(&id_for_end);
+            }
             #[cfg(test)]
             endings.write().await.insert(id_for_end, ending);
         });
-
-        let abort = match abort_rx.await {
-            Ok(abort) => abort,
-            Err(_) => {
-                self.instances.write().await.remove(&handle.id);
-                self.ui_pipes.lock().expect("ui").remove(&handle.id.0);
-                return Err(ElastosError::Compute(
-                    "v2 guest thread ended before it started".into(),
-                ));
-            }
-        };
-        {
-            let mut entries = self.instances.write().await;
-            if let Some(instance) = entries.get_mut(&handle.id) {
-                instance.task = Some(abort);
-            } else {
-                abort.abort();
-            }
-        }
         match ready_rx.await {
             Ok(result) => result?,
             Err(_) => {
-                return Err(ElastosError::Compute(
-                    "v2 resident task ended during start".into(),
-                ));
+                let stopped = self
+                    .instances
+                    .read()
+                    .await
+                    .get(&handle.id)
+                    .is_some_and(|instance| instance.stop_requested.load(Ordering::Acquire));
+                let message = if stopped {
+                    STOPPED_DURING_START
+                } else {
+                    START_TASK_ENDED
+                };
+                return Err(ElastosError::Compute(message.into()));
             }
         }
         Ok(ResidentActivation {
@@ -962,12 +1314,51 @@ impl ComponentProvider {
         })
     }
 
+    /// Drops entries whose worker has joined after a stop window timed out.
+    /// Each entry's frame goes with it. A guest that is still stopping stays
+    /// and keeps its slot.
+    pub async fn reap_joined_residents(&self) {
+        let finished: Vec<CapsuleId> = {
+            let instances = self.instances.read().await;
+            instances
+                .iter()
+                .filter(|(_, instance)| instance.join.as_ref().is_some_and(|join| join.finished()))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if finished.is_empty() {
+            return;
+        }
+        let mut removed = Vec::new();
+        {
+            let mut instances = self.instances.write().await;
+            for id in finished {
+                let done = instances
+                    .get(&id)
+                    .and_then(|instance| instance.join.as_ref())
+                    .is_some_and(|join| join.finished());
+                if !done {
+                    continue;
+                }
+                if let Some(instance) = instances.remove(&id) {
+                    instance.grants.lock().expect("grant book").clear();
+                    removed.push(id);
+                }
+            }
+        }
+        let mut frames = self.frames.lock().expect("frames");
+        for id in removed {
+            frames.remove(&id.0);
+        }
+    }
+
     /// Starts a loaded activation and returns once the guest is ready. A v1
     /// guest runs on a blocking thread. A v2 guest runs on its own thread, so
     /// a request worker is not the one inside the guest. Dropping the handle
     /// does not end the guest. The worker publishes the outcome and removes
     /// the activation entry when the run ends.
     pub async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
+        self.reap_joined_residents().await;
         let is_v2 = self
             .instances
             .read()
@@ -1160,10 +1551,10 @@ impl ComponentProvider {
         control: V2RunControl,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
-        let bucket = Arc::new(Mutex::new(crate::providers::fuel_bucket::FuelBucket::full(
-            control.fuel,
-            Instant::now(),
-        )));
+        let fuel = crate::providers::fuel_bucket::FuelBucket::full(control.fuel, Instant::now());
+        #[cfg(test)]
+        let fuel = arm_test_wall(fuel, control.wall_clock);
+        let bucket = Arc::new(Mutex::new(fuel));
         state.fuel_bucket = Some(bucket.clone());
         let grants = state.grants.clone();
         let frames = state.frames.clone();
@@ -1179,37 +1570,43 @@ impl ComponentProvider {
         // Epochs are only the wall-clock backstop. A guest parked in a host
         // wait does not spend a tick. Fuel is the bucket, settled at waits.
         store.set_epoch_deadline(1);
-        let deadline_ticks = Arc::new(AtomicU64::new(0));
         let cancel_requested = control.cancel_requested.clone();
         let max_ticks = control.max_ticks;
         store.epoch_deadline_callback(move |context| {
             if cancel_requested.load(Ordering::Acquire) {
                 return Ok(UpdateDeadline::Interrupt);
             }
-            let (parked, fault) = context
-                .data()
-                .fuel_bucket
-                .as_ref()
-                .map(|bucket| {
-                    let bucket = bucket.lock().expect("fuel");
-                    (bucket.parked, bucket.fault.is_some())
-                })
-                .unwrap_or((false, false));
-            if fault {
+            let remaining = context.get_fuel().ok();
+            let Some(bucket) = context.data().fuel_bucket.clone() else {
+                return Ok(UpdateDeadline::Continue(1));
+            };
+            let mut bucket = bucket.lock().expect("fuel");
+            if bucket.fault.is_some() {
                 return Ok(UpdateDeadline::Interrupt);
             }
-            // Ticks count whenever the guest can run or a host call is working.
-            // A sleep or a stream wait sets `parked` and does not count.
-            if parked {
+            // A parked guest does not spend a tick. An arm after a host wait
+            // with no guest burn is host or scheduler time on a slow machine,
+            // not guest running time: skip it. `wake_from_park` is the one
+            // refill, and only while `parked` is still set.
+            if bucket.parked {
                 return Ok(UpdateDeadline::Continue(1));
             }
-            Ok(
-                if deadline_ticks.fetch_add(1, Ordering::AcqRel) + 1 >= max_ticks {
-                    UpdateDeadline::Interrupt
-                } else {
-                    UpdateDeadline::Continue(1)
-                },
-            )
+            if let Some(left) = remaining {
+                if bucket.take_host_arm_if_unburned(left) {
+                    return Ok(UpdateDeadline::Continue(1));
+                }
+            } else {
+                bucket.host_arm = None;
+            }
+            bucket.parked = false;
+            bucket.note_guest_ran();
+            let used = bucket.window_ticks.saturating_add(1);
+            bucket.window_ticks = used;
+            if used >= max_ticks {
+                Ok(UpdateDeadline::Interrupt)
+            } else {
+                Ok(UpdateDeadline::Continue(1))
+            }
         });
         let mut linker = Linker::new(&engine);
         v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
@@ -1233,6 +1630,8 @@ impl ComponentProvider {
                 bucket,
                 #[cfg(test)]
                 control.pending_read.clone(),
+                #[cfg(test)]
+                control.delivered_ticks.clone(),
             ),
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
@@ -1279,6 +1678,7 @@ struct V2EventFeed(
     String,
     Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>,
     #[cfg(test)] Arc<AtomicBool>,
+    #[cfg(test)] Option<Arc<Mutex<Vec<u64>>>>,
 );
 
 impl<D> StreamProducer<D> for V2EventFeed {
@@ -1300,25 +1700,41 @@ impl<D> StreamProducer<D> for V2EventFeed {
         }
         match self.0.poll_recv(cx) {
             Poll::Ready(Some(event)) => {
-                release_bucket(&self.4);
+                end_event_wait(&self.4);
+                close_wait_loan(&self.4, &mut store);
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
                 note_delivered_event(&self.1, &self.2, &self.3, &event);
                 destination.set_buffer(Some(event));
+                #[cfg(test)]
+                if let Some(delivered_ticks) = &self.6 {
+                    delivered_ticks
+                        .lock()
+                        .expect("delivered ticks")
+                        .push(self.4.lock().expect("fuel").window_ticks);
+                }
                 Poll::Ready(Ok(StreamResult::Completed))
             }
             Poll::Ready(None) => {
-                release_bucket(&self.4);
+                end_event_wait(&self.4);
+                close_wait_loan(&self.4, &mut store);
                 store.set_epoch_deadline(1);
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
             Poll::Pending if finish => {
-                release_bucket(&self.4);
+                end_event_wait(&self.4);
+                close_wait_loan(&self.4, &mut store);
                 store.set_epoch_deadline(1);
                 Poll::Ready(Ok(StreamResult::Cancelled))
             }
             Poll::Pending => {
-                self.4.lock().expect("fuel").park();
+                // Not parked yet. The guest may still be burning, and the
+                // event that arrives then must not refill `window_ticks`.
+                // A gap where the guest never runs is marked parked when it ends.
+                self.4
+                    .lock()
+                    .expect("fuel")
+                    .begin_event_wait(Instant::now());
                 #[cfg(test)]
                 self.5.store(true, Ordering::Release);
                 Poll::Pending
@@ -1359,15 +1775,32 @@ fn out_of_fuel(err: &wasmtime::Error) -> bool {
         .any(|link| matches!(link.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)))
 }
 
+struct JoinedTask {
+    task: Option<tokio::task::AbortHandle>,
+    aborted: bool,
+}
+
 /// One owner of a v2 worker. Later stops wait on this completion. The slot
 /// stays until `wait` reports the worker has ended.
 struct V2Join {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    task: Mutex<Option<tokio::task::AbortHandle>>,
+    task: Mutex<JoinedTask>,
     cancel: Arc<AtomicBool>,
     done: Mutex<bool>,
     cv: Condvar,
     started: AtomicBool,
+    /// The owner thread was spawned. False when the caller joins inline.
+    spawned: AtomicBool,
+    /// One caller runs `own`. A second caller waits until that one sets `done`.
+    owning: AtomicBool,
+    /// The owner thread was not spawned. `wait` joins on its caller.
+    inline: AtomicBool,
+    /// The guest's clock-sleep wake. Cancel notifies it.
+    wake: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    refuse_spawn: AtomicBool,
+    #[cfg(test)]
+    attach_gate: Option<Arc<TestGate>>,
 }
 
 impl V2Join {
@@ -1375,38 +1808,107 @@ impl V2Join {
         task: Option<tokio::task::AbortHandle>,
         worker: Option<std::thread::JoinHandle<()>>,
         cancel: Arc<AtomicBool>,
+        wake: Arc<tokio::sync::Notify>,
+        #[cfg(test)] refuse_spawn: bool,
+        #[cfg(test)] attach_gate: Option<Arc<TestGate>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             worker: Mutex::new(worker),
-            task: Mutex::new(task),
+            task: Mutex::new(JoinedTask {
+                task,
+                aborted: false,
+            }),
             cancel,
             done: Mutex::new(false),
             cv: Condvar::new(),
             started: AtomicBool::new(false),
+            spawned: AtomicBool::new(false),
+            owning: AtomicBool::new(false),
+            inline: AtomicBool::new(false),
+            wake,
+            #[cfg(test)]
+            refuse_spawn: AtomicBool::new(refuse_spawn),
+            #[cfg(test)]
+            attach_gate,
         })
     }
 
-    /// Starts the single owner thread. A second call does nothing.
+    /// Stop reads the flag after start has stored this join.
+    #[cfg(test)]
+    fn note_refuse(&self, refuse: bool) {
+        self.refuse_spawn.store(refuse, Ordering::Release);
+    }
+
+    fn was_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    fn abort_task(&self, task: &tokio::task::AbortHandle) {
+        raise_flag(&self.cancel, &self.wake);
+        task.abort();
+    }
+
+    fn attach_task(&self, task: tokio::task::AbortHandle) {
+        #[cfg(test)]
+        if let Some(gate) = &self.attach_gate {
+            gate.wait();
+        }
+        let mut slot = self.task.lock().expect("join");
+        let late = slot.aborted;
+        if !late {
+            slot.task = Some(task.clone());
+        }
+        drop(slot);
+        if late {
+            self.abort_task(&task);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_aborted(&self) -> bool {
+        self.task.lock().expect("join").aborted
+    }
+
+    /// Starts the single owner thread. A second call does nothing. When the
+    /// owner thread cannot be spawned, the caller of `wait` joins instead.
     fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(test)]
+        let refuse = self.refuse_spawn.load(Ordering::Acquire);
+        #[cfg(not(test))]
+        let refuse = false;
+        if refuse {
+            tracing::error!("join-owner");
+            self.inline.store(true, Ordering::Release);
             return;
         }
         let join = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("component-v2-join".into())
             .spawn(move || join.own());
-        if spawned.is_err() {
-            self.started.store(false, Ordering::Release);
+        if spawned.is_ok() {
+            self.spawned.store(true, Ordering::Release);
+        } else {
+            tracing::error!("join-owner");
+            self.inline.store(true, Ordering::Release);
         }
     }
 
     fn own(&self) {
+        if self.owning.swap(true, Ordering::AcqRel) {
+            let guard = self.done.lock().expect("join");
+            let _guard = self.cv.wait_while(guard, |done| !*done).expect("join");
+            return;
+        }
         std::thread::sleep(V2_STOP_GRACE);
-        if let Some(task) = self.task.lock().expect("join").take() {
-            if !task.is_finished() {
-                self.cancel.store(true, Ordering::Release);
-                task.abort();
-            }
+        let mut slot = self.task.lock().expect("join");
+        slot.aborted = true;
+        let task = slot.task.take().filter(|task| !task.is_finished());
+        drop(slot);
+        if let Some(task) = task {
+            self.abort_task(&task);
         }
         if let Some(worker) = self.worker.lock().expect("join").take() {
             let _ = worker.join();
@@ -1415,7 +1917,22 @@ impl V2Join {
         self.cv.notify_all();
     }
 
+    /// Wait until the worker has been joined. A natural exit uses this so a
+    /// timeout cannot free the slot while the thread is still running.
+    fn wait_finished(&self) {
+        if self.inline.load(Ordering::Acquire) {
+            self.own();
+            return;
+        }
+        let guard = self.done.lock().expect("join");
+        let _guard = self.cv.wait_while(guard, |done| !*done).expect("join");
+    }
+
     fn wait(&self, bound: Duration) -> bool {
+        if self.inline.load(Ordering::Acquire) {
+            self.own();
+            return self.finished();
+        }
         let guard = self.done.lock().expect("join");
         let (guard, _) = self
             .cv
@@ -1425,14 +1942,32 @@ impl V2Join {
     }
 
     fn owns_thread(&self) -> bool {
-        self.started.load(Ordering::Acquire)
+        self.spawned.load(Ordering::Acquire)
     }
+
+    /// The worker has been joined. A later stop does not need to wait again.
+    fn finished(&self) -> bool {
+        *self.done.lock().expect("join")
+    }
+}
+
+/// Stores a stop or cancel flag and wakes one clock sleep.
+fn raise_flag(flag: &AtomicBool, wake: &tokio::sync::Notify) {
+    flag.store(true, Ordering::Release);
+    wake.notify_one();
 }
 
 /// Moves this guest's worker into the one join, or returns the join a stop
 /// already owns. `None` means there is no worker to join.
 fn begin_v2_join(instance: &mut ComponentActivation) -> Option<Arc<V2Join>> {
     if let Some(join) = instance.join.clone() {
+        instance.starting = false;
+        #[cfg(test)]
+        join.note_refuse(instance.refuse_join_owner);
+        if !join.was_started() {
+            instance.status = CapsuleStatus::Stopping;
+            join.start();
+        }
         return Some(join);
     }
     let task = instance.task.take();
@@ -1440,7 +1975,21 @@ fn begin_v2_join(instance: &mut ComponentActivation) -> Option<Arc<V2Join>> {
     if task.is_none() && worker.is_none() {
         return None;
     }
-    let join = V2Join::prepare(task, worker, instance.cancel_requested.clone());
+    #[cfg(test)]
+    let refuse_spawn = instance.refuse_join_owner;
+    #[cfg(test)]
+    let attach_gate = instance.attach_gate.clone();
+    let wake = instance.wake.clone();
+    let join = V2Join::prepare(
+        task,
+        worker,
+        instance.cancel_requested.clone(),
+        wake,
+        #[cfg(test)]
+        refuse_spawn,
+        #[cfg(test)]
+        attach_gate,
+    );
     instance.join = Some(join.clone());
     instance.status = CapsuleStatus::Stopping;
     join.start();
@@ -1496,13 +2045,15 @@ fn charge_bucket(
     Ok(true)
 }
 
-/// Clears `open` if the host future is dropped before it resumes.
+/// Clears `open` if the host future is dropped. A drop is not a park.
 struct ResumeOnDrop(Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>);
 
 impl Drop for ResumeOnDrop {
     fn drop(&mut self) {
         if let Some(bucket) = self.0.take() {
-            bucket.lock().expect("fuel").resume();
+            let mut slot = bucket.lock().expect("fuel");
+            slot.open = false;
+            slot.clear_sleep_wait();
         }
     }
 }
@@ -1513,8 +2064,40 @@ fn resume_guard(
     ResumeOnDrop(bucket.clone())
 }
 
-fn release_bucket(bucket: &Mutex<crate::providers::fuel_bucket::FuelBucket>) {
-    bucket.lock().expect("fuel").resume();
+/// The wait is over. Settle the loan from the moment it was opened, write
+/// that fuel, and wake. A dropped guard still clears `open` without a store.
+/// The event read ended. An idle gap becomes a parked wait so
+/// [`FuelBucket::wake_from_park`] can refill the window. A burn does not.
+fn end_event_wait(bucket: &Mutex<crate::providers::fuel_bucket::FuelBucket>) {
+    bucket
+        .lock()
+        .expect("fuel")
+        .end_event_wait(Instant::now(), DEADLINE_TICK);
+}
+
+fn close_wait_loan(
+    bucket: &Mutex<crate::providers::fuel_bucket::FuelBucket>,
+    store: &mut impl wasmtime::AsContextMut,
+) {
+    let lend = {
+        let mut slot = bucket.lock().expect("fuel");
+        let remaining = match read_fuel(store) {
+            Ok(value) => value,
+            Err(name) => {
+                slot.fault = Some(name);
+                return;
+            }
+        };
+        if slot.open {
+            slot.open = false;
+        }
+        let lend = slot.settle(remaining, Instant::now()).unwrap_or(0);
+        slot.resume();
+        lend
+    };
+    if let Err(name) = write_fuel(store, lend) {
+        bucket.lock().expect("fuel").fault = Some(name);
+    }
 }
 
 fn charge_access(access: &mut impl wasmtime::AsContextMut<Data = ComponentState>) -> bool {
@@ -1526,43 +2109,125 @@ fn charge_access(access: &mut impl wasmtime::AsContextMut<Data = ComponentState>
 
 fn release_access(access: &mut impl wasmtime::AsContextMut<Data = ComponentState>) {
     if let Some(bucket) = access.as_context().data().fuel_bucket.clone() {
-        release_bucket(&bucket);
+        close_wait_loan(&bucket, access);
+        if let Ok(fuel) = read_fuel(access) {
+            bucket.lock().expect("fuel").arm_after_host(fuel);
+        }
     }
-    // The host call's wall time is not guest execution.
+    // Host and scheduler time after this arm is not guest time: the epoch
+    // callback skips a tick with no burn since the arm.
     access.as_context_mut().set_epoch_deadline(1);
+    #[cfg(test)]
+    {
+        let ms = access
+            .as_context()
+            .data()
+            .host_deadline_tail_ms
+            .load(Ordering::Acquire);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
 }
 
-/// Runs a v2 bridge on another thread. The guest waits at most `deadline`.
-/// A panic is named `panicked`. Only a timeout is named `deadline`.
-fn bounded_hostcall(
-    hostcall: &BridgeHostcall,
-    line: &str,
-    capsule_id: &str,
-    principal: Option<&str>,
-    deadline: Duration,
-) -> std::result::Result<String, String> {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let hostcall = hostcall.clone();
-    let line = line.to_string();
-    let capsule_id = capsule_id.to_string();
-    let principal = principal.map(str::to_string);
-    std::thread::Builder::new()
-        .name("component-bridge".into())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                hostcall(&line, &capsule_id, principal.as_deref())
-            }));
-            let result = match result {
-                Ok(value) => value,
-                Err(_) => Err("panicked".into()),
-            };
-            let _ = done_tx.send(result);
-        })
-        .map_err(|err| err.to_string())?;
-    match done_rx.recv_timeout(deadline) {
+/// The guard clears `open` if the future is dropped before it resumes.
+/// The call does not park. Ticks count time the guest ran. The resume
+/// settles fuel and resets the deadline, even when an events read holds `open`.
+fn arm_host_wait(
+    opened: bool,
+    bucket: &Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
+) -> ResumeOnDrop {
+    resume_guard(&if opened { bucket.clone() } else { None })
+}
+
+/// Charge the burn of a call that does not wait. `open` ends clear, and
+/// `window_ticks` and the epoch deadline are left as they are.
+fn settle_guest_burn(
+    bucket: &Mutex<crate::providers::fuel_bucket::FuelBucket>,
+    store: &mut impl wasmtime::AsContextMut,
+) {
+    let lend = {
+        let mut slot = bucket.lock().expect("fuel");
+        if slot.fault.is_some() {
+            return;
+        }
+        slot.open = false;
+        let remaining = match read_fuel(store) {
+            Ok(value) => value,
+            Err(name) => {
+                slot.fault = Some(name);
+                return;
+            }
+        };
+        let lend = slot.settle(remaining, Instant::now()).unwrap_or(0);
+        slot.open = false;
+        lend
+    };
+    if let Err(name) = write_fuel(store, lend) {
+        bucket.lock().expect("fuel").fault = Some(name);
+    }
+}
+
+/// A v2 bridge on the guest runtime. The list stops at the first refusal, so
+/// the Runtime never counts a grant after it. An async host call is awaited and dropped
+/// when `deadline` passes, so a timeout keeps no thread. A call that blocks
+/// this poll runs to the end first. A sync host call, used by tests, runs on
+/// this thread and adds none.
+#[rustfmt::skip]
+async fn await_bridges(bridges: &[OpenBridge], deadline: std::time::Instant, spend: bool) -> Vec<HostAnswer> {
+    let mut raws = Vec::with_capacity(bridges.len());
+    for bridge in bridges {
+        raws.push(await_v2_bridge(bridge, deadline.saturating_duration_since(std::time::Instant::now())).await);
+        if raws.last().is_some_and(|raw| grant_counted(raw, spend).is_err()) { break; }
+    }
+    raws
+}
+
+async fn await_v2_bridge(bridge: &OpenBridge, deadline: Duration) -> HostAnswer {
+    let line = bridge.line.as_str();
+    let capsule_id = bridge.capsule_id.as_str();
+    let principal = bridge.principal.as_deref();
+    if let Some(call) = &bridge.async_host {
+        return match tokio::time::timeout(deadline, call(line, capsule_id, principal)).await {
+            Ok(result) => result,
+            Err(_) => Err("timeout".into()),
+        };
+    }
+    let Some(call) = &bridge.sync_host else {
+        return Err("component bridge is not configured".into());
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call(line, capsule_id, principal)
+    })) {
         Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("panicked".into()),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("deadline".into()),
+        Err(_) => Err("panicked".into()),
+    }
+}
+
+#[cfg(test)]
+async fn test_bridge(
+    async_host: Option<BridgeHostcallAsync>,
+    sync_host: Option<BridgeHostcall>,
+    deadline: Duration,
+) -> HostAnswer {
+    await_v2_bridge(
+        &OpenBridge {
+            line: String::new(),
+            async_host,
+            sync_host,
+            capsule_id: "capsule".into(),
+            principal: None,
+        },
+        deadline,
+    )
+    .await
+}
+
+fn bridge_failure(err: String) -> elastos::bus::types::BusError {
+    if err == "timeout" {
+        elastos::bus::types::BusError::Timeout(err)
+    } else {
+        bus_error("internal", err)
     }
 }
 
@@ -1570,23 +2235,42 @@ fn bounded_hostcall(
 /// joined. A stop/start loop cannot pass the cap by leaving the thread up.
 fn v2_slot(item: &ComponentActivation) -> bool {
     item.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
-        && (matches!(
-            item.status,
-            CapsuleStatus::Running | CapsuleStatus::Stopping
-        ) || item.worker.is_some()
+        && (item.starting
+            || item.join.is_some()
+            || matches!(
+                item.status,
+                CapsuleStatus::Running | CapsuleStatus::Stopping
+            )
+            || item.worker.is_some()
             || item.task.is_some())
 }
 
 impl Drop for ComponentProvider {
     fn drop(&mut self) {
-        let Ok(mut instances) = self.instances.try_write() else {
-            tracing::error!("instance lock busy; a guest thread may still be running");
-            return;
+        let bound = Instant::now() + V2_HOST_DEADLINE;
+        let mut instances = loop {
+            if let Ok(guard) = self.instances.try_write() {
+                break guard;
+            }
+            if Instant::now() >= bound {
+                // The lock is still held. Keep the map so each worker's join
+                // handle is not dropped and the thread is not detached.
+                tracing::error!(
+                    "drop waited {} ms and the instance lock was still held; worker handles are kept",
+                    V2_HOST_DEADLINE.as_millis()
+                );
+                let kept =
+                    std::mem::replace(&mut self.instances, Arc::new(RwLock::new(HashMap::new())));
+                std::mem::forget(kept);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         };
         let mut joins = Vec::new();
         for (id, instance) in instances.iter_mut() {
-            instance.cancel_requested.store(true, Ordering::Release);
-            instance.stop_requested.store(true, Ordering::Release);
+            drop(instance.events.take());
+            raise_flag(&instance.cancel_requested, &instance.wake);
+            raise_flag(&instance.stop_requested, &instance.wake);
             let Some(join) = begin_v2_join(instance) else {
                 continue;
             };
@@ -1648,12 +2332,12 @@ impl ComputeProvider for ComponentProvider {
     }
 
     async fn stop(&self, handle: &CapsuleHandle) -> Result<()> {
+        self.reap_joined_residents().await;
         // One lock for the look and the action: a start cannot mark the
         // entry running between the two.
         let mut instances = self.instances.write().await;
         let Some(instance) = instances.get_mut(&handle.id) else {
             drop(instances);
-            self.ui_pipes.lock().expect("ui").remove(&handle.id.0);
             self.frames.lock().expect("frames").remove(&handle.id.0);
             return Ok(());
         };
@@ -1662,38 +2346,32 @@ impl ComputeProvider for ComponentProvider {
         if !v2 && instance.status == CapsuleStatus::Running {
             // A resident v1 activation is ended by its own epoch callback; the
             // worker removes the entry when the run ends.
-            instance.stop_requested.store(true, Ordering::Release);
+            raise_flag(&instance.stop_requested, &instance.wake);
             return Ok(());
         }
         if !v2 {
             instances.remove(&id);
             drop(instances);
-            self.ui_pipes.lock().expect("ui").remove(&id.0);
             self.frames.lock().expect("frames").remove(&id.0);
             return Ok(());
         }
-        instance.stop_requested.store(true, Ordering::Release);
-        let shown = self
-            .frames
-            .lock()
-            .expect("frames")
-            .get(&id.0)
-            .map(|stored| crate::providers::bus2_ui::image_grant_ids(&stored.frame))
-            .unwrap_or_default();
-        if let Some(pipe) = self.ui_pipes.lock().expect("ui").get(&id.0).cloned() {
+        raise_flag(&instance.stop_requested, &instance.wake);
+        // The surface closes: each picture it showed is revoked, then closed.
+        if let Some(sender) = instance.events.as_ref() {
+            let shown = self
+                .frames
+                .lock()
+                .expect("frames")
+                .get(&id.0)
+                .map(|stored| crate::providers::bus2_ui::image_grant_ids(&stored.frame))
+                .unwrap_or_default();
             for grant in shown {
-                send_ui_event(
-                    &pipe.events,
-                    v2::elastos::bus::types::Event::GrantRevoked(grant.clone()),
-                );
-                pipe.grants.lock().expect("grant book").revoke(&grant);
+                let _ = sender.send(v2::elastos::bus::types::Event::GrantRevoked(grant));
             }
-            send_ui_event(&pipe.events, v2::elastos::bus::types::Event::Closed);
-            // The pipe holds a second sender. Drop it or the stream stays
-            // open and the join waits on a guest that is still reading.
-            pipe.events.lock().expect("events").take();
+            let _ = sender.send(v2::elastos::bus::types::Event::Closed);
         }
         instance.grants.lock().expect("grant book").clear();
+        self.frames.lock().expect("frames").remove(&id.0);
         drop(instance.events.take());
         let bound = instance.join_bound;
         let join = begin_v2_join(instance);
@@ -1702,13 +2380,11 @@ impl ComputeProvider for ComponentProvider {
         }
         drop(instances);
         let Some(join) = join else {
-            self.ui_pipes.lock().expect("ui").remove(&id.0);
             self.frames.lock().expect("frames").remove(&id.0);
             return Ok(());
         };
         if wait_v2_join(join, bound).await {
             self.instances.write().await.remove(&id);
-            self.ui_pipes.lock().expect("ui").remove(&id.0);
             self.frames.lock().expect("frames").remove(&id.0);
             Ok(())
         } else {
@@ -1720,6 +2396,7 @@ impl ComputeProvider for ComponentProvider {
     }
 
     async fn status(&self, handle: &CapsuleHandle) -> Result<CapsuleStatus> {
+        self.reap_joined_residents().await;
         self.instances
             .read()
             .await
@@ -1729,6 +2406,7 @@ impl ComputeProvider for ComponentProvider {
     }
 
     async fn info(&self, handle: &CapsuleHandle) -> Result<CapsuleInfo> {
+        self.reap_joined_residents().await;
         let instances = self.instances.read().await;
         let instance = instances
             .get(&handle.id)
@@ -1745,6 +2423,14 @@ impl ComputeProvider for ComponentProvider {
     fn supports(&self, capsule_type: &CapsuleType) -> bool {
         matches!(capsule_type, CapsuleType::Wasm)
     }
+}
+
+/// The trailer's only wait. It ends when the stream is drained or dropped.
+async fn await_read_trailer(
+    rx: tokio::sync::oneshot::Receiver<std::result::Result<(), String>>,
+) -> std::result::Result<(), String> {
+    rx.await
+        .map_err(|_| "the provider ended without a result".to_string())?
 }
 
 fn v2_error(err: elastos::bus::types::BusError) -> V2BusError {
@@ -1766,17 +2452,85 @@ fn window_bytes(data: &serde_json::Value) -> V2Result<Vec<u8>> {
     if let Some(text) = content.as_str() {
         return Ok(text.as_bytes().to_vec());
     }
-    let Some(items) = content.as_array() else {
-        return Err(V2BusError::Invalid("read content is not bytes".into()));
-    };
-    items
-        .iter()
-        .map(|item| {
-            item.as_u64()
-                .and_then(|byte| u8::try_from(byte).ok())
-                .ok_or_else(|| V2BusError::Invalid("read content is not bytes".into()))
-        })
-        .collect()
+    if let Some(encoded) = content.get("b64").and_then(|value| value.as_str()) {
+        return decode_b64(encoded)
+            .ok_or_else(|| V2BusError::Invalid("read content is not bytes".into()));
+    }
+    Err(V2BusError::Invalid("read content is not bytes".into()))
+}
+
+/// Standard base64, with padding. A JSON array of one number per byte is refused.
+fn decode_b64(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let bytes = text.as_bytes();
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut bits = 0u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            if *byte == b'=' {
+                if index < 4 - pad {
+                    return None;
+                }
+                continue;
+            }
+            bits = (bits << 6) | u32::from(value(*byte)?);
+        }
+        bits <<= 6 * pad as u32;
+        let produced = 3 - pad;
+        for shift in (3 - produced..3).rev() {
+            out.push((bits >> (8 * shift)) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+fn encode_b64(bytes: &[u8]) -> String {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut index = 0;
+    while index + 3 <= bytes.len() {
+        let packed = (u32::from(bytes[index]) << 16)
+            | (u32::from(bytes[index + 1]) << 8)
+            | u32::from(bytes[index + 2]);
+        for shift in [18u32, 12, 6, 0] {
+            out.push(ALPHA[((packed >> shift) & 63) as usize] as char);
+        }
+        index += 3;
+    }
+    let rest = bytes.len() - index;
+    if rest > 0 {
+        let mut packed = u32::from(bytes[index]) << 16;
+        if rest == 2 {
+            packed |= u32::from(bytes[index + 1]) << 8;
+        }
+        out.push(ALPHA[((packed >> 18) & 63) as usize] as char);
+        out.push(ALPHA[((packed >> 12) & 63) as usize] as char);
+        if rest == 2 {
+            out.push(ALPHA[((packed >> 6) & 63) as usize] as char);
+            out.push('=');
+        } else {
+            out.push('=');
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::BusError {
@@ -1793,6 +2547,7 @@ fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::Bus
         "invalid"
         | "invalid_action"
         | "invalid_resource_invoke"
+        | "root_not_offered"
         | "revision_required"
         | "revision_conflict"
         | "principal_root_protection_required"
@@ -1825,6 +2580,31 @@ fn json_body(
     })
 }
 
+/// One v2 host call that has not run yet. The guest awaits it, then checks
+/// the grant again. Dropping it drops the call.
+#[derive(Clone)]
+struct OpenBridge {
+    line: String,
+    async_host: Option<BridgeHostcallAsync>,
+    sync_host: Option<BridgeHostcall>,
+    capsule_id: String,
+    principal: Option<String>,
+}
+
+struct PendingRead {
+    bridge: OpenBridge,
+    cap: usize,
+    grant: String,
+    hold: super::bus2_stream::ReadHold,
+}
+
+struct PendingGrant {
+    bridge: OpenBridge,
+    resource: String,
+    action: String,
+    epoch: u64,
+}
+
 impl ComponentState {
     fn new(
         hostcall: Option<BridgeHostcall>,
@@ -1843,14 +2623,23 @@ impl ComponentState {
             in_bus: Duration::ZERO,
             stop_requested: Arc::new(AtomicBool::new(false)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            in_clock_sleep: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            clock_sleep_completed: Arc::new(AtomicBool::new(false)),
             ended_by_stop: false,
             fuel_bucket: None,
             guest_memory: super::fuel_bucket::GuestMemory::default(),
             grants: Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default())),
             frames: Arc::new(Mutex::new(HashMap::new())),
             reads: super::bus2_stream::ReadBudget::new(),
-            ui_events: Arc::new(Mutex::new(None)),
-            ui_now: Arc::new(AtomicU64::new(0)),
+            async_hostcall: None,
+            #[cfg(test)]
+            present_gate: None,
+            #[cfg(test)]
+            host_deadline_tail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ui_events: None,
         }
     }
 
@@ -1869,12 +2658,11 @@ impl ComponentState {
         }
     }
 
-    /// `bounded` is the v2 path: one bridge thread and the host deadline.
-    /// v1 passes false and stays on this thread with no cap.
+    /// v1 only. The call stays on this thread and has no cap. v2 uses
+    /// [`Self::await_v2_bridge`] so a call adds no thread.
     fn call_bridge(
         &mut self,
         request: RuntimeRequest,
-        bounded: bool,
     ) -> std::result::Result<RuntimeResponse, elastos::bus::types::BusError> {
         if self.sealed {
             return Err(bus_error("denied", SEALED_BRIDGE));
@@ -1886,17 +2674,8 @@ impl ComponentState {
         let line = guest_bus::bridge_envelope_json(1, request)
             .map_err(|err| bus_error("internal", err.to_string()))?;
         let asked = Instant::now();
-        let raw = if bounded {
-            bounded_hostcall(
-                &hostcall,
-                &line,
-                &self.capsule_id,
-                self.principal_id.as_deref(),
-                V2_HOST_DEADLINE,
-            )
-        } else {
-            hostcall(&line, &self.capsule_id, self.principal_id.as_deref())
-        };
+        let _leg = BridgeLegGuard::enter(ComponentBridgeLeg::Caller);
+        let raw = hostcall(&line, &self.capsule_id, self.principal_id.as_deref());
         self.in_bus += asked.elapsed();
         let raw = raw.map_err(|err| bus_error("internal", err))?;
         let envelope: ResponseEnvelope =
@@ -1907,14 +2686,13 @@ impl ComponentState {
         Ok(envelope.response)
     }
 
-    /// A v2 read through the sync bridge. The seal is the first decision.
-    /// One call asks for `cap + 1` bytes on the bridge the v1 invoke already
-    /// uses. Over the cap, this returns before any guest chunk exists.
-    fn windowed_read(
-        &mut self,
+    /// Checks, then one line that asks for `cap + 1` bytes. The call itself
+    /// happens after this returns, and the grant is checked again after it.
+    fn begin_read(
+        &self,
         request: &v2::elastos::bus::types::InvokeRequest,
         had_body: bool,
-    ) -> V2Result<super::bus2_stream::PreparedRead> {
+    ) -> V2Result<PendingRead> {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
         }
@@ -1934,141 +2712,284 @@ impl ComponentState {
             .ok_or_else(|| {
                 V2BusError::Denied("resource invoke requires a capability grant".into())
             })?;
-        let now = crate::providers::bus2_ui::host_now(self.ui_now.load(Ordering::Acquire));
         {
             let book = self.grants.lock().expect("grant book");
             if book.blocks_read(&grant) {
-                return Err(V2BusError::Denied("the grant is closed".into()));
-            }
-            if let Some(why) = book.read_refusal(&grant, now) {
-                return Err(V2BusError::Denied(why));
+                // Spent is the one refusal that still holds the grant. A
+                // revoke, an eviction, an expiry, or a closed book is closed.
+                let why = if book.blocks_presented_image(&grant) {
+                    "closed"
+                } else {
+                    "spent"
+                };
+                return Err(V2BusError::Denied(format!("the grant is {why}")));
             }
         }
-        let mut hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
+        let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
-        let resource = request.resource.clone();
-        let (bytes, audit, expires_at_ms) =
-            self.bridge_window(&resource, &grant, 0, cap as u64 + 1)?;
-        if bytes.len() > cap {
-            return Err(V2BusError::Invalid(format!(
-                "object is {} bytes, over the cap of {cap}",
-                bytes.len()
-            )));
-        }
-        hold.shrink(bytes.len());
-        {
-            let mut book = self.grants.lock().expect("grant book");
-            book.hold_until(&grant, &resource, "read", expires_at_ms);
-            book.note_bytes(&grant, &bytes);
-        }
-        Ok(super::bus2_stream::PreparedRead { bytes, audit, hold })
+        let line = guest_bus::bridge_envelope_json(
+            1,
+            guest_bus::invoke_request(guest_bus::InvokeRequest {
+                resource: request.resource.clone(),
+                operation: "read".into(),
+                body: serde_json::json!({
+                    "path": request.resource,
+                    "offset": 0,
+                    "length": cap as u64 + 1,
+                    "check_revision": true,
+                }),
+                grant: Some(grant.clone()),
+            }),
+        )
+        .map_err(|err| V2BusError::Internal(err.to_string()))?;
+        Ok(PendingRead {
+            bridge: self.open_bridge(line),
+            cap,
+            grant,
+            hold,
+        })
     }
 
-    /// Checker first, then a grant this guest already holds. One frame, replaced.
-    /// The first stored frame tells the guest the surface opened.
-    fn present_document(&mut self, blocks: Vec<crate::providers::bus2_ui::Block>) -> V2Result<()> {
+    /// The host answer is refused when the grant or the stop arrived during the call.
+    fn finish_read(
+        &mut self,
+        mut pending: PendingRead,
+        raw: std::result::Result<String, String>,
+    ) -> V2Result<super::bus2_stream::PreparedRead> {
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
+        }
+        let book = Arc::clone(&self.grants);
+        let spent = matches!(raw.as_ref(), Ok(text) if runtime_spent_use(text));
+        let grant = pending.grant.clone();
+        let finished = (move || {
+            let response = decode_bridge(raw).map_err(v2_error)?;
+            let (result, audit) = match response {
+                RuntimeResponse::ResourceResult { result, audit } => (result, audit),
+                other => return Err(v2_error(response_error(&other))),
+            };
+            if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
+                let code = result
+                    .get("code")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("invalid");
+                let message = result
+                    .get("message")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("read failed");
+                return Err(v2_error(bus_error(code, message)));
+            }
+            let data = result.get("data").unwrap_or(&result);
+            if book.lock().expect("grant book").blocks_read(&pending.grant) {
+                return Err(V2BusError::Denied("the grant is closed".into()));
+            }
+            let bytes = window_bytes(data)?;
+            if bytes.len() > pending.cap {
+                return Err(V2BusError::Invalid(format!(
+                    "object is {} bytes, over the cap of {}",
+                    bytes.len(),
+                    pending.cap
+                )));
+            }
+            pending.hold.shrink(bytes.len());
+            {
+                let mut book = book.lock().expect("grant book");
+                book.spend(&pending.grant);
+                book.note_bytes(&pending.grant, &bytes);
+            }
+            Ok(super::bus2_stream::PreparedRead {
+                bytes,
+                audit,
+                hold: pending.hold,
+            })
+        })();
+        if spent && finished.is_err() {
+            self.grants.lock().expect("grant book").spend(&grant);
+        }
+        finished
+    }
+
+    /// A v2 read on this thread. Tests use it. The guest awaits [`Self::begin_read`].
+    #[cfg(test)]
+    fn windowed_read(
+        &mut self,
+        request: &v2::elastos::bus::types::InvokeRequest,
+        had_body: bool,
+    ) -> V2Result<super::bus2_stream::PreparedRead> {
+        let pending = self.begin_read(request, had_body)?;
+        let raw = sync_bridge(&pending.bridge);
+        self.finish_read(pending, raw)
+    }
+
+    fn book_closed(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire) || self.cancel_requested.load(Ordering::Acquire)
+    }
+
+    fn present_parts(&self, blocks: Vec<Block>) -> V2Result<(Frame, Vec<OpenBridge>)> {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
         }
-        if self.stop_requested.load(Ordering::Acquire)
-            || self.cancel_requested.load(Ordering::Acquire)
-        {
-            return Err(V2BusError::Denied("the grant book is closed".into()));
+        if self.book_closed() {
+            return Err(V2BusError::Denied(BOOK_CLOSED.into()));
         }
-        let now = crate::providers::bus2_ui::host_now(self.ui_now.load(Ordering::Acquire));
-        let due = {
-            let mut frames = self.frames.lock().expect("frames");
-            frames
-                .get_mut(&self.capsule_id)
-                .map(|stored| crate::providers::bus2_ui::blank_expired(&mut stored.frame, now))
-                .unwrap_or_default()
-        };
-        if !due.is_empty() {
-            {
-                let mut book = self.grants.lock().expect("grant book");
-                for grant in &due {
-                    book.revoke(grant);
-                }
-            }
-            for grant in &due {
-                send_ui_event(
-                    &self.ui_events,
-                    v2::elastos::bus::types::Event::GrantRevoked(grant.clone()),
-                );
+        let book = self.grants.lock().expect("grant book");
+        let now = crate::providers::bus2_ui::wall_ms();
+        let frame =
+            crate::providers::bus2_ui::present_blocks(blocks, &book, now).map_err(present_error)?;
+        let grants = crate::providers::bus2_ui::image_grants(&frame);
+        let mut bridges = Vec::new();
+        for spend in [false, true] {
+            for (grant, resource) in &grants {
+                bridges.push(self.open_bridge(grant_line(grant, resource, spend)));
             }
         }
-        let frame = {
-            let book = self.grants.lock().expect("grant book");
-            crate::providers::bus2_ui::present_blocks(blocks, &book, now).map_err(present_error)?
-        };
-        if self.stop_requested.load(Ordering::Acquire)
-            || self.cancel_requested.load(Ordering::Acquire)
-        {
-            return Err(V2BusError::Denied("the grant book is closed".into()));
+        Ok((frame, bridges))
+    }
+
+    fn store_present(&mut self, frame: Frame, raws: &[HostAnswer], checks: usize) -> V2Result<()> {
+        for raw in &raws[..checks] {
+            grant_counted(raw, false)?;
         }
-        let first = {
-            let mut frames = self.frames.lock().expect("frames");
-            let first = !frames.contains_key(&self.capsule_id);
-            frames.insert(
+        // The guest book follows the Runtime: every answer that says
+        // `use_spent` is spent here, even after an earlier refusal.
+        let mut counted: Vec<String> = Vec::new();
+        let mut refused = None;
+        for (raw, (grant, _)) in raws[checks..]
+            .iter()
+            .zip(&crate::providers::bus2_ui::image_grants(&frame))
+        {
+            if raw.as_deref().is_ok_and(runtime_spent_use) {
+                counted.push(grant.clone());
+            }
+            if let Err(err) = grant_counted(raw, true) {
+                refused.get_or_insert(err);
+            }
+        }
+        if let Some(err) = refused {
+            let mut book = self.grants.lock().expect("grant book");
+            for id in &counted {
+                book.spend(id);
+            }
+            return Err(err);
+        }
+        let mut book = self.grants.lock().expect("grant book");
+        #[cfg(test)]
+        if let Some(gate) = &self.present_gate {
+            gate.wait();
+        }
+        let stopped = self.book_closed();
+        let blocked = counted.iter().any(|id| book.blocks_presented_image(id));
+        for id in &counted {
+            book.spend(id);
+        }
+        if stopped || blocked {
+            let why = [BOOK_CLOSED, "the grant is spent"][usize::from(!stopped)];
+            return Err(V2BusError::Denied(why.into()));
+        }
+        let first = self
+            .frames
+            .lock()
+            .expect("frames")
+            .insert(
                 self.capsule_id.clone(),
                 StoredFrame {
                     principal: self.principal_id.clone(),
                     frame,
                 },
-            );
-            first
-        };
-        if first {
-            send_ui_event(&self.ui_events, v2::elastos::bus::types::Event::Opened);
+            )
+            .is_none();
+        // The first stored frame tells the guest the surface opened.
+        if let Some(events) = self.ui_events.as_ref().and_then(|weak| weak.upgrade()) {
+            if first {
+                let _ = events.send(v2::elastos::bus::types::Event::Opened);
+            }
         }
         Ok(())
     }
 
-    fn bridge_window(
-        &mut self,
-        resource: &str,
-        grant: &str,
-        offset: u64,
-        length: u64,
-    ) -> V2Result<(Vec<u8>, Option<String>, Option<u64>)> {
-        let response = self
-            .call_bridge(
-                guest_bus::invoke_request(guest_bus::InvokeRequest {
-                    resource: resource.to_string(),
-                    operation: "read".into(),
-                    body: serde_json::json!({
-                        "path": resource,
-                        "offset": offset,
-                        "length": length,
-                        "check_revision": true,
-                    }),
-                    grant: Some(grant.to_string()),
-                }),
-                true,
-            )
-            .map_err(v2_error)?;
-        let (result, audit, expires_at_ms) = match response {
-            RuntimeResponse::ResourceResult {
-                result,
-                audit,
-                expires_at_ms,
-            } => (result, audit, expires_at_ms),
-            other => return Err(v2_error(response_error(&other))),
-        };
-        if result.get("status").and_then(|value| value.as_str()) != Some("ok") {
-            let code = result
-                .get("code")
-                .and_then(|value| value.as_str())
-                .unwrap_or("invalid");
-            let message = result
-                .get("message")
-                .and_then(|value| value.as_str())
-                .unwrap_or("read failed");
-            return Err(v2_error(bus_error(code, message)));
+    #[cfg(test)]
+    fn present_document(&mut self, blocks: Vec<Block>) -> V2Result<()> {
+        let (frame, bridges) = self.present_parts(blocks)?;
+        let half = bridges.len() / 2;
+        let mut raws: Vec<_> = bridges[..half].iter().map(sync_bridge).collect();
+        let checks = raws.len();
+        if !raws.iter().any(|raw| grant_counted(raw, false).is_err()) {
+            for bridge in &bridges[half..] {
+                raws.push(sync_bridge(bridge));
+                if grant_counted(&raws[raws.len() - 1], true).is_err() {
+                    break;
+                }
+            }
         }
-        let data = result.get("data").unwrap_or(&result);
-        Ok((window_bytes(data)?, audit, expires_at_ms))
+        self.store_present(frame, &raws, checks)
     }
+
+    fn open_bridge(&self, line: String) -> OpenBridge {
+        OpenBridge {
+            line,
+            async_host: self.async_hostcall.clone(),
+            sync_host: self.hostcall.clone(),
+            capsule_id: self.capsule_id.clone(),
+            principal: self.principal_id.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn sync_bridge(bridge: &OpenBridge) -> std::result::Result<String, String> {
+    let Some(call) = &bridge.sync_host else {
+        return Err("component bridge is not configured".into());
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call(
+            &bridge.line,
+            &bridge.capsule_id,
+            bridge.principal.as_deref(),
+        )
+    })) {
+        Ok(result) => result,
+        Err(_) => Err("panicked".into()),
+    }
+}
+
+#[rustfmt::skip]
+fn grant_line(grant: &str, resource: &str, spend: bool) -> String {
+    let mark = ["\"count_use\":false", "\"use_grant\":true"][usize::from(spend)];
+    format!(r#"{{"id":1,"request":{{"type":"resource_invoke","uri":{resource:?},"operation":"read","token":{grant:?},"body":{{"path":{resource:?},{mark}}}}}}}"#) }
+
+#[rustfmt::skip]
+fn grant_counted(raw: &HostAnswer, spend: bool) -> V2Result<()> {
+    let text = raw.as_ref().map_err(|err| V2BusError::Internal(err.clone()))?;
+    let response = decode_bridge(Ok(text.clone())).map_err(v2_error)?;
+    let RuntimeResponse::ResourceResult { result, .. } = &response else { return Err(v2_error(response_error(&response))); };
+    if result.get("status").and_then(|v| v.as_str()) == Some("ok") && (!spend || runtime_spent_use(text)) { return Ok(()); }
+    Err(V2BusError::Denied(["present failed", "the runtime did not count the grant"][usize::from(spend)].into()))
+}
+
+/// The bridge spent this use. The stamp is `response.use_spent` on the
+/// envelope, a JSON bool. The same text inside the body is file content.
+fn runtime_spent_use(raw: &str) -> bool {
+    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    matches!(
+        envelope
+            .get("response")
+            .and_then(|response| response.get("use_spent")),
+        Some(serde_json::Value::Bool(true))
+    )
+}
+
+fn decode_bridge(
+    raw: std::result::Result<String, String>,
+) -> std::result::Result<RuntimeResponse, elastos::bus::types::BusError> {
+    let raw = raw.map_err(bridge_failure)?;
+    let envelope: ResponseEnvelope =
+        serde_json::from_str(&raw).map_err(|err| bus_error("internal", err.to_string()))?;
+    if matches!(&envelope.response, RuntimeResponse::Error { .. }) {
+        return Err(response_error(&envelope.response));
+    }
+    Ok(envelope.response)
 }
 
 impl elastos::bus::types::Host for ComponentState {}
@@ -2094,11 +3015,10 @@ impl elastos::bus::identity::Host for ComponentState {
 }
 
 impl ComponentState {
-    /// `bounded` is true for a v2 call. v1 passes false: same thread, no cap.
+    /// v1. The call stays on this thread. A refused hold still returns the token.
     fn capability_request(
         &mut self,
         request: elastos::bus::types::CapabilityRequest,
-        bounded: bool,
     ) -> std::result::Result<elastos::bus::types::CapabilityGrant, elastos::bus::types::BusError>
     {
         if request.actions.len() != 1 {
@@ -2115,26 +3035,21 @@ impl ComponentState {
                 reason: request.reason,
             })
             .map_err(|err| bus_error("invalid", err))?,
-            bounded,
         )?;
-        let (token, expires_at_ms) = match response {
-            RuntimeResponse::CapabilityToken {
-                token,
-                expires_at_ms,
-            } => (token, expires_at_ms),
+        let token = match response {
+            RuntimeResponse::CapabilityToken { token, .. } => token,
             response => return Err(response_error(&response)),
         };
-        self.grants.lock().expect("grant book").hold_until(
-            &token,
-            &resource,
-            &action,
-            expires_at_ms,
-        );
+        let _held = self
+            .grants
+            .lock()
+            .expect("grant book")
+            .hold(&token, &resource, &action);
         Ok(elastos::bus::types::CapabilityGrant {
             id: token,
             resource,
             actions: vec![action],
-            expires_at_ms,
+            expires_at_ms: None,
         })
     }
 }
@@ -2145,7 +3060,95 @@ impl elastos::bus::capabilities::Host for ComponentState {
         request: elastos::bus::types::CapabilityRequest,
     ) -> std::result::Result<elastos::bus::types::CapabilityGrant, elastos::bus::types::BusError>
     {
-        self.capability_request(request, false)
+        self.capability_request(request)
+    }
+}
+
+impl ComponentState {
+    /// The epoch is the book's generation. Revoke-all moves it, so a grant
+    /// that arrives after that move is refused even when the host minted it.
+    fn begin_grant(
+        &self,
+        request: elastos::bus::types::CapabilityRequest,
+    ) -> std::result::Result<PendingGrant, elastos::bus::types::BusError> {
+        if self.sealed {
+            return Err(bus_error("denied", SEALED_BRIDGE));
+        }
+        if self.stop_requested.load(Ordering::Acquire)
+            || self.cancel_requested.load(Ordering::Acquire)
+        {
+            return Err(elastos::bus::types::BusError::Denied(
+                "the grant book is closed".into(),
+            ));
+        }
+        if request.actions.len() != 1 {
+            return Err(elastos::bus::types::BusError::Invalid(
+                "component capability requests currently require exactly one action".into(),
+            ));
+        }
+        let epoch = self.grants.lock().expect("grant book").epoch();
+        let resource = request.resource;
+        let action = request.actions[0].clone();
+        let line = guest_bus::bridge_envelope_json(
+            1,
+            guest_bus::capability_request(guest_bus::CapabilityRequest {
+                resource: resource.clone(),
+                actions: vec![action.clone()],
+                reason: request.reason,
+            })
+            .map_err(|err| bus_error("invalid", err))?,
+        )
+        .map_err(|err| bus_error("internal", err.to_string()))?;
+        Ok(PendingGrant {
+            bridge: self.open_bridge(line),
+            resource,
+            action,
+            epoch,
+        })
+    }
+
+    fn finish_grant(
+        &mut self,
+        pending: PendingGrant,
+        raw: std::result::Result<String, String>,
+    ) -> std::result::Result<elastos::bus::types::CapabilityGrant, elastos::bus::types::BusError>
+    {
+        if self.stop_requested.load(Ordering::Acquire)
+            || self.cancel_requested.load(Ordering::Acquire)
+        {
+            return Err(elastos::bus::types::BusError::Denied(
+                "the grant book is closed".into(),
+            ));
+        }
+        let response = decode_bridge(raw)?;
+        let (token, max_uses, expires_at_ms) = match response {
+            RuntimeResponse::CapabilityToken {
+                token,
+                max_uses,
+                expires_at_ms,
+            } => (token, max_uses, expires_at_ms),
+            response => return Err(response_error(&response)),
+        };
+        let mut book = self.grants.lock().expect("grant book");
+        if book.epoch() != pending.epoch
+            || !book.hold_limited(
+                &token,
+                &pending.resource,
+                &pending.action,
+                max_uses,
+                expires_at_ms,
+            )
+        {
+            return Err(elastos::bus::types::BusError::Denied(
+                "the grant was revoked".into(),
+            ));
+        }
+        Ok(elastos::bus::types::CapabilityGrant {
+            id: token,
+            resource: pending.resource,
+            actions: vec![pending.action],
+            expires_at_ms,
+        })
     }
 }
 
@@ -2161,17 +3164,14 @@ impl elastos::bus::providers::Host for ComponentState {
             ));
         };
         let body = json_body(&request.body)?;
-        let response = self.call_bridge(
-            guest_bus::invoke_request(guest_bus::InvokeRequest {
-                resource: request.resource,
-                operation: request.operation,
-                body,
-                grant: Some(grant),
-            }),
-            false,
-        )?;
+        let response = self.call_bridge(guest_bus::invoke_request(guest_bus::InvokeRequest {
+            resource: request.resource,
+            operation: request.operation,
+            body,
+            grant: Some(grant),
+        }))?;
         let (result, audit) = match response {
-            RuntimeResponse::ResourceResult { result, audit, .. } => (result, audit),
+            RuntimeResponse::ResourceResult { result, audit } => (result, audit),
             response => return Err(response_error(&response)),
         };
         let status = result
@@ -2218,6 +3218,10 @@ impl v2::elastos::bus::identity::Host for ComponentState {
 
 impl v2::elastos::bus::clock::Host for ComponentState {
     fn now_ms(&mut self) -> u64 {
+        #[cfg(test)]
+        if let Some(ms) = test_wall_ms(self) {
+            return ms;
+        }
         self.fuel_bucket
             .as_ref()
             .map(|bucket| bucket.lock().expect("fuel").now_ms())
@@ -2225,38 +3229,107 @@ impl v2::elastos::bus::clock::Host for ComponentState {
     }
 }
 
+#[cfg(test)]
+fn test_wall_ms(state: &ComponentState) -> Option<u64> {
+    let start = state
+        .fuel_bucket
+        .as_ref()?
+        .lock()
+        .expect("fuel")
+        .wall_origin?;
+    Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+fn arm_test_wall(
+    mut fuel: crate::providers::fuel_bucket::FuelBucket,
+    on: bool,
+) -> crate::providers::fuel_bucket::FuelBucket {
+    if on {
+        fuel.wall_origin = Some(Instant::now());
+    }
+    fuel
+}
+
 impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn sleep_until_ms(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         deadline_ms: u64,
     ) {
-        let (wait, cancel, stop, bucket) = accessor.with(|mut access| {
-            let _opened = charge_access(&mut access);
+        let (wait, cancel, stop, bucket, wake, sleeping) = accessor.with(|mut access| {
             let bucket = access.get().fuel_bucket.clone();
-            if let Some(bucket) = &bucket {
-                bucket.lock().expect("fuel").park();
-            }
             let wait = bucket
                 .as_ref()
                 .map(|bucket| bucket.lock().expect("fuel").sleep_for(deadline_ms))
                 .unwrap_or(Duration::ZERO);
+            // Nothing to wait for. The call still costs fuel. It does not
+            // park, and it does not reset the tick window or the deadline.
+            if wait.is_zero() {
+                if let Some(bucket) = &bucket {
+                    settle_guest_burn(bucket, &mut access);
+                }
+            } else {
+                let _opened = charge_access(&mut access);
+            }
             let state = access.get();
+            #[cfg(test)]
+            let sleeping = Some(state.in_clock_sleep.clone());
+            #[cfg(not(test))]
+            let sleeping: Option<Arc<AtomicBool>> = None;
             (
                 wait,
                 state.cancel_requested.clone(),
                 state.stop_requested.clone(),
                 bucket,
+                state.wake.clone(),
+                sleeping,
             )
         });
+        if wait.is_zero() {
+            return;
+        }
+        if let Some(bucket) = &bucket {
+            bucket
+                .lock()
+                .expect("fuel")
+                .begin_sleep_wait(Instant::now());
+        }
         let _guard = resume_guard(&bucket);
-        let mut left = wait;
-        while !left.is_zero() {
-            if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
-                break;
+        // Cancel, drop, or a wait inside one tick does not park.
+        // A positive wait is at least [`V2_SLEEP_FLOOR`], so a 1 ms loop yields.
+        let host_wait = wait.max(V2_SLEEP_FLOOR);
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        if let Some(flag) = &sleeping {
+            flag.store(true, Ordering::Release);
+        }
+        let mut finished = false;
+        if !cancel.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            finished = tokio::select! {
+                biased;
+                _ = &mut notified => false,
+                _ = tokio::time::sleep(host_wait) => true,
+            };
+        }
+        if let Some(flag) = &sleeping {
+            flag.store(false, Ordering::Release);
+        }
+        #[cfg(test)]
+        if finished {
+            accessor.with(|mut access| {
+                access
+                    .get()
+                    .clock_sleep_completed
+                    .store(true, Ordering::Release);
+            });
+        }
+        if let Some(bucket) = &bucket {
+            let mut slot = bucket.lock().expect("fuel");
+            if finished {
+                slot.end_sleep_wait(Instant::now(), DEADLINE_TICK);
+            } else {
+                slot.clear_sleep_wait();
             }
-            let slice = DEADLINE_TICK.min(left);
-            tokio::time::sleep(slice).await;
-            left = left.saturating_sub(slice);
         }
         accessor.with(|mut access| release_access(&mut access));
     }
@@ -2286,21 +3359,24 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
         reason: String,
     ) -> std::result::Result<v2::elastos::bus::types::Grant, v2::elastos::bus::types::BusError>
     {
-        let decided = accessor.with(|mut access| {
+        let (opened, bucket, pending) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
-            let _guard = opened.then(|| resume_guard(&access.get().fuel_bucket));
-            let result = access.get().capability_request(
-                elastos::bus::types::CapabilityRequest {
+            let bucket = access.get().fuel_bucket.clone();
+            let pending = access
+                .get()
+                .begin_grant(elastos::bus::types::CapabilityRequest {
                     resource,
                     actions,
                     reason,
-                },
-                true,
-            );
-            if opened {
-                release_access(&mut access);
-            }
-            result
+                });
+            (opened, bucket, pending)
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let pending = pending.map_err(v2_error)?;
+        let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
+        let decided = accessor.with(|mut access| {
+            release_access(&mut access);
+            access.get().finish_grant(pending, raw)
         });
         match decided {
             Ok(grant) => Ok(v2::elastos::bus::types::Grant {
@@ -2332,30 +3408,46 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
         if let Some(mut body) = body {
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
-        let super::bus2_stream::PreparedRead { bytes, audit, hold } =
+        let (opened, bucket, pending, grants, stop_requested, cancel_requested) =
             accessor.with(|mut access| {
                 let opened = charge_access(&mut access);
-                let _guard = opened.then(|| resume_guard(&access.get().fuel_bucket));
-                let result = access.get().windowed_read(&request, had_body);
-                if opened {
-                    release_access(&mut access);
-                }
-                result
+                let bucket = access.get().fuel_bucket.clone();
+                let grants = access.get().grants.clone();
+                let stop_requested = access.get().stop_requested.clone();
+                let cancel_requested = access.get().cancel_requested.clone();
+                let pending = access.get().begin_read(&request, had_body);
+                (
+                    opened,
+                    bucket,
+                    pending,
+                    grants,
+                    stop_requested,
+                    cancel_requested,
+                )
+            });
+        let _guard = arm_host_wait(opened, &bucket);
+        let pending = pending?;
+        let grant_id = pending.grant.clone();
+        let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+        let super::bus2_stream::PreparedRead { bytes, audit, hold } =
+            accessor.with(|mut access| {
+                release_access(&mut access);
+                access.get().finish_read(pending, raw)
             })?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         accessor
             .with(|mut access| {
+                let stop = Arc::new(move || {
+                    v2_read_stopped(&stop_requested, &cancel_requested, &grants, &grant_id)
+                });
                 let stream = StreamReader::new(
                     &mut access,
-                    super::bus2_stream::WindowRead::new(bytes, tx, hold),
+                    super::bus2_stream::WindowRead::new(bytes, tx, hold).stop_when(stop),
                 )?;
                 let trailer = wasmtime::component::FutureReader::new(&mut access, async move {
-                    let ended = match tokio::time::timeout(V2_HOST_DEADLINE, rx).await {
-                        Ok(Ok(value)) => value,
-                        Ok(Err(_)) => Err("the provider ended without a result".into()),
-                        Err(_) => Err("deadline".into()),
-                    };
-                    Ok::<_, wasmtime::Error>(ended.map_err(V2BusError::Invalid))
+                    Ok::<_, wasmtime::Error>(
+                        await_read_trailer(rx).await.map_err(V2BusError::Invalid),
+                    )
                 })?;
                 Ok::<_, wasmtime::Error>((
                     v2::elastos::bus::types::InvokeStatus {
@@ -2376,10 +3468,77 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         document: Vec<v2::elastos::bus::ui::Block>,
     ) -> std::result::Result<(), v2::elastos::bus::types::BusError> {
-        accessor.with(|mut access| {
+        let (opened, bucket, prepared) = accessor.with(|mut access| {
+            let opened = charge_access(&mut access);
+            let bucket = access.get().fuel_bucket.clone();
             let blocks = document.into_iter().map(host_block).collect();
-            access.get().present_document(blocks)
+            let prepared = access.get().present_parts(blocks);
+            (opened, bucket, prepared)
+        });
+        let _guard = arm_host_wait(opened, &bucket);
+        let deadline = std::time::Instant::now() + V2_HOST_DEADLINE;
+        let outcome = async {
+            let (frame, bridges) = prepared?;
+            let half = bridges.len() / 2;
+            let mut raws = await_bridges(&bridges[..half], deadline, false).await;
+            let checks = raws.len();
+            if !raws.iter().any(|raw| grant_counted(raw, false).is_err()) {
+                raws.extend(await_bridges(&bridges[half..], deadline, true).await);
+            }
+            Ok((frame, raws, checks))
+        }
+        .await;
+        accessor.with(|mut access| {
+            release_access(&mut access);
+            outcome
+                .and_then(|(frame, raws, checks)| access.get().store_present(frame, &raws, checks))
         })
+    }
+}
+
+fn present_error(err: crate::providers::bus2_ui::PresentError) -> V2BusError {
+    match err {
+        crate::providers::bus2_ui::PresentError::Invalid(message) => V2BusError::Invalid(message),
+        crate::providers::bus2_ui::PresentError::Denied(message) => V2BusError::Denied(message),
+    }
+}
+
+/// The product stop for a v2 read stream. A spent use still delivers its
+/// bytes. Revoke, eviction, expiry, a closed book, a guest stop, or a
+/// cancelled call ends the stream.
+pub(crate) fn v2_read_stopped(
+    stop_requested: &AtomicBool,
+    cancel_requested: &AtomicBool,
+    grants: &Mutex<crate::providers::bus2_ui::GrantBook>,
+    grant: &str,
+) -> bool {
+    stop_requested.load(Ordering::Acquire)
+        || cancel_requested.load(Ordering::Acquire)
+        || grants
+            .lock()
+            .expect("grant book")
+            .blocks_presented_image(grant)
+}
+
+/// A delivered `grant-revoked` marks that grant. The picture in the stored
+/// frame becomes a named empty place. The other blocks stay.
+fn note_delivered_event(
+    book: &Mutex<crate::providers::bus2_ui::GrantBook>,
+    frames: &Mutex<HashMap<String, StoredFrame>>,
+    capsule_id: &str,
+    event: &v2::elastos::bus::types::Event,
+) {
+    let v2::elastos::bus::types::Event::GrantRevoked(id) = event else {
+        return;
+    };
+    book.lock().expect("grant book").revoke(id);
+    blank_named(frames, capsule_id, id);
+}
+
+fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, grant: &str) {
+    let mut frames = frames.lock().expect("frames");
+    if let Some(stored) = frames.get_mut(capsule_id) {
+        crate::providers::bus2_ui::blank_grant(&mut stored.frame, grant);
     }
 }
 
@@ -2411,7 +3570,6 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             alt: image.alt,
             resource: String::new(),
             empty: false,
-            expires_at_ms: None,
         },
     }
 }
@@ -2467,55 +3625,112 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
             alt: image.alt,
             resource: String::new(),
             empty: false,
-            expires_at_ms: None,
         },
     }
-}
-
-fn present_error(err: crate::providers::bus2_ui::PresentError) -> V2BusError {
-    match err {
-        crate::providers::bus2_ui::PresentError::Invalid(message) => V2BusError::Invalid(message),
-        crate::providers::bus2_ui::PresentError::Denied(message) => V2BusError::Denied(message),
-    }
-}
-
-/// A delivered `grant-revoked` marks that grant. The picture in the stored
-/// frame becomes a named empty place. The other blocks stay.
-fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, grant: &str) {
-    let mut frames = frames.lock().expect("frames");
-    if let Some(stored) = frames.get_mut(capsule_id) {
-        crate::providers::bus2_ui::blank_grant(&mut stored.frame, grant);
-    }
-}
-
-fn note_delivered_event(
-    book: &Mutex<crate::providers::bus2_ui::GrantBook>,
-    frames: &Mutex<HashMap<String, StoredFrame>>,
-    capsule_id: &str,
-    event: &v2::elastos::bus::types::Event,
-) {
-    let v2::elastos::bus::types::Event::GrantRevoked(id) = event else {
-        return;
-    };
-    book.lock().expect("grant book").revoke(id);
-    let mut frames = frames.lock().expect("frames");
-    if let Some(stored) = frames.get_mut(capsule_id) {
-        crate::providers::bus2_ui::blank_grant(&mut stored.frame, id);
-    }
-}
-
-fn notify_grant_revoked(pipe: &UiPipe, grant: &str) {
-    pipe.grants.lock().expect("grant book").revoke(grant);
-    send_ui_event(
-        &pipe.events,
-        v2::elastos::bus::types::Event::GrantRevoked(grant.to_string()),
-    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two-kind view that rows from before typed blocks are written in.
+    /// A one-span plain paragraph is text. A shown picture is an image. A
+    /// named empty place is neither: it shows no picture.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum FrameNode {
+        Text(String),
+        Image { grant: String, resource: String },
+    }
+
+    fn view(nodes: &[Block]) -> Vec<FrameNode> {
+        nodes
+            .iter()
+            .filter_map(|node| match node {
+                Block::Paragraph { spans } => match spans.as_slice() {
+                    [crate::providers::bus2_ui::Span::Plain(text)] => {
+                        Some(FrameNode::Text(text.clone()))
+                    }
+                    _ => None,
+                },
+                Block::Image {
+                    grant,
+                    resource,
+                    empty: false,
+                    ..
+                } => Some(FrameNode::Image {
+                    grant: grant.clone(),
+                    resource: resource.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn blocks(nodes: Vec<FrameNode>) -> Vec<Block> {
+        nodes
+            .into_iter()
+            .map(|node| match node {
+                FrameNode::Text(text) => Block::text(text),
+                FrameNode::Image { grant, resource } => Block::image(grant, resource),
+            })
+            .collect()
+    }
+
+    /// `{"frame":[{"text":..},{"image":{"grant":..}}]}` as typed blocks.
+    fn typed_doc(json: &str) -> Vec<Block> {
+        let value: serde_json::Value = serde_json::from_str(json).expect("test document");
+        value["frame"]
+            .as_array()
+            .expect("frame")
+            .iter()
+            .map(|node| match node["text"].as_str() {
+                Some(text) => Block::text(text),
+                None => Block::image(node["image"]["grant"].as_str().expect("grant"), ""),
+            })
+            .collect()
+    }
     use std::sync::Mutex;
+
+    /// Linux counts the tasks in this directory. A missing directory is the
+    /// macOS path, which uses `ps -M` instead.
+    fn task_threads(dir: &std::path::Path) -> Option<usize> {
+        let count = std::fs::read_dir(dir)
+            .ok()?
+            .filter(|entry| entry.is_ok())
+            .count();
+        (count > 0).then_some(count)
+    }
+
+    #[test]
+    fn linux_task_dir_counts_threads() {
+        assert!(task_threads(std::path::Path::new("/no/such/task/dir")).is_none());
+        let here = std::env::current_dir().expect("cwd");
+        assert!(task_threads(&here).unwrap() > 0);
+    }
+
+    /// A poll that blocks the worker runs past the deadline and still returns.
+    /// A poll that yields is cut, and the answer is `timeout`.
+    #[tokio::test]
+    async fn a_blocking_host_call_is_not_cut_by_the_deadline() {
+        let blocking: super::BridgeHostcallAsync = std::sync::Arc::new(|_, _, _| {
+            Box::pin(async {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok("kept".to_string())
+            })
+        });
+        let started = Instant::now();
+        let kept = super::test_bridge(Some(blocking), None, Duration::from_millis(20)).await;
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert_eq!(kept.unwrap(), "kept");
+        let yielding: super::BridgeHostcallAsync = std::sync::Arc::new(|_, _, _| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok("cut".to_string())
+            })
+        });
+        let cut = super::test_bridge(Some(yielding), None, Duration::from_millis(20)).await;
+        assert_eq!(cut.unwrap_err(), "timeout");
+    }
 
     fn json_line(line: &str) -> serde_json::Value {
         serde_json::from_str(line).expect("captured bridge line must be JSON")
@@ -2951,13 +4166,12 @@ mod tests {
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
-        provider
-            .instances
-            .write()
-            .await
-            .get_mut(&handle.id)
-            .unwrap()
-            .join_bound = Duration::from_millis(40);
+        {
+            let mut entries = provider.instances.write().await;
+            let instance = entries.get_mut(&handle.id).unwrap();
+            instance.join_bound = Duration::from_millis(40);
+            hold_note_grant(&instance.grants);
+        }
         provider.start(&handle).await.unwrap();
         entered_rx
             .recv_timeout(Duration::from_secs(2))
@@ -3025,6 +4239,177 @@ mod tests {
         }
     }
 
+    /// A worker that joins after both stop windows still holds its slot.
+    /// The frame and the book are already gone. The next launch removes the
+    /// slot, so a new guest fits the cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_a_late_join_then_launch_fits_the_cap() {
+        let provider = Arc::new(ComponentProvider::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = release.clone();
+        provider.set_bus_hostcall(Arc::new(move |_line, _, _| {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate;
+            let mut open = lock.lock().expect("release");
+            while !*open {
+                open = cv.wait(open).expect("release");
+            }
+            Ok(serde_json::json!({
+                "id": 1,
+                "response": {
+                    "type": "resource_result",
+                    "result": { "status": "ok", "data": { "content": "ok", "size": 2 } },
+                    "audit": "read-1"
+                }
+            })
+            .to_string())
+        }));
+        let blocked = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-read-stream.wat"
+        ))
+        .unwrap();
+        let resident = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let first = load_v2_fixture(&provider, blocked).await;
+        {
+            let mut entries = provider.instances.write().await;
+            let instance = entries.get_mut(&first.id).unwrap();
+            instance.join_bound = Duration::from_millis(40);
+            hold_note_grant(&instance.grants);
+        }
+        provider.start(&first).await.unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the guest enters the host call");
+        let second = load_v2_fixture(&provider, resident.clone()).await;
+        provider.start(&second).await.unwrap();
+        provider.testing_store_v2_frame(
+            &first.id.0,
+            None,
+            blocks(vec![FrameNode::Text("late".into())]),
+        );
+        let err = provider.stop(&first).await.unwrap_err().to_string();
+        assert!(
+            err.contains("still running"),
+            "the first stop window leaves the entry, got {err}"
+        );
+        provider.forget_instance(&first.id).await;
+        {
+            let instances = provider.instances.read().await;
+            let slot = instances
+                .get(&first.id)
+                .expect("both stop windows left the entry");
+            assert_eq!(slot.status, CapsuleStatus::Stopping);
+            assert!(
+                slot.join.as_ref().is_some_and(|join| !join.finished()),
+                "the worker has not joined yet"
+            );
+        }
+        assert!(
+            provider
+                .frames
+                .lock()
+                .expect("frames")
+                .get(&first.id.0)
+                .is_none(),
+            "the frame is cleared before the join wait"
+        );
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().expect("release") = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let done = provider
+                .instances
+                .read()
+                .await
+                .get(&first.id)
+                .and_then(|instance| instance.join.as_ref().map(|join| join.finished()))
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the worker did not join after the host call returned"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            provider.instances.read().await.contains_key(&first.id),
+            "a joined worker stays until the next status, stop, list, or launch"
+        );
+        assert!(
+            provider
+                .frames
+                .lock()
+                .expect("frames")
+                .get(&first.id.0)
+                .is_none(),
+            "the frame stays gone while the slot waits for the next launch"
+        );
+        let third = load_v2_fixture(&provider, resident).await;
+        provider
+            .start(&third)
+            .await
+            .expect("a late join leaves a slot for the next launch");
+        assert!(
+            !provider.instances.read().await.contains_key(&first.id),
+            "launch removes the joined entry"
+        );
+        assert!(
+            provider
+                .frames
+                .lock()
+                .expect("frames")
+                .get(&first.id.0)
+                .is_none(),
+            "launch removes that entry's frame"
+        );
+        assert!(provider.instances.read().await.contains_key(&second.id));
+        assert!(provider.instances.read().await.contains_key(&third.id));
+        provider.stop(&second).await.unwrap();
+        provider.stop(&third).await.unwrap();
+    }
+
+    /// The owner thread is not spawned. Stop joins the worker on its caller
+    /// and the slot is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_join_owner_that_cannot_spawn_joins_inline() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider.start(&handle).await.unwrap();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .refuse_join_owner = true;
+        provider
+            .stop(&handle)
+            .await
+            .expect("a join-owner that cannot be spawned joins on the caller");
+        assert!(
+            provider.instances.read().await.is_empty(),
+            "the inline join frees the slot"
+        );
+        assert_eq!(
+            provider.threads_live.load(Ordering::Acquire),
+            0,
+            "the worker was joined"
+        );
+    }
+
     /// Revoke, revoke-all, and activation end change the book before any poll.
     #[tokio::test]
     async fn v2_revoke_denies_present_and_read_before_the_guest_polls() {
@@ -3049,7 +4434,10 @@ mod tests {
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::Block::image("g1", "file")],
+                    nodes: blocks(vec![FrameNode::Image {
+                        grant: "g1".into(),
+                        resource: "file".into(),
+                    }]),
                 },
             },
         );
@@ -3071,7 +4459,7 @@ mod tests {
             .cloned()
             .expect("the document stays");
         match &stored.frame.nodes[0] {
-            crate::providers::bus2_ui::Block::Image {
+            Block::Image {
                 empty: true,
                 resource,
                 ..
@@ -3090,7 +4478,7 @@ mod tests {
         );
         state.grants = book.clone();
         let present = crate::providers::bus2_ui::present_blocks(
-            vec![crate::providers::bus2_ui::Block::image("g1", "file")],
+            vec![Block::image("g1", "file")],
             &book.lock().unwrap(),
             0,
         );
@@ -3106,7 +4494,7 @@ mod tests {
         book.lock().unwrap().clear();
         assert!(book.lock().unwrap().blocks_read("later"));
         let present = crate::providers::bus2_ui::present_blocks(
-            vec![crate::providers::bus2_ui::Block::text("still")],
+            vec![Block::text("still")],
             &book.lock().unwrap(),
             0,
         );
@@ -3183,24 +4571,39 @@ mod tests {
 
     #[test]
     fn a_bridge_call_ends_at_its_deadline() {
-        let slow: BridgeHostcall = Arc::new(|_, _, _| {
-            std::thread::sleep(Duration::from_secs(2));
-            Ok(String::new())
+        let slow: BridgeHostcallAsync = Arc::new(|_, _, _| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(String::new())
+            })
         });
-        let err = bounded_hostcall(&slow, "", "capsule", None, Duration::from_millis(40))
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let err = rt
+            .block_on(test_bridge(Some(slow), None, Duration::from_millis(40)))
             .expect_err("the guest must unblock");
-        assert!(err.contains("deadline"), "{err}");
+        assert!(err.contains("timeout"), "{err}");
     }
 
     #[test]
     fn a_panicking_bridge_is_named_panicked() {
         let boom: BridgeHostcall = Arc::new(|_, _, _| panic!("bridge"));
-        let err = bounded_hostcall(&boom, "", "capsule", None, Duration::from_secs(2))
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let err = rt
+            .block_on(test_bridge(None, Some(boom), Duration::from_secs(2)))
             .expect_err("a panic must not look like success");
         assert!(err.contains("panicked"), "{err}");
-        assert!(!err.contains("deadline"), "{err}");
+        assert!(!err.contains("timeout"), "{err}");
     }
 
+    /// The compute invoke calls this closure on the caller thread and has no
+    /// 2 s cap. The thread `block_on_component_bridge` adds is the server row
+    /// `v1_bridge_on_a_blocking_thread_adds_no_thread`.
     #[test]
     fn v1_read_slower_than_two_seconds_stays_on_the_caller_thread() {
         let caller = std::thread::current().id();
@@ -3216,7 +4619,7 @@ mod tests {
                     "id": 1,
                     "response": {
                         "type": "resource_result",
-                        "result": { "status": "ok", "data": { "content": [7], "size": 1 } },
+                        "result": { "status": "ok", "data": { "content": {"b64": "Bw=="}, "size": 1 } },
                         "audit": "read-1"
                     }
                 })
@@ -3329,42 +4732,76 @@ mod tests {
         assert_eq!(v2_ending(&provider, &handle).await, "stopped");
     }
 
-    /// The guest reads an event and then burns fuel, while a source keeps
-    /// sending. A delivered event leaves the tick count as it is, so the
-    /// guest still ends on the tick bound.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// Drive real epoch callbacks between fuel yields on an isolated engine.
+    /// Each read follows guest work, and completed deliveries must span ticks.
+    #[tokio::test(flavor = "current_thread")]
     async fn v2_a_delivered_event_does_not_clear_the_tick_bound() {
-        let provider = ComponentProvider::new();
+        let engine = quiet_v2_engine();
         let bytes = v2_variant(&[(
-            "(func (export \"callback\") (param $event i32) (param $handle i32) (param $result i32) (result i32)\n      local.get $event i32.const 2 i32.eq",
-            "(func (export \"callback\") (param $event i32) (param $handle i32) (param $result i32) (result i32)\n      i32.const 0 i32.const 0 i32.const 65536 memory.fill\n      local.get $event i32.const 2 i32.eq",
+            "(local $code i32)\n      (loop $again",
+            "(local $code i32) (local $left i32)\n      (loop $again\n\
+             i32.const 1000 local.set $left\n\
+             (loop $work\n\
+               local.get $left i32.const 1 i32.sub local.tee $left br_if $work)",
         )]);
-        let handle = load_v2_fixture(&provider, bytes).await;
-        provider
-            .instances
-            .write()
-            .await
-            .get_mut(&handle.id)
-            .unwrap()
-            .test_max_ticks = 6;
-        provider.start(&handle).await.unwrap();
-        let sender = provider
-            .instances
-            .read()
-            .await
-            .get(&handle.id)
-            .and_then(|instance| instance.events.clone())
-            .expect("the guest is reading events");
-        let source = tokio::spawn(async move {
-            while sender
+        let component = Component::new(&engine, bytes).expect("tick-bound guest");
+        let (sender, receiver) = mpsc::unbounded_channel();
+        for _ in 0..8 {
+            sender
                 .send(v2::elastos::bus::types::Event::Message(Vec::new()))
-                .is_ok()
-            {
-                tokio::task::yield_now().await;
+                .unwrap();
+        }
+        // A finite stream also lets a broken tick window finish cheaply.
+        drop(sender);
+        let delivered_ticks = Arc::new(Mutex::new(Vec::new()));
+        let control = V2RunControl {
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            max_ticks: 32,
+            fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
+            fuel_slice: 1_000,
+            pending_read: Arc::new(AtomicBool::new(false)),
+            wall_clock: false,
+            delivered_ticks: Some(delivered_ticks.clone()),
+        };
+        let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel();
+        let run = ComponentProvider::run_v2(
+            engine.clone(),
+            component,
+            ComponentState::new(None, "tick-bound".into(), None),
+            receiver,
+            control,
+            ready_tx,
+        );
+        let mut run = std::pin::pin!(run);
+        let mut ending = None;
+        // Poll once per sleep, advancing only this engine. Fuel yields keep
+        // each poll small; neither scheduling gaps nor CPU speed create ticks.
+        for _ in 0..128 {
+            let poll =
+                std::future::poll_fn(|cx| Poll::Ready(std::future::Future::poll(run.as_mut(), cx)))
+                    .await;
+            if let Poll::Ready(result) = poll {
+                ending = Some(result);
+                break;
             }
-        });
-        let ending = v2_ending(&provider, &handle).await;
-        source.abort();
+            engine.increment_epoch();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let ticks = delivered_ticks.lock().expect("delivered ticks").clone();
+        assert!(
+            ticks.len() >= 2 && ticks.iter().all(|tick| *tick > 0),
+            "at least two events must be delivered after ticks start, got {ticks:?}"
+        );
+        assert!(
+            ticks.windows(2).all(|pair| pair[0] < pair[1]),
+            "deliveries must span distinct increasing ticks, got {ticks:?}"
+        );
+        let ending = ending
+            .expect("guest must end within 128 sleeping polls")
+            .expect_err("a stream of events must reach the tick bound")
+            .to_string();
+        eprintln!("completed deliveries at ticks {ticks:?}; ending: {ending}");
         assert!(
             ending.contains(ENDING_EPOCH_DEADLINE),
             "a stream of events must still end on the tick bound, got {ending}"
@@ -3390,8 +4827,8 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
-    /// A clock sleep is parked time. A run deadline shorter than the sleep
-    /// does not end the guest, and the guest answers when it wakes.
+    /// A clock sleep is parked time. The tick cap is shorter than the sleep
+    /// and does not end the guest, and the guest answers when it wakes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn v2_sleep_past_the_run_deadline_returns() {
         let provider = ComponentProvider::new();
@@ -3402,18 +4839,80 @@ mod tests {
         let handle = load_v2_fixture(&provider, bytes).await;
         {
             let mut entries = provider.instances.write().await;
-            entries.get_mut(&handle.id).unwrap().run_deadline = Duration::from_millis(50);
+            entries.get_mut(&handle.id).unwrap().test_max_ticks = 4;
         }
         provider.start(&handle).await.expect("the sleeper starts");
         let started = Instant::now();
         let ending = v2_ending(&provider, &handle).await;
         let elapsed = started.elapsed();
+        let tick_cap = DEADLINE_TICK.saturating_mul(u32::try_from(V2_TEST_EPOCH_TICKS).unwrap());
         assert!(
-            elapsed >= Duration::from_millis(300),
-            "the sleep must outlast the 50 ms run deadline, elapsed {} ms",
+            elapsed >= tick_cap,
+            "the sleep must outlast the {V2_TEST_EPOCH_TICKS}-tick cap, elapsed {} ms",
             elapsed.as_millis()
         );
         assert_eq!(ending, "returned", "{ending}");
+    }
+
+    /// Cancel wakes a parked guest; the long clock timer never completes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_cancel_ends_a_very_long_sleep_before_its_deadline() {
+        // This is a hang guard for loaded runners, not a latency benchmark.
+        let event_timeout = Duration::from_secs(30);
+        let provider = ComponentProvider::new();
+        let fixture = include_str!("../../../../tests/fixtures/components/v2-sleep.wat");
+        assert!(fixture.contains("i64.const 400 call $sleep"));
+        let source = fixture.replace("i64.const 400 call $sleep", "i64.const -1 call $sleep");
+        let bytes = wat::parse_str(&source).expect("u64::MAX sleep");
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let (sleeping, completed, wake, cancel) = {
+            let instances = provider.instances.read().await;
+            let instance = instances.get(&handle.id).expect("the guest is loaded");
+            (
+                instance.in_clock_sleep.clone(),
+                instance.clock_sleep_completed.clone(),
+                instance.wake.clone(),
+                instance.cancel_requested.clone(),
+            )
+        };
+        provider.start(&handle).await.expect("the sleeper starts");
+        tokio::time::timeout(event_timeout, async {
+            while !sleeping.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the guest enters the clock sleep");
+        assert!(
+            provider.endings.read().await.get(&handle.id).is_none(),
+            "the long sleep is still in progress"
+        );
+        cancel.store(true, Ordering::Release);
+        wake.notify_one();
+        let ending = tokio::time::timeout(event_timeout, async {
+            loop {
+                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
+                    return ending;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancel must end the parked guest within the 30-second safety bound");
+        assert!(
+            !sleeping.load(Ordering::Acquire),
+            "cancel leaves the clock sleep"
+        );
+        assert!(
+            !completed.load(Ordering::Acquire),
+            "cancel must wake the guest before its sleep timer runs to completion"
+        );
+        // The resumed guest may return before the next epoch observes cancel.
+        assert!(
+            matches!(ending.as_str(), "returned" | "cancelled"),
+            "{ending}"
+        );
+        assert!(provider.instances.read().await.is_empty());
     }
 
     #[test]
@@ -3484,12 +4983,724 @@ mod tests {
         )));
         {
             bucket.lock().unwrap().open = true;
-            bucket.lock().unwrap().parked = true;
+            bucket.lock().unwrap().window_ticks = 9;
+            bucket.lock().unwrap().begin_sleep_wait(Instant::now());
             let _guard = resume_guard(&Some(Arc::clone(&bucket)));
             assert!(bucket.lock().unwrap().open);
+            assert!(!bucket.lock().unwrap().parked);
         }
-        assert!(!bucket.lock().unwrap().open);
-        assert!(!bucket.lock().unwrap().parked);
+        let slot = bucket.lock().unwrap();
+        assert!(!slot.open);
+        assert!(!slot.parked);
+        assert_eq!(
+            slot.window_ticks, 9,
+            "a dropped sleep does not refill the window"
+        );
+    }
+
+    #[test]
+    fn spend_b_minus_one_sleep_past_a_refill_then_spend_lives() {
+        let engine = quiet_v2_engine();
+        let bucket = Arc::new(Mutex::new(crate::providers::fuel_bucket::FuelBucket::full(
+            10_000,
+            Instant::now(),
+        )));
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(10_000).unwrap();
+        bucket.lock().unwrap().close_the_gap();
+        store.set_fuel(1).unwrap();
+        assert!(charge_bucket(&bucket, &mut store).unwrap());
+        let loan = store.get_fuel().unwrap();
+        assert_eq!(loan, 1, "the loan is the remainder");
+        bucket.lock().unwrap().park();
+        std::thread::sleep(Duration::from_millis(300));
+        close_wait_loan(&bucket, &mut store);
+        let fuel = store.get_fuel().unwrap();
+        assert!(fuel > 1_000, "the wait wrote the refill, got {fuel}");
+        store.set_fuel(fuel - 1_000).unwrap();
+        assert!(charge_bucket(&bucket, &mut store).unwrap());
+        assert!(store.get_fuel().unwrap() > 0);
+    }
+
+    #[test]
+    fn an_error_from_begin_read_leaves_the_slot_usable() {
+        let engine = quiet_v2_engine();
+        let bucket = Arc::new(Mutex::new(crate::providers::fuel_bucket::FuelBucket::full(
+            1_000,
+            Instant::now(),
+        )));
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        state.fuel_bucket = Some(bucket.clone());
+        let mut store = Store::new(&engine, state);
+        store.set_fuel(1_000).unwrap();
+        let request = v2::elastos::bus::types::InvokeRequest {
+            resource: "localhost://Local/a".into(),
+            operation: "stat".into(),
+            grant: Some("g".into()),
+            params: Vec::new(),
+        };
+        let opened = charge_access(&mut store);
+        assert!(opened);
+        let pending = store.data().begin_read(&request, false);
+        let guard = arm_host_wait(opened, &Some(bucket.clone()));
+        assert!(pending.is_err(), "stat is not a read");
+        drop(guard);
+        assert!(!bucket.lock().unwrap().open, "the error left the loan open");
+        let left = store.get_fuel().unwrap();
+        store.set_fuel(left.saturating_sub(10)).unwrap();
+        assert!(charge_bucket(&bucket, &mut store).is_ok());
+        assert!(store.get_fuel().unwrap() > 0);
+    }
+
+    fn token_line(token: &str, extra: &str) -> String {
+        format!(r#"{{"id":1,"response":{{"type":"capability_token","token":"{token}"{extra}}}}}"#)
+    }
+
+    fn one_read_grant(state: &mut ComponentState) -> PendingGrant {
+        state
+            .begin_grant(elastos::bus::types::CapabilityRequest {
+                resource: "localhost://Local/a".into(),
+                actions: vec!["read".into()],
+                reason: String::new(),
+            })
+            .expect("begin grant")
+    }
+
+    #[test]
+    fn thirty_three_revokes_refuse_an_in_flight_grant() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let pending = one_read_grant(&mut state);
+        let epoch = pending.epoch;
+        for n in 0..33 {
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .revoke(&format!("other-{n}"));
+        }
+        let err = state
+            .finish_grant(pending, Ok(token_line("g0", "")))
+            .expect_err("the in-flight grant is refused");
+        let message = format!("{err:?}");
+        assert!(message.contains("revoked"), "{message}");
+        assert!(state.grants.lock().expect("grant book").blocks_read("g0"));
+        assert_ne!(state.grants.lock().expect("grant book").epoch(), epoch);
+    }
+
+    #[test]
+    fn a_once_grant_read_then_present_is_refused() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let pending = one_read_grant(&mut state);
+        let grant = state
+            .finish_grant(pending, Ok(token_line("once", r#","max_uses":1"#)))
+            .expect("once grant");
+        let request = v2::elastos::bus::types::InvokeRequest {
+            resource: "localhost://Local/a".into(),
+            operation: "read".into(),
+            grant: Some(grant.id.clone()),
+            params: br#"{"max_bytes":8}"#.to_vec(),
+        };
+        let read = state.begin_read(&request, false).expect("begin read");
+        let body = r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok","data":{"content":{"b64":"aGk="},"size":2}}}}"#;
+        state
+            .finish_read(read, Ok(body.to_string()))
+            .expect("the one read");
+        assert!(state.grants.lock().expect("grant book").blocks_read("once"));
+        let doc = r#"{"frame":[{"image":{"grant":"once"}}]}"#;
+        let err = state
+            .present_document(typed_doc(&doc))
+            .expect_err("a spent grant is not presented");
+        assert!(format!("{err:?}").contains("spent"), "{err:?}");
+
+        let pending = one_read_grant(&mut state);
+        let grant = state
+            .finish_grant(pending, Ok(token_line("old", r#","expires_at_ms":1"#)))
+            .expect("expired grant");
+        assert_eq!(grant.id, "old");
+        assert!(state.grants.lock().expect("grant book").blocks_read("old"));
+        let doc = r#"{"frame":[{"image":{"grant":"old"}}]}"#;
+        let err = state
+            .present_document(typed_doc(&doc))
+            .expect_err("an expired grant is not presented");
+        assert!(format!("{err:?}").contains("expired"), "{err:?}");
+    }
+
+    /// A once grant is one count. A read validate spent is spent here too when
+    /// the read then fails. A present spends that same count through the runtime.
+    #[test]
+    fn a_once_grant_is_one_count_for_a_failed_read_and_a_present() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _, _| {
+                seen.lock().expect("lines").push(line.to_string());
+                Ok(use_spent_host()("x", "y", None).expect("host"))
+            })),
+            "capsule".into(),
+            None,
+        );
+        let once = |state: &mut ComponentState, id: &str| {
+            let pending = one_read_grant(state);
+            state
+                .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
+                .expect("once grant")
+        };
+        let read_of = |id: &str| v2::elastos::bus::types::InvokeRequest {
+            resource: "localhost://Local/a".into(),
+            operation: "read".into(),
+            grant: Some(id.into()),
+            params: br#"{"max_bytes":8}"#.to_vec(),
+        };
+        let image = |id: &str| format!(r#"{{"frame":[{{"image":{{"grant":"{id}"}}}}]}}"#);
+        let failed = once(&mut state, "fail");
+        let pending = state
+            .begin_read(&read_of(&failed.id), false)
+            .expect("begin");
+        state
+            .finish_read(
+                pending,
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "error",
+                        "code": "not_found",
+                        "message": "missing",
+                        "use_spent": true
+                    }
+                })
+                .to_string()),
+            )
+            .expect_err("the read fails");
+        assert!(state.grants.lock().expect("grant book").blocks_read("fail"));
+        let err = state
+            .present_document(typed_doc(&image("fail")))
+            .expect_err("a failed read spends the present");
+        assert!(format!("{err:?}").contains("fail is spent"), "{err:?}");
+        assert!(lines.lock().expect("lines").is_empty());
+
+        let big = once(&mut state, "big");
+        let pending = state.begin_read(&read_of(&big.id), false).expect("begin");
+        state
+            .finish_read(pending, Ok(ok_text_read("0123456789")))
+            .expect_err("over the cap");
+        assert!(state.grants.lock().expect("grant book").blocks_read("big"));
+        let err = state
+            .present_document(typed_doc(&image("big")))
+            .expect_err("an oversize read spends the present");
+        assert!(format!("{err:?}").contains("big is spent"), "{err:?}");
+
+        let show = once(&mut state, "show");
+        state
+            .present_document(typed_doc(&image(&show.id)))
+            .expect("present spends through the runtime");
+        let called = lines.lock().expect("lines").clone();
+        assert_eq!(called.len(), 2, "{called:?}");
+        let check: serde_json::Value = serde_json::from_str(&called[0]).expect("check");
+        let spend: serde_json::Value = serde_json::from_str(&called[1]).expect("spend");
+        assert_eq!(check["request"]["body"]["count_use"], false);
+        assert!(check["request"]["body"]["use_grant"].is_null());
+        assert_eq!(spend["request"]["type"], "resource_invoke");
+        assert_eq!(spend["request"]["operation"], "read");
+        assert_eq!(spend["request"]["body"]["use_grant"], true);
+        assert_eq!(spend["request"]["token"], show.id);
+        let refused = state.begin_read(&read_of(&show.id), false);
+        let Err(err) = refused else {
+            panic!("the present spent the read");
+        };
+        assert!(format!("{err:?}").contains("the grant is spent"), "{err:?}");
+
+        state.hostcall = Some(Arc::new(|_, _, _| {
+            Ok(serde_json::json!({
+                "id": 1,
+                "response": {"type": "resource_result", "result": {"status": "ok"}}
+            })
+            .to_string())
+        }));
+        let bare = once(&mut state, "bare");
+        state
+            .present_document(typed_doc(&image(&bare.id)))
+            .expect_err("a present with no runtime spend is refused");
+        state
+            .begin_read(&read_of(&bare.id), false)
+            .expect("the book was not spent alone");
+    }
+
+    /// A file whose bytes are the stamp text spends one use of a two-use grant.
+    /// The same text elsewhere in the envelope is not the stamp.
+    #[test]
+    fn a_file_that_says_use_spent_on_a_two_use_grant_leaves_one_use() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let read_of = |id: &str| v2::elastos::bus::types::InvokeRequest {
+            resource: "localhost://Local/a".into(),
+            operation: "read".into(),
+            grant: Some(id.into()),
+            params: br#"{"max_bytes":64}"#.to_vec(),
+        };
+        let two = |state: &mut ComponentState, id: &str| {
+            let pending = one_read_grant(state);
+            state
+                .finish_grant(pending, Ok(token_line(id, r#","max_uses":2"#)))
+                .expect("two-use grant")
+        };
+        let file = r#""use_spent":true"#;
+        let grant = two(&mut state, "file");
+        let pending = state.begin_read(&read_of(&grant.id), false).expect("begin");
+        let prepared = state
+            .finish_read(
+                pending,
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": {
+                            "status": "ok",
+                            "data": { "content": file, "size": file.len() },
+                            "audit": "read-1"
+                        },
+                        "use_spent": true
+                    }
+                })
+                .to_string()),
+            )
+            .expect("the file is read");
+        assert_eq!(prepared.bytes, file.as_bytes());
+        let pending = state
+            .begin_read(&read_of(&grant.id), false)
+            .expect("one use remains");
+        state
+            .finish_read(pending, Ok(ok_text_read("hi")))
+            .expect("the last use");
+        let refused = state.begin_read(&read_of(&grant.id), false);
+        let Err(err) = refused else {
+            panic!("two uses are gone");
+        };
+        assert!(format!("{err:?}").contains("the grant is spent"), "{err:?}");
+
+        let body = two(&mut state, "body");
+        let pending = state.begin_read(&read_of(&body.id), false).expect("begin");
+        let raw = serde_json::json!({
+            "id": 1,
+            "response": {
+                "type": "error",
+                "code": "not_found",
+                "message": "missing",
+                "detail": {"use_spent": true}
+            }
+        })
+        .to_string();
+        assert!(raw.contains("\"use_spent\":true"), "{raw}");
+        state
+            .finish_read(pending, Ok(raw))
+            .expect_err("the read fails");
+        let pending = state
+            .begin_read(&read_of(&body.id), false)
+            .expect("the body text did not spend a use");
+        state
+            .finish_read(pending, Ok(ok_text_read("a")))
+            .expect("the first use");
+        let pending = state
+            .begin_read(&read_of(&body.id), false)
+            .expect("one use remains");
+        state
+            .finish_read(pending, Ok(ok_text_read("b")))
+            .expect("the second use");
+        let refused = state.begin_read(&read_of(&body.id), false);
+        let Err(err) = refused else {
+            panic!("both uses are gone");
+        };
+        assert!(format!("{err:?}").contains("the grant is spent"), "{err:?}");
+    }
+
+    /// The last use is spent when the read finishes. The product stop still
+    /// sends every byte and an ok trailer. The next read is spent. A revoke
+    /// in the middle of a stream ends it with an error trailer.
+    #[test]
+    fn a_once_grant_delivers_its_bytes_and_a_revoke_ends_the_stream() {
+        let mut state = ComponentState::new(None, "capsule".into(), None);
+        let pending = one_read_grant(&mut state);
+        let grant = state
+            .finish_grant(pending, Ok(token_line("once", r#","max_uses":1"#)))
+            .expect("once grant");
+        let mut request = v2::elastos::bus::types::InvokeRequest {
+            resource: "localhost://Local/a".into(),
+            operation: "read".into(),
+            grant: Some(grant.id.clone()),
+            params: br#"{"max_bytes":8}"#.to_vec(),
+        };
+        let read = state.begin_read(&request, false).expect("begin read");
+        let prepared = state
+            .finish_read(read, Ok(ok_text_read("hi")))
+            .expect("the one read");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stop_requested = state.stop_requested.clone();
+        let cancel_requested = state.cancel_requested.clone();
+        let grants = state.grants.clone();
+        let grant_id = grant.id.clone();
+        let mut stream =
+            crate::providers::bus2_stream::WindowRead::new(prepared.bytes, tx, prepared.hold)
+                .stop_when(Arc::new(move || {
+                    v2_read_stopped(&stop_requested, &cancel_requested, &grants, &grant_id)
+                }));
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.pull(usize::MAX) {
+            got.extend(chunk);
+        }
+        assert_eq!(got, b"hi");
+        assert!(rx.blocking_recv().expect("trailer").is_ok());
+        let err = match state.begin_read(&request, false) {
+            Err(err) => err,
+            Ok(_) => panic!("a second read was accepted"),
+        };
+        let message = format!("{err:?}");
+        assert!(message.contains("the grant is spent"), "{message}");
+
+        let pending = one_read_grant(&mut state);
+        let grant = state
+            .finish_grant(pending, Ok(token_line("mid", r#","max_uses":1"#)))
+            .expect("a second once grant");
+        request.grant = Some(grant.id.clone());
+        request.params = br#"{"max_bytes":64}"#.to_vec();
+        let read = state
+            .begin_read(&request, false)
+            .expect("begin the mid read");
+        let prepared = state
+            .finish_read(read, Ok(ok_text_read("abcdefghij")))
+            .expect("finish the mid read");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stop_requested = state.stop_requested.clone();
+        let cancel_requested = state.cancel_requested.clone();
+        let grants = state.grants.clone();
+        let grant_id = grant.id.clone();
+        let mut stream =
+            crate::providers::bus2_stream::WindowRead::new(prepared.bytes, tx, prepared.hold)
+                .stop_when(Arc::new(move || {
+                    v2_read_stopped(&stop_requested, &cancel_requested, &grants, &grant_id)
+                }));
+        assert_eq!(stream.pull(1).as_deref(), Some(&b"a"[..]));
+        state.grants.lock().expect("grant book").revoke("mid");
+        assert!(stream.pull(8).is_none(), "a revoke ends the stream");
+        let trailer = rx.blocking_recv().expect("error trailer");
+        assert!(trailer.is_err(), "{trailer:?}");
+    }
+
+    fn ok_text_read(content: &str) -> String {
+        serde_json::json!({
+            "id": 1,
+            "response": {
+                "type": "resource_result",
+                "result": {
+                    "status": "ok",
+                    "data": { "content": content, "size": content.len() },
+                    "audit": "read-1"
+                },
+                "use_spent": true
+            }
+        })
+        .to_string()
+    }
+
+    fn use_spent_host() -> BridgeHostcall {
+        Arc::new(|_, _, _| {
+            Ok(serde_json::json!({
+                "id": 1,
+                "response": {
+                    "type": "resource_result",
+                    "result": {"status": "ok"},
+                    "use_spent": true
+                }
+            })
+            .to_string())
+        })
+    }
+
+    async fn presented_image(
+        provider: &ComponentProvider,
+        id: &str,
+        grant: &str,
+        uses_left: Option<u32>,
+        expires_at_ms: Option<u64>,
+    ) {
+        let grants = provider.instances.read().await[&elastos_common::CapsuleId::new(id)]
+            .grants
+            .clone();
+        grants.lock().expect("grant book").hold_limited(
+            grant,
+            "localhost://Users/self/Pictures/a.png",
+            "read",
+            uses_left,
+            expires_at_ms,
+        );
+        let mut state = ComponentState::new(Some(use_spent_host()), id.into(), None);
+        state.grants = grants;
+        state.frames = provider.frames.clone();
+        let doc = format!(r#"{{"frame":[{{"image":{{"grant":"{grant}"}}}},{{"text":"kept"}}]}}"#);
+        state
+            .present_document(typed_doc(&doc))
+            .expect("the live grant is presented");
+    }
+
+    fn image_count(frame: &crate::providers::bus2_ui::Frame) -> usize {
+        view(&frame.nodes)
+            .iter()
+            .filter(|node| matches!(node, FrameNode::Image { .. }))
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_once_grant_stays_for_two_reads_until_revoke() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        presented_image(&provider, handle.id.as_str(), "pic", Some(1), None).await;
+        assert!(
+            provider.instances.read().await[&handle.id]
+                .grants
+                .lock()
+                .expect("grant book")
+                .blocks_read("pic"),
+            "present spent the one use"
+        );
+        for _ in 0..2 {
+            let frame = provider
+                .read_v2_frame(None, handle.id.as_str())
+                .await
+                .expect("frame");
+            assert_eq!(image_count(&frame), 1, "a spent present stays");
+            assert!(matches!(
+                view(&frame.nodes).first(),
+                Some(FrameNode::Image { resource, .. })
+                    if resource == "localhost://Users/self/Pictures/a.png"
+            ));
+        }
+        provider
+            .deliver_grant_revoked(&handle.id, "pic")
+            .await
+            .expect("revoke");
+        let revoked = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("the document stays");
+        assert!(
+            matches!(
+                revoked.nodes.first(),
+                Some(Block::Image { empty: true, .. })
+            ),
+            "revoke leaves a named empty place, got {revoked:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_present_then_expire_drops_the_image() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64
+            + 200;
+        presented_image(&provider, handle.id.as_str(), "pic", None, Some(expires)).await;
+        let shown = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("frame");
+        assert_eq!(image_count(&shown), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let later = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("frame");
+        assert_eq!(image_count(&later), 0);
+        assert!(matches!(
+            view(&later.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thirty_two_newer_grants_drop_a_presented_image() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        presented_image(&provider, handle.id.as_str(), "pic", None, None).await;
+        let book = provider.instances.read().await[&handle.id].grants.clone();
+        for n in 0..32 {
+            book.lock().expect("grant book").hold_limited(
+                &format!("newer-{n}"),
+                "localhost://Users/self/Pictures/a.png",
+                "read",
+                None,
+                None,
+            );
+        }
+        let frame = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("frame");
+        assert_eq!(image_count(&frame), 0);
+        assert!(matches!(
+            view(&frame.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
+        ));
+    }
+
+    /// A read that cannot take the instances lock answers empty. It does not
+    /// return the stored frame. After the lock, expiry and eviction leave the
+    /// text and drop the image. A closed book answers nothing, text included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_read_answers_empty_until_it_can_check_the_book() {
+        let provider = Arc::new(ComponentProvider::new());
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "pic", "localhost://photo", "read")
+            .await;
+        let nodes = vec![
+            FrameNode::Text("kept".into()),
+            FrameNode::Image {
+                grant: "pic".into(),
+                resource: "localhost://photo".into(),
+            },
+        ];
+        provider.testing_store_v2_frame(handle.id.as_str(), None, blocks(nodes));
+        *provider.frame_read_bound.lock().expect("bound") = Some(Duration::from_millis(40));
+        let hold = provider.instances.write().await;
+        let reading = {
+            let provider = provider.clone();
+            let id = handle.id.0.clone();
+            tokio::spawn(async move { provider.read_v2_frame(None, &id).await })
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(1), reading)
+            .await
+            .expect("the read ends on the route deadline")
+            .expect("read task");
+        assert!(
+            answer.is_none(),
+            "a blocked book check answers empty, not the stored frame: {answer:?}"
+        );
+        assert!(provider
+            .frames
+            .lock()
+            .expect("frames")
+            .get(&handle.id.0)
+            .is_some_and(|stored| {
+                view(&stored.frame.nodes)
+                    .iter()
+                    .any(|node| matches!(node, FrameNode::Text(text) if text == "kept"))
+            }));
+        drop(hold);
+        let live = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("the book is open");
+        assert_eq!(image_count(&live), 1);
+
+        let hold = provider.instances.write().await;
+        hold[&handle.id]
+            .grants
+            .lock()
+            .expect("grant book")
+            .testing_expire("pic");
+        let reading = {
+            let provider = provider.clone();
+            let id = handle.id.0.clone();
+            tokio::spawn(async move { provider.read_v2_frame(None, &id).await })
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(1), reading)
+            .await
+            .expect("expiry does not return the stored frame")
+            .expect("read task");
+        assert!(answer.is_none(), "{answer:?}");
+        drop(hold);
+        let expired = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("text stays after expiry");
+        assert_eq!(image_count(&expired), 0);
+        assert!(matches!(
+            view(&expired.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
+        ));
+
+        provider.instances.read().await[&handle.id]
+            .grants
+            .lock()
+            .expect("grant book")
+            .hold("evict", "localhost://photo", "read");
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            blocks(vec![
+                FrameNode::Text("kept".into()),
+                FrameNode::Image {
+                    grant: "evict".into(),
+                    resource: "localhost://photo".into(),
+                },
+            ]),
+        );
+        let hold = provider.instances.write().await;
+        let book = hold[&handle.id].grants.clone();
+        for n in 0..32 {
+            book.lock().expect("grant book").hold_limited(
+                &format!("newer-{n}"),
+                "localhost://Users/self/Pictures/a.png",
+                "read",
+                None,
+                None,
+            );
+        }
+        let reading = {
+            let provider = provider.clone();
+            let id = handle.id.0.clone();
+            tokio::spawn(async move { provider.read_v2_frame(None, &id).await })
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(1), reading)
+            .await
+            .expect("eviction does not return the stored frame")
+            .expect("read task");
+        assert!(answer.is_none(), "{answer:?}");
+        drop(hold);
+        let evicted = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("text stays after eviction");
+        assert_eq!(image_count(&evicted), 0);
+        assert!(matches!(
+            view(&evicted.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
+        ));
+
+        provider.instances.read().await[&handle.id]
+            .grants
+            .lock()
+            .expect("grant book")
+            .clear();
+        assert!(provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .is_none());
+        assert!(provider
+            .frames
+            .lock()
+            .expect("frames")
+            .get(&handle.id.0)
+            .is_some_and(|stored| {
+                view(&stored.frame.nodes)
+                    .iter()
+                    .any(|node| matches!(node, FrameNode::Text(text) if text == "kept"))
+            }));
     }
 
     fn quiet_v2_engine() -> Engine {
@@ -3516,6 +5727,8 @@ mod tests {
             fuel,
             fuel_slice,
             pending_read: Arc::new(AtomicBool::new(false)),
+            wall_clock: false,
+            delivered_ticks: None,
         };
         match ComponentProvider::run_v2(
             engine.clone(),
@@ -3652,15 +5865,15 @@ mod tests {
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::Block::text("up")],
+                    nodes: blocks(vec![FrameNode::Text("up".into())]),
                 },
             },
         );
         provider.start(&handle).await.unwrap();
-        assert!(provider.read_v2_frame(None, &handle.id.0).is_some());
+        assert!(provider.read_v2_frame(None, &handle.id.0).await.is_some());
         provider.stop(&handle).await.unwrap();
         assert!(book.lock().unwrap().is_empty());
-        assert!(provider.read_v2_frame(None, &handle.id.0).is_none());
+        assert!(provider.read_v2_frame(None, &handle.id.0).await.is_none());
     }
 
     /// Forgetting a guest drops the book and the frame. A delivered
@@ -3685,7 +5898,7 @@ mod tests {
             StoredFrame {
                 principal: Some("person:local:a".into()),
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::Block::text("up")],
+                    nodes: blocks(vec![FrameNode::Text("up".into())]),
                 },
             },
         );
@@ -3693,6 +5906,7 @@ mod tests {
         assert!(book.lock().unwrap().is_empty());
         assert!(provider
             .read_v2_frame(Some("person:local:a"), &forgotten.id.0)
+            .await
             .is_none());
 
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -3702,7 +5916,7 @@ mod tests {
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::Block::text("stay")],
+                    nodes: blocks(vec![FrameNode::Text("stay".into())]),
                 },
             },
         );
@@ -3714,22 +5928,20 @@ mod tests {
         assert_eq!(
             provider
                 .read_v2_frame(None, &handle.id.0)
+                .await
                 .expect("a text frame stays")
                 .nodes,
-            vec![crate::providers::bus2_ui::Block::text("stay")]
+            vec![Block::text("stay")]
         );
         provider.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::Block::Image {
+                    nodes: blocks(vec![FrameNode::Image {
                         grant: "g1".into(),
-                        alt: "a cat".into(),
                         resource: "localhost://Local/x".into(),
-                        empty: false,
-                        expires_at_ms: None,
-                    }],
+                    }]),
                 },
             },
         );
@@ -3741,14 +5953,12 @@ mod tests {
             loop {
                 let empty = provider
                     .read_v2_frame(None, &handle.id.0)
+                    .await
                     .is_some_and(|frame| {
                         matches!(
                             frame.nodes.first(),
-                            Some(crate::providers::bus2_ui::Block::Image {
-                                empty: true,
-                                alt,
-                                ..
-                            }) if alt == "a cat"
+                            Some(Block::Image { empty: true, resource, .. })
+                                if resource == "localhost://Local/x"
                         )
                     });
                 if empty {
@@ -3760,80 +5970,6 @@ mod tests {
         .await
         .expect("the image becomes a named empty place");
         assert!(provider.instances.read().await.contains_key(&handle.id));
-        provider.stop(&handle).await.unwrap();
-    }
-
-    /// A due image becomes a named empty place on the next read, and the
-    /// guest is told `grant-revoked`. The clock is the test clock, not the wall.
-    #[tokio::test]
-    async fn v2_expiry_blanks_the_image_and_tells_the_guest() {
-        let provider = ComponentProvider::new();
-        provider.testing_set_now_ms(10);
-        let (_, mut manifest) = component_fixture();
-        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
-        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
-        ))
-        .unwrap();
-        let handle = provider.load_admitted(bytes, manifest).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), provider.start(&handle))
-            .await
-            .expect("guest start completes")
-            .unwrap();
-        let id = handle.id.0.clone();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if provider.instances.read().await.contains_key(&handle.id) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("guest stays resident");
-        provider
-            .ui_pipes
-            .lock()
-            .expect("pipes")
-            .get(&id)
-            .expect("pipe")
-            .grants
-            .lock()
-            .expect("grant book")
-            .hold_until("g1", "localhost://Local/x", "read", Some(10));
-        provider.testing_store_v2_frame(
-            &id,
-            None,
-            vec![crate::providers::bus2_ui::Block::Image {
-                grant: "g1".into(),
-                alt: "a cat".into(),
-                resource: "localhost://Local/x".into(),
-                empty: false,
-                expires_at_ms: Some(10),
-            }],
-        );
-        let frame = provider
-            .read_v2_frame(None, &id)
-            .expect("the due image is a named empty place");
-        assert!(matches!(
-            frame.nodes.first(),
-            Some(crate::providers::bus2_ui::Block::Image { empty: true, alt, .. })
-                if alt == "a cat"
-        ));
-        assert!(
-            provider
-                .ui_pipes
-                .lock()
-                .expect("pipes")
-                .get(&id)
-                .expect("pipe")
-                .grants
-                .lock()
-                .expect("grant book")
-                .is_empty(),
-            "telling the guest revokes the grant"
-        );
         provider.stop(&handle).await.unwrap();
     }
 
@@ -3869,257 +6005,6 @@ mod tests {
         assert!(provider.instances.read().await.is_empty());
     }
 
-    #[test]
-    fn a_production_read_keeps_the_bridge_expiry_until_the_picture_blanks() {
-        let png = b"\x89PNG\r\n\x1a\ncat".to_vec();
-        let mut state = ComponentState::new(
-            Some(Arc::new(move |line, _capsule, _principal| {
-                let value: serde_json::Value = serde_json::from_str(line).expect("bridge line");
-                let body = &value["request"]["body"];
-                let offset = body["offset"].as_u64().expect("offset") as usize;
-                let length = body["length"].as_u64().expect("length") as usize;
-                let start = offset.min(png.len());
-                let end = start.saturating_add(length).min(png.len());
-                let window = png[start..end].to_vec();
-                Ok(serde_json::json!({
-                    "id": 1,
-                    "response": {
-                        "type": "resource_result",
-                        "result": {
-                            "status": "ok",
-                            "data": { "content": window, "size": window.len() }
-                        },
-                        "audit": "read-1",
-                        "expires_at_ms": 10
-                    }
-                })
-                .to_string())
-            })),
-            "capsule-1".into(),
-            Some("person:local:test".into()),
-        );
-        let (events, mut guest) = mpsc::unbounded_channel();
-        *state.ui_events.lock().expect("events") = Some(events);
-        let read = state.windowed_read(&read_request(64), false).unwrap();
-        assert!(read.bytes.starts_with(b"\x89PNG"));
-        state.ui_now.store(1, Ordering::Release);
-        let image = crate::providers::bus2_ui::Block::Image {
-            grant: "grant-token".into(),
-            alt: "a cat".into(),
-            resource: String::new(),
-            empty: false,
-            expires_at_ms: None,
-        };
-        state.present_document(vec![image.clone()]).unwrap();
-        let stored = state
-            .frames
-            .lock()
-            .expect("frames")
-            .get("capsule-1")
-            .expect("frame")
-            .frame
-            .nodes[0]
-            .clone();
-        match stored {
-            crate::providers::bus2_ui::Block::Image {
-                empty,
-                expires_at_ms,
-                alt,
-                ..
-            } => {
-                assert!(!empty);
-                assert_eq!(expires_at_ms, Some(10));
-                assert_eq!(alt, "a cat");
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(
-            guest.try_recv(),
-            Ok(v2::elastos::bus::types::Event::Opened)
-        ));
-        state.ui_now.store(10, Ordering::Release);
-        let err = state.present_document(vec![image]).unwrap_err();
-        let text = format!("{err:?}");
-        assert!(
-            text.contains("revoked") || text.contains("expired"),
-            "{text}"
-        );
-        let stored = state
-            .frames
-            .lock()
-            .expect("frames")
-            .get("capsule-1")
-            .expect("frame")
-            .frame
-            .nodes[0]
-            .clone();
-        match stored {
-            crate::providers::bus2_ui::Block::Image {
-                empty: true, alt, ..
-            } => {
-                assert_eq!(alt, "a cat");
-            }
-            other => panic!("the named place stays, got {other:?}"),
-        }
-        assert!(matches!(
-            guest.try_recv(),
-            Ok(v2::elastos::bus::types::Event::GrantRevoked(ref id)) if id == "grant-token"
-        ));
-    }
-
-    /// The bridge stamps an expiry. A later read at that time does not reach
-    /// the bridge. A grant the bridge leaves without an expiry still reads.
-    #[test]
-    fn a_held_grant_past_its_expiry_is_not_read() {
-        let png = b"\x89PNG\r\n\x1a\ncat".to_vec();
-        let calls = Arc::new(Mutex::new(0u32));
-        let seen = calls.clone();
-        let mut state = ComponentState::new(
-            Some(Arc::new(move |_line, _capsule, _principal| {
-                *seen.lock().expect("calls") += 1;
-                let window = png.clone();
-                Ok(serde_json::json!({
-                    "id": 1,
-                    "response": {
-                        "type": "resource_result",
-                        "result": {
-                            "status": "ok",
-                            "data": { "content": window, "size": window.len() }
-                        },
-                        "audit": "read-1",
-                        "expires_at_ms": 10
-                    }
-                })
-                .to_string())
-            })),
-            "capsule-1".into(),
-            Some("person:local:test".into()),
-        );
-        state.ui_now.store(1, Ordering::Release);
-        let read = state.windowed_read(&read_request(64), false).unwrap();
-        assert!(read.bytes.starts_with(b"\x89PNG"));
-        assert_eq!(*calls.lock().expect("calls"), 1);
-        state.ui_now.store(9, Ordering::Release);
-        assert!(state
-            .windowed_read(&read_request(64), false)
-            .unwrap()
-            .bytes
-            .starts_with(b"\x89PNG"));
-        assert_eq!(*calls.lock().expect("calls"), 2);
-        state.ui_now.store(10, Ordering::Release);
-        let err = state.windowed_read(&read_request(64), false).unwrap_err();
-        let text = format!("{err:?}");
-        assert!(text.contains("expired"), "{text}");
-        assert_eq!(
-            *calls.lock().expect("calls"),
-            2,
-            "a grant past its expiry does not reach the bridge"
-        );
-
-        let open_calls = Arc::new(Mutex::new(Vec::new()));
-        let mut open = state_for(b"hello".to_vec(), open_calls.clone());
-        open.ui_now.store(10, Ordering::Release);
-        assert_eq!(
-            open.windowed_read(&read_request(64), false).unwrap().bytes,
-            b"hello"
-        );
-        assert_eq!(
-            open.windowed_read(&read_request(64), false).unwrap().bytes,
-            b"hello"
-        );
-        assert_eq!(open_calls.lock().expect("calls").len(), 2);
-    }
-
-    /// The picture read is the presenting app's live book. Another app's
-    /// grant, a stopped app, a past expiry, and a revoke do not satisfy it.
-    #[test]
-    fn a_picture_read_uses_the_presenting_apps_live_book() {
-        use crate::providers::bus2_ui::{Block, GrantBook, Item};
-        let provider = ComponentProvider::new();
-        provider.testing_set_now_ms(10);
-        let photo = "localhost://Users/self/Pictures/a.png";
-        let png = b"\x89PNG\r\n\x1a\n";
-        let image = |grant: &str| Block::Image {
-            grant: grant.into(),
-            alt: "a cat".into(),
-            resource: photo.into(),
-            empty: false,
-            expires_at_ms: Some(50),
-        };
-        let book = Arc::new(Mutex::new(GrantBook::default()));
-        book.lock()
-            .unwrap()
-            .hold_until("g1", photo, "read", Some(50));
-        book.lock().unwrap().note_bytes("g1", png);
-        let events = Arc::new(Mutex::new(None));
-        provider.ui_pipes.lock().expect("ui").insert(
-            "docs".into(),
-            UiPipe {
-                events: events.clone(),
-                grants: book.clone(),
-            },
-        );
-        provider.testing_store_v2_frame("docs", Some("person"), vec![image("g1")]);
-        let other = Arc::new(Mutex::new(GrantBook::default()));
-        other.lock().unwrap().hold("g9", photo, "read");
-        other.lock().unwrap().note_bytes("g9", png);
-        provider.ui_pipes.lock().expect("ui").insert(
-            "other".into(),
-            UiPipe {
-                events,
-                grants: other,
-            },
-        );
-        provider.testing_store_v2_frame("other", Some("person"), vec![image("g9")]);
-        provider.testing_store_v2_frame("stopped", Some("person"), vec![image("g1")]);
-        assert_eq!(
-            provider.presented_picture_grant(Some("person"), "docs", photo),
-            Some("g1".into())
-        );
-        assert_eq!(
-            provider.presented_picture_grant(Some("person"), "other", photo),
-            Some("g9".into())
-        );
-        provider.testing_store_v2_frame(
-            "docs",
-            Some("person"),
-            vec![Block::List {
-                ordered: false,
-                items: vec![Item::Blocks(vec![image("g1")])],
-            }],
-        );
-        assert_eq!(
-            provider.presented_picture_grant(Some("person"), "docs", photo),
-            Some("g1".into()),
-            "a picture nested in a list still uses this app's book"
-        );
-        assert!(provider
-            .presented_picture_grant(Some("person"), "docs", "localhost://other")
-            .is_none());
-        assert!(provider
-            .presented_picture_grant(Some("nope"), "docs", photo)
-            .is_none());
-        assert!(provider
-            .presented_picture_grant(Some("person"), "stopped", photo)
-            .is_none());
-        provider.testing_set_now_ms(50);
-        assert!(provider
-            .presented_picture_grant(Some("person"), "docs", photo)
-            .is_none());
-        provider.testing_set_now_ms(10);
-        book.lock().unwrap().revoke("g1");
-        assert!(
-            provider
-                .presented_picture_grant(Some("person"), "docs", photo)
-                .is_none(),
-            "the other app still holds a picture of the same resource"
-        );
-        provider.ui_pipes.lock().expect("ui").remove("other");
-        assert!(provider
-            .presented_picture_grant(Some("person"), "other", photo)
-            .is_none());
-    }
-
     fn read_request(max_bytes: u64) -> v2::elastos::bus::types::InvokeRequest {
         v2::elastos::bus::types::InvokeRequest {
             resource: "localhost://Users/self/Documents/note.bin".into(),
@@ -4127,6 +6012,283 @@ mod tests {
             grant: Some("grant-token".into()),
             params: format!(r#"{{"max_bytes":{max_bytes}}}"#).into_bytes(),
         }
+    }
+
+    /// The read rows name `grant-token`. A read is refused unless that id is
+    /// still a held grant, so a row that reaches the bridge holds it first.
+    fn hold_note_grant(book: &Mutex<crate::providers::bus2_ui::GrantBook>) {
+        book.lock().expect("grant book").hold(
+            "grant-token",
+            "localhost://Users/self/Documents/note.bin",
+            "read",
+        );
+    }
+
+    /// A held grant past its own expiry does not reach the bridge. A grant
+    /// that expires while the call is out returns no bytes.
+    #[test]
+    fn a_held_grant_past_its_expiry_is_not_read() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut state = state_for(b"hello".to_vec(), calls.clone());
+        hold_note_grant(&state.grants);
+        assert_eq!(
+            state.windowed_read(&read_request(64), false).unwrap().bytes,
+            b"hello"
+        );
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .testing_expire("grant-token");
+        let err = state.windowed_read(&read_request(64), false).unwrap_err();
+        assert!(format!("{err:?}").contains("closed"), "{err:?}");
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            1,
+            "a grant past its expiry does not reach the bridge"
+        );
+
+        let book = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
+        hold_note_grant(&book);
+        let during = book.clone();
+        let mut late = ComponentState::new(
+            Some(Arc::new(move |_line, _capsule, _principal| {
+                during
+                    .lock()
+                    .expect("grant book")
+                    .testing_expire("grant-token");
+                Ok(ok_text_read("hello"))
+            })),
+            "capsule-1".into(),
+            None,
+        );
+        late.grants = book;
+        let err = late.windowed_read(&read_request(64), false).unwrap_err();
+        assert!(format!("{err:?}").contains("closed"), "{err:?}");
+    }
+
+    /// The picture read is the grant written on the picture, checked in the
+    /// presenting app's own live book. Another live grant for the same
+    /// resource, another app's grant, a wrong caller, an empty place, a past
+    /// expiry, bytes that were not an image, and a forgotten app give none.
+    #[tokio::test]
+    async fn a_picture_read_uses_the_presenting_apps_live_book() {
+        use crate::providers::bus2_ui::Item;
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let docs = load_v2_fixture(&provider, bytes.clone()).await;
+        let other = load_v2_fixture(&provider, bytes).await;
+        let photo = "localhost://Users/self/Pictures/a.png";
+        let png = b"\x89PNG\r\n\x1a\n";
+        let docs_book = provider.instances.read().await[&docs.id].grants.clone();
+        let other_book = provider.instances.read().await[&other.id].grants.clone();
+        for id in ["g1", "g2", "g3"] {
+            docs_book.lock().unwrap().hold(id, photo, "read");
+        }
+        docs_book.lock().unwrap().note_bytes("g1", png);
+        docs_book.lock().unwrap().note_bytes("g2", png);
+        docs_book.lock().unwrap().note_bytes("g3", b"plain text");
+        other_book.lock().unwrap().hold("g9", photo, "read");
+        let image = |grant: &str| Block::Image {
+            grant: grant.into(),
+            alt: "a cat".into(),
+            resource: photo.into(),
+            empty: false,
+        };
+        let (d, o) = (docs.id.0.clone(), other.id.0.clone());
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g1")]);
+        provider.testing_store_v2_frame(&o, Some("person"), vec![image("g9")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            Some("g1".into())
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &o, photo)
+                .await,
+            Some("g9".into())
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("nope"), &d, photo)
+                .await,
+            None,
+            "a wrong caller"
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, "localhost://other")
+                .await,
+            None
+        );
+        provider.testing_store_v2_frame(
+            &d,
+            Some("person"),
+            vec![Block::List {
+                ordered: false,
+                items: vec![Item::Blocks(vec![image("g1")])],
+            }],
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            Some("g1".into()),
+            "a picture nested in a list"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g9")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "another app's grant"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g3")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "the read was not an image"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g1")]);
+        docs_book.lock().unwrap().revoke("g1");
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "g2 is live for the same picture, but the picture names g1"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g2")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            Some("g2".into())
+        );
+        docs_book.lock().unwrap().testing_expire("g2");
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "a past expiry"
+        );
+        let mut blank = image("g9");
+        if let Block::Image { empty, .. } = &mut blank {
+            *empty = true;
+        }
+        provider.testing_store_v2_frame(&o, Some("person"), vec![blank]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &o, photo)
+                .await,
+            None,
+            "an empty place"
+        );
+        provider.testing_store_v2_frame(&o, Some("person"), vec![image("g9")]);
+        provider.forget_instance(&other.id).await;
+        provider.testing_store_v2_frame(&o, Some("person"), vec![image("g9")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &o, photo)
+                .await,
+            None,
+            "a forgotten app"
+        );
+    }
+
+    /// A picture whose grant has passed its expiry is a named empty place on
+    /// the next frame read. The text stays.
+    #[tokio::test]
+    async fn v2_expiry_leaves_a_named_empty_place() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let photo = "localhost://Users/self/Pictures/a.png";
+        let book = provider.instances.read().await[&handle.id].grants.clone();
+        book.lock().unwrap().hold("pic", photo, "read");
+        let image = |empty: bool| Block::Image {
+            grant: "pic".into(),
+            alt: "a cat".into(),
+            resource: photo.into(),
+            empty,
+        };
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            vec![Block::text("kept"), image(false)],
+        );
+        let shown = provider.read_v2_frame(None, handle.id.as_str()).await;
+        assert_eq!(
+            shown.unwrap().nodes,
+            vec![Block::text("kept"), image(false)]
+        );
+        book.lock().unwrap().testing_expire("pic");
+        let gone = provider.read_v2_frame(None, handle.id.as_str()).await;
+        assert_eq!(gone.unwrap().nodes, vec![Block::text("kept"), image(true)]);
+    }
+
+    /// The first stored frame tells the guest `opened`. A replaced frame does
+    /// not open again. Stop says `grant-revoked` for each shown picture, then
+    /// `closed`.
+    #[tokio::test]
+    async fn the_surface_says_opened_then_revoked_and_closed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = ComponentState::new(None, "capsule-1".into(), None);
+        state.ui_events = Some(tx.downgrade());
+        state.present_document(vec![Block::text("one")]).unwrap();
+        state.present_document(vec![Block::text("two")]).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(v2::elastos::bus::types::Event::Opened)
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a replaced frame does not open again"
+        );
+
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .events = Some(tx);
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            vec![
+                Block::image("pic", "localhost://photo"),
+                Block::text("kept"),
+            ],
+        );
+        provider.stop(&handle).await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(v2::elastos::bus::types::Event::GrantRevoked(ref id)) if id == "pic"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(v2::elastos::bus::types::Event::Closed)
+        ));
+        assert!(provider.frames.lock().unwrap().is_empty());
     }
 
     /// The bridge answers one window. `calls` records each `length`.
@@ -4139,8 +6301,8 @@ mod tests {
         )
     }
 
-    /// Printable bytes travel as one JSON string. A number per byte of a
-    /// 16 MiB window blows the v2 host deadline.
+    /// Printable bytes travel as one JSON string. Anything else is standard
+    /// base64. A number per byte of a 16 MiB window is not a read result.
     fn content_value(bytes: &[u8]) -> serde_json::Value {
         let printable = bytes
             .iter()
@@ -4148,7 +6310,7 @@ mod tests {
         if printable {
             serde_json::Value::String(String::from_utf8(bytes.to_vec()).expect("printable"))
         } else {
-            serde_json::json!(bytes)
+            serde_json::json!({"b64": encode_b64(bytes)})
         }
     }
 
@@ -4184,6 +6346,11 @@ mod tests {
             Some("person:local:test".into()),
         );
         state.reads = reads.clone();
+        state.grants.lock().expect("grant book").hold(
+            "grant-token",
+            "localhost://Users/self/Documents/note.bin",
+            "read",
+        );
         state
     }
 
@@ -4235,7 +6402,7 @@ mod tests {
         request.params.clear();
         let err = state.windowed_read(&request, false).unwrap_err();
         assert!(
-            matches!(err, V2BusError::Invalid(ref message) if message.contains("are not JSON")),
+            matches!(err, V2BusError::Invalid(ref message) if message.contains("not JSON")),
             "{err:?}"
         );
         request.operation = "write".into();
@@ -4258,6 +6425,29 @@ mod tests {
             trailer.is_err(),
             "a short stream must not complete the trailer with ok: {trailer:?}"
         );
+    }
+
+    /// The trailer may be polled before the stream is drained, and for longer
+    /// than the host-call deadline. Draining still makes it ok.
+    #[tokio::test]
+    async fn a_trailer_polled_before_the_drain_stays_ok_past_the_host_deadline() {
+        let bytes = vec![7u8; 8];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut stream = crate::providers::bus2_stream::WindowRead::new(
+            bytes.clone(),
+            tx,
+            crate::providers::bus2_stream::ReadHold::empty(),
+        );
+        let trailer = tokio::spawn(super::await_read_trailer(rx));
+        tokio::time::sleep(super::V2_HOST_DEADLINE + Duration::from_millis(50)).await;
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.pull(4) {
+            got.extend(chunk);
+        }
+        drop(stream);
+        let ended = trailer.await.expect("trailer task");
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(got, bytes);
     }
 
     #[tokio::test]
@@ -4460,6 +6650,7 @@ mod tests {
             "capsule-1".into(),
             Some("person:local:test".into()),
         );
+        hold_note_grant(&state.grants);
         let err = state
             .windowed_read(&read_request(8), false)
             .expect_err("a change during the read must not end ok");
@@ -4480,6 +6671,17 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
                 let value: serde_json::Value = serde_json::from_str(line).expect("bridge line");
                 let request = &value["request"];
+                if request["type"].as_str() == Some("resource_invoke") {
+                    return Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {
+                            "type": "resource_result",
+                            "result": {"status": "ok"},
+                            "use_spent": true
+                        }
+                    })
+                    .to_string());
+                }
                 let token = match request["action"].as_str() {
                     Some("read")
                         if request["resource"]
@@ -4530,37 +6732,15 @@ mod tests {
             "capsule-1",
             &v2::elastos::bus::types::Event::GrantRevoked(revoked.id.clone()),
         );
-        let present = |state: &mut ComponentState,
-                       blocks: Vec<crate::providers::bus2_ui::Block>| {
-            state.present_document(blocks)
+        let present = |state: &mut ComponentState, document: &str| {
+            state.present_document(typed_doc(&document))
         };
-        let unread = present(
-            &mut state,
-            vec![crate::providers::bus2_ui::Block::image(read.id.clone(), "")],
-        )
-        .unwrap_err();
-        assert!(
-            matches!(unread, V2BusError::Denied(ref message) if message.contains("is not an image")),
-            "{unread:?}"
+        present(&mut state, r#"{"frame":[{"text":"one"}]}"#).unwrap();
+        let second = format!(
+            r#"{{"frame":[{{"image":{{"grant":"{}"}}}},{{"text":"two"}}]}}"#,
+            read.id
         );
-        state
-            .grants
-            .lock()
-            .expect("grant book")
-            .note_bytes(&read.id, b"\x89PNG\r\n\x1a\n");
-        present(
-            &mut state,
-            vec![crate::providers::bus2_ui::Block::text("one")],
-        )
-        .unwrap();
-        present(
-            &mut state,
-            vec![
-                crate::providers::bus2_ui::Block::image(read.id.clone(), ""),
-                crate::providers::bus2_ui::Block::text("two"),
-            ],
-        )
-        .unwrap();
+        present(&mut state, &second).unwrap();
         let stored = state
             .frames
             .lock()
@@ -4571,13 +6751,14 @@ mod tests {
         assert_eq!(state.frames.lock().expect("frames").len(), 1, "one frame");
         assert_eq!(
             stored.frame.nodes,
-            vec![
-                crate::providers::bus2_ui::Block::image(read.id.clone(), photo),
-                crate::providers::bus2_ui::Block::text("two"),
-            ]
+            vec![Block::image(read.id.clone(), photo), Block::text("two")]
         );
         let denied = |state: &mut ComponentState, id: &str| {
-            present(state, vec![crate::providers::bus2_ui::Block::image(id, "")]).unwrap_err()
+            present(
+                state,
+                &format!(r#"{{"frame":[{{"image":{{"grant":"{id}"}}}}]}}"#),
+            )
+            .unwrap_err()
         };
         assert!(
             matches!(denied(&mut state, "g-missing"), V2BusError::Denied(message)
@@ -4591,13 +6772,9 @@ mod tests {
             matches!(denied(&mut state, &write.id), V2BusError::Denied(message)
             if message.contains("does not allow read"))
         );
-        present(
-            &mut state,
-            vec![crate::providers::bus2_ui::Block::text(
-                "<script>alert(1)</script>",
-            )],
-        )
-        .unwrap();
+        state
+            .present_document(vec![Block::text("<script>alert(1)</script>")])
+            .unwrap();
         assert_eq!(
             state
                 .frames
@@ -4607,22 +6784,261 @@ mod tests {
                 .unwrap()
                 .frame
                 .nodes,
-            vec![crate::providers::bus2_ui::Block::text(
-                "<script>alert(1)</script>"
-            )]
+            vec![Block::text("<script>alert(1)</script>")],
+            "a script-shaped string is text"
         );
         state.sealed = true;
-        let sealed = present(
-            &mut state,
-            vec![crate::providers::bus2_ui::Block::text("no")],
-        )
-        .unwrap_err();
+        let sealed = present(&mut state, r#"{"frame":[{"text":"no"}]}"#).unwrap_err();
         assert!(matches!(sealed, V2BusError::Denied(message) if message == SEALED_BRIDGE));
         assert_eq!(
             calls.load(Ordering::Relaxed),
-            3,
-            "present does not call the bridge"
+            5,
+            "an image present checks the grant, then asks the runtime to count it"
         );
+    }
+
+    /// One frame checks every image before it counts any grant. A repeated id
+    /// is one count. A check that fails counts nothing and stores nothing.
+    /// A count that fails after an earlier count leaves that earlier grant
+    /// counted and still stores nothing.
+    #[test]
+    fn a_frame_checks_every_image_then_counts_each_grant_once() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _, _| {
+                seen.lock().expect("lines").push(line.to_string());
+                let value: serde_json::Value = serde_json::from_str(line).expect("line");
+                let token = value["request"]["token"].as_str().unwrap_or("");
+                let spend = value["request"]["body"]["use_grant"].as_bool() == Some(true);
+                if token == "bad" || (spend && token == "late") {
+                    return Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {"type": "error", "code": "denied", "message": "revoked"}
+                    })
+                    .to_string());
+                }
+                Ok(use_spent_host()("x", "y", None).expect("host"))
+            })),
+            "capsule".into(),
+            None,
+        );
+        let once = |state: &mut ComponentState, id: &str| {
+            let pending = one_read_grant(state);
+            state
+                .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
+                .expect("once")
+        };
+        let held = |state: &ComponentState, id: &str| {
+            !state.grants.lock().expect("grant book").blocks_read(id)
+        };
+        let frame_of = |ids: &[&str]| {
+            let nodes: Vec<_> = ids
+                .iter()
+                .map(|id| format!(r#"{{"image":{{"grant":"{id}"}}}}"#))
+                .collect();
+            format!(r#"{{"frame":[{}]}}"#, nodes.join(","))
+        };
+        let dup = once(&mut state, "dup");
+        state
+            .present_document(typed_doc(&frame_of(&[&dup.id, &dup.id])))
+            .expect("a repeated id is one frame");
+        let called = lines.lock().expect("lines").clone();
+        assert_eq!(called.len(), 2, "{called:?}");
+        assert!(called[0].contains("\"count_use\":false"), "{called:?}");
+        assert!(called[1].contains("\"use_grant\":true"), "{called:?}");
+        assert_eq!(
+            called
+                .iter()
+                .filter(|line| line.contains("\"dup\""))
+                .count(),
+            2
+        );
+        assert!(!held(&state, "dup"), "the one count is spent");
+        let stored = state
+            .frames
+            .lock()
+            .expect("frames")
+            .get("capsule")
+            .unwrap()
+            .clone();
+        assert_eq!(stored.frame.nodes.len(), 2, "both nodes stay on the frame");
+
+        lines.lock().expect("lines").clear();
+        let good = once(&mut state, "good");
+        let bad = once(&mut state, "bad");
+        let err = state
+            .present_document(typed_doc(&frame_of(&[&good.id, &bad.id])))
+            .expect_err("a failed check stores nothing");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message == "revoked"),
+            "{err:?}"
+        );
+        let called = lines.lock().expect("lines").clone();
+        assert!(
+            called
+                .iter()
+                .all(|line| line.contains("\"count_use\":false")),
+            "{called:?}"
+        );
+        assert!(
+            called
+                .iter()
+                .all(|line| !line.contains("\"use_grant\":true")),
+            "{called:?}"
+        );
+        assert!(held(&state, "good") && held(&state, "bad"));
+        assert!(view(
+            &state
+                .frames
+                .lock()
+                .expect("frames")
+                .get("capsule")
+                .unwrap()
+                .frame
+                .nodes
+        )
+        .iter()
+        .all(|node| {
+            !matches!(node, FrameNode::Image { grant, .. } if grant == "good" || grant == "bad")
+        }));
+
+        lines.lock().expect("lines").clear();
+        let early = once(&mut state, "early");
+        let late = once(&mut state, "late");
+        let err = state
+            .present_document(typed_doc(&frame_of(&[&early.id, &late.id])))
+            .expect_err("a failed count stores nothing");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message == "revoked"),
+            "{err:?}"
+        );
+        let called = lines.lock().expect("lines").clone();
+        assert_eq!(
+            called
+                .iter()
+                .filter(|line| line.contains("\"use_grant\":true"))
+                .count(),
+            2,
+            "{called:?}"
+        );
+        assert!(!held(&state, "early"), "the count that returned is spent");
+        assert!(held(&state, "late"), "the failed count is not spent");
+        assert!(state.frames.lock().expect("frames").get("capsule").is_some_and(|stored| {
+            view(&stored.frame.nodes).iter().all(|node| {
+                !matches!(node, FrameNode::Image { grant, .. } if grant == "early" || grant == "late")
+            })
+        }));
+    }
+
+    /// Two grants `[g1, g2]`, `g2` one-use, `g1` revoked after the checks. The
+    /// guest's book follows the Runtime's count on every path: the Phase 2 list
+    /// stops at the refusal, so the Runtime never counts `g2`; an answer that
+    /// does say `use_spent` is spent in the book, whatever came before it.
+    #[test]
+    fn a_refused_present_keeps_the_book_equal_to_the_runtime() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |line, _, _| {
+                seen.lock().expect("lines").push(line.to_string());
+                let value: serde_json::Value = serde_json::from_str(line).expect("line");
+                let spend = value["request"]["body"]["use_grant"].as_bool() == Some(true);
+                if spend && value["request"]["token"] == "g1" {
+                    return Ok(serde_json::json!({
+                        "id": 1,
+                        "response": {"type": "error", "code": "denied", "message": "revoked"}
+                    })
+                    .to_string());
+                }
+                Ok(use_spent_host()("x", "y", None).expect("host"))
+            })),
+            "capsule".into(),
+            None,
+        );
+        let once = |state: &mut ComponentState, id: &str| {
+            let pending = one_read_grant(state);
+            state
+                .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
+                .expect("once")
+                .id
+        };
+        let frame_of = |ids: &[&str]| {
+            let nodes: Vec<_> = ids
+                .iter()
+                .map(|id| format!(r#"{{"image":{{"grant":"{id}"}}}}"#))
+                .collect();
+            format!(r#"{{"frame":[{}]}}"#, nodes.join(","))
+        };
+        let held = |state: &ComponentState, id: &str| {
+            !state.grants.lock().expect("grant book").blocks_read(id)
+        };
+        let spends = |lines: &Mutex<Vec<String>>, token: &str| {
+            let quoted = format!("\"{token}\"");
+            lines
+                .lock()
+                .expect("lines")
+                .iter()
+                .filter(|line| line.contains("\"use_grant\":true") && line.contains(&quoted))
+                .count()
+        };
+
+        let (g1, g2) = (once(&mut state, "g1"), once(&mut state, "g2"));
+        let err = state
+            .present_document(typed_doc(&frame_of(&[&g1, &g2])))
+            .expect_err("the revoked grant fails the present by name");
+        assert!(
+            matches!(err, V2BusError::Denied(ref m) if m == "revoked"),
+            "{err:?}"
+        );
+        assert_eq!(spends(&lines, "g2"), 0, "the Runtime never counted g2");
+        assert!(held(&state, "g2"), "the book keeps g2, as the Runtime does");
+
+        let g3 = once(&mut state, "g3");
+        let err = state
+            .present_document(typed_doc(&frame_of(&[&g3, &g1])))
+            .expect_err("the later refusal fails the present");
+        assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
+        assert_eq!(spends(&lines, "g3"), 1, "the Runtime counted g3");
+        assert!(!held(&state, "g3"), "the book spent what the Runtime spent");
+        let mut request = read_request(4);
+        request.grant = Some("g3".into());
+        let err = state.begin_read(&request, false).err().expect("refused");
+        assert!(
+            matches!(err, V2BusError::Denied(ref m) if m == "the grant is spent"),
+            "{err:?}"
+        );
+
+        // A Runtime that answered for every grant after the refusal.
+        let g4 = once(&mut state, "g4");
+        let (frame, bridges) = state
+            .present_parts(typed_doc(&frame_of(&[&g1, &g4])))
+            .expect("parts");
+        let raws: Vec<_> = bridges.iter().map(sync_bridge).collect();
+        state
+            .store_present(frame, &raws, 2)
+            .expect_err("g1 is refused");
+        assert!(
+            !held(&state, "g4"),
+            "an answer after a refusal still spends"
+        );
+
+        // The Phase 2 list asks no further grant after the refusal.
+        let g5 = once(&mut state, "g5");
+        let (_, bridges) = state
+            .present_parts(typed_doc(&frame_of(&[&g1, &g5])))
+            .expect("parts");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let answered = rt.block_on(await_bridges(
+            &bridges[2..],
+            std::time::Instant::now() + V2_HOST_DEADLINE,
+            true,
+        ));
+        assert_eq!(answered.len(), 1, "the list stops at the first refusal");
+        assert_eq!(spends(&lines, "g5"), 0);
+        assert!(held(&state, "g5"));
     }
 
     #[test]
@@ -4630,14 +7046,14 @@ mod tests {
         let mut state = ComponentState::new(None, "capsule-1".into(), None);
         state.stop_requested.store(true, Ordering::Release);
         let err = state
-            .present_document(vec![crate::providers::bus2_ui::Block::text("late")])
+            .present_document(typed_doc(r#"{"frame":[{"text":"late"}]}"#))
             .expect_err("a stop denies present");
         assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
         assert!(state.frames.lock().expect("frames").is_empty());
         state.stop_requested.store(false, Ordering::Release);
         state.cancel_requested.store(true, Ordering::Release);
         let err = state
-            .present_document(vec![crate::providers::bus2_ui::Block::text("late")])
+            .present_document(typed_doc(r#"{"frame":[{"text":"late"}]}"#))
             .expect_err("a cancel denies present");
         assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
         assert!(state.frames.lock().expect("frames").is_empty());
@@ -4682,6 +7098,15 @@ mod tests {
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
+        hold_note_grant(
+            &provider
+                .instances
+                .read()
+                .await
+                .get(&handle.id)
+                .unwrap()
+                .grants,
+        );
         tokio::time::timeout(Duration::from_secs(2), provider.start(&handle))
             .await
             .expect("guest start completes")
@@ -5832,6 +8257,13 @@ mod tests {
             invoke_with("capability_denied"),
             elastos::bus::types::BusError::Denied(_)
         ));
+        assert!(
+            matches!(
+                invoke_with("principal_context_required"),
+                elastos::bus::types::BusError::Internal(message) if message == "refused"
+            ),
+            "a v1 read keeps principal_context_required as Internal"
+        );
     }
 
     #[test]
@@ -6068,5 +8500,1673 @@ mod tests {
             format!("Capsule not found: {}", handle.id.0),
             "the provider cannot run the ended activation"
         );
+    }
+
+    #[test]
+    fn hold_refuses_a_revoked_id_and_a_closed_book() {
+        let mut book = crate::providers::bus2_ui::GrantBook::default();
+        book.revoke("grant-token");
+        assert!(!book.hold(
+            "grant-token",
+            "localhost://Users/self/Documents/note.bin",
+            "read"
+        ));
+        book.clear();
+        assert!(!book.hold(
+            "fresh-grant",
+            "localhost://Users/self/Documents/note.bin",
+            "read"
+        ));
+        assert!(book.blocks_read("fresh-grant"));
+    }
+
+    /// The host is inside the read. Revoke runs, then the bytes come back.
+    /// The bytes are not given to the guest, and the revoke stays.
+    #[test]
+    fn a_revoke_during_a_read_is_not_undone() {
+        let gate = TestGate::new();
+        let host_gate = gate.clone();
+        let mut state = ComponentState::new(
+            Some(Arc::new(move |_line, _capsule, _principal| {
+                host_gate.wait();
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": {
+                            "status": "ok",
+                            "data": { "content": "hello", "size": 5 }
+                        }
+                    }
+                })
+                .to_string())
+            })),
+            "capsule-1".into(),
+            None,
+        );
+        hold_note_grant(&state.grants);
+        let book = state.grants.clone();
+        let revoker_gate = gate.clone();
+        let revoker = std::thread::spawn(move || {
+            revoker_gate.entered();
+            book.lock().expect("grant book").revoke("grant-token");
+            revoker_gate.open();
+        });
+        let err = state
+            .windowed_read(&read_request(64), false)
+            .expect_err("a revoked read returns no bytes");
+        revoker.join().expect("revoker");
+        assert!(
+            matches!(err, V2BusError::Denied(ref message) if message.contains("closed")),
+            "{err:?}"
+        );
+        let mut book = state.grants.lock().expect("grant book");
+        assert!(book.blocks_read("grant-token"));
+        assert!(!book.hold(
+            "grant-token",
+            "localhost://Users/self/Documents/note.bin",
+            "read"
+        ));
+    }
+
+    /// Present holds the book until the frame is stored. The revoke waits,
+    /// then drops the frame. The frame does not outlive the revoke.
+    #[test]
+    fn a_revoke_during_present_does_not_leave_the_frame() {
+        let gate = TestGate::new();
+        let mut state = ComponentState::new(Some(use_spent_host()), "capsule-1".into(), None);
+        state.present_gate = Some(gate.clone());
+        hold_note_grant(&state.grants);
+        let book = state.grants.clone();
+        let frames = state.frames.clone();
+        let id = state.capsule_id.clone();
+        let revoker_gate = gate.clone();
+        let revoker = std::thread::spawn(move || {
+            revoker_gate.entered();
+            let mut book = book.lock().expect("grant book");
+            book.revoke("grant-token");
+            blank_named(&frames, &id, "grant-token");
+        });
+        let waiter = gate.clone();
+        let opener = std::thread::spawn(move || {
+            waiter.entered();
+            std::thread::sleep(Duration::from_millis(40));
+            waiter.open();
+        });
+        state
+            .present_document(typed_doc(
+                r#"{"frame":[{"image":{"grant":"grant-token"}}]}"#,
+            ))
+            .expect("present stores under the lock");
+        opener.join().expect("opener");
+        revoker.join().expect("revoker");
+        assert!(
+            state
+                .frames
+                .lock()
+                .expect("frames")
+                .values()
+                .all(|stored| view(&stored.frame.nodes).is_empty()),
+            "the picture of a grant revoked during present is gone"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoke_during_a_request_is_not_undone() {
+        let gate = TestGate::new();
+        let host_gate = gate.clone();
+        let host: BridgeHostcallAsync = Arc::new(move |_line, _capsule, _principal| {
+            let host_gate = host_gate.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || host_gate.wait())
+                    .await
+                    .expect("gate");
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": { "type": "capability_token", "token": "late-token" }
+                })
+                .to_string())
+            })
+        });
+        let mut state = ComponentState::new(None, "capsule-1".into(), None);
+        state.async_hostcall = Some(host);
+        let pending = state
+            .begin_grant(elastos::bus::types::CapabilityRequest {
+                resource: "localhost://Users/self/Documents/note.bin".into(),
+                actions: vec!["read".into()],
+                reason: "to read".into(),
+            })
+            .expect("the request can start");
+        let bridge = pending.bridge.clone();
+        let calling =
+            tokio::spawn(async move { await_v2_bridge(&bridge, V2_APPROVAL_DEADLINE).await });
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        state.grants.lock().expect("grant book").revoke_all_held();
+        gate.open();
+        let raw = calling.await.expect("call");
+        let err = state
+            .finish_grant(pending, raw)
+            .expect_err("the token is not recorded");
+        assert!(
+            matches!(err, elastos::bus::types::BusError::Denied(_)),
+            "{err:?}"
+        );
+        assert!(state
+            .grants
+            .lock()
+            .expect("grant book")
+            .blocks_read("late-token"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoke_all_includes_a_grant_recorded_while_it_waits() {
+        let provider = Arc::new(ComponentProvider::new());
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(
+                &handle.id,
+                "kept",
+                "localhost://Users/self/Documents/note.bin",
+                "read",
+            )
+            .await;
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            blocks(vec![FrameNode::Text("one".into())]),
+        );
+        let gate = TestGate::new();
+        *provider.revoke_gate.lock().expect("revoke gate") = Some(gate.clone());
+        let sweeping = {
+            let provider = provider.clone();
+            tokio::spawn(async move { provider.deliver_revoke_all().await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        provider
+            .testing_hold_grant(
+                &handle.id,
+                "late",
+                "localhost://Users/self/Documents/note.bin",
+                "read",
+            )
+            .await;
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            blocks(vec![FrameNode::Text("two".into())]),
+        );
+        gate.open();
+        sweeping.await.expect("sweep");
+        let book = provider.instances.read().await[&handle.id].grants.clone();
+        let mut book = book.lock().expect("grant book");
+        assert!(book.blocks_read("kept"));
+        assert!(book.blocks_read("late"));
+        assert!(!book.hold("late", "localhost://Users/self/Documents/note.bin", "read"));
+        drop(book);
+        assert!(provider
+            .frames
+            .lock()
+            .expect("frames")
+            .get(handle.id.as_str())
+            .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unawaited_read_does_not_park_a_burn() {
+        let provider = ComponentProvider::new();
+        let bytes = v2_variant(&[(
+            "i32.const -1 i32.eq\n        if\n          global.get $events global.get $set call $join",
+            "i32.const -1 i32.eq\n        if\n          i32.const 0 i32.const 0 i32.const 65536 memory.fill\n          (loop $burn br $burn)\n          global.get $events global.get $set call $join",
+        )]);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider.start(&handle).await.expect("the burner starts");
+        v2_pending_read(&provider, &handle).await;
+        let ending = tokio::time::timeout(Duration::from_secs(1), v2_ending(&provider, &handle))
+            .await
+            .expect("the burn must reach the tick cap");
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "an unawaited read left the burn running: {ending}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unawaited_read_plus_a_burn_plus_an_event_each_15ms_is_ended() {
+        let provider = ComponentProvider::new();
+        let bytes = v2_variant(&[(
+            "i32.const -1 i32.eq\n        if\n          global.get $events global.get $set call $join",
+            "i32.const -1 i32.eq\n        if\n          i32.const 0 i32.const 0 i32.const 65536 memory.fill\n          (loop $burn br $burn)\n          global.get $events global.get $set call $join",
+        )]);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .test_max_ticks = 6;
+        provider.start(&handle).await.expect("the burner starts");
+        v2_pending_read(&provider, &handle).await;
+        let sender = provider.instances.read().await[&handle.id]
+            .events
+            .clone()
+            .expect("events");
+        let source = tokio::spawn(async move {
+            while sender
+                .send(v2::elastos::bus::types::Event::Message(Vec::new()))
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+        let ending = tokio::time::timeout(Duration::from_secs(1), v2_ending(&provider, &handle))
+            .await
+            .expect("events every 15 ms must not keep the burn alive");
+        source.abort();
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "an event during the burn kept it alive: {ending}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resident_that_sleeps_and_wakes_2000_times_lives() {
+        let provider = ComponentProvider::new();
+        let source = include_str!("../../../../tests/fixtures/components/v2-sleep.wat")
+            .replace(
+                "(global $phase (mut i32) (i32.const 0))",
+                "(global $phase (mut i32) (i32.const 0))\n    (global $left (mut i32) (i32.const 2000))",
+            )
+            .replace(
+                "(func $begin (result i32)\n      (local $code i32)\n      ;; 400 ms on this guest's clock. The test's tick cap is shorter.\n      i64.const 400 call $sleep local.set $code\n      local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n      if call $after-sleep return end\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
+                "(func $one-sleep (result i32)\n      (local $code i32)\n      (loop $again\n        global.get $left i32.eqz\n        if call $after-sleep return end\n        global.get $left i32.const 1 i32.sub global.set $left\n        i32.const 2000 global.get $left i32.sub i64.extend_i32_u call $sleep local.set $code\n        local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n        br_if $again)\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)\n    (func $begin (result i32)\n      call $one-sleep)",
+            )
+            .replace(
+                "local.get $result i32.const 15 i32.and i32.const 2 i32.ne\n        if unreachable end\n        call $after-sleep",
+                "local.get $result i32.const 15 i32.and i32.const 2 i32.ne\n        if unreachable end\n        call $one-sleep",
+            );
+        assert!(
+            source.contains("i32.const 2000"),
+            "the sleep loop was not patched"
+        );
+        let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            // A 1 ms sleep ends inside one tick, so it does not clear the window.
+            .test_max_ticks = 500;
+        provider.start(&handle).await.expect("the sleeper starts");
+        let started = Instant::now();
+        let ending = tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
+                    return ending;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("2000 sleeps did not finish");
+        assert_eq!(ending, "returned", "{ending}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1_500),
+            "2000 one-millisecond sleeps returned in {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Present's bridge wait is a host wait. Ten slow presents stay inside a
+    /// four-tick cap, and the events read is still pending when they finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ten_slow_presents_do_not_spend_the_tick_window() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                seen.fetch_add(1, Ordering::Release);
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "resource_result",
+                        "result": {"status": "ok"},
+                        "use_spent": true
+                    }
+                })
+                .to_string())
+            })
+        }));
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-present-loop.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
+            .await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .test_max_ticks = 4;
+        let pending = provider.instances.read().await[&handle.id]
+            .pending_read
+            .clone();
+        provider.start(&handle).await.expect("the presenter starts");
+        let started = Instant::now();
+        let ending = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
+                    return ending;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ten presents did not finish");
+        let elapsed = started.elapsed();
+        assert_eq!(ending, "returned", "{ending} after {elapsed:?}");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            20,
+            "check and count for each present"
+        );
+        assert!(
+            pending.load(Ordering::Acquire),
+            "the events read must still be pending"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "ten presents of two 12 ms waits finished in {elapsed:?}"
+        );
+    }
+
+    /// Host work after the deadline arm (scheduler delay on a slow machine)
+    /// is not guest time: a short tick budget still lives beside a pending
+    /// events read and several slow invokes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_tail_after_deadline_arm_does_not_cut_a_pending_guest() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                seen.fetch_add(1, Ordering::Release);
+                Ok("{}".to_string())
+            })
+        }));
+        let bytes = wat::parse_str(
+            include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat")
+                .replace("(i32.const 2000)", "(i32.const 6)"),
+        )
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
+            .await;
+        let pending = {
+            let mut entries = provider.instances.write().await;
+            let guest = entries.get_mut(&handle.id).unwrap();
+            guest.test_max_ticks = 3;
+            guest.host_deadline_tail_ms.store(40, Ordering::Release);
+            guest.pending_read.clone()
+        };
+        provider.start(&handle).await.expect("the invoker starts");
+        let ending = tokio::time::timeout(Duration::from_secs(8), v2_ending(&provider, &handle))
+            .await
+            .expect("six invokes with a host tail did not finish");
+        assert_eq!(ending, "returned", "{ending}");
+        assert_eq!(calls.load(Ordering::Acquire), 6, "host calls");
+        assert!(
+            pending.load(Ordering::Acquire),
+            "the events read must still be pending"
+        );
+    }
+
+    /// A positive sleep parks for at least [`V2_SLEEP_FLOOR`] (1 ms). A loop
+    /// of that length yields the core and stays inside the tick budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_events_read_beside_two_thousand_slow_invokes_lives() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+                seen.fetch_add(1, Ordering::Release);
+                Ok("{}".to_string())
+            })
+        }));
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-invoke-loop.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
+            .await;
+        let pending = provider.instances.read().await[&handle.id]
+            .pending_read
+            .clone();
+        provider.start(&handle).await.expect("the invoker starts");
+        let started = Instant::now();
+        let ending = tokio::time::timeout(Duration::from_secs(50), async {
+            loop {
+                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
+                    return ending;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("2000 invokes did not finish");
+        let elapsed = started.elapsed();
+        assert_eq!(ending, "returned", "{ending}");
+        assert_eq!(calls.load(Ordering::Acquire), 2000, "host calls");
+        assert!(
+            pending.load(Ordering::Acquire),
+            "the events read must still be pending"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(20),
+            "2000 invokes of at least 10 ms finished in {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_guest_that_spins_between_invokes_is_cut() {
+        let provider = ComponentProvider::new();
+        let source = include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat")
+            .replace("(i32.const 2000)", "(i32.const 6)")
+            .replace("(i64.const 0)", "(i64.const 50)");
+        let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+        {
+            let mut entries = provider.instances.write().await;
+            let guest = entries.get_mut(&handle.id).unwrap();
+            guest.test_max_ticks = 20;
+            guest.test_wall_clock = true;
+        }
+        provider.start(&handle).await.expect("the spinner starts");
+        let started = Instant::now();
+        let ending = tokio::time::timeout(Duration::from_secs(3), v2_ending(&provider, &handle))
+            .await
+            .expect("the spin between invokes did not end");
+        let elapsed = started.elapsed();
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "spin between invokes ended {ending} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "one 50 ms spin must not be enough; elapsed {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sleep_until_zero_loop_is_cut_like_a_spin() {
+        let provider = ComponentProvider::new();
+        let spin = v2_variant(&[(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
+        )]);
+        let spin_handle = load_v2_fixture(&provider, spin).await;
+        provider.start(&spin_handle).await.expect("spin starts");
+        let spin_started = Instant::now();
+        let spin_ending =
+            tokio::time::timeout(Duration::from_secs(2), v2_ending(&provider, &spin_handle))
+                .await
+                .expect("the spin did not end");
+        let spin_elapsed = spin_started.elapsed();
+        assert!(
+            spin_ending.contains(ENDING_EPOCH_DEADLINE),
+            "spin ending {spin_ending}"
+        );
+
+        let source = include_str!("../../../../tests/fixtures/components/v2-sleep.wat").replace(
+            "(func $begin (result i32)\n      (local $code i32)\n      ;; 400 ms on this guest's clock. The test's tick cap is shorter.\n      i64.const 400 call $sleep local.set $code\n      local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n      if call $after-sleep return end\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
+            "(func $begin (result i32)\n      (local $code i32)\n      (loop $again\n        i64.const 0 call $sleep local.set $code\n        local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n        br_if $again)\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
+        );
+        let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+        provider.start(&handle).await.expect("sleep 0 starts");
+        let started = Instant::now();
+        let ending = tokio::time::timeout(Duration::from_secs(2), v2_ending(&provider, &handle))
+            .await
+            .expect("sleep 0 did not end");
+        let elapsed = started.elapsed();
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "sleep(0) ending {ending} after {elapsed:?}; spin was {spin_elapsed:?}"
+        );
+        assert!(elapsed > Duration::from_millis(50) && elapsed < Duration::from_secs(2));
+        assert!(spin_elapsed > Duration::from_millis(50) && spin_elapsed < Duration::from_secs(2));
+    }
+
+    async fn grant_event_guest(provider: &ComponentProvider) -> CapsuleHandle {
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-grant-event.wat"
+        ))
+        .unwrap();
+        load_v2_fixture(provider, bytes).await
+    }
+
+    fn grant_gate_host(gate: Arc<TestGate>, token: &'static str) -> super::BridgeHostcallAsync {
+        Arc::new(move |_line, _capsule, _principal| {
+            let gate = gate.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || gate.wait())
+                    .await
+                    .expect("gate");
+                Ok(token_line(token, ""))
+            })
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_grant_revoked_event_keeps_the_next_grant() {
+        let gate = TestGate::new();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(grant_gate_host(gate.clone(), "g2"));
+        let handle = grant_event_guest(&provider).await;
+        let book = provider.instances.read().await[&handle.id].grants.clone();
+        book.lock().expect("grant book").revoke("g1");
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            blocks(vec![FrameNode::Image {
+                grant: "g1".into(),
+                resource: "localhost://Local/a".into(),
+            }]),
+        );
+        provider.start(&handle).await.expect("the guest starts");
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        let sender = provider.instances.read().await[&handle.id]
+            .events
+            .clone()
+            .expect("events");
+        sender
+            .send(v2::elastos::bus::types::Event::GrantRevoked("g1".into()))
+            .expect("deliver");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let gone = provider
+                    .frames
+                    .lock()
+                    .expect("frames")
+                    .get(handle.id.as_str())
+                    .is_none_or(|stored| view(&stored.frame.nodes).is_empty());
+                if gone {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the grant-revoked event was not delivered");
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let held = {
+                    let book = book.lock().expect("grant book");
+                    !book.closed && book.epoch() == 1 && !book.blocks_read("g2")
+                };
+                if held {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("g2 was not held");
+        provider.stop(&handle).await.expect("stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_revoke_during_a_request_refuses_the_new_grant() {
+        let gate = TestGate::new();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(grant_gate_host(gate.clone(), "g2"));
+        let handle = grant_event_guest(&provider).await;
+        provider
+            .testing_hold_grant(&handle.id, "kept", "localhost://Local/a", "read")
+            .await;
+        let book = provider.instances.read().await[&handle.id].grants.clone();
+        provider.start(&handle).await.expect("the guest starts");
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        book.lock().expect("grant book").revoke("kept");
+        gate.open();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        {
+            let book = book.lock().expect("grant book");
+            assert!(!book.closed, "the guest must still be running");
+            assert!(book.blocks_read("kept"), "the real revoke removed kept");
+            assert!(book.blocks_read("g2"), "the in-flight grant is refused");
+        }
+        provider.stop(&handle).await.expect("stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resident_woken_every_5ms_lives() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .test_max_ticks = 30;
+        provider.start(&handle).await.expect("the resident starts");
+        for _ in 0..400 {
+            let sender = provider
+                .instances
+                .read()
+                .await
+                .get(&handle.id)
+                .and_then(|instance| instance.events.clone());
+            let Some(sender) = sender else {
+                panic!(
+                    "a 5 ms wake ended the resident: {:?}",
+                    provider.endings.read().await.get(&handle.id)
+                );
+            };
+            let _ = sender.send(v2::elastos::bus::types::Event::Message(Vec::new()));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            provider.endings.read().await.get(&handle.id).is_none(),
+            "5 ms wakes ended the resident: {:?}",
+            provider.endings.read().await.get(&handle.id)
+        );
+        provider.stop(&handle).await.expect("stop");
+        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resident_lives_through_2000_short_wakes() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .test_max_ticks = 30;
+        provider.start(&handle).await.expect("the resident starts");
+        for _ in 0..2_000 {
+            let sender = provider
+                .instances
+                .read()
+                .await
+                .get(&handle.id)
+                .and_then(|instance| instance.events.clone());
+            let Some(sender) = sender else {
+                panic!(
+                    "the resident ended during the short wakes: {:?}",
+                    provider.endings.read().await.get(&handle.id)
+                );
+            };
+            let _ = sender.send(v2::elastos::bus::types::Event::Message(Vec::new()));
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        assert!(
+            provider.endings.read().await.get(&handle.id).is_none(),
+            "2000 short wakes ended the resident: {:?}",
+            provider.endings.read().await.get(&handle.id)
+        );
+        provider.stop(&handle).await.expect("stop");
+        assert_eq!(v2_ending(&provider, &handle).await, "stopped");
+    }
+
+    #[test]
+    fn read_cap_bounds_a_large_object_before_the_scan() {
+        let mut big = Vec::new();
+        big.extend_from_slice(br#"{"max_bytes":1,"#);
+        big.resize(2 * 1024 * 1024, b'x');
+        let started = Instant::now();
+        let err = crate::providers::bus2_stream::read_cap(&big).expect_err("over the param cap");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "a {} byte object took {:?}",
+            big.len(),
+            started.elapsed()
+        );
+        assert!(err.contains("over 256"), "{err}");
+        let duplicate = br#"{"max_bytes":1,"max_bytes":2}"#;
+        let err = crate::providers::bus2_stream::read_cap(duplicate).expect_err("duplicate key");
+        assert!(err.contains("duplicate"), "{err}");
+        let broken = br#"{"max_bytes":1,}"#;
+        let err = crate::providers::bus2_stream::read_cap(broken).expect_err("malformed");
+        assert!(!err.contains("over 256"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bridge_calls_add_no_thread_across_timeouts() {
+        fn threads() -> usize {
+            if let Some(count) = task_threads(std::path::Path::new("/proc/self/task")) {
+                return count;
+            }
+            let output = std::process::Command::new("ps")
+                .args(["-M", &std::process::id().to_string()])
+                .output()
+                .expect("ps");
+            String::from_utf8_lossy(&output.stdout).lines().count()
+        }
+        let before = threads();
+        assert!(before > 0, "this process has a thread");
+        let ready: BridgeHostcallAsync =
+            Arc::new(|_line, _capsule, _principal| Box::pin(async { Ok("{}".to_string()) }));
+        for _ in 0..200 {
+            test_bridge(Some(ready.clone()), None, V2_HOST_DEADLINE)
+                .await
+                .expect("call");
+        }
+        let slow: BridgeHostcallAsync = Arc::new(|_line, _capsule, _principal| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(String::new())
+            })
+        });
+        for _ in 0..50 {
+            let err = test_bridge(Some(slow.clone()), None, Duration::from_millis(20))
+                .await
+                .expect_err("timeout");
+            assert!(err.contains("timeout"), "{err}");
+        }
+        let after = threads();
+        assert!(after > 0, "this process has a thread");
+        // Eight other tests run in this process and own threads. One thread
+        // per call would add 200. One thread per timeout would add 50, and
+        // each of those still sleeps for 30s when this count is taken.
+        const SIBLING_THREADS: usize = 24;
+        const _: () = assert!(SIBLING_THREADS < 50);
+        assert!(
+            after <= before + SIBLING_THREADS,
+            "thread count moved from {before} to {after}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_approval_answered_after_10_seconds_succeeds() {
+        let host: BridgeHostcallAsync = Arc::new(|_line, _capsule, _principal| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": { "type": "capability_token", "token": "late-grant" }
+                })
+                .to_string())
+            })
+        });
+        let mut state = ComponentState::new(None, "capsule-1".into(), None);
+        state.async_hostcall = Some(host);
+        let pending = state
+            .begin_grant(elastos::bus::types::CapabilityRequest {
+                resource: "localhost://Users/self/Documents/note.bin".into(),
+                actions: vec!["read".into()],
+                reason: "to read".into(),
+            })
+            .expect("begin");
+        let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE)
+            .await
+            .expect("an answer inside 30s succeeds");
+        let grant = state.finish_grant(pending, Ok(raw)).expect("recorded");
+        assert_eq!(grant.id, "late-grant");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_task_is_in_hand_before_the_worker_is_published() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let gate = TestGate::new();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .publish_gate = Some(gate.clone());
+        let provider = Arc::new(provider);
+        let starting = {
+            let provider = provider.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move { provider.start(&handle).await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        {
+            let instances = provider.instances.read().await;
+            let instance = &instances[&handle.id];
+            assert!(instance.task.is_none());
+            assert!(instance.worker.is_none());
+            assert!(instance.starting);
+            assert!(instance.join.is_some());
+        }
+        gate.open();
+        starting.await.expect("start task").expect("start");
+        {
+            let instances = provider.instances.read().await;
+            let instance = &instances[&handle.id];
+            assert!(instance.task.is_some());
+            assert!(instance.worker.is_none());
+            assert!(!instance.starting);
+            assert!(instance.join.is_some());
+            assert_eq!(instance.status, CapsuleStatus::Running);
+        }
+        provider.stop(&handle).await.expect("stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unawaited_sleep_until_max_plus_a_burn_is_ended() {
+        let provider = ComponentProvider::new();
+        let source = include_str!("../../../../tests/fixtures/components/v2-sleep.wat").replace(
+            "(func $begin (result i32)\n      (local $code i32)\n      ;; 400 ms on this guest's clock. The test's tick cap is shorter.\n      i64.const 400 call $sleep local.set $code\n      local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n      if call $after-sleep return end\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
+            "(func $begin (result i32)\n      i64.const -1 call $sleep drop\n      i32.const 0 i32.const 0 i32.const 65536 memory.fill\n      (loop $burn br $burn)\n      i32.const 0)",
+        );
+        assert!(
+            source.contains("i64.const -1 call $sleep drop"),
+            "the sleep-until u64::MAX was not patched"
+        );
+        assert!(source.contains("loop $burn"), "the burn was not patched");
+        let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+        provider.start(&handle).await.expect("the burner starts");
+        let ending = tokio::time::timeout(Duration::from_secs(1), v2_ending(&provider, &handle))
+            .await
+            .expect("the burn must reach the tick cap");
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "an unawaited sleep left the burn running: {ending}"
+        );
+    }
+
+    async fn burn_sleep_guest(cancel: bool) -> (ComponentProvider, CapsuleHandle) {
+        let provider = ComponentProvider::new();
+        let source = include_str!("../../../../tests/fixtures/components/v2-tick-burn.wat");
+        let source = if cancel {
+            source.replacen(
+                "(i32.const 0)) ;; park-mode",
+                "(i32.const 1)) ;; park-mode",
+                1,
+            )
+        } else {
+            source.to_string()
+        };
+        assert!(
+            source.contains(if cancel {
+                "(i32.const 1)) ;; park-mode"
+            } else {
+                "(i32.const 0)) ;; park-mode"
+            }),
+            "the park mode was not patched"
+        );
+        let handle = load_v2_fixture(&provider, wat::parse_str(&source).unwrap()).await;
+        {
+            let mut entries = provider.instances.write().await;
+            let guest = entries.get_mut(&handle.id).unwrap();
+            guest.test_max_ticks = 10;
+            guest.test_wall_clock = true;
+        }
+        (provider, handle)
+    }
+
+    /// Cheap burn, then cancel and drop a sleep, on every pass. The sleep never
+    /// parks, so the tick window reaches the bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burn_and_a_cancelled_sleep_ends_at_the_tick_bound() {
+        let (provider, handle) = burn_sleep_guest(true).await;
+        provider.start(&handle).await.expect("the burner starts");
+        let ending = tokio::time::timeout(Duration::from_secs(3), v2_ending(&provider, &handle))
+            .await
+            .expect("a cancelled sleep must not keep the burn alive");
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "a cancelled sleep left the burn running: {ending}"
+        );
+    }
+
+    /// Cheap burn, then sleep for one guest millisecond, on every pass. That
+    /// wait ends inside one tick, so the window reaches the bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burn_and_a_one_millisecond_sleep_ends_at_the_tick_bound() {
+        let (provider, handle) = burn_sleep_guest(false).await;
+        provider.start(&handle).await.expect("the burner starts");
+        let ending = tokio::time::timeout(Duration::from_secs(3), v2_ending(&provider, &handle))
+            .await
+            .expect("a 1 ms sleep must not keep the burn alive");
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "a 1 ms sleep left the burn running: {ending}"
+        );
+    }
+
+    /// A 40 ms burn and an invoke, then a real one-second sleep, four times.
+    /// The sleep is a park, so the tick window starts again and the guest returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_one_second_sleep_between_invokes_keeps_the_guest() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                seen.fetch_add(1, Ordering::Release);
+                Ok("{}".to_string())
+            })
+        }));
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-sleep-between-invokes.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
+            .await;
+        {
+            let mut entries = provider.instances.write().await;
+            let guest = entries.get_mut(&handle.id).unwrap();
+            guest.test_max_ticks = 10;
+            guest.test_wall_clock = true;
+        }
+        provider.start(&handle).await.expect("the sleeper starts");
+        let started = Instant::now();
+        let ending = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if let Some(ending) = provider.endings.read().await.get(&handle.id).cloned() {
+                    return ending;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("four one-second sleeps did not finish");
+        let elapsed = started.elapsed();
+        assert_eq!(ending, "returned", "{ending} after {elapsed:?}");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            4,
+            "one invoke before each sleep"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(3_500),
+            "four 1 s sleeps finished in {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_starts_on_one_handle_the_second_is_refused() {
+        let provider = Arc::new(ComponentProvider::new());
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let gate = TestGate::new();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .publish_gate = Some(gate.clone());
+        let starting = {
+            let provider = provider.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move { provider.start(&handle).await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        let err = provider
+            .start(&handle)
+            .await
+            .expect_err("second start")
+            .to_string();
+        assert!(err.contains("already running"), "{err}");
+        gate.open();
+        starting.await.expect("start task").expect("first start");
+        assert_eq!(provider.threads_live.load(Ordering::Acquire), 1);
+        provider.stop(&handle).await.expect("stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_held_at_the_gate_counts_toward_the_cap() {
+        let provider = Arc::new(ComponentProvider::new());
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let first = load_v2_fixture(&provider, bytes.clone()).await;
+        provider.start(&first).await.expect("first");
+        let gate = TestGate::new();
+        let second = load_v2_fixture(&provider, bytes.clone()).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&second.id)
+            .unwrap()
+            .publish_gate = Some(gate.clone());
+        let starting = {
+            let provider = provider.clone();
+            let second = second.clone();
+            tokio::spawn(async move { provider.start(&second).await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        let third = load_v2_fixture(&provider, bytes).await;
+        let err = provider
+            .start(&third)
+            .await
+            .expect_err("over the cap")
+            .to_string();
+        assert!(err.contains("v2 resident cap"), "{err}");
+        gate.open();
+        starting.await.expect("start task").expect("second");
+        provider.stop(&first).await.expect("stop");
+        provider.stop(&second).await.expect("stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_in_the_publish_gap_joins_the_worker() {
+        let provider = Arc::new(ComponentProvider::new());
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let gate = TestGate::new();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .publish_gate = Some(gate.clone());
+        let starting = {
+            let provider = provider.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move { provider.start(&handle).await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        assert!(provider.threads_live.load(Ordering::Acquire) >= 1);
+        assert!(provider.instances.read().await[&handle.id].starting);
+        provider.stop(&handle).await.expect("stop");
+        assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
+        assert!(!provider.instances.read().await.contains_key(&handle.id));
+        gate.open();
+        let err = starting
+            .await
+            .expect("start task")
+            .expect_err("stopped")
+            .to_string();
+        assert!(
+            err.contains("stopped before it was published")
+                || err.contains("removed before its thread was stored"),
+            "{err}"
+        );
+    }
+
+    /// A fuel end clears the stored frame, text included, on the same exit
+    /// path a trap uses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fuel_end_clears_the_stored_frame() {
+        let provider = ComponentProvider::new();
+        let bytes = v2_variant(&[(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
+        )]);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .v2_fuel = 1_000;
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            blocks(vec![FrameNode::Text("kept".into())]),
+        );
+        provider.start(&handle).await.unwrap();
+        let ending = tokio::time::timeout(Duration::from_secs(5), v2_ending(&provider, &handle))
+            .await
+            .expect("the fuel end finishes");
+        assert!(ending.contains(ENDING_EXECUTION_BOUND), "{ending}");
+        assert!(provider
+            .frames
+            .lock()
+            .expect("frames")
+            .get(&handle.id.0)
+            .is_none());
+        assert!(provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_natural_exit_joins_the_worker_before_the_slot_is_freed() {
+        let provider = ComponentProvider::new();
+        let bytes = v2_variant(&[(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done\n      i32.const 0)",
+        )]);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let gate = TestGate::new();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .exit_gate = Some(gate.clone());
+        provider.start(&handle).await.expect("start");
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        assert!(
+            provider.instances.read().await.contains_key(&handle.id),
+            "the slot is freed before the worker is joined"
+        );
+        assert!(provider.threads_live.load(Ordering::Acquire) >= 1);
+        gate.open();
+        assert_eq!(v2_ending(&provider, &handle).await, "returned");
+        assert!(provider.instances.read().await.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while provider.threads_live.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker is joined");
+    }
+
+    /// The frame, text included, is gone while the slot is still held for the join.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_natural_end_clears_the_frame_before_the_join() {
+        let provider = ComponentProvider::new();
+        let bytes = v2_variant(&[(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done\n      i32.const 0)",
+        )]);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            blocks(vec![
+                FrameNode::Text("kept".into()),
+                FrameNode::Image {
+                    grant: "pic".into(),
+                    resource: "localhost://photo".into(),
+                },
+            ]),
+        );
+        let gate = TestGate::new();
+        // A failed poll still releases the worker, so the harness can exit.
+        struct Release(Arc<TestGate>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+        let _release = Release(gate.clone());
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .exit_gate = Some(gate.clone());
+        provider.start(&handle).await.expect("start");
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let gone = provider
+                    .frames
+                    .lock()
+                    .expect("frames")
+                    .get(&handle.id.0)
+                    .is_none()
+                    && provider
+                        .read_v2_frame(None, handle.id.as_str())
+                        .await
+                        .is_none();
+                let slot = provider.instances.read().await.contains_key(&handle.id);
+                if gone && slot {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the frame stays until the worker is joined");
+        gate.open();
+        assert_eq!(v2_ending(&provider, &handle).await, "returned");
+    }
+
+    /// Stop arrives after the natural-exit task has taken the worker. Both
+    /// wait on the one join, so the slot stays until that worker is joined.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_natural_exit_waits_for_the_same_join() {
+        let provider = Arc::new(ComponentProvider::new());
+        let bytes = v2_variant(&[(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done\n      i32.const 0)",
+        )]);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let gate = TestGate::new();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .exit_gate = Some(gate.clone());
+        provider.start(&handle).await.expect("start");
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("entered");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let published = provider
+                    .instances
+                    .read()
+                    .await
+                    .get(&handle.id)
+                    .is_some_and(|instance| instance.join.is_some());
+                if published {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the exit did not publish the join");
+        let stop = tokio::spawn({
+            let provider = provider.clone();
+            let handle = handle.clone();
+            async move { provider.stop(&handle).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !stop.is_finished(),
+            "stop returned while the worker was still inside the exit gate"
+        );
+        assert!(
+            provider.instances.read().await.contains_key(&handle.id),
+            "the slot was freed before the worker joined"
+        );
+        assert!(provider.threads_live.load(Ordering::Acquire) >= 1);
+        gate.open();
+        stop.await.expect("stop task").expect("stop");
+        assert!(provider.instances.read().await.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while provider.threads_live.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker is joined");
+    }
+
+    #[tokio::test]
+    async fn drop_closes_guest_events() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let (sender, mut receiver) = mpsc::unbounded_channel::<v2::elastos::bus::types::Event>();
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .events = Some(sender);
+        drop(provider);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_joins_while_a_reader_holds_the_instance_lock() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider.start(&handle).await.expect("start");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while provider.threads_live.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker is live");
+        let instances = provider.instances.clone();
+        let live = provider.threads_live.clone();
+        let gate = TestGate::new();
+        let reader_gate = gate.clone();
+        let reader = std::thread::spawn(move || {
+            let _lock = instances.blocking_read();
+            reader_gate.wait();
+        });
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("the reader holds the lock");
+        assert!(live.load(Ordering::Acquire) >= 1);
+        let dropping = std::thread::spawn(move || drop(provider));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !dropping.is_finished(),
+            "drop returned while the instance lock was held"
+        );
+        assert!(live.load(Ordering::Acquire) >= 1);
+        gate.open();
+        reader.join().expect("reader");
+        dropping.join().expect("drop");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while live.load(Ordering::Acquire) != 0 {
+            if Instant::now() > deadline {
+                panic!("the worker was not joined");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_past_the_deadline_keeps_the_map_while_the_lock_is_held() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider.start(&handle).await.expect("start");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while provider.threads_live.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker is live");
+        let instances = provider.instances.clone();
+        let live = provider.threads_live.clone();
+        let gate = TestGate::new();
+        let reader_gate = gate.clone();
+        let reader = std::thread::spawn(move || {
+            let _lock = instances.blocking_read();
+            reader_gate.wait();
+        });
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .expect("the reader holds the lock");
+        let dropping = std::thread::spawn(move || drop(provider));
+        std::thread::sleep(V2_HOST_DEADLINE + Duration::from_millis(400));
+        assert!(
+            dropping.is_finished(),
+            "drop must return once the deadline passes"
+        );
+        assert!(
+            live.load(Ordering::Acquire) >= 1,
+            "the worker stays while the forgotten map holds it"
+        );
+        dropping.join().expect("drop");
+        gate.open();
+        reader.join().expect("reader");
+    }
+
+    fn spin_guest() -> Vec<u8> {
+        v2_variant(&[(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
+        )])
+    }
+
+    async fn a_late_attach_ends_with(forget: bool) {
+        let provider = Arc::new(ComponentProvider::new());
+        let handle = load_v2_fixture(&provider, spin_guest()).await;
+        let gate = TestGate::new();
+        {
+            let mut entries = provider.instances.write().await;
+            let instance = entries.get_mut(&handle.id).unwrap();
+            instance.attach_gate = Some(gate.clone());
+            instance.test_max_ticks = 500;
+        }
+        let running = Arc::clone(&provider);
+        let starting_handle = handle.clone();
+        let starting = tokio::spawn(async move { running.start(&starting_handle).await });
+        let entered = Arc::clone(&gate);
+        tokio::task::spawn_blocking(move || entered.entered())
+            .await
+            .unwrap();
+        let began = Instant::now();
+        let ending = Arc::clone(&provider);
+        let ending_handle = handle.clone();
+        let finished = tokio::spawn(async move {
+            if forget {
+                ending.forget_instance(&ending_handle.id).await;
+            } else {
+                ending.stop(&ending_handle).await.expect("stop");
+            }
+        });
+        let watched = provider
+            .instances
+            .read()
+            .await
+            .get(&handle.id)
+            .expect("the slot is held at the race")
+            .join
+            .clone()
+            .expect("join");
+        let release = gate;
+        tokio::task::spawn_blocking(move || {
+            while !watched.is_aborted() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.open();
+        })
+        .await
+        .unwrap();
+        finished.await.expect("end task");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "the guest was still up after {:?}",
+            began.elapsed()
+        );
+        assert!(
+            provider.instances.read().await.get(&handle.id).is_none(),
+            "the slot stayed"
+        );
+        let started = starting.await.expect("start task");
+        let message = format!("{started:?}");
+        assert!(
+            message.contains("stopped before it was published")
+                || message.contains("removed before its thread was stored"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_attached_after_stop_took_the_slot_is_aborted() {
+        a_late_attach_ends_with(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_attached_after_forget_took_the_slot_is_aborted() {
+        a_late_attach_ends_with(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_attached_after_drop_took_the_slot_is_aborted() {
+        let provider = ComponentProvider::new();
+        let handle = load_v2_fixture(&provider, spin_guest()).await;
+        let gate = TestGate::new();
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        let watch = abort.clone();
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            while !watch.is_finished() && started.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let join = V2Join::prepare(
+            None,
+            Some(worker),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+            false,
+            Some(Arc::clone(&gate)),
+        );
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .join = Some(Arc::clone(&join));
+        let passed = abort.clone();
+        let attacher = std::thread::spawn(move || join.attach_task(passed));
+        gate.entered();
+        let watched = provider
+            .instances
+            .read()
+            .await
+            .get(&handle.id)
+            .unwrap()
+            .join
+            .clone()
+            .unwrap();
+        let release = Arc::clone(&gate);
+        let opener = std::thread::spawn(move || {
+            while !watched.is_aborted() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.open();
+        });
+        let began = Instant::now();
+        tokio::task::spawn_blocking(move || drop(provider))
+            .await
+            .unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "drop left the worker up for {:?}",
+            began.elapsed()
+        );
+        opener.join().expect("opener");
+        attacher.join().expect("attacher");
+        assert!(abort.is_finished(), "the late task was not aborted");
+    }
+
+    #[test]
+    fn owns_thread_is_true_only_when_a_thread_was_spawned() {
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let inline = V2Join::prepare(
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            wake.clone(),
+            true,
+            None,
+        );
+        inline.start();
+        assert!(inline.started.load(Ordering::Acquire));
+        assert!(!inline.owns_thread());
+        let threaded = V2Join::prepare(
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            wake,
+            false,
+            None,
+        );
+        threaded.start();
+        assert!(threaded.owns_thread());
     }
 }

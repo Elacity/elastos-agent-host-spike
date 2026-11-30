@@ -49,6 +49,8 @@ pub mod collaboration_startup;
 pub(crate) mod collaboration_transport;
 pub(crate) mod component;
 #[cfg(test)]
+mod confine_helper_tests;
+#[cfg(test)]
 mod loader_census_tests;
 #[cfg(test)]
 mod start_census_tests;
@@ -56,8 +58,6 @@ mod start_census_tests;
 // outside this crate: the capsule kit's host tests call them (kit item A2) so
 // there is one owner and no copy to drift.
 pub use component::{validate_component_imports, ALLOWED_BUS_IMPORTS};
-// The managed Runtime's frame route reads stored nodes through this name.
-pub use component::read_v2_frame_for_home;
 pub mod content;
 pub mod crypto;
 pub mod documents;
@@ -72,9 +72,12 @@ pub(crate) mod installed_release;
 pub mod ipfs;
 pub(crate) mod jev_approval_lens;
 pub mod library;
+pub mod local_apps;
 pub mod local_http;
 pub(crate) mod model_budget;
 pub mod notifications;
+pub mod object_authority;
+pub(crate) mod object_store;
 pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;

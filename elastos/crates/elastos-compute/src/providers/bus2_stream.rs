@@ -5,6 +5,7 @@
 //! guest as a stream. The trailer is the only success. An object over the
 //! cap never opens a chunk.
 
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -17,6 +18,9 @@ use wasmtime::StoreContextMut;
 pub(crate) const READ_CHUNK: usize = 64 * 1024;
 /// The host cap on one read, and on every read one provider holds together.
 pub(crate) const HOST_MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+/// How many reads one provider may hold open. Each hold is its own allocation,
+/// so a count is capped as well as the bytes.
+const MAX_OPEN_HOLDS: usize = 256;
 
 #[derive(Debug)]
 struct Slot {
@@ -81,6 +85,9 @@ impl ReadHold {
     pub(crate) fn try_reserve(budget: &Arc<ReadBudget>, bytes: usize) -> Option<Self> {
         let mut ledger = budget.inner.lock().expect("read ledger");
         ledger.open.retain(|weak| weak.strong_count() > 0);
+        if ledger.open.len() >= MAX_OPEN_HOLDS {
+            return None;
+        }
         let next = ledger.held.checked_add(bytes)?;
         if next > HOST_MAX_READ_BYTES {
             return None;
@@ -127,8 +134,19 @@ pub(crate) struct PreparedRead {
 }
 
 /// The guest's `params`: `{"max_bytes": N}` and nothing else, then the host cap.
+/// Params are a few bytes. A larger document is refused before the scan.
+pub(crate) const READ_PARAMS_MAX: usize = 256;
+
 pub(crate) fn read_cap(params: &[u8]) -> Result<usize, String> {
     let bad = |why: &str| format!("read params {why}; expected {{\"max_bytes\": N}}");
+    if params.len() > READ_PARAMS_MAX {
+        return Err(bad("are over 256 bytes"));
+    }
+    // A depth cap before serde_json parses.
+    // Every scan error is a refusal, including a duplicate or a broken key.
+    if let Err(err) = reject_guest_json(params) {
+        return Err(bad(&err));
+    }
     let value: serde_json::Value =
         serde_json::from_slice(params).map_err(|_| bad("are not JSON"))?;
     let object = value.as_object().ok_or_else(|| bad("are not an object"))?;
@@ -147,11 +165,195 @@ pub(crate) fn read_cap(params: &[u8]) -> Result<usize, String> {
         .min(HOST_MAX_READ_BYTES))
 }
 
+/// The read-params scan nests at most this deep.
+const JSON_DEPTH: usize = 8;
+
+/// serde_json keeps the last copy of a repeated key. This walk refuses that
+/// before the value is built. Keys are compared after string escapes.
+/// Guest JSON, bounded before any recursive walk. `read` params use this.
+fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
+    reject_duplicate_keys(bytes)
+}
+
+fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+    let mut i = 0;
+    scan_value(bytes, &mut i, 1)?;
+    skip_ws(bytes, &mut i);
+    if i != bytes.len() {
+        return Err("document is not JSON".to_string());
+    }
+    Ok(())
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while bytes.get(*i).is_some_and(|byte| byte.is_ascii_whitespace()) {
+        *i += 1;
+    }
+}
+
+fn scan_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+    // Checked before any further call. Eight is this checker's own cap.
+    if depth > JSON_DEPTH {
+        return Err(format!("depth cap {JSON_DEPTH}"));
+    }
+    skip_ws(bytes, i);
+    match bytes.get(*i).copied() {
+        Some(b'{') => scan_object(bytes, i, depth),
+        Some(b'[') => scan_array(bytes, i, depth),
+        Some(b'"') => {
+            scan_string(bytes, i)?;
+            Ok(())
+        }
+        Some(b't') => scan_lit(bytes, i, b"true"),
+        Some(b'f') => scan_lit(bytes, i, b"false"),
+        Some(b'n') => scan_lit(bytes, i, b"null"),
+        Some(b'-') | Some(b'0'..=b'9') => scan_number(bytes, i),
+        _ => Err("document is not JSON".to_string()),
+    }
+}
+
+fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+    *i += 1;
+    let mut keys = HashSet::new();
+    loop {
+        skip_ws(bytes, i);
+        if bytes.get(*i) == Some(&b'}') {
+            *i += 1;
+            return Ok(());
+        }
+        if !keys.is_empty() {
+            if bytes.get(*i) != Some(&b',') {
+                return Err("document is not JSON".to_string());
+            }
+            *i += 1;
+            skip_ws(bytes, i);
+        }
+        let key = scan_string(bytes, i)?;
+        if !keys.insert(key.clone()) {
+            return Err(format!("duplicate key {key:?}"));
+        }
+        skip_ws(bytes, i);
+        if bytes.get(*i) != Some(&b':') {
+            return Err("document is not JSON".to_string());
+        }
+        *i += 1;
+        scan_value(bytes, i, depth + 1)?;
+    }
+}
+
+fn scan_array(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+    *i += 1;
+    let mut seen = false;
+    loop {
+        skip_ws(bytes, i);
+        if bytes.get(*i) == Some(&b']') {
+            *i += 1;
+            return Ok(());
+        }
+        if seen {
+            if bytes.get(*i) != Some(&b',') {
+                return Err("document is not JSON".to_string());
+            }
+            *i += 1;
+        }
+        scan_value(bytes, i, depth + 1)?;
+        seen = true;
+    }
+}
+
+fn scan_string(bytes: &[u8], i: &mut usize) -> Result<String, String> {
+    if bytes.get(*i) != Some(&b'"') {
+        return Err("document is not JSON".to_string());
+    }
+    *i += 1;
+    let mut raw = Vec::new();
+    while let Some(byte) = bytes.get(*i).copied() {
+        *i += 1;
+        match byte {
+            b'"' => {
+                return String::from_utf8(raw).map_err(|_| "document is not JSON".to_string());
+            }
+            b'\\' => {
+                let esc = bytes.get(*i).copied().ok_or("document is not JSON")?;
+                *i += 1;
+                let ch = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000c}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let hex = bytes.get(*i..*i + 4).ok_or("document is not JSON")?;
+                        *i += 4;
+                        let text = std::str::from_utf8(hex).map_err(|_| "document is not JSON")?;
+                        let code = u32::from_str_radix(text, 16)
+                            .map_err(|_| "document is not JSON".to_string())?;
+                        char::from_u32(code).ok_or("document is not JSON")?
+                    }
+                    _ => return Err("document is not JSON".to_string()),
+                };
+                raw.extend(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            byte if byte < 0x20 => return Err("document is not JSON".to_string()),
+            byte => raw.push(byte),
+        }
+    }
+    Err("document is not JSON".to_string())
+}
+
+fn scan_lit(bytes: &[u8], i: &mut usize, lit: &[u8]) -> Result<(), String> {
+    if bytes.get(*i..).is_some_and(|rest| rest.starts_with(lit)) {
+        *i += lit.len();
+        Ok(())
+    } else {
+        Err("document is not JSON".to_string())
+    }
+}
+
+fn scan_number(bytes: &[u8], i: &mut usize) -> Result<(), String> {
+    if bytes.get(*i) == Some(&b'-') {
+        *i += 1;
+    }
+    if !take_digits(bytes, i) {
+        return Err("document is not JSON".to_string());
+    }
+    if bytes.get(*i) == Some(&b'.') {
+        *i += 1;
+        if !take_digits(bytes, i) {
+            return Err("document is not JSON".to_string());
+        }
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+        *i += 1;
+        if matches!(bytes.get(*i), Some(b'+' | b'-')) {
+            *i += 1;
+        }
+        if !take_digits(bytes, i) {
+            return Err("document is not JSON".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn take_digits(bytes: &[u8], i: &mut usize) -> bool {
+    let start = *i;
+    while bytes.get(*i).is_some_and(|byte| byte.is_ascii_digit()) {
+        *i += 1;
+    }
+    *i > start
+}
+
 pub(crate) struct WindowRead {
     bytes: Vec<u8>,
     sent: usize,
     done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     _hold: ReadHold,
+    /// Checked before each further chunk. A revoke or a stop ends the stream
+    /// and the trailer is an error, because the guest did not receive `bytes`.
+    stop: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl WindowRead {
@@ -165,12 +367,26 @@ impl WindowRead {
             sent: 0,
             done: Some(done),
             _hold: hold,
+            stop: None,
         }
+    }
+
+    pub(crate) fn stop_when(mut self, stop: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop())
     }
 
     /// The next guest-visible chunk. `None` ends the stream and resolves the trailer.
     pub(crate) fn pull(&mut self, limit: usize) -> Option<Vec<u8>> {
         if self.sent >= self.bytes.len() {
+            self.end_trailer();
+            return None;
+        }
+        if self.stopped() {
             self.end_trailer();
             return None;
         }
@@ -229,5 +445,62 @@ impl<D> StreamProducer<D> for WindowRead {
             }
             None => Poll::Ready(Ok(StreamResult::Dropped)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_two_hundred_fifty_seventh_one_byte_hold_is_refused() {
+        let budget = Arc::new(ReadBudget::new());
+        let mut holds = Vec::new();
+        for _ in 0..MAX_OPEN_HOLDS {
+            holds.push(ReadHold::try_reserve(&budget, 1).expect("a hold inside the cap"));
+        }
+        assert!(
+            ReadHold::try_reserve(&budget, 1).is_none(),
+            "one more hold was accepted"
+        );
+        holds.pop();
+        assert!(ReadHold::try_reserve(&budget, 1).is_some());
+    }
+
+    #[test]
+    fn a_revoked_grant_stops_the_next_chunk_of_a_16mib_read() {
+        let budget = Arc::new(ReadBudget::new());
+        let hold = ReadHold::try_reserve(&budget, HOST_MAX_READ_BYTES).expect("the 16 MiB hold");
+        let grants = Arc::new(Mutex::new(super::super::bus2_ui::GrantBook::default()));
+        assert!(grants
+            .lock()
+            .expect("grant book")
+            .hold("g", "localhost://note", "read"));
+        let grants_for_stop = grants.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut stream = WindowRead::new(vec![7u8; HOST_MAX_READ_BYTES], tx, hold).stop_when(
+            Arc::new(move || grants_for_stop.lock().expect("grant book").blocks_read("g")),
+        );
+        let first = stream.pull(READ_CHUNK).expect("the first chunk");
+        assert_eq!(first.len(), READ_CHUNK);
+        grants.lock().expect("grant book").revoke("g");
+        assert!(
+            stream.pull(READ_CHUNK).is_none(),
+            "a revoked grant gives no more bytes"
+        );
+        let trailer = rx.blocking_recv().expect("trailer");
+        assert!(trailer.is_err(), "the trailer is not ok: {trailer:?}");
+        drop(stream);
+
+        let hold = ReadHold::try_reserve(&budget, 8).expect("a small hold");
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut stream = WindowRead::new(vec![1u8; 8], tx, hold)
+            .stop_when(Arc::new(move || flag.load(Ordering::Acquire)));
+        assert!(stream.pull(4).is_some());
+        stop.store(true, Ordering::Release);
+        assert!(stream.pull(4).is_none(), "a stop gives no more bytes");
+        assert!(rx.blocking_recv().expect("trailer").is_err());
     }
 }

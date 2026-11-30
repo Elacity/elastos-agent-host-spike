@@ -137,25 +137,30 @@ thread_local! {
 }
 
 /// The stored blocks of one resident when `caller` presented that frame.
-/// An image block still carries its grant id. The Home answer leaves that out.
-pub fn read_v2_frame_for_home(
+/// An image block still carries its grant id. The frame route's JSON leaves that out.
+pub(crate) async fn read_v2_frame_for_home(
     provider: &elastos_compute::providers::ComponentProvider,
     caller: Option<&str>,
     id: &str,
 ) -> Option<Vec<elastos_compute::providers::bus2_ui::Block>> {
-    provider.read_v2_frame(caller, id).map(|frame| frame.nodes)
+    provider
+        .read_v2_frame(caller, id)
+        .await
+        .map(|frame| frame.nodes)
 }
 
 /// A legal stored frame fits under this. A larger answer is refused.
 pub const V2_FRAME_ANSWER_MAX: usize = elastos_compute::providers::bus2_ui::MAX_ANSWER_BYTES;
 
 /// JSON nodes for one principal's resident. No grant id and no image bytes.
-pub fn v2_frame_answer(
+pub async fn v2_frame_answer(
     provider: &elastos_compute::providers::ComponentProvider,
     principal: &str,
     app: &str,
 ) -> std::result::Result<Vec<u8>, &'static str> {
-    let nodes = read_v2_frame_for_home(provider, Some(principal), app).unwrap_or_default();
+    let nodes = read_v2_frame_for_home(provider, Some(principal), app)
+        .await
+        .unwrap_or_default();
     let bytes = elastos_compute::providers::bus2_ui::encode_frame(&nodes);
     if bytes.len() > V2_FRAME_ANSWER_MAX {
         return Err("frame answer is over the bound");
@@ -362,8 +367,8 @@ mod tests {
         ComponentTypeSection, InstanceType, PrimitiveValType,
     };
 
-    #[test]
-    fn v2_frame_read_returns_nodes_and_grant_ids() {
+    #[tokio::test]
+    async fn v2_frame_read_returns_nodes_and_grant_ids() {
         use elastos_compute::providers::bus2_ui::{present_blocks, Block, GrantBook};
         use elastos_compute::providers::ComponentProvider;
 
@@ -376,7 +381,9 @@ mod tests {
         let nodes = replaced.nodes;
         assert_eq!(nodes, vec![Block::text("two"), Block::image("g1", photo)]);
         let provider = ComponentProvider::new();
-        assert!(super::read_v2_frame_for_home(&provider, None, "other").is_none());
+        assert!(super::read_v2_frame_for_home(&provider, None, "other")
+            .await
+            .is_none());
     }
 
     /// A guest reads an object it holds and calls ui.present. Home's frame
@@ -416,13 +423,14 @@ mod tests {
             let start = offset.min(doc.len());
             let end = start.saturating_add(length).min(doc.len());
             let window = doc[start..end].to_vec();
+            let text = String::from_utf8(window.clone()).map_err(|err| err.to_string())?;
             Ok(serde_json::json!({
                 "id": 1,
                 "response": {
                     "type": "resource_result",
                     "result": {
                         "status": "ok",
-                        "data": { "content": window, "size": window.len() }
+                        "data": { "content": text, "size": window.len() }
                     },
                     "audit": "read-1"
                 }
@@ -458,6 +466,16 @@ mod tests {
         provider
             .set_bridge_principal(&first.id, Some("person:local:a".into()))
             .await;
+        for id in [&first.id, &second.id] {
+            provider
+                .testing_hold_grant(
+                    id,
+                    "grant-token",
+                    "localhost://Users/self/Documents/note.bin",
+                    "read",
+                )
+                .await;
+        }
         provider.start(&first).await.expect("first guest starts");
         provider.start(&second).await.expect("second guest starts");
 
@@ -467,7 +485,7 @@ mod tests {
             async move {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
-                        if let Some(nodes) = read_v2_frame_for_home(provider, caller, &id) {
+                        if let Some(nodes) = read_v2_frame_for_home(provider, caller, &id).await {
                             return nodes;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -482,15 +500,21 @@ mod tests {
         assert_eq!(nodes_a, vec![Block::text("A")]);
         assert_eq!(nodes_b, vec![Block::text("B")]);
         assert_eq!(
-            read_v2_frame_for_home(&provider, Some("person:local:a"), first.id.as_str()),
+            read_v2_frame_for_home(&provider, Some("person:local:a"), first.id.as_str()).await,
             Some(vec![Block::text("A")]),
             "the second guest does not replace the first frame"
         );
-        assert!(read_v2_frame_for_home(&provider, None, first.id.as_str()).is_none());
+        assert!(read_v2_frame_for_home(&provider, None, first.id.as_str())
+            .await
+            .is_none());
         assert!(
-            read_v2_frame_for_home(&provider, Some("person:local:a"), second.id.as_str()).is_none()
+            read_v2_frame_for_home(&provider, Some("person:local:a"), second.id.as_str())
+                .await
+                .is_none()
         );
-        assert!(read_v2_frame_for_home(&provider, None, "other-guest").is_none());
+        assert!(read_v2_frame_for_home(&provider, None, "other-guest")
+            .await
+            .is_none());
 
         let seen = lines.lock().expect("lines").clone();
         assert_eq!(seen.len(), 2, "each guest reads its object once: {seen:?}");
@@ -515,9 +539,13 @@ mod tests {
         provider.stop(&first).await.unwrap();
         provider.stop(&second).await.unwrap();
         assert!(
-            read_v2_frame_for_home(&provider, Some("person:local:a"), first.id.as_str()).is_none()
+            read_v2_frame_for_home(&provider, Some("person:local:a"), first.id.as_str())
+                .await
+                .is_none()
         );
-        assert!(read_v2_frame_for_home(&provider, None, second.id.as_str()).is_none());
+        assert!(read_v2_frame_for_home(&provider, None, second.id.as_str())
+            .await
+            .is_none());
     }
 
     /// A v2 guest asks on the real bridge. The owner grants that pending
@@ -577,7 +605,7 @@ mod tests {
                 let end = start.saturating_add(length).min(self.note.len());
                 Ok(serde_json::json!({
                     "status": "ok",
-                    "data": { "content": self.note[start..end] }
+                    "data": { "content": String::from_utf8_lossy(&self.note[start..end]) }
                 }))
             }
         }
@@ -598,14 +626,13 @@ mod tests {
             }))
             .await;
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let host = tokio::runtime::Handle::current();
         let provider = ComponentProvider::new();
         {
             let registry = registry.clone();
             let manager = manager.clone();
             let pending = pending.clone();
             let lines = lines.clone();
-            provider.set_bus_hostcall(Arc::new(move |line, capsule, principal| {
+            provider.set_bus_hostcall_async(Arc::new(move |line, capsule, principal| {
                 lines.lock().expect("lines").push(line.to_string());
                 let ctx = BridgeContext {
                     provider_registry: registry.clone(),
@@ -622,13 +649,22 @@ mod tests {
                     model_token_ceiling: None,
                     model_budget: None,
                     stop: None,
+                    v2_guests: None,
+                    plan_book: None,
                 };
-                let response = crate::runtime::Runtime::block_on_component_bridge(
-                    &host,
-                    handle_component_resource_request(line, ctx),
-                )
-                .map_err(|err| err.to_string())?;
-                serde_json::to_string(&response).map_err(|err| err.to_string())
+                let line = line.to_string();
+                Box::pin(async move {
+                    let response = handle_component_resource_request(&line, ctx)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    serde_json::to_string(&response).map_err(|err| err.to_string())
+                })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = std::result::Result<String, String>>
+                                + Send,
+                        >,
+                    >
             }));
         }
 
@@ -733,6 +769,8 @@ mod tests {
                 model_token_ceiling: None,
                 model_budget: None,
                 stop: None,
+                v2_guests: None,
+                plan_book: None,
             },
         )
         .await
@@ -769,6 +807,8 @@ mod tests {
             model_token_ceiling: None,
             model_budget: None,
             stop: None,
+            v2_guests: None,
+            plan_book: None,
         };
         let deny_pending = pending.clone();
         let waiting = tokio::spawn(async move {
@@ -855,7 +895,7 @@ mod tests {
                 let end = start.saturating_add(length).min(self.note.len());
                 Ok(serde_json::json!({
                     "status": "ok",
-                    "data": { "content": self.note[start..end] }
+                    "data": { "content": String::from_utf8_lossy(&self.note[start..end]) }
                 }))
             }
         }
@@ -877,14 +917,13 @@ mod tests {
             }))
             .await;
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let host = tokio::runtime::Handle::current();
         let provider = Arc::new(ComponentProvider::new());
         {
             let registry = registry.clone();
             let manager = manager.clone();
             let pending = pending.clone();
             let lines = lines.clone();
-            provider.set_bus_hostcall(Arc::new(move |line, capsule, principal| {
+            provider.set_bus_hostcall_async(Arc::new(move |line, capsule, principal| {
                 lines.lock().expect("lines").push(line.to_string());
                 let ctx = BridgeContext {
                     provider_registry: registry.clone(),
@@ -901,13 +940,22 @@ mod tests {
                     model_token_ceiling: None,
                     model_budget: None,
                     stop: None,
+                    v2_guests: None,
+                    plan_book: None,
                 };
-                let response = crate::runtime::Runtime::block_on_component_bridge(
-                    &host,
-                    handle_component_resource_request(line, ctx),
-                )
-                .map_err(|err| err.to_string())?;
-                serde_json::to_string(&response).map_err(|err| err.to_string())
+                let line = line.to_string();
+                Box::pin(async move {
+                    let response = handle_component_resource_request(&line, ctx)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                    serde_json::to_string(&response).map_err(|err| err.to_string())
+                })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = std::result::Result<String, String>>
+                                + Send,
+                        >,
+                    >
             }));
         }
 
@@ -960,7 +1008,8 @@ mod tests {
 
         let started = Instant::now();
         let nodes = loop {
-            if let Some(nodes) = read_v2_frame_for_home(provider.as_ref(), None, handle.id.as_str())
+            if let Some(nodes) =
+                read_v2_frame_for_home(provider.as_ref(), None, handle.id.as_str()).await
             {
                 break nodes;
             }
@@ -1039,6 +1088,7 @@ mod tests {
             "the denied present leaves the guest up"
         );
         let after = read_v2_frame_for_home(provider.as_ref(), None, handle.id.as_str())
+            .await
             .expect("the frame stays as a named empty place");
         assert!(
             matches!(

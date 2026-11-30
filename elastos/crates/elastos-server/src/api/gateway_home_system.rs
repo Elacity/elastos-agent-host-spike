@@ -1458,26 +1458,88 @@ fn home_frame_guest(data_dir: &std::path::Path, context: &HomeLaunchTokenContext
     )
 }
 
+type FrameFlight = (tokio::sync::Notify, Mutex<Option<Option<String>>>);
+type FlightMap = Mutex<Vec<(String, Arc<FrameFlight>)>>;
+
 struct FrameSlot {
     client: reqwest::Client,
     shells: Vec<(String, String)>,
+    prefix: String,
 }
+
+#[cfg(test)]
+static FRAME_FLIGHT_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn frame_slot() -> &'static tokio::sync::Mutex<FrameSlot> {
     static SLOT: OnceLock<tokio::sync::Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
         tokio::sync::Mutex::new(FrameSlot {
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
+                .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             shells: Vec::new(),
+            prefix: String::new(),
         })
     })
 }
 
+fn frame_flights() -> &'static FlightMap {
+    static FLIGHTS: OnceLock<FlightMap> = OnceLock::new();
+    FLIGHTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+struct FlightGuard {
+    key: String,
+    flight: Arc<FrameFlight>,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        let mut flights = frame_flights().lock().expect("flights");
+        let before = flights.len();
+        flights.retain(|(saved, _)| saved != &self.key);
+        if flights.len() != before {
+            self.flight.0.notify_waiters();
+        }
+    }
+}
+
+fn frame_runtime_prefix(api_url: &str, secret: &str) -> String {
+    format!("{}\n{secret}\n", api_url.trim_end_matches('/'))
+}
+
 fn frame_key(api_url: &str, secret: &str, principal: &str) -> String {
-    format!("{}\n{secret}\n{principal}", api_url.trim_end_matches('/'))
+    format!("{}{principal}", frame_runtime_prefix(api_url, secret))
+}
+
+#[derive(Deserialize)]
+struct FrameAttachResponse {
+    token: String,
+}
+
+/// Mints one shell for the principal on this verified launch. A caller of
+/// this function cannot name a different principal.
+async fn home_attach_frame_shell(
+    client: &reqwest::Client,
+    api_url: &str,
+    attach_secret: &str,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<String> {
+    let principal = context.principal_id();
+    Ok(client
+        .post(format!("{}/api/auth/attach", api_url))
+        .json(&serde_json::json!({
+            "secret": attach_secret,
+            "scope": "shell",
+            "principal": principal,
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<FrameAttachResponse>()
+        .await?
+        .token)
 }
 
 async fn frame_shell(
@@ -1485,22 +1547,75 @@ async fn frame_shell(
     secret: &str,
     context: &HomeLaunchTokenContext,
 ) -> Option<(reqwest::Client, String)> {
-    let principal = context.principal_id();
-    let key = frame_key(api_url, secret, principal);
-    let mut slot = frame_slot().lock().await;
-    if let Some((_, token)) = slot.shells.iter().find(|(saved, _)| saved == &key) {
-        return Some((slot.client.clone(), token.clone()));
+    let prefix = frame_runtime_prefix(api_url, secret);
+    let key = format!("{prefix}{}", context.principal_id());
+    let client;
+    let guard;
+    {
+        let mut slot = frame_slot().lock().await;
+        if slot.prefix != prefix {
+            slot.shells.clear();
+            slot.prefix = prefix.clone();
+            for (_, flight) in std::mem::take(&mut *frame_flights().lock().expect("flights")) {
+                flight.0.notify_waiters();
+            }
+        }
+        if let Some((_, token)) = slot.shells.iter().find(|(saved, _)| saved == &key) {
+            return Some((slot.client.clone(), token.clone()));
+        }
+        client = slot.client.clone();
+        let existing = frame_flights()
+            .lock()
+            .expect("flights")
+            .iter()
+            .find(|(saved, _)| saved == &key)
+            .map(|(_, flight)| Arc::clone(flight));
+        if let Some(flight) = existing {
+            let notified = flight.0.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let settled = flight.1.lock().expect("frame").is_some()
+                || frame_flights()
+                    .lock()
+                    .expect("flights")
+                    .iter()
+                    .all(|(saved, _)| saved != &key);
+            #[cfg(test)]
+            FRAME_FLIGHT_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(slot);
+            if !settled {
+                notified.await;
+            }
+            let found = flight.1.lock().expect("frame").clone().flatten();
+            return found.map(|token| (client, token));
+        }
+        let flight = Arc::new((tokio::sync::Notify::new(), Mutex::new(None)));
+        frame_flights()
+            .lock()
+            .expect("flights")
+            .push((key.clone(), Arc::clone(&flight)));
+        guard = FlightGuard {
+            key: key.clone(),
+            flight,
+        };
     }
-    let client = slot.client.clone();
     let token = home_attach_frame_shell(&client, api_url, secret, context)
         .await
-        .ok()?;
-    slot.shells.retain(|(saved, _)| saved != &key);
-    if slot.shells.len() >= 32 {
-        slot.shells.remove(0);
+        .ok();
+    let mut slot = frame_slot().lock().await;
+    if slot.prefix == prefix {
+        if let Some(token) = &token {
+            slot.shells.retain(|(saved, _)| saved != &key);
+            let room = crate::api::handlers::attach::FRAME_SHELL_CAP - 1;
+            let drop_n = slot.shells.len().saturating_sub(room);
+            slot.shells.drain(0..drop_n);
+            slot.shells.push((key.clone(), token.clone()));
+        }
     }
-    slot.shells.push((key, token.clone()));
-    Some((client, token))
+    drop(slot);
+    *guard.flight.1.lock().expect("frame") = Some(token.clone());
+    drop(guard);
+    token.map(|token| (client, token))
 }
 
 async fn drop_frame_shell(api_url: &str, secret: &str, principal: &str) {
@@ -1510,6 +1625,57 @@ async fn drop_frame_shell(api_url: &str, secret: &str, principal: &str) {
         .await
         .shells
         .retain(|(saved, _)| saved != &key);
+}
+
+#[cfg(test)]
+pub(super) async fn frame_shell_keys() -> Vec<String> {
+    frame_slot()
+        .lock()
+        .await
+        .shells
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn reset_frame_flight_waits() {
+    FRAME_FLIGHT_WAITS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(super) fn frame_flight_waits() -> usize {
+    FRAME_FLIGHT_WAITS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(super) fn frame_flight_count() -> usize {
+    frame_flights().lock().expect("flights").len()
+}
+
+#[cfg(test)]
+pub(super) fn testing_clear_flights() {
+    for (_, flight) in std::mem::take(&mut *frame_flights().lock().expect("flights")) {
+        flight.0.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn testing_frame_shell(
+    api_url: &str,
+    secret: &str,
+    principal: &str,
+) -> Option<String> {
+    let context = HomeLaunchTokenContext::for_test(
+        principal,
+        "session",
+        None,
+        "grant",
+        crate::auth::PrincipalKind::Human,
+    );
+    frame_shell(api_url, secret, &context)
+        .await
+        .map(|(_, token)| token)
 }
 
 async fn frame_bytes(mut response: reqwest::Response) -> Vec<u8> {
@@ -1528,42 +1694,92 @@ async fn frame_bytes(mut response: reqwest::Response) -> Vec<u8> {
     bytes
 }
 
-/// The managed Runtime's stored nodes for this session's principal. A down
-/// Runtime, a stopped app, or a bad answer is an empty panel.
-async fn managed_frame_nodes(
-    data_dir: &std::path::Path,
-    context: &HomeLaunchTokenContext,
+/// Coords for a frame poll. The bytes are `read_private_runtime_coord_bytes`
+/// and the pid is `pid_is_alive`, the checks the other readers use. A dead
+/// pid or a file that fails the private read sends nothing.
+fn frame_coords(data_dir: &std::path::Path) -> Option<crate::runtime_control::RuntimeCoords> {
+    let path = crate::runtime_control::home_runtime_coord_path(data_dir);
+    let data = crate::runtime_control::read_private_runtime_coord_bytes(&path)?;
+    let coords: crate::runtime_control::RuntimeCoords = serde_json::from_slice(&data).ok()?;
+    if !crate::runtime_control::pid_is_alive(coords.pid) {
+        return None;
+    }
+    crate::local_http::LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
+    Some(coords)
+}
+
+enum FrameAnswer {
+    Nodes(Vec<serde_json::Value>),
+    Unauthorized,
+    Other,
+}
+
+async fn ask_resident_frame(
+    client: &reqwest::Client,
+    api_url: &str,
+    shell: &str,
+    principal: &str,
     app: &str,
-) -> Vec<serde_json::Value> {
-    let principal = context.principal_id();
-    let Some(coords) = load_live_runtime_coords(data_dir).await else {
-        return Vec::new();
-    };
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
-    else {
-        return Vec::new();
-    };
+) -> FrameAnswer {
     let Ok(response) = client
         .get(format!(
             "{}/api/residents/frame",
-            coords.api_url.trim_end_matches('/')
+            api_url.trim_end_matches('/')
         ))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
         .query(&[("app", app), ("principal", principal)])
         .send()
         .await
     else {
-        drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-        return Vec::new();
+        return FrameAnswer::Other;
     };
-    if response.status() == StatusCode::UNAUTHORIZED || response.status() == StatusCode::FORBIDDEN {
-        drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-        return Vec::new();
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return FrameAnswer::Unauthorized;
     }
     if !response.status().is_success() {
-        return Vec::new();
+        return FrameAnswer::Other;
     }
-    accepted_frame_nodes(&frame_bytes(response).await)
+    FrameAnswer::Nodes(accepted_frame_nodes(&frame_bytes(response).await))
+}
+
+/// The managed Runtime's stored nodes for this session's principal. A down
+/// Runtime, a stopped app, or a bad answer is an empty node list. A poll
+/// reuses the shell it already holds. A 401 attaches once more. A connection
+/// error does not attach. A dead pid or a coords file that fails the private
+/// read sends nothing.
+async fn managed_frame_nodes(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+    app: &str,
+) -> Vec<serde_json::Value> {
+    let Some(coords) = frame_coords(data_dir) else {
+        return Vec::new();
+    };
+    let principal = context.principal_id();
+    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
+    else {
+        return Vec::new();
+    };
+    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+        FrameAnswer::Nodes(nodes) => nodes,
+        FrameAnswer::Other => Vec::new(),
+        FrameAnswer::Unauthorized => {
+            drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
+            let Some((client, shell)) =
+                frame_shell(&coords.api_url, &coords.attach_secret, context).await
+            else {
+                return Vec::new();
+            };
+            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+                FrameAnswer::Nodes(nodes) => nodes,
+                FrameAnswer::Unauthorized => {
+                    drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
+                    Vec::new()
+                }
+                FrameAnswer::Other => Vec::new(),
+            }
+        }
+    }
 }
 
 fn accepted_frame_nodes(bytes: &[u8]) -> Vec<serde_json::Value> {
@@ -7041,7 +7257,10 @@ async fn home_desktop_objects_summary(
         "uri": uri,
     });
     let response = match registry.send_raw("object", &request).await {
-        Ok(response) => response,
+        Ok(mut response) => {
+            crate::library::fill_fenced_library_fields(&state.data_dir, &mut response);
+            response
+        }
         Err(err) => {
             return HomeDesktopObjectsSummary {
                 schema: HOME_DESKTOP_OBJECTS_SCHEMA.to_string(),
@@ -7108,7 +7327,8 @@ async fn home_trash_desktop_object(
         "op": "roots",
         "principal_id": context.principal_id(),
     });
-    let response = registry.send_raw("object", &request).await.ok()?;
+    let mut response = registry.send_raw("object", &request).await.ok()?;
+    crate::library::fill_fenced_library_fields(&state.data_dir, &mut response);
     if response.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
         return None;
     }
@@ -7169,9 +7389,10 @@ async fn home_desktop_events_signature(
             "uri": uri,
             "limit": 32,
         });
-        let Ok(response) = registry.send_raw("object", &request).await else {
+        let Ok(mut response) = registry.send_raw("object", &request).await else {
             continue;
         };
+        crate::library::fill_fenced_library_fields(&state.data_dir, &mut response);
         let Some(events) = response
             .get("data")
             .and_then(|data| data.get("events"))
@@ -11286,6 +11507,7 @@ mod services_private_ticket_tests {
                 },
             ))
             .with_state(ProviderProxyState {
+                data_dir: std::path::PathBuf::new(),
                 registry,
                 capability_manager: None,
             });

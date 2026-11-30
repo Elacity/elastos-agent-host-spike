@@ -12,7 +12,8 @@
     (type $grant-id string)
     (export "grant-id" (type (eq $grant-id)))
     (type $event (variant (case "stop-requested") (case "user-input" (list u8))
-      (case "message" (list u8)) (case "grant-revoked" $grant-id)))
+      (case "message" (list u8)) (case "grant-revoked" $grant-id)
+      (case "opened") (case "closed")))
     (export "event" (type (eq $event)))))
   (alias export $clock "now-ms" (func $now-f))
   (alias export $clock "sleep-until-ms" (func $sleep-f))
@@ -83,7 +84,7 @@
       call $finish)
     (func $begin (result i32)
       (local $code i32)
-      ;; 400 ms on this guest's clock. The test's run deadline is shorter.
+      ;; 400 ms on this guest's clock. The test's tick cap is shorter.
       i64.const 400 call $sleep local.set $code
       local.get $code i32.const 15 i32.and i32.const 2 i32.eq
       if call $after-sleep return end
