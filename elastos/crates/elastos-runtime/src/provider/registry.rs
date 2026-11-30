@@ -680,7 +680,7 @@ pub trait Provider: Send + Sync {
 
 /// Reserved sub-provider names for `elastos://` hierarchical dispatch.
 /// Only these names can be registered as sub-providers (guards against typos).
-const RESERVED_SUB_NAMES: &[&str] = &[
+pub const RESERVED_SUB_NAMES: &[&str] = &[
     "peer",
     "did",
     "model",
@@ -709,7 +709,7 @@ const RESERVED_SUB_NAMES: &[&str] = &[
 ];
 
 /// Reserved names for provider targets that only Runtime invocation can reach.
-const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
+pub const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "protect",
     "media",
     "custody",
@@ -908,7 +908,7 @@ impl ProviderRegistry {
         let mut providers = self.providers.write().await;
         let mut seen = std::collections::HashSet::new();
         for scheme in &schemes {
-            if owner.trim().is_empty() || scheme.is_empty() || !seen.insert(scheme) {
+            if owner.trim().is_empty() || scheme.trim().is_empty() || !seen.insert(scheme) {
                 return Err(ProviderError::PermissionDenied(format!(
                     "invalid claim '{scheme}'"
                 )));
@@ -1266,7 +1266,7 @@ impl ProviderRegistry {
         }
 
         if let Some(pos) = uri.find("://") {
-            let scheme = uri[..pos].to_string();
+            let scheme = uri[..pos].to_ascii_lowercase();
             let path = uri[pos + 3..].to_string();
             Ok((scheme, path))
         } else {
@@ -1719,6 +1719,8 @@ impl ProviderRegistry {
         request: &serde_json::Value,
         include_runtime_only: bool,
     ) -> Result<serde_json::Value, ProviderError> {
+        let normalized = scheme.to_ascii_lowercase();
+        let scheme = normalized.as_str();
         if private_provider_configuration(scheme, request["op"].as_str().unwrap_or_default()) {
             return Err(ProviderError::Provider(
                 "provider configuration is Runtime-owned".into(),
@@ -1752,10 +1754,7 @@ impl ProviderRegistry {
         // Try main providers first (clone Arc to avoid holding lock across await)
         {
             let providers = self.providers.read().await;
-            if let Some(provider) = providers
-                .get(&scheme.to_ascii_lowercase())
-                .map(|(_, provider)| provider.clone())
-            {
+            if let Some(provider) = providers.get(scheme).map(|(_, provider)| provider.clone()) {
                 drop(providers);
                 return provider
                     .send_raw_fenced(request, super::dispatch::current())
@@ -1764,9 +1763,8 @@ impl ProviderRegistry {
         }
         // Try sub-providers (case-insensitive)
         {
-            let key = scheme.to_lowercase();
             let sub = self.sub_providers.read().await;
-            if let Some(provider) = sub.get(&key).and_then(|entry| {
+            if let Some(provider) = sub.get(scheme).and_then(|entry| {
                 if include_runtime_only {
                     entry.ready_provider()
                 } else {
@@ -3799,6 +3797,91 @@ mod tests {
 
         assert!(registry.has_provider("localhost").await);
         assert!(!registry.has_provider("unknown").await);
+    }
+
+    #[tokio::test]
+    async fn normalized_schemes_keep_webspace_redirect_and_sub_dispatch() {
+        struct Routed(&'static str);
+        #[async_trait::async_trait]
+        impl Provider for Routed {
+            fn schemes(&self) -> Vec<&'static str> {
+                vec![self.0]
+            }
+            fn name(&self) -> &'static str {
+                self.0
+            }
+            async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                Ok(ResourceResponse::Data(self.0.as_bytes().to_vec()))
+            }
+            async fn send_raw(
+                &self,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                Ok(serde_json::json!({"route":self.0}))
+            }
+        }
+        let registry = ProviderRegistry::new();
+        for scheme in ["localhost", "webspace", "elastos"] {
+            registry
+                .register("fixture", Arc::new(Routed(scheme)), false)
+                .await
+                .unwrap();
+        }
+        registry
+            .register_sub_provider_unchecked("ipfs", Arc::new(Routed("ipfs")))
+            .await;
+        for scheme in ["localhost", "LOCALHOST", "LocalHost"] {
+            let uri = format!("{scheme}://WebSpaces/x");
+            let ResourceResponse::Data(data) = registry
+                .route(&uri, "fixture", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!("data required")
+            };
+            assert_eq!(data, b"webspace", "route: {scheme}");
+            assert_eq!(
+                registry.registration_for_uri(&uri).await.unwrap().route,
+                "webspace",
+                "registration: {scheme}"
+            );
+            assert_eq!(
+                registry
+                    .send_raw(
+                        scheme,
+                        &serde_json::json!({"op":"read", "path":"WebSpaces/x"})
+                    )
+                    .await
+                    .unwrap()["route"],
+                "webspace",
+                "raw: {scheme}"
+            );
+            assert_eq!(
+                registry
+                    .send_raw(
+                        scheme,
+                        &serde_json::json!({"op":"read", "path":"Users/self/x"})
+                    )
+                    .await
+                    .unwrap()["route"],
+                "localhost"
+            );
+        }
+        for scheme in ["elastos", "ELASTOS", "Elastos"] {
+            let uri = format!("{scheme}://ipfs/x");
+            let ResourceResponse::Data(data) = registry
+                .route(&uri, "fixture", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!("data required")
+            };
+            assert_eq!(data, b"ipfs");
+            assert_eq!(
+                registry.registration_for_uri(&uri).await.unwrap().route,
+                "ipfs"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,8 +1,13 @@
 //! Server policy owns provider claim identities; the registry owns atomic mutation.
-use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry};
+use elastos_runtime::provider::{
+    Provider, ProviderError, ProviderRegistry, RESERVED_RUNTIME_PROVIDER_TARGETS,
+    RESERVED_SUB_NAMES,
+};
 use std::sync::Arc;
 
 pub const RESERVED_SCHEMES: &[&str] = &[
+    "launch",
+    "operator-drive-adapter",
     "localhost",
     "elastos",
     "webspace",
@@ -60,9 +65,20 @@ pub async fn register_capsule(
     owner: &ClaimOwner,
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
+    if !matches!(owner, ClaimOwner::Capsule { .. }) {
+        return Err(ProviderError::PermissionDenied(
+            "capsule owner required".into(),
+        ));
+    }
     for scheme in provider.schemes() {
-        if !matches!(owner, ClaimOwner::Capsule { .. })
-            || RESERVED_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+        let normalized = scheme.to_ascii_lowercase();
+        if [
+            RESERVED_SCHEMES,
+            RESERVED_SUB_NAMES,
+            RESERVED_RUNTIME_PROVIDER_TARGETS,
+        ]
+        .iter()
+        .any(|reserved| reserved.contains(&normalized.as_str()))
         {
             return Err(ProviderError::PermissionDenied(format!(
                 "reserved scheme '{scheme}'"
@@ -144,6 +160,7 @@ mod tests {
             ("  ", vec!["http"]),
             ("owner", vec![]),
             ("owner", vec!["fresh", ""]),
+            ("owner", vec!["fresh", "  "]),
             ("owner", vec!["http", "HTTP"]),
         ] {
             assert!(registry
@@ -228,6 +245,59 @@ mod tests {
         )
         .await
         .is_err());
+    }
+    #[tokio::test]
+    async fn capsule_cannot_claim_builtin_targets_by_name() {
+        for scheme in [
+            "wallet",
+            "did",
+            "model",
+            "ipfs",
+            "peer",
+            "chain",
+            "availability",
+            "object",
+            "exit",
+            "net",
+            "browser-engine",
+            "block-graph",
+            "tunnel",
+            "storage",
+            "namespace",
+            "message",
+            "library",
+            "drm",
+            "rights",
+            "key",
+            "decrypt",
+            "protect",
+            "media",
+            "custody",
+            "protected-content-decrypt",
+            "collaboration.history",
+            "collaboration.shared",
+            "launch",
+            "operator-drive-adapter",
+        ] {
+            let registry = ProviderRegistry::new();
+            for claimed in [
+                scheme,
+                Box::leak(scheme.to_ascii_uppercase().into_boxed_str()),
+            ] {
+                let error = register_capsule(
+                    &registry,
+                    &capsule("app", None),
+                    provider(vec!["fresh", claimed]),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains(claimed), "{claimed}: {error}");
+                assert!(
+                    registry.schemes().await.is_empty(),
+                    "atomic refusal: {claimed}"
+                );
+            }
+        }
     }
     #[tokio::test]
     async fn malformed_owner_refused() {

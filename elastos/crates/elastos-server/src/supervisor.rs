@@ -44,6 +44,27 @@ async fn checked_vm_rootfs_base(
     Ok(capsule_dir.join("rootfs.ext4"))
 }
 
+// Complete the refused launch even when VM shutdown reports an error.
+async fn refuse_vm_claim(
+    mut error: anyhow::Error,
+    stop: impl std::future::Future<Output = elastos_common::Result<()>>,
+    overlay: Option<&Path>,
+) -> anyhow::Error {
+    if let Err(stop_error) = stop.await {
+        let message = format!("{error}; VM stop failed: {stop_error}");
+        error = error.context(message);
+    }
+    if let Some(overlay) = overlay {
+        if let Err(cleanup_error) = tokio::fs::remove_file(overlay).await {
+            if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                let message = format!("{error}; overlay cleanup failed: {cleanup_error}");
+                error = error.context(message);
+            }
+        }
+    }
+    error
+}
+
 fn vm_provider_bridge_enabled() -> bool {
     std::env::var("ELASTOS_VM_PROVIDER_BRIDGE")
         .map(|v| {
@@ -561,6 +582,34 @@ impl Supervisor {
         Ok(Some(route))
     }
 
+    /// The VM launch continuation owns claim refusal, shutdown, and its copied overlay.
+    async fn register_started_vm_route(
+        &self,
+        vm: &mut RunningVm,
+        owner: &ClaimOwner,
+        provides: Option<&str>,
+        guest_payload: serde_json::Value,
+        overlay: Option<&Path>,
+    ) -> Result<Option<ProviderRoute>> {
+        let Some(guest_ip) = vm.config.network.as_ref().map(|n| n.guest_ip.clone()) else {
+            return Ok(None);
+        };
+        match self
+            .register_provider_route(owner, provides, |scheme| {
+                Arc::new(VmCapsuleProvider::new(
+                    scheme,
+                    guest_ip,
+                    VM_PROVIDER_PORT,
+                    guest_payload,
+                ))
+            })
+            .await
+        {
+            Ok(route) => Ok(route),
+            Err(error) => Err(refuse_vm_claim(error, vm.stop(), overlay).await),
+        }
+    }
+
     async fn unregister_provider_route(
         &self,
         owner: &ClaimOwner,
@@ -1030,12 +1079,14 @@ impl Supervisor {
         vm_config.boot_args = format!("{} elastos.carrier_path=/dev/hvc0", vm_config.boot_args);
 
         // Create rootfs overlay (writable copy)
+        let mut launch_overlay = None;
         if rootfs_base.is_file() {
             let overlay_dir = self.crosvm_config.rootfs_cache_dir.join("overlays");
             tokio::fs::create_dir_all(&overlay_dir).await?;
             let overlay_path = overlay_dir.join(format!("{}.ext4", handle));
             let _ = tokio::fs::remove_file(&overlay_path).await;
             tokio::fs::copy(&rootfs_base, &overlay_path).await?;
+            launch_overlay = Some(overlay_path.clone());
             vm_config.rootfs_path = overlay_path;
         }
 
@@ -1077,29 +1128,15 @@ impl Supervisor {
             name: name.to_string(),
             signer_did: None,
         };
-        // Register provider route using guest IP (TCP bridge over TAP)
-        let provider_route =
-            if let Some(guest_ip) = vm.config.network.as_ref().map(|n| n.guest_ip.clone()) {
-                match self
-                    .register_provider_route(&claim_owner, provides.as_deref(), |scheme| {
-                        Arc::new(VmCapsuleProvider::new(
-                            scheme,
-                            guest_ip,
-                            VM_PROVIDER_PORT,
-                            guest_payload,
-                        ))
-                    })
-                    .await
-                {
-                    Ok(route) => route,
-                    Err(error) => {
-                        vm.stop().await?;
-                        return Err(error);
-                    }
-                }
-            } else {
-                None
-            };
+        let provider_route = self
+            .register_started_vm_route(
+                &mut vm,
+                &claim_owner,
+                provides.as_deref(),
+                guest_payload,
+                launch_overlay.as_deref(),
+            )
+            .await?;
 
         // Register as running
         {
@@ -3195,6 +3232,139 @@ mod claim_lifecycle_tests {
             serde_json::json!({}),
         ))
     }
+    fn fixture_manifest() -> elastos_common::CapsuleManifest {
+        serde_json::from_value(serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":"fixture", "version":"0.1.0",
+            "role":"provider", "type":"microvm", "entrypoint":"rootfs.ext4", "provides":"http://*"
+        }))
+        .unwrap()
+    }
+    fn fixture_supervisor(home: &Path, registry: Arc<ProviderRegistry>) -> Supervisor {
+        let mut supervisor = Supervisor::new(
+            home.into(),
+            ComponentsManifest {
+                extra: Default::default(),
+                model_catalog: None,
+                collaboration_network: None,
+                external: Default::default(),
+                capsules: Default::default(),
+                profiles: Default::default(),
+            },
+        );
+        supervisor.set_provider_registry(registry);
+        supervisor
+    }
+    #[tokio::test]
+    async fn refused_vm_launch_stops_vm_and_removes_overlay() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let supervisor = fixture_supervisor(home.path(), registry.clone());
+        let holder = provider("http".into());
+        provider_claims::register_capsule(&registry, &owner("holder"), holder.clone())
+            .await
+            .unwrap();
+        let manifest = fixture_manifest();
+        let mut config =
+            VmConfig::from_manifest(&manifest, home.path(), &home.path().join("vmlinux"));
+        config.network = Some(NetworkConfig::new("refused-claim"));
+        let overlay = home.path().join("overlay.ext4");
+        tokio::fs::write(&overlay, b"copied rootfs").await.unwrap();
+        config.rootfs_path = overlay.clone();
+        let socket = home.path().join("vm.sock");
+        // No hypervisor is required: exercise the production post-start continuation
+        // and real RunningVm::stop lifecycle with a control socket and Running status.
+        tokio::fs::write(&socket, b"").await.unwrap();
+        let mut vm = RunningVm::new(config, manifest, socket.clone());
+        vm.status = elastos_common::CapsuleStatus::Running;
+        let error = supervisor
+            .register_started_vm_route(
+                &mut vm,
+                &owner("other"),
+                Some("http://*"),
+                serde_json::json!({}),
+                Some(&overlay),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        assert_eq!(vm.status, elastos_common::CapsuleStatus::Stopped);
+        assert!(!socket.exists());
+        assert!(!overlay.exists());
+        assert!(supervisor.running.read().await.is_empty());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &holder));
+    }
+    #[tokio::test]
+    async fn refused_vm_launch_preserves_claim_error_when_stop_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let overlay = home.path().join("overlay.ext4");
+        tokio::fs::write(&overlay, b"copied rootfs").await.unwrap();
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let error = refuse_vm_claim(
+            anyhow::anyhow!("scheme 'http' is held by 'holder'"),
+            async {
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(elastos_common::ElastosError::Compute(
+                    "fixture stop failure".into(),
+                ))
+            },
+            Some(&overlay),
+        )
+        .await;
+        let message = error.to_string();
+        assert!(
+            message.starts_with("scheme 'http' is held by 'holder'"),
+            "{message}"
+        );
+        assert!(message.contains("fixture stop failure"), "{message}");
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!overlay.exists());
+    }
+    #[tokio::test]
+    async fn refused_carrier_launch_returns_claim_error_without_tracking_service() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = fixture_supervisor(home.path(), registry.clone());
+        let holder = provider("http".into());
+        provider_claims::register_capsule(&registry, &owner("holder"), holder.clone())
+            .await
+            .unwrap();
+        let capsule_dir = home.path().join("capsules/fixture");
+        std::fs::create_dir_all(&capsule_dir).unwrap();
+        let mut manifest = fixture_manifest();
+        manifest.permissions.host_process = true;
+        std::fs::write(
+            capsule_dir.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        // Registration constructs the carrier provider; it starts no binary.
+        std::fs::write(capsule_dir.join("fixture"), b"fixture").unwrap();
+        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "fixture-cid").unwrap();
+        supervisor.registry.capsules.insert(
+            "fixture".into(),
+            CapsuleEntry {
+                extra: Default::default(),
+                cid: "fixture-cid".into(),
+                sha256: String::new(),
+                size: 0,
+                repository: None,
+                platforms: vec![],
+            },
+        );
+        let error = supervisor
+            .launch_carrier_service("fixture", &capsule_dir, &manifest, serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        let error = supervisor
+            .launch_capsule("fixture", serde_json::json!({}), false, Vec::new(), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        assert!(supervisor.running.read().await.is_empty());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &holder));
+    }
+
     #[tokio::test]
     async fn claim_guard_route_registration_and_all_cleanup_callers() {
         let home = tempfile::tempdir().unwrap();
