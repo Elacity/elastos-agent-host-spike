@@ -17,20 +17,26 @@ CARGO_MANIFEST="$CAPSULE_DIR/Cargo.toml"
 [[ -f "$CARGO_MANIFEST" ]] || { echo "missing $CARGO_MANIFEST" >&2; exit 1; }
 [[ -f "$MANIFEST" ]] || { echo "missing $MANIFEST" >&2; exit 1; }
 
-ENTRYPOINT="$(python3 - "$MANIFEST" "$ROOT/elastos/wit/elastos-bus-v1.wit" <<'PY'
+ENTRYPOINT="$(python3 - "$MANIFEST" "$ROOT" <<'PY'
 import hashlib
 import json
 import pathlib
 import sys
 
 manifest_path = pathlib.Path(sys.argv[1])
-wit_path = pathlib.Path(sys.argv[2])
+root = pathlib.Path(sys.argv[2])
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+wits = {
+    "elastos:bus@v1": root / "elastos/wit/elastos-bus-v1.wit",
+    "elastos:bus@2.0.0": root / "elastos/wit-bus-v2/elastos-bus-v2.wit",
+}
 
 if manifest.get("runtime_abi") != "elastos.component/v1":
     raise SystemExit("manifest runtime_abi must be elastos.component/v1")
-if manifest.get("bus_contract") != "elastos:bus@v1":
-    raise SystemExit("manifest bus_contract must be elastos:bus@v1")
+contract = manifest.get("bus_contract")
+if contract not in wits:
+    raise SystemExit(f"manifest bus_contract {contract!r} must be one of: {', '.join(sorted(wits))}")
 if manifest.get("execution") != "component":
     raise SystemExit("manifest execution must be component")
 
@@ -40,9 +46,11 @@ if not isinstance(entrypoint, str) or not entrypoint.endswith(".component.wasm")
 if pathlib.PurePosixPath(entrypoint).is_absolute() or ".." in pathlib.PurePosixPath(entrypoint).parts:
     raise SystemExit("component entrypoint must stay within the capsule directory")
 
+wit_path = wits[contract]
 wit_hash = hashlib.sha256(wit_path.read_bytes()).hexdigest()
-if manifest.get("wit_world_sha256") != wit_hash:
-    raise SystemExit("manifest wit_world_sha256 does not match elastos-bus-v1.wit")
+declared = manifest.get("wit_world_sha256")
+if declared != wit_hash:
+    raise SystemExit(f"manifest wit_world_sha256 {declared!r} does not match {wit_hash} for {contract}")
 
 print(entrypoint)
 PY
