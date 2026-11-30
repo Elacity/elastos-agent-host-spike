@@ -4087,6 +4087,24 @@ fn model_offers_open(bus: &mut impl ResourceBus) -> Result<String, &'static str>
     ))
 }
 
+/// Ask for the run's single read grant at the first poll, then reuse it for
+/// every later poll of the same run.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn poll_read_grant(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    held: &mut Option<String>,
+) -> Result<String, &'static str> {
+    match held {
+        Some(grant) => Ok(grant.clone()),
+        None => {
+            let grant = ask_model_grant(bus, resource, "read")?;
+            *held = Some(grant.clone());
+            Ok(grant)
+        }
+    }
+}
+
 /// The dispatched half of the turn: create one run on the opened offers
 /// resource and poll it to completion. Everything here happens after the
 /// model path opened, so every failure is named and fails closed.
@@ -4127,7 +4145,9 @@ fn model_turn_after_offers(
     // One read grant covers every poll of this run. Runtime parks the plan
     // between polls and re-reads the same run, so the guest stays inside the
     // admission the owner already gave instead of asking again per poll.
-    let poll_grant = ask_model_grant(bus, &resource, "read")?;
+    // The read is asked lazily at the first poll: a run that completes
+    // inside `runs_create` never polls and never needs it.
+    let mut poll_grant: Option<String> = None;
     for poll in 0..=MODEL_POLL_LIMIT {
         if run["run_id"] != run_id || run["offer_id"] != MODEL_OFFER {
             return Err("model run binding changed");
@@ -4151,6 +4171,7 @@ fn model_turn_after_offers(
         if poll == MODEL_POLL_LIMIT {
             return Err("model wait limit reached");
         }
+        let grant = poll_read_grant(bus, &resource, &mut poll_grant)?;
         // The Runtime stamps the empty request id and parks this read while
         // the provider works. An expired park leaves the run active and
         // names the retry, so the same grant reads the same run again.
@@ -4160,7 +4181,7 @@ fn model_turn_after_offers(
         }))
         .map_err(|_| "model request invalid")?;
         let reply = bus
-            .invoke(&resource, "runs_get", &bytes, &poll_grant)
+            .invoke(&resource, "runs_get", &bytes, &grant)
             .map_err(|_| "model invoke refused")?;
         let reply: serde_json::Value =
             serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
@@ -4196,11 +4217,14 @@ fn model_document_plan(
         Err(_) => return Ok(None),
     };
     let answer = model_turn_after_offers(bus, journal, TASK, &resource)?;
+    // The full answer stays in the journal; only the note the preview
+    // carries is capped to the Runtime's binding budget.
+    let note = cap_note_to_preview(&answer, DOCUMENT);
     let mut document = empty_journal();
     if !observe(&mut document, DOCUMENT, 2, "two lines") {
         return Err("document observation refused");
     }
-    let edit = propose_edit(&mut document, DOCUMENT, "two lines", &answer, Some(2))?;
+    let edit = propose_edit(&mut document, DOCUMENT, "two lines", &note, Some(2))?;
     preview_document_plan(bus, &document, edit).map(Some)
 }
 
@@ -4230,13 +4254,68 @@ fn preview_document_plan(
         return Err("document observation changed");
     }
     let content = observed.replacen(&step.old, &step.new, 1).into_bytes();
-    Ok(serde_json::json!({
-        "steps": [{
-            "scheme": "localhost",
-            "operation": "write",
-            "request": {"path": step.resource, "content": content},
-        }],
-    }))
+    Ok(serde_json::json!({ "steps": [document_plan_step(&step.resource, &content)] }))
+}
+
+/// The one typed document step a plan preview carries. The Runtime binds
+/// this step — together with the owner, requester, and session identities it
+/// supplies — into a binding envelope and refuses anything over its
+/// 1024-byte limit instead of cutting it (esp_request_binding, and the
+/// agent plan's "refused rather than cut" check).
+#[cfg(any(test, target_arch = "wasm32"))]
+fn document_plan_step(path: &str, content: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "scheme": "localhost",
+        "operation": "write",
+        "request": {"path": path, "content": content},
+    })
+}
+
+/// The Runtime refuses a binding over 1024 bytes rather than cutting it. The
+/// guest never sees the identities in that envelope, so it budgets a fixed
+/// allowance for them: a minted person id is 45 bytes (`person:local:` plus
+/// 32 hex), an admitted agent id is 41 (`agent:v2:` plus 32 hex), the session
+/// is the capsule id, and the envelope's keys wrap them.
+#[cfg(any(test, target_arch = "wasm32"))]
+const SERVER_PREVIEW_LIMIT: usize = 1024;
+#[cfg(any(test, target_arch = "wasm32"))]
+const PREVIEW_IDENTITY_ALLOWANCE: usize = 320;
+
+/// Cap the note a plan preview carries so the submitted step fits the
+/// Runtime's binding budget before the guest asks for the owner's approval.
+/// The longest prefix whose step encoding fits wins; the full answer stays
+/// in the journal.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn cap_note_to_preview(answer: &str, path: &str) -> String {
+    let budget = SERVER_PREVIEW_LIMIT - PREVIEW_IDENTITY_ALLOWANCE;
+    let fits = |note: &str| {
+        serde_json::to_vec(&document_plan_step(path, note.as_bytes()))
+            .is_ok_and(|encoded| encoded.len() <= budget)
+    };
+    if fits(answer) {
+        return answer.to_string();
+    }
+    // Each dropped note byte removes at least two encoded bytes, so the
+    // fitting prefixes are downward closed and a binary search over the
+    // answer's own char boundaries finds the longest one.
+    let boundaries: Vec<usize> = answer
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(answer.len()))
+        .collect();
+    let mut low = 0;
+    let mut high = boundaries.len() - 1;
+    let mut best = 0;
+    while low <= high {
+        let mid = (low + high) / 2;
+        if fits(&answer[..boundaries[mid]]) {
+            best = boundaries[mid];
+            low = mid + 1;
+        } else {
+            high = mid.saturating_sub(1);
+        }
+    }
+    answer[..best].to_string()
 }
 
 /// A document inside the root the Runtime gives this agent. `UsersAI/self`
@@ -10519,6 +10598,102 @@ mod tests {
             Err("model answer invalid")
         );
         assert_eq!(journal, before);
+    }
+
+    /// Falsifier for the post-offers split: once the model path opens, every
+    /// failure is a named error that submits no plan. It must never fall
+    /// back to the fixed planner, whose prepared step the owner never shaped
+    /// around the model's answer.
+    #[test]
+    fn a4r_model_refusal_after_the_offers_open_is_named_and_fails_closed() {
+        let mut bus = model_bus(vec![serde_json::json!({
+            "status": "error",
+            "code": "model_budget_exceeded",
+            "message": "The provider refused the run.",
+        })]);
+        assert_eq!(
+            model_document_plan(&mut bus, &mut one_turn()),
+            Err("model provider refused")
+        );
+        assert_eq!(bus.calls.len(), 2);
+    }
+
+    #[test]
+    fn a4r_model_wait_limit_and_poll_refusal_fail_closed_after_the_offers_open() {
+        let mut bus = model_bus(vec![model_run("running")]);
+        assert_eq!(
+            model_document_plan(&mut bus, &mut one_turn()),
+            Err("model wait limit reached")
+        );
+        assert_eq!(bus.calls.len(), 2 + MODEL_POLL_LIMIT);
+        let mut bus = model_bus(vec![
+            model_run("running"),
+            serde_json::json!({
+                "status": "error",
+                "code": "model_provider_down",
+                "message": "The provider stopped answering.",
+            }),
+        ]);
+        assert_eq!(
+            model_document_plan(&mut bus, &mut one_turn()),
+            Err("model provider refused")
+        );
+    }
+
+    /// The offers refusal is the only fallback: no run dispatched and no
+    /// answer admitted, so the caller may still use the fixed planner.
+    #[test]
+    fn a4r_model_unlisted_offer_falls_back_to_the_fixed_planner() {
+        for reply in [serde_json::json!({"offers": []}), serde_json::Value::Null] {
+            let mut bus = model_bus(vec![]);
+            bus.replies[0] = reply;
+            let mut journal = empty_journal();
+            assert_eq!(model_document_plan(&mut bus, &mut journal), Ok(None));
+            assert_eq!(bus.calls.len(), 1);
+        }
+    }
+
+    /// Falsifier for the preview cap: a 4000-byte answer is admitted in full
+    /// to the journal, the preview carries a fitting prefix, and the capped
+    /// plan still submits and lands pending the owner's approval.
+    #[test]
+    fn a4r_model_oversized_answer_is_capped_to_a_preview_that_fits_the_binding() {
+        let answer = "x".repeat(4000);
+        let mut bus = model_bus(vec![model_answer(&answer)]);
+        let mut journal = one_turn();
+        let plan = model_document_plan(&mut bus, &mut journal).unwrap().unwrap();
+        assert_eq!(journal.events.last().unwrap().text, answer);
+        // The run completed inside `runs_create`, so no poll read was asked.
+        assert_eq!(
+            bus.grants[..2]
+                .iter()
+                .map(|(_, action)| action.as_str())
+                .collect::<Vec<_>>(),
+            ["read", "execute"]
+        );
+        let content: Vec<u8> =
+            serde_json::from_value(plan["steps"][0]["request"]["content"].clone()).unwrap();
+        let note = std::str::from_utf8(&content).unwrap();
+        assert!(!note.is_empty() && answer.starts_with(note) && note.len() < answer.len());
+        // Even with the largest minted identity shapes in the Runtime's
+        // binding envelope, the submitted step stays inside the 1024-byte
+        // refusal.
+        let body = serde_json::json!({
+            "owner": format!("person:local:{}", "0".repeat(32)),
+            "requester": format!("agent:v2:{}", "0".repeat(32)),
+            "session": "capsule:agent-host",
+            "step": plan["steps"][0],
+        });
+        assert!(serde_json::to_vec(&body).unwrap().len() <= SERVER_PREVIEW_LIMIT);
+        bus.replies.push_back(serde_json::json!({
+            "status": "pending",
+            "request": plan["steps"][0],
+            "request_id": "plan-1",
+        }));
+        let grant = ask_submit_grant(&mut bus).unwrap();
+        let result = submit_document_plan_using_grant(&mut bus, &plan, &grant).unwrap();
+        assert_eq!(result["data"]["status"], "pending");
+        assert_eq!(result["data"]["request"], plan["steps"][0]);
     }
 
     /// Falsifier for the empty-grant guard: an empty admission must be
