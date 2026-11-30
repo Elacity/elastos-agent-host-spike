@@ -3538,7 +3538,8 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     let published = crate::library::chat_attach_publication(
         home.dir.path(),
         &home.registry,
-        &home.principal_id,
+        &crate::object_store::LibraryContext::existing(home.dir.path(), &home.principal_id)
+            .unwrap(),
         "chat-attach:report",
         &home.uri("Documents/report.txt"),
         None,
@@ -3599,6 +3600,55 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     assert_eq!(retried["data"]["size_bytes"], 6);
     assert_eq!(retried["data"]["publication"]["cid"], published.cid);
     assert_eq!(home.publishes().len(), 1);
+}
+
+/// An attach by a launch principal whose stored record is gone publishes
+/// nothing: the handler, called directly because the gateway's own
+/// admission refuses such a caller first, refuses by the launch grant's
+/// sentence, no Content publish or Chat post runs, and the shared publish
+/// index keeps its bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn community_attach_refuses_an_unstored_principal_before_any_publish() {
+    let home = attach_fixture().await;
+    home.write("Documents/kept.txt", b"kept");
+    let index = home
+        .dir
+        .path()
+        .join("ElastOS/SystemServices/Library/published-cids.json");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    let seeded = format!(
+        r#"{{"schema":"elastos.library.published-cids/v1","publications":{{"k":{{"any_peer":true,"cids":["bafy-attach-unstored"],"principal_id":"{}"}}}}}}"#,
+        home.principal_id
+    );
+    std::fs::write(&index, &seeded).unwrap();
+    crate::auth::r4_fixture::remove(home.dir.path(), &home.principal_id);
+
+    let mut state = test_state(home.dir.path());
+    state.collaboration_chat_product_port = Some(home.port.clone());
+    state.provider_registry = Some(home.registry.clone());
+    let request = test_browser_request("localhost:61180", "null")
+        .header("x-elastos-home-token", home.token.as_str())
+        .body(())
+        .unwrap();
+    let body = serde_json::from_value(json!({
+        "uri": home.uri("Documents/kept.txt"),
+        "request_id": "chat-attach:kept",
+    }))
+    .unwrap();
+    let response =
+        chat_room_attach_library(State(state), request.headers().clone(), Json(body)).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(!status.is_success(), "{status}: {body}");
+    assert_eq!(body["code"], "chat_error", "{body}");
+    assert_eq!(body["message"], "Home launch principal root unresolved");
+    assert!(home.publishes().is_empty());
+    assert_eq!(home.port.test_live_unresolved_outgoing().unwrap(), 0);
+    assert_eq!(std::fs::read(&index).unwrap(), seeded.as_bytes());
 }
 
 #[cfg(unix)]
