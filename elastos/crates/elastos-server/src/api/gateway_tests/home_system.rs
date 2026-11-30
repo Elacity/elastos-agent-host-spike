@@ -1099,6 +1099,55 @@ async fn forty_runtime_restarts_keep_at_most_32_frame_shells() {
     assert!(keys[0].contains("rev-39"), "{keys:?}");
 }
 
+/// Signing out drops that person's cached frame shell. Another person's
+/// shell stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signed_out_session_leaves_no_frame_shell() {
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let attach = Router::new().route(
+        "/api/auth/attach",
+        post(|| async { Json(json!({ "token": "shell-out" })) }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, attach).await.unwrap();
+    });
+    let shells = super::super::gateway_home_system::testing_frame_shell;
+    let mine = shells(&api_url, "sign-out", owner.principal_id.as_str()).await;
+    assert_eq!(mine.as_deref(), Some("shell-out"));
+    let theirs = shells(&api_url, "sign-out", "person:local:someone-else").await;
+    assert_eq!(theirs.as_deref(), Some("shell-out"));
+    let app = gateway_router(test_state(dir.path()));
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header("x-elastos-home-token", owner.home_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        keys.iter()
+            .all(|key| !key.ends_with(owner.principal_id.as_str())),
+        "the signed-out session's shell stays cached: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key.ends_with("person:local:someone-else")),
+        "another person's shell is kept: {keys:?}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_hanging_attach_for_one_principal_does_not_delay_another() {

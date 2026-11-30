@@ -512,6 +512,13 @@ pub async fn passkey_revoke(
 ) -> Response {
     match passkey_revoke_inner(&state, &headers, proof_binding_id).await {
         Ok((response, clear_current_cookie)) => {
+            let revoked = crate::auth::load_principal_for_proof_binding(
+                &state.data_dir,
+                &response.proof_binding_id,
+            );
+            if let Ok(principal) = revoked {
+                super::gateway::drop_frame_shells_for(&principal.principal_id).await;
+            }
             let mut http_response = Json(response).into_response();
             if clear_current_cookie {
                 let secure = super::gateway::request_uses_tls(&headers);
@@ -981,6 +988,7 @@ pub async fn revoke_session(
                     ..AuditEventInput::default()
                 }),
             );
+            super::gateway::drop_frame_shells_for(&target.principal_id).await;
             Json(AuthRevokeResponse {
                 status: "revoked".to_string(),
                 session_id,
@@ -994,7 +1002,10 @@ pub async fn revoke_session(
 pub async fn sign_out_session(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let secure = super::gateway::request_uses_tls(&headers);
     let mut http_response = match sign_out_session_inner(&state, &headers) {
-        Ok(response) => Json(response).into_response(),
+        Ok((response, principal)) => {
+            super::gateway::drop_frame_shells_for(&principal).await;
+            Json(response).into_response()
+        }
         Err(err) => auth_error_response(err),
     };
     if let Ok(cookie) = super::gateway::home_session_clear_cookie_header(&headers, secure) {
@@ -1006,7 +1017,7 @@ pub async fn sign_out_session(State(state): State<GatewayState>, headers: Header
 fn sign_out_session_inner(
     state: &GatewayState,
     headers: &HeaderMap,
-) -> anyhow::Result<AuthRevokeResponse> {
+) -> anyhow::Result<(AuthRevokeResponse, String)> {
     let context = super::gateway::require_home_token_context(&state.data_dir, headers)?;
     let now = crate::auth::now_ts();
     let auth_data_dir = super::gateway::home_launch_auth_data_dir(&state.data_dir);
@@ -1027,10 +1038,11 @@ fn sign_out_session_inner(
             ..AuditEventInput::default()
         }),
     );
-    Ok(AuthRevokeResponse {
+    let response = AuthRevokeResponse {
         status: "signed_out".to_string(),
         session_id: context.session_id().to_string(),
-    })
+    };
+    Ok((response, context.principal_id().to_string()))
 }
 
 async fn passkey_list_inner(
@@ -10397,7 +10409,7 @@ mod tests {
         let refreshed_context =
             super::super::gateway::require_home_token_context(temp.path(), &refreshed_headers)
                 .unwrap();
-        let signed_out = sign_out_session_inner(&state, &refreshed_headers).unwrap();
+        let (signed_out, _) = sign_out_session_inner(&state, &refreshed_headers).unwrap();
 
         assert_eq!(refreshed_context.session_id, response.session_id);
         assert_eq!(signed_out.session_id, response.session_id);
@@ -10452,7 +10464,7 @@ mod tests {
                 .unwrap();
         let headers = home_session_cookie_headers(&active.home_token);
 
-        let response = sign_out_session_inner(&state, &headers).unwrap();
+        let (response, _) = sign_out_session_inner(&state, &headers).unwrap();
 
         assert_eq!(response.status, "signed_out");
         assert_eq!(response.session_id, active.session_id);
@@ -10569,7 +10581,7 @@ mod tests {
             .unwrap(),
         );
 
-        let signed_out = sign_out_session_inner(&state, &headers).unwrap();
+        let (signed_out, _) = sign_out_session_inner(&state, &headers).unwrap();
 
         assert_eq!(signed_out.session_id, grant.session_id);
         assert!(!crate::auth::is_auth_session_active(

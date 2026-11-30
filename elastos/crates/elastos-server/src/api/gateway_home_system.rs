@@ -1627,6 +1627,16 @@ async fn drop_frame_shell(api_url: &str, secret: &str, principal: &str) {
         .retain(|(saved, _)| saved != &key);
 }
 
+/// Forgets every cached frame shell of `principal`. A sign-out, a session
+/// revoke, and a passkey revoke call this, so a window whose session ended
+/// leaves no attach token behind. Another window of that person mints again.
+pub(in crate::api) async fn drop_frame_shells_for(principal: &str) {
+    let mut slot = frame_slot().lock().await;
+    let prefix = slot.prefix.clone();
+    slot.shells
+        .retain(|(saved, _)| saved.strip_prefix(prefix.as_str()) != Some(principal));
+}
+
 #[cfg(test)]
 pub(super) async fn frame_shell_keys() -> Vec<String> {
     frame_slot()
