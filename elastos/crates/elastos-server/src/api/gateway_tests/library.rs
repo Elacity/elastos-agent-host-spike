@@ -5570,6 +5570,31 @@ async fn test_library_gateway_webspace_archive_writeback_requires_mutable_write_
     assert_eq!(String::from_utf8(bytes).unwrap(), "zip alpha");
 }
 
+// P2-4 H2b slice 4b R26: a compress whose `uris` name a Space reaches the
+// runtime, which answers with the Spaces refusal, not the local provider.
+#[tokio::test]
+async fn test_library_gateway_compress_of_spaces_uris_reaches_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let (status, body) = post_library(
+        app,
+        &token,
+        "compress_archive",
+        json!({
+            "uris": ["localhost://WebSpaces/Mutable/Folder/note.txt"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "error", "{body}");
+    assert_eq!(
+        body["message"],
+        "Spaces operation is not supported by the current resolver lifecycle model"
+    );
+}
+
 // P2-4 H2b slice 4b R23: a local archive extracted into a writable Space
 // reaches the runtime's mixed handler, not the local object provider.
 #[tokio::test]

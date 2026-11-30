@@ -1824,6 +1824,10 @@ async fn row_4b_r16_webspace_mount_ops_need_no_local_root() {
         json!({"op":"list", "uri":STUB_SPACE}),
         json!({"op":"stat", "uri":zip}),
         json!({"op":"read", "uri":zip}),
+        json!({"op":"download", "uri":zip}),
+        json!({"op":"archive_entries", "uri":zip}),
+        json!({"op":"archive_preview_entry", "uri":zip, "entry":"s.txt"}),
+        json!({"op":"status", "uri":zip}),
         json!({"op":"sync", "uri":zip}),
     ] {
         let response = spaces_request(dir.path(), &registry, request.clone()).await;
@@ -2028,7 +2032,7 @@ fn row_4b_r22_http_download_body_uses_the_supplied_store() {
 }
 
 #[tokio::test]
-async fn row_4b_unstored_principal_refuses_both_download_handlers_before_any_change() {
+async fn row_4b_unstored_principal_refuses_the_http_upload_and_download_routers() {
     let dir = unstored_home();
     let root = crate::auth::principal_localhost_root(r4_fixture::ID);
     let uri = |name: &str| format!("{root}/Documents/{name}");
@@ -2058,6 +2062,106 @@ async fn row_4b_unstored_principal_refuses_both_download_handlers_before_any_cha
         LibraryArchiveFormat::Zip,
     )
     .await;
-    assert_eq!(selection.err().map(|e| e.to_string()), Some(no_record));
+    assert_eq!(
+        selection.err().map(|e| e.to_string()),
+        Some(no_record.clone())
+    );
     assert_eq!(snapshot(dir.path()), before);
+    let upload = handle_library_upload_bytes_runtime(
+        dir.path(),
+        Arc::new(ProviderRegistry::new()),
+        r4_fixture::ID,
+        &uri("new.txt"),
+        None,
+        None,
+        b"new",
+    )
+    .await;
+    assert_eq!(upload.err().map(|e| e.to_string()), Some(no_record));
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+#[test]
+fn row_4b_r24_upload_runs_the_mutation_guard_before_any_folder() {
+    let (dir, _) = archive_fixture();
+    let metadata_only = LibraryContext {
+        authority: LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .unwrap()
+            .authority,
+        store: &ExplicitStore,
+    };
+    let uri = format!("{ARCHIVE_ROOT}/Documents/New/up.txt");
+    let before = snapshot(dir.path());
+    let refused = handle_library_upload_bytes(dir.path(), &metadata_only, &uri, None, None, b"up")
+        .unwrap_err();
+    assert_eq!(refused.to_string(), METADATA_ONLY_TEXT);
+    assert_eq!(
+        snapshot(dir.path()),
+        before,
+        "a folder appeared before the guard"
+    );
+}
+
+#[tokio::test]
+async fn row_4b_r25_local_to_space_extract_keeps_the_local_archive_rule() {
+    let (dir, context) = archive_fixture();
+    let (registry, spaces) = spaces_registry().await;
+    let zip = zip_of(&[("a.txt", b"a")]);
+    seed(dir.path(), &format!("{ARCHIVE_ROOT}/.Trash/Pack.zip"), &zip);
+    seed(
+        dir.path(),
+        &format!("{ARCHIVE_ROOT}/.AppData/LocalHost/Pack.zip"),
+        &zip,
+    );
+    let folder = format!("{ARCHIVE_ROOT}/Documents/Folder.zip");
+    std::fs::create_dir_all(rooted_localhost_fs_path(dir.path(), &folder).unwrap()).unwrap();
+    let private = "runtime-private Library archives cannot be selectively extracted";
+    let before = snapshot(dir.path());
+    for (uri, refusal) in [
+        (format!("{ARCHIVE_ROOT}/.Trash/Pack.zip"), private),
+        (
+            format!("{ARCHIVE_ROOT}/.AppData/LocalHost/Pack.zip"),
+            private,
+        ),
+        (
+            folder.clone(),
+            "library archive selected extraction target must be a file",
+        ),
+    ] {
+        let request = serde_json::from_value(json!({
+            "op":"archive_extract_entries", "principal_id": r4_fixture::ID, "uri": uri,
+            "destination_uri": STUB_SPACE, "entries": ["a.txt"], "conflict_policy": "replace"
+        }))
+        .unwrap();
+        let refused =
+            handle_library_webspace_request(dir.path(), &registry, Some(&context), request)
+                .await
+                .unwrap_err();
+        assert_eq!(refused.to_string(), refusal, "{uri}");
+    }
+    assert!(
+        spaces.requests.lock().unwrap().is_empty(),
+        "the resolver was asked"
+    );
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+#[test]
+fn row_4b_r26_gateway_routing_uses_the_library_matcher() {
+    let routed = |request: Value| library_request_value_touches_webspace(&request);
+    let space = format!("{STUB_SPACE}/a.txt");
+    let local = format!("{ARCHIVE_ROOT}/Documents/a.txt");
+    assert!(routed(
+        json!({"op":"compress_archive", "principal_id": r4_fixture::ID, "uris": [local, space]})
+    ));
+    assert!(routed(json!({
+        "op":"archive_extract_entries", "principal_id": r4_fixture::ID, "uri": local,
+        "destination_uri": STUB_SPACE, "entries": ["a.txt"]
+    })));
+    assert!(!routed(
+        json!({"op":"compress_archive", "principal_id": r4_fixture::ID, "uris": [local]})
+    ));
+    assert!(!routed(
+        json!({"op":"compress_archive", "principal_id": r4_fixture::ID, "uris": [space], "extra": 1})
+    ));
 }
