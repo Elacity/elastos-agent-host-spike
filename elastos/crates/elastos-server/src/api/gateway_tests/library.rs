@@ -14125,9 +14125,14 @@ mod route_17_two_person_purchases {
         let creator_root = crate::auth::principal_localhost_root(&creator.principal_id);
         let uri_a = format!("{creator_root}/Documents/route-17-a.mp4");
         let uri_b = format!("{creator_root}/Documents/route-17-b.mp4");
-        let (clear_init, clear_segments) =
+        // The mock media provider prepares DASH v2 media: one entry per
+        // rendition, video first. The fixture reads the video init and the
+        // video's segment 0; the audio init sits between them in the walk.
+        let clear_media =
             crate::protected_content_runtime::tests::runtime_custody_gateway_media_output_for_test(
             );
+        let (_, clear_init, clear_segments) = clear_media[0].clone();
+        let (_, clear_audio_init, _) = clear_media[1].clone();
 
         write_library_bytes_for_principal(
             &app,
@@ -14212,6 +14217,19 @@ mod route_17_two_person_purchases {
                 None,
             )
             .await;
+            // `read_viewer` walks every init (video, then audio) before the
+            // first segment of any rendition.
+            let p_read_audio_init = player_read(
+                &app,
+                &p_player_token,
+                &mint_a_hex,
+                &p_handle,
+                &p.principal_id,
+                None,
+            )
+            .await;
+            assert_eq!(p_read_audio_init["status"], "ok", "{p_read_audio_init}");
+            assert_eq!(decoded_payload_bytes(&p_read_audio_init), clear_audio_init);
             let p_read_segment = player_read(
                 &app,
                 &p_player_token,
@@ -14322,7 +14340,11 @@ mod route_17_two_person_purchases {
             Some(fixture.mint_a_hex.as_str())
         );
         assert_eq!(
-            fixture.p_open["data"]["segment_count"].as_u64(),
+            fixture.p_open["data"]["renditions"][0]["rendition"],
+            "video"
+        );
+        assert_eq!(
+            fixture.p_open["data"]["renditions"][0]["segment_count"].as_u64(),
             Some(fixture.clear_segments.len() as u64)
         );
         assert!(fixture.p_open["data"]["viewer_session_handle"].is_string());

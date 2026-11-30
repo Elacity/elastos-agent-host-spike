@@ -7425,7 +7425,11 @@ impl std::error::Error for PrincipalRootObjectWriteConflict {}
 
 /// A held-root write refused because the person's stored record is kept in
 /// another Runtime's store and this Runtime holds no protection for the
-/// object. The write creates nothing.
+/// object. The write creates nothing. Also answered for a principal whose
+/// root is protected by the Runtime whose sign-in state this Runtime verifies
+/// launches against (a child Runtime serving a parent's person), while this
+/// Runtime holds no protection record for that root: the save is left to the
+/// Runtime that holds the protection.
 #[derive(Debug)]
 pub(crate) struct ProtectedRecordKeptElsewhere;
 
@@ -7502,21 +7506,6 @@ pub(crate) fn write_principal_root_object_if_revision_resolved(
         },
     )
 }
-
-/// A write for a principal whose root is protected by the Runtime whose
-/// sign-in state this Runtime verifies launches against (a child Runtime
-/// serving a parent's person), while this Runtime holds no protection record
-/// for that root. The save is left to the Runtime that holds the protection.
-#[derive(Debug)]
-pub(crate) struct ProtectedRecordKeptElsewhere;
-
-impl std::fmt::Display for ProtectedRecordKeptElsewhere {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("protected record is kept only on the Runtime this person signed in on")
-    }
-}
-
-impl std::error::Error for ProtectedRecordKeptElsewhere {}
 
 /// Read the launch Runtime's protection while the caller holds its lifecycle
 /// lock through the object commit. An unreadable state refuses the save.

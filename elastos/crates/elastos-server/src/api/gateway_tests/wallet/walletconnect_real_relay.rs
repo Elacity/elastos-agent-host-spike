@@ -67,8 +67,12 @@ async fn production_exit(data: &std::path::Path) -> Arc<dyn Provider> {
         .expect("set the real exit-provider binary path");
     let platform = crate::setup::detect_platform();
     let (_, config) = crate::setup::walletconnect::local_exit(data, &platform).unwrap();
+    // Start the real binary as a checked executable, admitted against this
+    // Home the way production admits a native provider.
+    let checked =
+        crate::binaries::checked_native_provider_with_data_dir(data, std::path::Path::new(&binary));
     let bridge = ProviderBridge::spawn(
-        std::path::Path::new(&binary),
+        &checked,
         BridgeProviderConfig {
             extra: crate::setup::walletconnect::exit_config(Value::Null, Some(&config), false),
             ..Default::default()

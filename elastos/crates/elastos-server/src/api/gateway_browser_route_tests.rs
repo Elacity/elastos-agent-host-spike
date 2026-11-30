@@ -9250,6 +9250,7 @@ async fn test_browser_account_access_status_reads_the_clock_once_under_a_step() 
         accounts: TokioMutex::default(),
         approvals: TokioMutex::new(vec![exact]),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app = gateway_router(wallet_test_state_with_provider(dir.path(), provider).await);
     let query = url::form_urlencoded::Serializer::new(String::new())

@@ -343,16 +343,19 @@ async fn test_system_ai_provider_wallet_admin_keeps_hosted_runs() {
     )
     .unwrap();
     let wallet = crate::auth::wallet_signin::tests::enabled_session_for_actor(dir.path(), &actor);
+    let root =
+        crate::auth::ResolvedPrincipalRoot::resolve(dir.path(), dir.path(), &wallet.principal_id)
+            .expect("the wallet-signed-in person has a stored root");
     let token = issue_home_projection_launch_token_with_context(
         dir.path(),
         "assistant",
         "assistant",
-        &HomeLaunchTokenContext {
-            principal_id: wallet.principal_id,
-            session_id: wallet.session_id,
-            proof_binding_id: Some(wallet.proof_binding_id),
-            grant_id: wallet.grant_id,
-        },
+        &HomeLaunchTokenContext::resolved(
+            root,
+            wallet.session_id,
+            Some(wallet.proof_binding_id),
+            wallet.grant_id,
+        ),
     )
     .unwrap();
     let hosted = format!("model:hosted-{}", "a".repeat(32));

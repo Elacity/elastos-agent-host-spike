@@ -4,9 +4,9 @@ use std::io::ErrorKind;
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
 #[cfg(test)]
 use std::process::Command;
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8136,7 +8136,7 @@ fn main() {
                         )
                         .await
                     }
-                    "browser" => crate::gateway_entry::run_browser_home().await,
+                    "browser" => crate::gateway_entry::run_browser_home(false).await,
                     other => panic!("unknown host kind {other}"),
                 }
             })
