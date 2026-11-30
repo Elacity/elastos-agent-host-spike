@@ -4000,9 +4000,28 @@ trait ResourceBus {
 }
 
 /// Runtime owns request ids, model authority, and the park between polls.
-/// The guest creates once and keeps the returned run id through a bounded wait.
+/// The guest creates once and keeps the returned run id through a bounded
+/// wait: a small fixed number of polls of the same run, each read through
+/// one grant. Runtime parks the plan between polls (slice 1, PR #1905), so
+/// the guest repeats the same read instead of backing off.
 #[cfg(any(test, target_arch = "wasm32"))]
-const MODEL_POLL_LIMIT: usize = 120;
+const MODEL_POLL_LIMIT: usize = 8;
+
+/// Ask for one model grant and refuse an empty admission.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn ask_model_grant(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    action: &str,
+) -> Result<String, &'static str> {
+    let grant = bus
+        .request_grant(resource, action, "Complete the agent's document task")
+        .map_err(|_| "model grant refused")?;
+    if grant.is_empty() {
+        return Err("model grant invalid");
+    }
+    Ok(grant)
+}
 
 #[cfg(any(test, target_arch = "wasm32"))]
 fn model_call(
@@ -4012,15 +4031,24 @@ fn model_call(
     operation: &str,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, &'static str> {
-    let grant = bus
-        .request_grant(resource, action, "Complete the agent's document task")
-        .map_err(|_| "model grant refused")?;
-    if grant.is_empty() {
-        return Err("model grant invalid");
-    }
+    let grant = ask_model_grant(bus, resource, action)?;
+    model_invoke(bus, resource, operation, body, &grant)
+}
+
+/// Invoke one model operation through a grant the guest already holds and
+/// unwrap the provider reply. Reusing a grant keeps repeated reads of the
+/// same run inside the admission the owner already gave.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_invoke(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    operation: &str,
+    body: serde_json::Value,
+    grant: &str,
+) -> Result<serde_json::Value, &'static str> {
     let bytes = serde_json::to_vec(&body).map_err(|_| "model request invalid")?;
     let reply = bus
-        .invoke(resource, operation, &bytes, &grant)
+        .invoke(resource, operation, &bytes, grant)
         .map_err(|_| "model invoke refused")?;
     let reply: serde_json::Value =
         serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
@@ -4080,6 +4108,10 @@ fn model_turn(
         return Err("model run id invalid");
     }
     let resource = format!("elastos://model/runs/sha256/{digest}");
+    // One read grant covers every poll of this run. Runtime parks the plan
+    // between polls and re-reads the same run, so the guest stays inside the
+    // admission the owner already gave instead of asking again per poll.
+    let poll_grant = ask_model_grant(bus, &resource, "read")?;
     for poll in 0..=MODEL_POLL_LIMIT {
         if run["run_id"] != run_id || run["offer_id"] != OFFER {
             return Err("model run binding changed");
@@ -4103,14 +4135,14 @@ fn model_turn(
         if poll == MODEL_POLL_LIMIT {
             return Err("model wait limit reached");
         }
-        run = model_call(
+        run = model_invoke(
             bus,
             &resource,
-            "read",
             "runs_get",
             serde_json::json!({
                 "run_id": run_id,
             }),
+            &poll_grant,
         )?;
     }
     Err("model wait limit reached")
@@ -4181,10 +4213,7 @@ fn document_in_own_root(path: &str) -> bool {
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
-fn submit_document_plan_with_grant(
-    bus: &mut impl ResourceBus,
-    plan: &serde_json::Value,
-) -> Result<(serde_json::Value, String), &'static str> {
+fn validate_document_plan(plan: &serde_json::Value) -> Result<(), &'static str> {
     let [step] = plan
         .get("steps")
         .and_then(serde_json::Value::as_array)
@@ -4209,6 +4238,14 @@ fn submit_document_plan_with_grant(
     if !document_in_own_root(path) {
         return Err("document is outside the agent root");
     }
+    Ok(())
+}
+
+/// The submit grant is the plan request. The guest asks for it before it
+/// builds a plan: a refused ask means the owner never asked for one, so no
+/// model tokens are spent and no plan is built.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn ask_submit_grant(bus: &mut impl ResourceBus) -> Result<String, &'static str> {
     const RESOURCE: &str = "elastos://inspect/submit_agent_plan";
     let grant = bus
         .request_grant(
@@ -4220,18 +4257,41 @@ fn submit_document_plan_with_grant(
     if grant.is_empty() {
         return Err("submit grant invalid");
     }
+    Ok(grant)
+}
+
+/// Submit an already-validated plan with a grant the guest already holds.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn submit_document_plan_using_grant(
+    bus: &mut impl ResourceBus,
+    plan: &serde_json::Value,
+    grant: &str,
+) -> Result<serde_json::Value, &'static str> {
+    validate_document_plan(plan)?;
+    const RESOURCE: &str = "elastos://inspect/submit_agent_plan";
     let body = serde_json::to_vec(plan).map_err(|_| "plan encoding failed")?;
     let reply = bus
-        .invoke(RESOURCE, "submit_agent_plan", &body, &grant)
+        .invoke(RESOURCE, "submit_agent_plan", &body, grant)
         .map_err(|_| "plan submission failed")?;
     let result: serde_json::Value =
         serde_json::from_slice(&reply).map_err(|_| "submit reply invalid")?;
     if result["status"] != "ok"
         || result["data"]["status"] != "pending"
-        || result["data"]["request"] != *step
+        || result["data"]["request"] != plan["steps"][0]
     {
         return Err("submit reply did not bind the proposed step");
     }
+    Ok(result)
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn submit_document_plan_with_grant(
+    bus: &mut impl ResourceBus,
+    plan: &serde_json::Value,
+) -> Result<(serde_json::Value, String), &'static str> {
+    validate_document_plan(plan)?;
+    let grant = ask_submit_grant(bus)?;
+    let result = submit_document_plan_using_grant(bus, plan, &grant)?;
     Ok((result, grant))
 }
 
@@ -5331,7 +5391,9 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
         let edit = propose_edit(&mut seen, resource, "two", "three", Some(2)).map_err(|_| {
             elastos::bus::types::BusError::Invalid("a current edit was refused".to_string())
         })?;
-        let _plan = preview_document_plan(&mut WasmBus, &seen, edit)
+        // The fixed planner's prepared step is also this run's fallback plan:
+        // when the model path is unavailable the guest submits this step.
+        let fixed_plan = preview_document_plan(&mut WasmBus, &seen, edit)
             .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
         let step = seen
             .steps
@@ -8604,31 +8666,53 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
             ));
         }
         if journal_written {
-            let plan = model_document_plan(&mut WasmBus, &mut journal)
-                .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
-            if !matches!(
-                append_journal(
-                    &mut WasmBus,
-                    &mut journal,
-                    &mut cursor,
-                    grants.write.as_ref()
-                ),
-                AppendOutcome::Written
-            ) {
-                return Err(elastos::bus::types::BusError::Invalid(
-                    "model answer journal write failed".to_string(),
-                ));
-            }
+            // The submit grant is the plan request: the guest asks for it
+            // before it spends model tokens. A refused ask ends the run with
+            // no model turn and no plan, and the guest stays up.
+            let submit_grant = match ask_submit_grant(&mut WasmBus) {
+                Ok(grant) => grant,
+                Err(_) => return Ok(()),
+            };
+            // The model turn runs on a scratch journal: a failed turn must
+            // not leave the activation journal half-told. A succeeded turn
+            // hands its task-and-answer records back for the append.
+            let mut scratch = journal.clone();
+            let plan = match model_document_plan(&mut WasmBus, &mut scratch) {
+                Ok(plan) => {
+                    journal = scratch;
+                    if !matches!(
+                        append_journal(
+                            &mut WasmBus,
+                            &mut journal,
+                            &mut cursor,
+                            grants.write.as_ref()
+                        ),
+                        AppendOutcome::Written
+                    ) {
+                        return Err(elastos::bus::types::BusError::Invalid(
+                            "model answer journal write failed".to_string(),
+                        ));
+                    }
+                    plan
+                }
+                // The model path is unavailable. The fixed planner's prepared
+                // step is the fallback plan; it adds no journal record.
+                Err(_) => fixed_plan.clone(),
+            };
             // An admitted agent proposes only after its activation journal is
             // stored and read back. It stays up and reads the owner's decision
-            // through the same grant. The host parks that read. A refused
-            // submit ask leaves it running.
-            if let Err(error) = submit_document_plan_and_wait(&mut WasmBus, &plan) {
-                // A refused submit ask is not a failed run. Every other end,
-                // including the plan's own limit, is named.
-                if error != "submit grant refused" && error != "submit grant invalid" {
-                    return Err(elastos::bus::types::BusError::Invalid(error.to_string()));
-                }
+            // through the same grant. The host parks that read. The submit
+            // grant was asked before the plan existed, so every refusal here
+            // is a real failure and is named.
+            let submitted = submit_document_plan_using_grant(&mut WasmBus, &plan, &submit_grant)
+                .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
+            let Some(request_id) = submitted["data"]["request_id"].as_str() else {
+                return Err(elastos::bus::types::BusError::Invalid(
+                    "submit reply did not bind the proposed step".to_string(),
+                ));
+            };
+            if let Err(error) = wait_for_plan_decision(&mut WasmBus, &submit_grant, request_id) {
+                return Err(elastos::bus::types::BusError::Invalid(error.to_string()));
             }
         }
         Ok(())
@@ -10095,10 +10179,10 @@ mod tests {
     fn a4r_manifest_has_model_authority_and_two_run_ceiling() {
         let mut bus = model_bus(vec![model_run("running"), model_answer("A useful note.")]);
         model_document_plan(&mut bus, &mut empty_journal()).unwrap();
-        assert_eq!(bus.manifest["resources"]["model_tokens"], 16000);
+        assert_eq!(bus.manifest["resources"]["model_tokens"], 100352);
         let ceiling = bus.manifest["resources"]["model_tokens"].as_u64().unwrap();
-        assert!(2 * (4096 + 1024 + 4096 / 4) <= ceiling);
-        assert!(3 * (4096 + 1024 + 4096 / 4) > ceiling);
+        assert!(2 * (32768 + 1024 + 65536 / 4) <= ceiling);
+        assert!(3 * (32768 + 1024 + 65536 / 4) > ceiling);
         assert_eq!(
             bus.grants
                 .iter()
@@ -10165,6 +10249,22 @@ mod tests {
             Err("model wait limit reached")
         );
         assert_eq!(bus.calls.len(), 2 + MODEL_POLL_LIMIT);
+        // One read grant covers every poll: offers read, run execute, and the
+        // single runs read the polls reuse.
+        assert_eq!(
+            bus.grants
+                .iter()
+                .map(|(resource, action)| (resource.as_str(), action.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("elastos://model/offers", "read"),
+                (
+                    "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs",
+                    "execute"
+                ),
+                ("elastos://model/runs/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "read"),
+            ]
+        );
         assert_eq!(journal, before);
     }
 
@@ -10268,6 +10368,122 @@ mod tests {
             assert_eq!(journal, before);
             assert_eq!(bus.calls.len(), 3);
         }
+    }
+
+    /// Falsifier for the task admission: the journal must carry the asked
+    /// task before the model's answer, or the activation story is half-told.
+    #[test]
+    fn a4r_model_turn_admits_the_task_before_the_answer() {
+        let mut bus = model_bus(vec![model_answer("Immediate answer.")]);
+        let mut journal = one_turn();
+        model_document_plan(&mut bus, &mut journal).unwrap();
+        let told = without_refusal_records(&journal.events);
+        let second_last = told.len() - 2;
+        assert_eq!(told[second_last].role, Role::User);
+        assert_eq!(
+            told[second_last].text,
+            "Write a short useful note for the owner. Return only the note text."
+        );
+        assert_eq!(journal.events.last().unwrap().role, Role::Assistant);
+        assert_eq!(journal.events.last().unwrap().text, "Immediate answer.");
+    }
+
+    /// Falsifier for the in-flight guard: a run that reports a terminal while
+    /// still naming a waiting status is a rebound run, not a pollable one.
+    #[test]
+    fn a4r_model_refuses_a_running_run_that_already_carries_a_terminal() {
+        let mut rebound = model_run("running");
+        rebound["terminal"] =
+            serde_json::json!({"status": "completed", "output": {"text": "early"}});
+        let mut bus = model_bus(vec![rebound]);
+        let mut journal = one_turn();
+        let before = journal.clone();
+        assert_eq!(
+            model_turn(&mut bus, &mut journal, "task"),
+            Err("model run failed")
+        );
+        assert_eq!(journal, before);
+    }
+
+    /// Falsifier for the trim guard: a blank answer must not become a note.
+    #[test]
+    fn a4r_model_refuses_a_whitespace_only_answer() {
+        let mut bus = model_bus(vec![model_answer("   ")]);
+        let mut journal = one_turn();
+        let before = journal.clone();
+        assert_eq!(
+            model_turn(&mut bus, &mut journal, "task"),
+            Err("model answer invalid")
+        );
+        assert_eq!(journal, before);
+    }
+
+    /// Falsifier for the empty-grant guard: an empty admission must be
+    /// refused before any invoke goes out.
+    #[test]
+    fn a4r_model_refuses_an_empty_grant_before_any_invoke() {
+        struct EmptyGrantBus;
+        impl ResourceBus for EmptyGrantBus {
+            fn request_grant(&mut self, _: &str, _: &str, _: &str) -> Result<String, BusFailure> {
+                Ok(String::new())
+            }
+            fn invoke(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &str,
+            ) -> Result<Vec<u8>, BusFailure> {
+                Ok(Vec::new())
+            }
+        }
+        let mut bus = EmptyGrantBus;
+        assert_eq!(
+            model_call(
+                &mut bus,
+                "elastos://model/offers",
+                "read",
+                "offers_list",
+                serde_json::json!({}),
+            ),
+            Err("model grant invalid")
+        );
+    }
+
+    /// Falsifier for the envelope guard: a failing provider reply that still
+    /// carries a data object must be refused, not unwrapped.
+    #[test]
+    fn a4r_model_refuses_a_non_ok_provider_envelope() {
+        struct ErrorEnvelopeBus;
+        impl ResourceBus for ErrorEnvelopeBus {
+            fn request_grant(&mut self, _: &str, _: &str, _: &str) -> Result<String, BusFailure> {
+                Ok("grant:elastos://model/offers:read".to_string())
+            }
+            fn invoke(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &str,
+            ) -> Result<Vec<u8>, BusFailure> {
+                Ok(serde_json::to_vec(&serde_json::json!({
+                    "status": "error",
+                    "data": {"offers": []},
+                }))
+                .unwrap())
+            }
+        }
+        let mut bus = ErrorEnvelopeBus;
+        assert_eq!(
+            model_call(
+                &mut bus,
+                "elastos://model/offers",
+                "read",
+                "offers_list",
+                serde_json::json!({}),
+            ),
+            Err("model provider refused")
+        );
     }
 
     #[derive(Default)]

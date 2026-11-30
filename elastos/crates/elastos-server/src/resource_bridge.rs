@@ -11935,20 +11935,21 @@ pub(crate) mod tests {
     mod hosted_agent_rows;
     mod hosted_agent_rows_feature_off;
 
-    /// The seven macOS rows stay declared from this module. Linux CI runs this
-    /// count in job `test-elastos`, in the step that tests the agents build.
-    /// A Studio receipt of that library test on a Mac runs the seven rows.
-    /// The default Studio receipt is featureless, so it lists the ignored row
-    /// and does not run the seven. Job `source-home-macos`, step "hosted agent
-    /// rows", runs the seven after merge and requires 7 passed. The rows file
-    /// names the cargo line.
+    /// The eight macOS rows stay declared from this module. Linux CI runs
+    /// this count in job `test-elastos`, in the step that tests the agents
+    /// build. A Studio receipt of that library test on a Mac runs the eight
+    /// rows. The default Studio receipt is featureless, so it lists the
+    /// ignored row and does not run the eight. Job `source-home-macos`, step
+    /// "hosted agent rows", runs the eight after merge and requires 8 passed.
+    /// The rows file names the cargo line.
     #[test]
     fn hosted_agent_rows_stay_in_the_agents_build() {
-        const HOSTED_AGENT_ROWS: usize = 7;
+        const HOSTED_AGENT_ROWS: usize = 8;
         const NAMES: [&str; HOSTED_AGENT_ROWS] = [
             "fn agent_hosted_run_reaches_the_egress_broker_once",
             "fn agent_hosted_run_without_admin_owner_is_refused",
             "fn agent_hosted_run_over_its_ceiling_is_refused_before_dispatch",
+            "fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third",
             "fn spent_total_survives_a_new_runtime_and_blocks_the_next_create",
             "fn unreadable_agent_record_refuses_the_create_by_name",
             "fn two_runtimes_refuse_from_the_stored_total_before_dispatch",

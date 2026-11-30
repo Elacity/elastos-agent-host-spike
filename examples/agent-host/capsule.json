@@ -43,6 +43,6 @@
     "memory_mb": 16,
     "cpu_shares": 10,
     "gpu": false,
-    "model_tokens": 16000
+    "model_tokens": 100352
   }
 }

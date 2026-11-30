@@ -1403,7 +1403,7 @@ fn real_submit(dir: &Path, owner: &str, agent: &str, now: u64) -> serde_json::Va
             {"resource": "elastos://model/runs/sha256/*", "actions": ["read"]}
         ])
     );
-    assert_eq!(manifest.resources.model_tokens, Some(16000));
+    assert_eq!(manifest.resources.model_tokens, Some(100352));
     let step = serde_json::from_str::<serde_json::Value>(REAL_STEP).unwrap();
     submit_with_bounds(
         dir,
