@@ -19,7 +19,9 @@ use elastos_model_contract::{model_input_hash, model_run_id, RuntimeCreateBindin
 
 #[cfg(test)]
 use elastos_provider_fence::process_group::test_hooks::*;
-use elastos_provider_fence::{signal_provider_tree, ForkChild, GroupChild, ProviderPid};
+#[cfg(test)]
+use elastos_provider_fence::{signal_provider_tree, ProviderPid};
+use elastos_provider_fence::{ForkChild, GroupChild};
 use serde::Serialize;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -1561,9 +1563,6 @@ impl ProviderBridge {
         child: &mut GroupChild,
         shutdown_timeout: std::time::Duration,
     ) -> Result<(), BridgeError> {
-        if let Some(pid) = ProviderPid::from_child_id(child.id()) {
-            signal_provider_tree(pid);
-        }
         child.start_kill().map_err(BridgeError::Io)?;
         match tokio::time::timeout(shutdown_timeout, child.wait()).await {
             Ok(Ok(_)) => Ok(()),
@@ -2551,7 +2550,7 @@ impl ProviderBridge {
         #[cfg(not(target_os = "macos"))]
         drop(prepared);
 
-        let stdin = match child.stdin.take() {
+        let stdin = match child.take_stdin() {
             Some(stdin) => stdin,
             None => {
                 let child = Mutex::new(Some(child));
@@ -2561,7 +2560,7 @@ impl ProviderBridge {
                 ));
             }
         };
-        let stdout = match child.stdout.take() {
+        let stdout = match child.take_stdout() {
             Some(stdout) => stdout,
             None => {
                 let child = Mutex::new(Some(child));
@@ -2608,9 +2607,6 @@ impl ProviderBridge {
                             // Dropping a bridge ends its provider. Hold the copy
                             // until the child is reaped, even across that drop.
                             if Arc::strong_count(&child) == 1 {
-                                if let Some(pid) = ProviderPid::from_child_id(process.id()) {
-                                    signal_provider_tree(pid);
-                                }
                                 let _ = process.start_kill();
                             }
                             matches!(process.try_wait(), Ok(Some(_)))

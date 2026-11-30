@@ -92,17 +92,21 @@ fn leads_own_group(pid: libc::pid_t) -> bool {
 /// `true` when `pid` has exited and is still this process's unreaped child.
 /// It looks without reaping, so the pid stays reserved.
 fn exited_unreaped_child(pid: libc::pid_t) -> bool {
-    let Ok(id) = libc::id_t::try_from(pid) else {
-        return false;
-    };
+    observe_child_exit(pid).unwrap_or(false)
+}
+
+fn observe_child_exit(pid: libc::pid_t) -> std::io::Result<bool> {
+    let id =
+        libc::id_t::try_from(pid).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     loop {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         if unsafe { libc::waitid(libc::P_PID, id, info.as_mut_ptr(), flags) } == 0 {
-            return unsafe { info.assume_init().si_pid() } == pid;
+            return Ok(unsafe { info.assume_init().si_pid() } == pid);
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return false;
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
         }
     }
 }
@@ -119,30 +123,51 @@ fn lock_reap(reap: &std::sync::Mutex<ForkReap>) -> std::sync::MutexGuard<'_, For
     reap.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// `true` when `pid` is a zombie. `false` when it has already been reaped.
-/// Any other error keeps waiting: the leader is still the caller's child.
-fn leader_is_zombie(pid: libc::pid_t) -> bool {
+/// Observe exit while retaining the leader's identity. Linux waits on an
+/// owned duplicate pidfd; macOS serializes each nonblocking observation with
+/// force_kill so a reaped numeric pid is never inspected again.
+fn wait_for_leader(
+    reap: &std::sync::Mutex<ForkReap>,
+    pid: libc::pid_t,
+    #[cfg(target_os = "linux")] pidfd: &OwnedFd,
+) -> bool {
     loop {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        let Ok(id) = libc::id_t::try_from(pid) else {
+        let guard = lock_reap(reap);
+        if guard.reaped {
             return false;
-        };
-        let waited = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                id,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if waited == 0 {
-            return true;
         }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::ECHILD) => return false,
-            _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+        #[cfg(target_os = "linux")]
+        {
+            // The duplicated handle remains bound to this leader even if
+            // force_kill reaps it after the lock is released.
+            drop(guard);
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    pidfd.as_raw_fd() as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                return true;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                return false;
+            }
+            let _ = pid;
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match observe_child_exit(pid) {
+                Ok(true) => return true,
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return false,
+                _ => {}
+            }
+            drop(guard);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -199,6 +224,45 @@ impl GroupChild {
     pub fn new(inner: Child) -> Self {
         Self { inner }
     }
+
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.inner.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.inner.stdout.take()
+    }
+
+    pub fn start_kill(&mut self) -> std::io::Result<()> {
+        if let Some(pid) = ProviderPid::from_child_id(self.inner.id()) {
+            signal_provider_tree(pid);
+        }
+        self.inner.start_kill()
+    }
+
+    /// Observe with WNOWAIT, signal the still-reserved group, then reap.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(pid) = ProviderPid::from_child_id(self.inner.id()) {
+            if !observe_child_exit(pid.get())? {
+                return Ok(None);
+            }
+            signal_provider_tree(pid);
+        }
+        self.inner.try_wait()
+    }
+
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // Match Child::wait: close our stdin so an EOF-driven provider exits.
+        self.inner.stdin.take();
+        // Poll without registering Tokio's reaping future. Cancellation leaves
+        // ownership here, and Drop can still signal the reserved group.
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
 }
 
 impl Drop for GroupChild {
@@ -214,12 +278,6 @@ impl std::ops::Deref for GroupChild {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
-    }
-}
-
-impl std::ops::DerefMut for GroupChild {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }
 
@@ -331,6 +389,11 @@ impl ForkChild {
             Ok(pidfd) => pidfd,
             Err(_) => return Err(refuse_child_without_process_handle(leader)),
         };
+        #[cfg(target_os = "linux")]
+        let wait_pidfd = match pidfd.try_clone() {
+            Ok(fd) => fd,
+            Err(_) => return Err(refuse_child_without_process_handle(leader)),
+        };
         let (sender, status) = oneshot::channel();
         let reap = Arc::new(std::sync::Mutex::new(ForkReap {
             reaped: false,
@@ -345,7 +408,12 @@ impl ForkChild {
             pause_before_reap(pid);
             // Leave the zombie in place until the group signal. `force_kill`
             // may win the lock and reap first; this task then must not signal.
-            if leader_is_zombie(pid) {
+            if wait_for_leader(
+                &waiter,
+                pid,
+                #[cfg(target_os = "linux")]
+                &wait_pidfd,
+            ) {
                 let _ = claim_leader(&waiter, leader, None);
             } else {
                 let mut guard = lock_reap(&waiter);
@@ -602,6 +670,121 @@ mod tests {
         assert_pid_reaped(leader, "leader");
         assert_pid_reaped(child, "surviving child");
         reap.release_reaped();
+    }
+
+    async fn group_child_exit_cleans_tree(poll: bool) {
+        use std::io::BufRead;
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 600 & echo $!"])
+            .process_group(0)
+            .stdout(writer)
+            .stderr(std::process::Stdio::null());
+        let mut child = GroupChild::new(command.spawn().expect("start provider"));
+        let leader = child.id().unwrap() as libc::pid_t;
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let grandchild = line.trim().parse().expect("grandchild pid");
+        let cleanup = ReapProviderTree::new(None, grandchild);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            if poll {
+                loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            } else {
+                child.wait().await.unwrap()
+            }
+        })
+        .await
+        .expect("provider exits");
+        assert!(status.success());
+        assert!(child.try_wait().unwrap().unwrap().success());
+        assert!(child.wait().await.unwrap().success());
+        assert_pid_reaped(leader, "leader");
+        assert_pid_reaped(grandchild, "grandchild after GroupChild wait");
+        cleanup.release_reaped();
+    }
+
+    #[tokio::test]
+    async fn group_child_wait_kills_looping_grandchild() {
+        group_child_exit_cleans_tree(false).await;
+    }
+
+    #[tokio::test]
+    async fn group_child_try_wait_kills_looping_grandchild() {
+        group_child_exit_cleans_tree(true).await;
+    }
+
+    #[tokio::test]
+    async fn group_child_wait_closes_stdin() {
+        let mut command = tokio::process::Command::new("/bin/cat");
+        command
+            .process_group(0)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null());
+        let mut child = GroupChild::new(command.spawn().unwrap());
+        let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .expect("wait closes stdin so the provider can exit")
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn exit_observation_reports_a_non_child() {
+        let error = observe_child_exit(unsafe { libc::getpid() }).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn reaped_fork_skips_wait_on_live_stand_in() {
+        use std::os::unix::process::CommandExt;
+        let mut stand_in = StopStandIn(
+            std::process::Command::new("/bin/sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = stand_in.0.id() as libc::pid_t;
+        let reap = std::sync::Mutex::new(ForkReap {
+            reaped: true,
+            status: 0,
+        });
+        #[cfg(target_os = "linux")]
+        let fd = open_pidfd(pid).unwrap();
+        // A bounded stop makes a regression fail instead of hanging the suite.
+        let stopper_pid = pid;
+        let (done, pending) = std::sync::mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            if pending
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_err()
+            {
+                unsafe { libc::kill(stopper_pid, libc::SIGKILL) };
+            }
+        });
+        let start = std::time::Instant::now();
+        assert!(!wait_for_leader(
+            &reap,
+            pid,
+            #[cfg(target_os = "linux")]
+            &fd,
+        ));
+        let _ = done.send(());
+        stopper.join().unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(stand_in_alive(&mut stand_in));
     }
 
     /// No pid that names every process, init, or the Runtime's own process
