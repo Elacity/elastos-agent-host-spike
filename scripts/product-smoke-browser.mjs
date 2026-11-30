@@ -87,9 +87,18 @@ export class SmokeAssertionError extends Error {
 }
 
 // Two Chromium crashes in one smoke; the last recognised signal is named.
+// The final error keeps the original crash as `cause` and repeats its stack
+// in the message, so the smoke's failure output still shows the real crash
+// site instead of only the retry summary.
 export class BrowserCrashError extends Error {
-  constructor(signal) {
-    super(`Chromium crashed twice; last signal=${signal}`);
+  constructor(signal, cause) {
+    const stack = cause?.stack ?? "";
+    super(
+      stack
+        ? `Chromium crashed twice; last signal=${signal}\n${stack}`
+        : `Chromium crashed twice; last signal=${signal}`,
+      cause === undefined ? undefined : { cause },
+    );
     this.name = "BrowserCrashError";
   }
 }
@@ -135,11 +144,23 @@ export async function runWithBrowserCrashRetry(runOnce, log = (message) => conso
     } catch (error) {
       const signal = classifyBrowserCrash(error, crashed);
       if (signal === null) throw error;
-      if (attempt === SMOKE_CRASH_ATTEMPTS) throw new BrowserCrashError(signal);
+      if (attempt === SMOKE_CRASH_ATTEMPTS) throw new BrowserCrashError(signal, error);
       log(`attempt ${attempt + 1}/${SMOKE_CRASH_ATTEMPTS} after Chromium crash: ${signal}`);
     }
   }
   throw new BrowserCrashError("unknown");
+}
+
+// A browser-level disconnect is a crash signal too, but only when the smoke
+// did not close the browser itself: the teardown close fires 'disconnected'
+// as well. Returns a function that removes the listener.
+export function watchBrowserDisconnect(browser, markCrashed, isClosing) {
+  if (!browser) return () => {};
+  const onDisconnected = () => {
+    if (!isClosing()) markCrashed();
+  };
+  browser.on("disconnected", onDisconnected);
+  return () => browser.off("disconnected", onDisconnected);
 }
 
 // A per-smoke deadline in milliseconds: a positive whole number within sane

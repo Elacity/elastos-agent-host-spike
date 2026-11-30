@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,8 +15,10 @@ import {
   playwrightCoreDir,
   productSmokeLaunchOptions,
   runWithBrowserCrashRetry,
+  watchBrowserDisconnect,
   SmokeAssertionError,
 } from "./product-smoke-browser.mjs";
+import { runLayoutSmokeAttempt } from "./people-product-layout-smoke.mjs";
 
 test("behaviour cache paths follow test-behaviour.sh", () => {
   assert.equal(
@@ -239,7 +242,8 @@ test("a SIGSEGV on both attempts throws BrowserCrashError naming the signal", as
     }, () => {}),
     (error) => {
       assert.equal(error.name, "BrowserCrashError");
-      assert.equal(error.message, "Chromium crashed twice; last signal=SIGSEGV");
+      assert.ok(error.message.startsWith("Chromium crashed twice; last signal=SIGSEGV"));
+      assert.ok(error.message.includes("Renderer crashed with SIGSEGV"));
       return true;
     },
   );
@@ -256,24 +260,94 @@ test("a page crash event alone retries and fails closed after two crashes", asyn
     }, () => {}),
     (error) => {
       assert.equal(error.name, "BrowserCrashError");
-      assert.equal(error.message, "Chromium crashed twice; last signal=page crash event");
+      assert.ok(error.message.startsWith("Chromium crashed twice; last signal=page crash event"));
+      assert.ok(error.message.includes("the frame went away"));
       return true;
     },
   );
   assert.equal(calls, 2);
 });
 
-test("a layout assertion failure does not retry", async () => {
+test("a layout assertion failure does not retry even when it quotes a crash phrase", async () => {
   let calls = 0;
-  const failure = new SmokeAssertionError("page closed before the layout settled");
+  const failure = new SmokeAssertionError(
+    "page closed before the layout settled: Target page, context or browser has been closed",
+  );
   await assert.rejects(
-    runWithBrowserCrashRetry(async () => {
+    runWithBrowserCrashRetry(async (markCrashed) => {
       calls += 1;
+      markCrashed();
       throw failure;
     }, () => {}),
     (error) => error === failure,
   );
   assert.equal(calls, 1);
+});
+
+test("BrowserCrashError keeps the original crash as its cause", async () => {
+  const original = new Error("Renderer crashed with SIGSEGV");
+  await assert.rejects(
+    runWithBrowserCrashRetry(async () => {
+      throw original;
+    }, () => {}),
+    (error) => {
+      assert.equal(error.name, "BrowserCrashError");
+      assert.equal(error.cause, original);
+      assert.ok(error.message.includes(original.stack));
+      return true;
+    },
+  );
+});
+
+test("an unplanned browser disconnect marks the attempt crashed", () => {
+  const browser = new EventEmitter();
+  let crashes = 0;
+  let closing = false;
+  const stop = watchBrowserDisconnect(browser, () => { crashes += 1; }, () => closing);
+  browser.emit("disconnected");
+  assert.equal(crashes, 1);
+  // The listener can be removed once the smoke is done with the browser.
+  stop();
+  browser.emit("disconnected");
+  assert.equal(crashes, 1);
+});
+
+test("the smoke's own teardown close is not a crash signal", () => {
+  const browser = new EventEmitter();
+  let crashes = 0;
+  let closing = false;
+  watchBrowserDisconnect(browser, () => { crashes += 1; }, () => closing);
+  closing = true;
+  browser.emit("disconnected");
+  assert.equal(crashes, 0);
+});
+
+test("a smoke without a browser object gets a no-op disconnect watcher", () => {
+  const stop = watchBrowserDisconnect(null, () => {
+    throw new Error("must not be called");
+  }, () => false);
+  stop();
+});
+
+test("a launch failure removes the profile directory", async () => {
+  const active = { context: null, profile: null };
+  const launched = [];
+  await assert.rejects(
+    runLayoutSmokeAttempt({
+      port: 0,
+      trace: { removalTargets: [] },
+      markCrashed: () => {},
+      active,
+      launchPersistentContext: async (profile) => {
+        launched.push(profile);
+        throw new Error("Target crashed");
+      },
+    }),
+    (error) => error.message === "Target crashed",
+  );
+  assert.equal(active.context, null);
+  assert.equal(active.profile, null);
+  assert.equal(existsSync(launched[0]), false);
 });
 
 test("a TimeoutError does not retry", async () => {

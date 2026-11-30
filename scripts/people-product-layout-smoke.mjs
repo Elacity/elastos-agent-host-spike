@@ -1,18 +1,22 @@
 #!/usr/bin/env node
 
 import { createServer } from "node:http";
-import { productSmokeLaunchOptions, requireProductSmokePlaywright, armSmokeDeadline, parsePositiveMs, runWithBrowserCrashRetry, SmokeAssertionError } from "./product-smoke-browser.mjs";
+import { productSmokeLaunchOptions, requireProductSmokePlaywright, armSmokeDeadline, parsePositiveMs, runWithBrowserCrashRetry, watchBrowserDisconnect, SmokeAssertionError } from "./product-smoke-browser.mjs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverySummary } from "./lib/people-discovery-fixture.mjs";
 import { PHONE_VIEWPORT, setPhoneFormFactor } from "./lib/phone-drawer-assert.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const browserRoot = join(repoRoot, "capsules/people/browser");
-const { chromium } = requireProductSmokePlaywright();
+// Loaded on first launch, not at import: importing this module (the unit
+// tests do) must not require a Playwright installation.
+function productSmokeChromium() {
+  return requireProductSmokePlaywright().chromium;
+}
 const PHONE_SCREENSHOT = "/tmp/people-phone-390x844.png";
 const SHOTS_DIR = process.env.PEOPLE_SHOTS_DIR || "/tmp/people-pages-shots";
 
@@ -905,6 +909,68 @@ function smokeDeadlineMs(env) {
   return parsePositiveMs(named, "PEOPLE_SMOKE_DEADLINE_MS");
 }
 
+// One crash-retry attempt of the whole journey: create the profile, launch
+// Chromium, run every page scenario and tear everything down. The launch
+// sits inside the try, so a crash at launch — a case the retry logic exists
+// for — cleans the profile up like any other failure instead of leaking one
+// directory per attempt. `launchPersistentContext` is injectable so the unit
+// tests can force a launch failure without a real Chromium.
+export async function runLayoutSmokeAttempt({
+  port,
+  trace,
+  markCrashed,
+  active,
+  launchPersistentContext = (profile, options) => productSmokeChromium().launchPersistentContext(profile, options),
+}) {
+  const profile = await mkdtemp(join(tmpdir(), "elastos-people-layout-"));
+  active.profile = profile;
+  let context;
+  // Chromium fires 'disconnected' for the smoke's own teardown close too;
+  // only an unplanned disconnect marks the attempt as crashed.
+  let closing = false;
+  let stopWatchingDisconnect = () => {};
+  try {
+    context = await launchPersistentContext(profile, {
+      ...productSmokeLaunchOptions(),
+      headless: true,
+      viewport: { width: 1280, height: 900 },
+    });
+    active.context = context;
+    stopWatchingDisconnect = watchBrowserDisconnect(context.browser(), markCrashed, () => closing);
+    const page = context.pages()[0] || await context.newPage();
+    page.on("crash", markCrashed);
+    await assertPhoneScenario(page, port);
+    for (const width of [375, 1280]) {
+      await runScenario(page, port, "first-run", width);
+      await runScenario(page, port, "ready-off", width);
+      await runScenario(page, port, "visible", width, trace);
+      await runScenario(page, port, "profile-failure", width);
+      await runScenario(page, port, "remove-confirmation", width, trace);
+    }
+    assert(trace.discoveryRefreshes === 2, "People smoke changed Public refresh count", trace);
+    assert(trace.discoveryToggles === 2, "People smoke changed Public toggle count", trace);
+    assert(trace.discoveryRequests === 2, "People smoke changed Public request count", trace);
+    assert(trace.profileAttempts === 4, "People smoke changed Profile attempt count", trace);
+    assert(trace.removalTargets.length === 4, "People smoke changed removal attempt count", trace);
+  } catch (error) {
+    // A crashed or hung browser cannot close cleanly; the original
+    // failure must reach the retry logic untouched.
+    closing = true;
+    stopWatchingDisconnect();
+    await context?.close().catch(() => {});
+    await rm(profile, { recursive: true, force: true }).catch(() => {});
+    active.context = null;
+    active.profile = null;
+    throw error;
+  }
+  closing = true;
+  stopWatchingDisconnect();
+  await context.close();
+  await rm(profile, { recursive: true, force: true });
+  active.context = null;
+  active.profile = null;
+}
+
 async function main() {
   const deadlineMs = smokeDeadlineMs(process.env);
   const { server, trace } = await startServer();
@@ -926,53 +992,27 @@ async function main() {
   try {
     await runWithBrowserCrashRetry(async (markCrashed) => {
       resetTrace(trace);
-      const profile = await mkdtemp(join(tmpdir(), "elastos-people-layout-"));
-      active.profile = profile;
-      const context = await chromium.launchPersistentContext(profile, {
-        ...productSmokeLaunchOptions(),
-        headless: true,
-        viewport: { width: 1280, height: 900 },
-      });
-      active.context = context;
-      try {
-        const page = context.pages()[0] || await context.newPage();
-        page.on("crash", markCrashed);
-        await assertPhoneScenario(page, port);
-        for (const width of [375, 1280]) {
-          await runScenario(page, port, "first-run", width);
-          await runScenario(page, port, "ready-off", width);
-          await runScenario(page, port, "visible", width, trace);
-          await runScenario(page, port, "profile-failure", width);
-          await runScenario(page, port, "remove-confirmation", width, trace);
-        }
-        assert(trace.discoveryRefreshes === 2, "People smoke changed Public refresh count", trace);
-        assert(trace.discoveryToggles === 2, "People smoke changed Public toggle count", trace);
-        assert(trace.discoveryRequests === 2, "People smoke changed Public request count", trace);
-        assert(trace.profileAttempts === 4, "People smoke changed Profile attempt count", trace);
-        assert(trace.removalTargets.length === 4, "People smoke changed removal attempt count", trace);
-      } catch (error) {
-        // A crashed or hung browser cannot close cleanly; the original
-        // failure must reach the retry logic untouched.
-        await context.close().catch(() => {});
-        await rm(profile, { recursive: true, force: true }).catch(() => {});
-        active.context = null;
-        active.profile = null;
-        throw error;
-      }
-      await context.close();
-      await rm(profile, { recursive: true, force: true });
-      active.context = null;
-      active.profile = null;
+      await runLayoutSmokeAttempt({ port, trace, markCrashed, active });
     });
   } finally {
     clearTimeout(deadlineTimer);
+    // The attempt teardown owns its cleanup; this sweep only catches anything
+    // that escaped it, so no half-open browser or profile survives the smoke.
+    if (active.context) await active.context.close().catch(() => {});
+    if (active.profile) rmSync(active.profile, { recursive: true, force: true });
+    active.context = null;
+    active.profile = null;
     server.closeAllConnections?.();
     server.close();
   }
   console.log(`PASS People, Profile and Public pages: first run, Public, retry, exact contact confirmation, layout; screenshots in ${SHOTS_DIR}`);
 }
 
-main().catch((error) => {
-  console.error(error.stack || error.message);
-  process.exit(1);
-});
+// Run the smoke when executed directly; importing the module (the unit tests
+// do) only exposes runLayoutSmokeAttempt.
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error(error.stack || error.message);
+    process.exit(1);
+  });
+}
