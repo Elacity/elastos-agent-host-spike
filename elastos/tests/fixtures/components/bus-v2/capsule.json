@@ -11,6 +11,12 @@
   "wit_world_sha256": "1abe7ecc6d17b55f16a46e9c0081e6c37fa4fec49bba5e3413b25b773cd24b1e",
   "execution": "component",
   "entrypoint": "bus-v2-conformance.component.wasm",
+  "asks": [
+    {
+      "resource": "elastos://conformance/bus-v2-fixture",
+      "actions": ["read"]
+    }
+  ],
   "resources": {
     "memory_mb": 16,
     "cpu_shares": 10

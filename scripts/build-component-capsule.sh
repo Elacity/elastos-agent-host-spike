@@ -17,7 +17,7 @@ CARGO_MANIFEST="$CAPSULE_DIR/Cargo.toml"
 [[ -f "$CARGO_MANIFEST" ]] || { echo "missing $CARGO_MANIFEST" >&2; exit 1; }
 [[ -f "$MANIFEST" ]] || { echo "missing $MANIFEST" >&2; exit 1; }
 
-ENTRYPOINT="$(python3 - "$MANIFEST" "$ROOT" <<'PY'
+BUILD_META="$(python3 - "$MANIFEST" "$ROOT" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -52,9 +52,12 @@ declared = manifest.get("wit_world_sha256")
 if declared != wit_hash:
     raise SystemExit(f"manifest wit_world_sha256 {declared!r} does not match {wit_hash} for {contract}")
 
-print(entrypoint)
+print(f"{entrypoint}\t{contract}")
+
 PY
 )"
+ENTRYPOINT="${BUILD_META%%$'\t'*}"
+BUS_CONTRACT="${BUILD_META#*$'\t'}"
 
 TARGET_NAME="$($CARGO_BIN metadata \
     --no-deps \
@@ -107,11 +110,15 @@ CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 [[ -f "$CORE_WASM" ]] || { echo "missing built core module $CORE_WASM" >&2; exit 1; }
 
 mkdir -p "$CAPSULE_DIR/$(dirname "$ENTRYPOINT")"
+COMPONENTIZE_ARGS=("$CORE_WASM" "$CAPSULE_DIR/$ENTRYPOINT")
+if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
+    COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
+fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" run \
     --quiet \
     --locked \
     --manifest-path "$ROOT/elastos/tools/componentize/Cargo.toml" \
-    -- "$CORE_WASM" "$CAPSULE_DIR/$ENTRYPOINT"
+    -- "${COMPONENTIZE_ARGS[@]}"
 
 python3 - "$CAPSULE_DIR/$ENTRYPOINT" "$ROOT" "$HOME" <<'PY'
 import hashlib

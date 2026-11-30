@@ -4,7 +4,7 @@
 #   test-source-gate.sh           runs every section
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,
-#                                 redteam, audit, trusted
+#                                 redteam, audit, trusted, bus-wit
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -82,6 +82,10 @@ trusted() {
   fi
 }
 
+bus_wit() {
+  node scripts/check-elastos-bus-wit.mjs
+}
+
 release() {
   node --test scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs
   python3 scripts/ci-release-policy-test.py
@@ -114,6 +118,7 @@ case "${1:-all}" in
   redteam) redteam ;;
   audit) audit ;;
   trusted) trusted ;;
-  all) product_data; prepush; product_ui; release; redteam; audit; trusted ;;
-  *) echo "usage: $0 [product-data|prepush|product-ui|release|redteam|audit|trusted]" >&2; exit 2 ;;
+  bus-wit) bus_wit ;;
+  all) product_data; prepush; product_ui; release; redteam; audit; trusted; bus_wit ;;
+  *) echo "usage: $0 [product-data|prepush|product-ui|release|redteam|audit|trusted|bus-wit]" >&2; exit 2 ;;
 esac

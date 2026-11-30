@@ -680,6 +680,31 @@ async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_ins
     .await
     .expect("the fixture resident stays up");
     assert_eq!(running.session_id, handle.id.as_str());
+
+    // The guest's hostcall sweep exercises the authority path: its capability
+    // ask reaches the bridge while the resident runs unsealed under its asks.
+    // Wait for that record before stopping, so the ordering is deterministic,
+    // then hold every recorded call to the ceiling the manifest declares.
+    let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let calls = home.calls();
+            if !calls.is_empty() {
+                break calls;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the guest's capability ask reaches the bridge");
+    for (_, _, ceiling) in &recorded {
+        assert_eq!(
+            ceiling.clone(),
+            Some(vec![
+                "elastos://conformance/bus-v2-fixture [read]".to_string()
+            ])
+        );
+    }
+
     let ended = home
         .runtime
         .stop_capsule_by_id(handle.id.as_str())
@@ -689,15 +714,28 @@ async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_ins
     assert_eq!(ended.status, crate::runtime::CAPSULE_STOPPED);
     assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
 
-    // The signed install path: a trusted signer stages the same folder, the
-    // walk admits its manifest as a program, and the CID start is refused by
-    // name because a resident starts from Home, not from a CID.
+    // The signed install path: a trusted signer stages the manifest and the
+    // component alone (the fixture folder also carries the guest sources, and
+    // the walk budget counts every file it holds), the walk admits its
+    // manifest as a program, and the CID start is refused by name because a
+    // resident starts from Home, not from a CID.
     home.trust(&[&publisher]).await;
     use elastos_bundle_identity::checked_bundle_within as walk;
-    let walked = walk(&folder, BUNDLE_WALK_BUDGET).unwrap();
+    let install = tempfile::tempdir().unwrap();
+    fs::copy(
+        folder.join("capsule.json"),
+        install.path().join("capsule.json"),
+    )
+    .unwrap();
+    fs::copy(
+        folder.join("bus-v2-conformance.component.wasm"),
+        install.path().join("bus-v2-conformance.component.wasm"),
+    )
+    .unwrap();
+    let walked = walk(install.path(), BUNDLE_WALK_BUDGET).unwrap();
     let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
     assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
-    let cid = home.stage(&folder, &publisher).await;
+    let cid = home.stage(install.path(), &publisher).await;
     let refusal = home.run(&cid, None).await.unwrap_err();
     assert_eq!(refusal.code(), "bundle_start_failed");
     let named = format!(
@@ -705,7 +743,11 @@ async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_ins
         crate::runtime::BOUNDED_V2_REFUSAL
     );
     assert_eq!(refusal.to_string(), named);
-    assert!(home.calls().is_empty());
+    assert_eq!(
+        home.calls().len(),
+        recorded.len(),
+        "the refusal starts no resident, so the bridge sees nothing new"
+    );
 }
 
 /// KT3 b. A v2 component whose WIT hash is wrong, missing or upper case is
