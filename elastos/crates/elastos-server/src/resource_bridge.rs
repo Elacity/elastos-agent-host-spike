@@ -636,17 +636,27 @@ fn plan_park_waiting_homes() -> &'static Mutex<HashMap<PathBuf, usize>> {
     WAITING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The park loop is inside its condition wait for this Home.
-#[cfg(unix)]
 #[cfg(test)]
-pub(crate) fn plan_park_is_waiting(home: &Path) -> bool {
-    plan_park_waiting_homes()
+static PLAN_PARK_WAITING_CV: Condvar = Condvar::new();
+
+/// Wait until the park loop is inside its condition wait for this Home. The
+/// limit only bounds a hang; the wait ends on the park itself.
+#[cfg(all(test, unix))]
+pub(crate) fn wait_for_plan_park(home: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let mut homes = plan_park_waiting_homes()
         .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(home)
-        .copied()
-        .unwrap_or(0)
-        > 0
+        .unwrap_or_else(|err| err.into_inner());
+    while homes.get(home).copied().unwrap_or(0) == 0 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        homes = PLAN_PARK_WAITING_CV
+            .wait_timeout(homes, remaining)
+            .unwrap_or_else(|err| err.into_inner())
+            .0;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -656,6 +666,7 @@ fn set_plan_park_waiting(home: &Path, waiting: bool) {
         .unwrap_or_else(|err| err.into_inner());
     if waiting {
         *homes.entry(home.to_path_buf()).or_insert(0) += 1;
+        PLAN_PARK_WAITING_CV.notify_all();
         return;
     }
     let left = homes.get(home).copied().unwrap_or(0).saturating_sub(1);
