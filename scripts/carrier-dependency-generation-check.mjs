@@ -112,7 +112,7 @@ function inspectGraph(manifestPath, graphName) {
     ["iroh-mdns-address-lookup", ["0.4.0"]],
     ["distributed-topic-tracker", ["0.3.6"]],
     ["hickory-proto", ["0.26.2"]],
-    ["hickory-resolver", ["0.26.1"]],
+    ["hickory-resolver", ["0.26.2"]],
     ["ed25519-dalek", ["3.0.0"]],
     ["curve25519-dalek", ["5.1.0"]],
     ["crossbeam-epoch", ["0.9.20"]],
