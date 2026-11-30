@@ -5,6 +5,10 @@
 // `--only u3-create` is the create proof. It does not start a guest.
 // POST /api/apps/system/agents/launch is the full journey's route, after
 // enable, create, activate, and passkey step-up operation agent.start.
+// A15R_UNIT_TEST_BIN optionally points at a prebuilt elastos-server test
+// binary (cargo test -p elastos-server --lib --features prototype-agents).
+// When it is an existing executable, the unit row runs it with the same test
+// filter instead of cargo test, so a cold compile cannot time the row out.
 
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -23,6 +27,7 @@ import {
   elastosSubcommand,
   executableInsideHome,
   gitPorcelain,
+  fullModeNotice,
   guestCapsuleCount,
   headlessShellRevision,
   homeProcessEnv,
@@ -32,9 +37,11 @@ import {
   noGuestProof,
   packageVersion,
   pageFolderProof,
+  resolveUnitRowCommand,
   playwrightPin,
-  redactDidAndAddress,
+  unitRowFailureReason,
   redactInstall,
+  redactDidAndAddress,
   removeStaleReceipt,
   throwawayAllowed,
 } from "./a15r-installed-journey-proof.mjs";
@@ -1413,28 +1420,39 @@ function gitFields() {
 function coveredByUnitRow() {
   const row = "a_panicking_host_call_leaves_the_session_and_home_up";
   const mid = "a_stop_while_the_effect_is_held";
-  const args = [
-    "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
-    "--offline", "--locked", "--", row, mid,
-  ];
-  const cwd = path.join(root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "elastos");
-  const result = spawnSync("cargo", args, {
-    cwd,
+  const repoRoot = root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const cmd = resolveUnitRowCommand(process.env, repoRoot, [row, mid]);
+  if (!cmd.ok) {
+    return {
+      row,
+      command: cmd.bin,
+      source_commit: process.env.A15R_SOURCE_COMMIT || "",
+      result: "fail",
+      reason: cmd.reason,
+      output: cmd.reason,
+      "mid-step stop covered by a unit row, not installed": mid,
+      "installed rows that hold a step the gateway awaits": "stop_while_an_ask_waits, home_restart_history",
+      "host-call panic on the installed Home": "not run: a release build has no panic switch",
+    };
+  }
+  const result = spawnSync(cmd.bin, cmd.args, {
+    cwd: cmd.cwd,
     env: {
       ...process.env,
       CARGO_NET_OFFLINE: "1",
-      CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(path.dirname(cwd), "target-build"),
+      CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(repoRoot, "target-build"),
     },
     encoding: "utf8",
     timeout: 600000,
   });
   const output = `${result.stdout || ""}\n${result.stderr || ""}`.slice(-6000);
-  const passed = result.status === 0 && output.includes(`${row} ... ok`) && output.includes(`${mid} ... ok`);
+  const reason = unitRowFailureReason(result, output, [row, mid]);
   return {
     row,
-    command: `cargo ${args.join(" ")}`,
+    command: `${cmd.bin} ${cmd.args.join(" ")}`,
     source_commit: process.env.A15R_SOURCE_COMMIT || "",
-    result: passed ? "pass" : "fail",
+    result: reason === "" ? "pass" : "fail",
+    reason,
     output,
     "mid-step stop covered by a unit row, not installed": mid,
     "installed rows that hold a step the gateway awaits": "stop_while_an_ask_waits, home_restart_history",
@@ -1453,7 +1471,7 @@ function writeReceipt() {
   const receipt = {
     mode: "full",
     proof: proved,
-    notice: proved ? "" : FULL_MODE_NOTICE,
+    notice: proved ? "" : fullModeNotice({ assertions, unitRow, agentsInGatewayOk: true, stopped }),
     model: "offer:fixture",
     route: "POST /api/apps/system/agents/launch",
     step_up_operation: "agent.start",
@@ -1908,7 +1926,7 @@ async function main() {
   // all, and it lands with no Stop in its way. Stop races a second step,
   // agent B's, after this step's rows.
   try {
-    const approved = await pageInboxPost(state.card.action_id, "step_up_approve", 120000);
+    const approved = await pageInboxPost(state.card.action_id, "step_up_approve", 120000, { before: "plan-card", after: "plan-approved" });
     state.approveBody = approved.body;
     keep("step_up_approve", approved.status === 200 && Boolean(state.approveBody), approved.text.slice(0, 300));
   } catch (error) {
@@ -2699,13 +2717,54 @@ async function openInboxRail(failName) {
   return inboxFrame();
 }
 
-async function pageInboxPost(actionId, failName, timeout = 60000) {
+// Inbox rail screenshots. The rail must be open and the desktop layout is
+// already 1280x800 when this runs. Switching form factors closes every open
+// shell layer, so the rail is reopened for the phone shot and left closed
+// for the desktop layout at the end; the caller reopens it if needed.
+async function shotInbox(name, failName, waitForActionId = "") {
+  const dir = path.join(out, "screenshots");
+  fs.mkdirSync(dir, { recursive: true });
+  const rail = shellFrame().locator("#inbox-rail");
+  const take = async (label, file) => {
+    try {
+      await adminPage.screenshot({ path: file });
+      screenshots.push({ name: `${name}-${label}`, status: "taken", path: file });
+    } catch (error) {
+      screenshots.push({ name: `${name}-${label}`, status: "skipped", detail: clip(String(error)) });
+    }
+  };
+  await take("desktop", path.join(dir, `${name}-desktop.png`));
+  await adminPage.setViewportSize({ width: 390, height: 844 }).catch(() => {});
+  await rail.waitFor({ state: "hidden", timeout: 1000 }).catch(() => {});
   const inbox = await openInboxRail(failName);
-  const button = inbox.locator(`[data-action-id="${actionId}"]`);
+  if (waitForActionId) {
+    await inbox.locator(`[data-action-id="${waitForActionId}"]`).first()
+      .waitFor({ state: "visible", timeout: 10000 }).catch(() => {});
+  }
+  await take("phone", path.join(dir, `${name}-phone.png`));
+  await adminPage.setViewportSize({ width: 1280, height: 800 }).catch(() => {});
+  await rail.waitFor({ state: "hidden", timeout: 1000 }).catch(() => {});
+}
+
+async function pageInboxPost(actionId, failName, timeout = 60000, shots = null) {
+  let inbox = await openInboxRail(failName);
+  let button = inbox.locator(`[data-action-id="${actionId}"]`);
   try {
     await button.first().waitFor({ state: "visible", timeout: 90000 });
   } catch (error) {
     halt(failName, `${actionId} was not on the Inbox page: ${error.message}`);
+  }
+  if (shots?.before) {
+    // The rail is open on the desktop layout: capture the card, then reopen
+    // the rail that the form-factor switch closed.
+    await shotInbox(shots.before, failName, actionId);
+    inbox = await openInboxRail(failName);
+    button = inbox.locator(`[data-action-id="${actionId}"]`);
+    try {
+      await button.first().waitFor({ state: "visible", timeout: 90000 });
+    } catch (error) {
+      halt(failName, `${actionId} was not on the Inbox page after the screenshots: ${error.message}`);
+    }
   }
   const pending = adminPage.waitForResponse((response) => (
     response.request().method() === "POST"
@@ -2717,6 +2776,12 @@ async function pageInboxPost(actionId, failName, timeout = 60000) {
   let body = null;
   try { body = JSON.parse(response.request().postData() || ""); } catch { body = null; }
   const result = await readBrowserResponse(response);
+  if (shots?.after) {
+    // approveAgentPlan reloads the inbox after the POST answers; wait until
+    // the pending card is gone so the shot shows the post-approval inbox.
+    await button.first().waitFor({ state: "detached", timeout: 15000 }).catch(() => {});
+    await shotInbox(shots.after, failName);
+  }
   return { ...result, body };
 }
 
@@ -3407,7 +3472,9 @@ function shellFailReceipt() {
   const receipt = {
     mode: "full",
     proof: false,
-    notice: FULL_MODE_NOTICE,
+    notice: reason.includes("agents-in-gateway")
+      ? FULL_MODE_NOTICE
+      : `Full mode failed at ${failed || "setup"}: ${clip(reason)}`,
     route: "POST /api/apps/system/agents/launch",
     step_up_operation: "agent.start",
     plan_step_up_operation: "agent_plan.approve",
@@ -3580,9 +3647,9 @@ if (invokedDirectly()) {
   } else {
     const full = process.env.A15R_ONLY !== "u3-create";
     if (full) {
-      console.log(FULL_MODE_NOTICE);
       const detected = readAgentsInGateway();
       if (!detected.ok) {
+        console.log(FULL_MODE_NOTICE);
         console.error(detected.reason);
         process.exit(2);
       }

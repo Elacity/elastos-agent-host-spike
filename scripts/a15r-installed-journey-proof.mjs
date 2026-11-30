@@ -400,6 +400,87 @@ function linuxOwnsListener(pid, port) {
 
 export const FULL_MODE_NOTICE = "Full mode needs the agents-in-gateway change. It is not proof of anything until that change is in the gateway.";
 
+// Why the installed-journey unit row failed, from the spawn result and the
+// tail of its output. An empty string means every expected row passed.
+export function unitRowFailureReason(result, output, expectedRows) {
+  if (result?.error?.code === "ETIMEDOUT") return "timed out";
+  if (result?.error) return String(result.error.message || result.error.code);
+  if (result?.signal) return `killed by signal ${result.signal}`;
+  if (result?.status !== 0) {
+    const reason = `exit status ${result?.status ?? "unknown"}`;
+    const failedLine = String(output || "").split("\n").find((line) => line.includes("FAILED"));
+    return failedLine ? `${reason}: ${failedLine.trim()}` : reason;
+  }
+  const rows = Array.isArray(expectedRows) ? expectedRows : [];
+  const missing = rows.filter((name) => !String(output || "").includes(`${name} ... ok`));
+  if (missing.length > 0) return `missing passing test rows: ${missing.join(", ")}`;
+  return "";
+}
+
+// The unit row normally compiles with cargo test. A15R_UNIT_TEST_BIN points
+// at an already built elastos-server test binary so a cold compile cannot
+// time the row out. An unusable value fails closed; a silent fallback to
+// cargo test could hide a stale binary behind a pass.
+export function resolveUnitRowCommand(env, repoRoot, expectedRows) {
+  const rows = Array.isArray(expectedRows) ? expectedRows : [];
+  const raw = String(env?.A15R_UNIT_TEST_BIN || "").trim();
+  if (raw === "") {
+    return {
+      ok: true,
+      mode: "cargo",
+      bin: "cargo",
+      args: [
+        "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
+        "--offline", "--locked", "--", ...rows,
+      ],
+      cwd: path.join(repoRoot, "elastos"),
+      reason: "",
+    };
+  }
+  const resolved = path.resolve(raw);
+  const crateDir = path.join(repoRoot, "elastos", "crates", "elastos-server");
+  try {
+    if (!fs.statSync(resolved).isFile()) throw new Error("not a file");
+    fs.accessSync(resolved, fs.constants.X_OK);
+  } catch {
+    return {
+      ok: false,
+      mode: "prebuilt",
+      bin: raw,
+      args: [...rows],
+      cwd: "",
+      reason: `A15R_UNIT_TEST_BIN is not an existing executable: ${raw}`,
+    };
+  }
+  return {
+    ok: true,
+    mode: "prebuilt",
+    bin: resolved,
+    args: [...rows],
+    cwd: fs.existsSync(crateDir) ? crateDir : path.join(repoRoot, "elastos"),
+    reason: "",
+  };
+}
+
+// The receipt notice names the real cause. The agents-in-gateway notice is
+// only right when that gate is the failure; a unit row failure says so.
+export function fullModeNotice({ assertions = [], unitRow = null, agentsInGatewayOk = true, stopped = "" } = {}) {
+  if (!agentsInGatewayOk) return FULL_MODE_NOTICE;
+  const list = Array.isArray(assertions) ? assertions : [];
+  const failed = list.filter((item) => item?.status === "fail").map((item) => item.name);
+  const unreached = list.filter((item) => item?.status === "not reached").map((item) => item.name);
+  const unitFailed = Boolean(unitRow && unitRow.result !== "pass");
+  const unitPart = unitFailed && unitRow?.reason ? `: ${unitRow.reason}` : "";
+  if (failed.length === 0 && unreached.length === 0) {
+    if (!unitFailed) return "";
+    return `Full mode ran and installed assertions passed, but the unit row failed${unitPart}.`;
+  }
+  const firstFailure = failed.length > 0 ? failed.join(", ") : unreached[0];
+  const stoppedPart = stopped ? ` (${stopped})` : "";
+  const unitTail = unitFailed ? `; unit row also failed${unitPart}` : "";
+  return `Full mode failed at ${firstFailure}${stoppedPart}${unitTail}.`;
+}
+
 // The installed path contains a space (Application Support). Splitting the
 // command on whitespace would read that space as the subcommand.
 export function elastosSubcommand(command, binaries) {

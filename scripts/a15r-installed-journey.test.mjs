@@ -56,6 +56,7 @@ import {
   gatewayOwnsListener,
   carrierConfigOk,
   elastosSubcommand,
+  fullModeNotice,
   executableInsideHome,
   FULL_MODE_NOTICE,
   gitTreeHash,
@@ -66,9 +67,11 @@ import {
   pageFolderProof,
   playwrightPin,
   redactDidAndAddress,
-  redactInstall,
+  resolveUnitRowCommand,
   removeStaleReceipt,
+  redactInstall,
   throwawayAllowed,
+  unitRowFailureReason,
 } from "./a15r-installed-journey-proof.mjs";
 
 const agentA = "agent:v2:" + "a".repeat(32);
@@ -632,6 +635,84 @@ test("full mode notice names the missing agents-in-gateway route", () => {
   assert.equal(blocked.test(sentence), false);
   const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/inbox.js", import.meta.url), "utf8");
   assert.match(inbox, /text\.startsWith\("Nothing ran\."\)/);
+});
+
+test("full mode notice reports the real cause", () => {
+  const pass = (name) => ({ name, status: "pass", detail: "" });
+  assert.equal(fullModeNotice({ assertions: [pass("step_up_approve")], unitRow: { result: "pass" } }), "");
+  assert.equal(
+    fullModeNotice({ assertions: [pass("step_up_approve")], unitRow: { result: "pass" }, agentsInGatewayOk: false }),
+    FULL_MODE_NOTICE,
+  );
+  const unitOnly = fullModeNotice({
+    assertions: [pass("step_up_approve")],
+    unitRow: { result: "fail", reason: "timed out" },
+  });
+  assert.match(unitOnly, /unit row failed/);
+  assert.match(unitOnly, /timed out/);
+  assert.doesNotMatch(unitOnly, /agents-in-gateway/);
+  const assertionFail = fullModeNotice({
+    assertions: [{ name: "u3_agent_created", status: "fail", detail: "" }],
+    unitRow: { result: "pass" },
+  });
+  assert.match(assertionFail, /u3_agent_created/);
+  const withStopped = fullModeNotice({
+    assertions: [{ name: "u3_agent_started", status: "not reached", detail: "" }],
+    unitRow: null,
+    stopped: "home stopped",
+  });
+  assert.match(withStopped, /u3_agent_started/);
+  assert.match(withStopped, /home stopped/);
+});
+
+test("unit row failure reason names the cause", () => {
+  assert.equal(unitRowFailureReason({ error: { code: "ETIMEDOUT" } }, "", ["row"]), "timed out");
+  assert.equal(unitRowFailureReason({ error: { message: "spawn failed" } }, "", ["row"]), "spawn failed");
+  assert.equal(unitRowFailureReason({ signal: "SIGKILL", status: null }, "", ["row"]), "killed by signal SIGKILL");
+  assert.match(unitRowFailureReason({ status: 1 }, "test row ... FAILED\n", ["row"]), /exit status 1/);
+  assert.match(unitRowFailureReason({ status: 1 }, "test row ... FAILED\n", ["row"]), /FAILED/);
+  assert.equal(unitRowFailureReason({ status: 0 }, "test row ... ok\nmid ... ok\n", ["row", "mid"]), "");
+  assert.equal(
+    unitRowFailureReason({ status: 0 }, "test row ... ok\n", ["row", "mid"]),
+    "missing passing test rows: mid",
+  );
+});
+
+test("unit row command honours A15R_UNIT_TEST_BIN", () => {
+  const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+  const rows = ["row_one", "row_two"];
+  const cargo = resolveUnitRowCommand({}, repoRoot, rows);
+  assert.equal(cargo.ok, true);
+  assert.equal(cargo.mode, "cargo");
+  assert.equal(cargo.bin, "cargo");
+  assert.deepEqual(cargo.args, [
+    "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
+    "--offline", "--locked", "--", ...rows,
+  ]);
+  assert.equal(cargo.cwd, path.join(repoRoot, "elastos"));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a15r-unit-bin-"));
+  try {
+    const bin = path.join(dir, "fake-test-bin");
+    fs.writeFileSync(bin, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(bin, 0o755);
+    const prebuilt = resolveUnitRowCommand({ A15R_UNIT_TEST_BIN: bin }, repoRoot, rows);
+    assert.equal(prebuilt.ok, true, prebuilt.reason);
+    assert.equal(prebuilt.mode, "prebuilt");
+    assert.equal(prebuilt.bin, path.resolve(bin));
+    assert.deepEqual(prebuilt.args, rows);
+
+    const missing = resolveUnitRowCommand({ A15R_UNIT_TEST_BIN: path.join(dir, "nope") }, repoRoot, rows);
+    assert.equal(missing.ok, false);
+    assert.match(missing.reason, /A15R_UNIT_TEST_BIN/);
+
+    const plain = path.join(dir, "plain.txt");
+    fs.writeFileSync(plain, "x");
+    const notExecutable = resolveUnitRowCommand({ A15R_UNIT_TEST_BIN: plain }, repoRoot, rows);
+    assert.equal(notExecutable.ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the gateway pid owns the listening port", async () => {
