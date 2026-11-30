@@ -648,6 +648,66 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
     );
 }
 
+/// KT3 c. The built Bus v2 fixture goes through both resident paths. As an
+/// unsigned dev-mode folder start it runs and stops cleanly; as a signed
+/// bundle it is admitted by its manifest and its CID start is then refused
+/// by the one named refusal of a resident.
+#[tokio::test]
+async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_install() {
+    let publisher = key(44);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/bus-v2");
+
+    // The resident path: dev mode admits the unsigned folder, the guest
+    // drains its event stream, and a user stop ends it cleanly.
+    home.admit(&[&publisher], true).await;
+    let handle = home
+        .runtime
+        .run_local(&folder, Vec::new())
+        .await
+        .expect("the built v2 fixture starts from its folder");
+    let running = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                if entry.status == crate::runtime::CAPSULE_RUNNING {
+                    return entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fixture resident stays up");
+    assert_eq!(running.session_id, handle.id.as_str());
+    let ended = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+
+    // The signed install path: a trusted signer stages the same folder, the
+    // walk admits its manifest as a program, and the CID start is refused by
+    // name because a resident starts from Home, not from a CID.
+    home.trust(&[&publisher]).await;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let walked = walk(&folder, BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
+    let cid = home.stage(&folder, &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_start_failed");
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
+    assert!(home.calls().is_empty());
+}
+
 /// KT3 b. A v2 component whose WIT hash is wrong, missing or upper case is
 /// refused where that rule lives, `manifest.validate()`, which the walk of a
 /// start by CID runs: by the walk's existing code and the manifest's own
