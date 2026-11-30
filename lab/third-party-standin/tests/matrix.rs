@@ -10,6 +10,11 @@
 //! The lab therefore proves nothing about the server's capability gate.
 
 mod common;
+mod provider_claims_tests {
+    pub use super::common::scheme_mutation_sites;
+}
+#[path = "../../../elastos/crates/elastos-server/src/provider_claims.rs"]
+mod provider_claims;
 
 use std::sync::Arc;
 
@@ -20,10 +25,9 @@ use serde_json::Value;
 use common::{
     action_variant_counts, answer, app_name, assert_base58_vectors, call_inventory,
     call_with_last_arg, calls_in_functions, const_expression, field_reads, ident_inventory,
-    item_body, join, load_manifest, manifest_struct_fields, provides_readers,
-    register_signature_returns_nothing, registration_sites, repo_call_inventory, scheme,
-    server_file, sites_json, user_approval_method, validate_fns_mention, verify_signed,
-    walk_text_files, MarkerProvider,
+    item_body, join, load_manifest, manifest_struct_fields, provides_readers, registration_sites,
+    repo_call_inventory, scheme, server_file, sites_json, user_approval_method,
+    validate_fns_mention, verify_signed, walk_text_files, MarkerProvider,
 };
 
 fn rows_table() -> Value {
@@ -168,10 +172,7 @@ async fn hook1_provider_scheme_from_manifest_is_missing_today() {
     let manifest = load_manifest("provider");
     manifest.validate().expect("provider manifest");
     let registry_src = server_file("elastos/crates/elastos-runtime/src/provider/registry.rs");
-    let register_sig = join(&[
-        "pub async fn register(&self, provider: Arc<dyn ",
-        "Provider>)",
-    ]);
+    let register_sig = join(&["provider: Arc<dyn ", "Provider>"]);
     assert!(
         registry_src.contains(&register_sig),
         "register takes a provider value, not a manifest"
@@ -203,8 +204,8 @@ fn hook1_registration_and_provides_sites_are_the_known_set_today() {
     let registrations = registration_sites();
     assert!(
         registrations.iter().any(|site| {
-            site.file.ends_with("server_infra.rs")
-                && site.function == "register_content_plane"
+            site.file.ends_with("provider_claims.rs")
+                && site.function == "register_builtin"
                 && site.label == join(&["reg", "ister"])
                 && site.count == 1
         }),
@@ -221,45 +222,55 @@ fn hook1_registration_and_provides_sites_are_the_known_set_today() {
     expect_sites("provides_readers", sites_json(&readers));
 }
 
-/// H1b. Duplicate scheme registration. Lane: B3.
-///
-/// The row is OPEN. `ProviderRegistry::register` replaces a scheme a
-/// built-in already holds. The built-in content provider registers the
-/// scheme `content` through this function (`server_infra.rs`
-/// `register_content_plane`). `register_sub_provider` already refuses a
-/// second name. This path is not reachable by a third party today, because
-/// no manifest registration path exists. The row is here so that path cannot
-/// be added without the refusal.
-///
-/// Wanted: the second registration is refused and the first provider still
-/// answers.
+/// H1b. A duplicate claim is refused by scheme and preserves the first answer.
+/// This guard alone leaves the P2-10 install and run journey open.
 #[tokio::test]
-async fn hook1b_duplicate_scheme_registration_replaces_the_first_today() {
-    let registry_src = server_file("elastos/crates/elastos-runtime/src/provider/registry.rs");
-    assert!(
-        register_signature_returns_nothing(&registry_src),
-        "register returns nothing, so it cannot refuse a second call"
-    );
+async fn hook1b_duplicate_scheme_registration_is_refused() {
     let registry = ProviderRegistry::new();
-    let first = Arc::new(MarkerProvider {
-        scheme: "content",
-        marker: "first-holder",
-    });
-    let second = Arc::new(MarkerProvider {
-        scheme: "content",
-        marker: "second-holder",
-    });
-    registry.register(first).await;
-    registry.register(second).await;
+    registry
+        .register(
+            "first",
+            Arc::new(MarkerProvider {
+                scheme: "content",
+                marker: "first-holder",
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+    let error = registry
+        .register(
+            "second",
+            Arc::new(MarkerProvider {
+                scheme: "content",
+                marker: "second-holder",
+            }),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("content"));
     let response = registry
         .route("content://kept", "lab-caller", ResourceAction::Read, None)
         .await
-        .expect("the scheme still has a provider");
-    assert_eq!(
-        answer(response),
-        b"second-holder",
-        "OPEN: register replaces the first provider"
-    );
+        .unwrap();
+    assert_eq!(answer(response), b"first-holder");
+}
+
+#[test]
+fn provider_claims_are_the_only_scheme_mutation_callers() {
+    let sites: Vec<_> = registration_sites()
+        .into_iter()
+        .filter(|site| site.label == "register")
+        .collect();
+    for site in sites {
+        assert!(
+            site.file.ends_with("provider_claims.rs")
+                || site.file.ends_with("provider_host.rs")
+                || site.file.ends_with("ipfs.rs"),
+            "unexpected registration: {site:?}"
+        );
+    }
 }
 
 /// H2. Wallet bridge for an app that is not the Browser.
@@ -661,26 +672,15 @@ async fn p2_10_matrix_wanted() {
     red.push("H1 wanted: registered from the verified manifest only after user approval bound to the bundle CID, and an undeclared operation is refused: no API yet");
 
     let duplicate = ProviderRegistry::new();
+    let marker = Arc::new(MarkerProvider {
+        scheme: "content",
+        marker: "first-holder",
+    });
     duplicate
-        .register(Arc::new(MarkerProvider {
-            scheme: "content",
-            marker: "first-holder",
-        }))
-        .await;
-    duplicate
-        .register(Arc::new(MarkerProvider {
-            scheme: "content",
-            marker: "second-holder",
-        }))
-        .await;
-    let registry_src = server_file("elastos/crates/elastos-runtime/src/provider/registry.rs");
-    if register_signature_returns_nothing(&registry_src) {
-        red.push(
-            "H1b wanted: the second registration is refused: no API yet (register returns nothing)",
-        );
-    } else {
-        red.push("H1b wanted: the second registration is refused: register can return a value, so assert that refusal; this row stays red until that assertion is written");
-    }
+        .register("first", marker.clone(), false)
+        .await
+        .unwrap();
+    assert!(duplicate.register("second", marker, false).await.is_err());
 
     red.push("H2 wanted: an app that is not the Browser may use the wallet bridge: no API yet");
     red.push("H3 wanted: the Runtime answers only the methods and chains the app declares, with a log range cap, and without the Browser internet consent: no API yet");

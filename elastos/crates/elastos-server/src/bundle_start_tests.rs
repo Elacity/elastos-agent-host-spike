@@ -249,7 +249,9 @@ impl RealBridge {
         let pending = Arc::new(PendingRequestStore::new(audit_log.clone()));
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,

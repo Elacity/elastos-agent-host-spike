@@ -6,6 +6,7 @@
 //!
 //! crosvm is the sole VM backend. No fallback — KVM is required.
 
+use crate::provider_claims::{self, ClaimOwner};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -72,6 +73,7 @@ struct RunningCapsule {
     vsock_cid: u32,
     started_at: std::time::Instant,
     provider_route: Option<ProviderRoute>,
+    claim_owner: ClaimOwner,
     backend: CapsuleBackend,
 }
 
@@ -531,153 +533,49 @@ impl Supervisor {
 
     async fn register_provider_route(
         &self,
-        capsule_name: &str,
+        owner: &ClaimOwner,
         provides: Option<&str>,
-        guest_ip: &str,
-        init_config: serde_json::Value,
-    ) -> Option<ProviderRoute> {
+        make_provider: impl FnOnce(String) -> Arc<dyn elastos_runtime::provider::Provider>,
+    ) -> Result<Option<ProviderRoute>> {
         if !vm_provider_bridge_enabled() {
-            return None;
+            return Ok(None);
         }
-        let registry = match &self.provider_registry {
-            Some(r) => r,
-            None => return None,
+        let Some(registry) = &self.provider_registry else {
+            return Ok(None);
         };
-        let provides = match provides {
-            Some(p) => p,
-            None => return None,
+        let Some(route) = provides.and_then(Self::parse_provider_route_from_provides) else {
+            return Ok(None);
         };
-        let route = match Self::parse_provider_route_from_provides(provides) {
-            Some(s) => s,
-            None => return None,
+        let scheme = match &route {
+            ProviderRoute::SubProvider(s) | ProviderRoute::Scheme(s) => s.clone(),
         };
-        let provider_scheme = match &route {
-            ProviderRoute::SubProvider(sub) => sub.clone(),
-            ProviderRoute::Scheme(scheme) => scheme.clone(),
-        };
-
-        let provider: Arc<dyn elastos_runtime::provider::Provider> =
-            Arc::new(VmCapsuleProvider::new(
-                provider_scheme,
-                guest_ip.to_string(),
-                VM_PROVIDER_PORT,
-                init_config,
-            ));
-
-        match route.clone() {
+        let provider = make_provider(scheme);
+        match &route {
             ProviderRoute::SubProvider(sub) => {
-                match registry.register_sub_provider(&sub, provider).await {
-                    Ok(_) => {
-                        tracing::info!(
-                        "Registered VM sub-provider route elastos://{}/... -> capsule '{}' (guest={}, port={})",
-                        sub,
-                        capsule_name,
-                        guest_ip,
-                        VM_PROVIDER_PORT
-                    );
-                        Some(ProviderRoute::SubProvider(sub))
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to register VM provider route for '{}' ({}): {}",
-                            capsule_name,
-                            provides,
-                            e
-                        );
-                        None
-                    }
-                }
+                registry.register_sub_provider(sub, provider).await?
             }
-            ProviderRoute::Scheme(scheme) => {
-                registry.register(provider).await;
-                tracing::info!(
-                    "Registered VM provider route {}://... -> capsule '{}' (guest={}, port={})",
-                    scheme,
-                    capsule_name,
-                    guest_ip,
-                    VM_PROVIDER_PORT
-                );
-                Some(ProviderRoute::Scheme(scheme))
+            ProviderRoute::Scheme(_) => {
+                provider_claims::register_capsule(registry, owner, provider).await?
             }
         }
+        Ok(Some(route))
     }
 
-    async fn register_carrier_service_route(
+    async fn unregister_provider_route(
         &self,
-        capsule_name: &str,
-        provides: Option<&str>,
-        binary_path: &Path,
-        env_vars: Vec<(String, String)>,
-        init_config: serde_json::Value,
-    ) -> Option<ProviderRoute> {
-        if !vm_provider_bridge_enabled() {
-            return None;
-        }
-        let registry = self.provider_registry.as_ref()?;
-        let provides = provides?;
-        let route = Self::parse_provider_route_from_provides(provides)?;
-        let provider_scheme = match &route {
-            ProviderRoute::SubProvider(sub) => sub.clone(),
-            ProviderRoute::Scheme(scheme) => scheme.clone(),
-        };
-
-        let provider: Arc<dyn elastos_runtime::provider::Provider> =
-            Arc::new(CarrierServiceProvider::new(
-                provider_scheme,
-                binary_path.display().to_string(),
-                env_vars,
-                init_config,
-            ));
-
-        match route.clone() {
-            ProviderRoute::SubProvider(sub) => {
-                match registry.register_sub_provider(&sub, provider).await {
-                    Ok(_) => {
-                        tracing::info!(
-                            "Registered carrier service route elastos://{}/... -> '{}' (binary={})",
-                            sub,
-                            capsule_name,
-                            binary_path.display()
-                        );
-                        Some(ProviderRoute::SubProvider(sub))
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to register carrier service route for '{}' ({}): {}",
-                            capsule_name,
-                            provides,
-                            e
-                        );
-                        None
-                    }
-                }
-            }
-            ProviderRoute::Scheme(scheme) => {
-                registry.register(provider).await;
-                tracing::info!(
-                    "Registered carrier service route {}://... -> '{}' (binary={})",
-                    scheme,
-                    capsule_name,
-                    binary_path.display()
-                );
-                Some(ProviderRoute::Scheme(scheme))
-            }
-        }
-    }
-
-    async fn unregister_provider_route(&self, route: &ProviderRoute) -> Result<()> {
+        owner: &ClaimOwner,
+        route: &ProviderRoute,
+    ) -> Result<()> {
         let Some(registry) = &self.provider_registry else {
             return Ok(());
         };
         match route {
-            ProviderRoute::SubProvider(sub) => {
-                registry
-                    .unregister_sub_provider(sub)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("sub-provider unregister failed: {error}"))?;
-            }
+            ProviderRoute::SubProvider(sub) => registry
+                .unregister_sub_provider(sub)
+                .await
+                .context("sub-provider unregister failed")?,
             ProviderRoute::Scheme(scheme) => {
-                registry.unregister(scheme).await;
+                provider_claims::unregister(registry, owner, scheme).await?
             }
         }
         Ok(())
@@ -710,7 +608,10 @@ impl Supervisor {
 
         for (handle, capsule) in dead {
             if let Some(route) = capsule.provider_route.as_ref() {
-                if let Err(error) = self.unregister_provider_route(route).await {
+                if let Err(error) = self
+                    .unregister_provider_route(&capsule.claim_owner, route)
+                    .await
+                {
                     let mut running = self.running.write().await;
                     running.insert(handle, capsule);
                     return Err(error);
@@ -1172,11 +1073,30 @@ impl Supervisor {
             name, handle, cid
         );
 
+        let claim_owner = ClaimOwner::Capsule {
+            name: name.to_string(),
+            signer_did: None,
+        };
         // Register provider route using guest IP (TCP bridge over TAP)
         let provider_route =
             if let Some(guest_ip) = vm.config.network.as_ref().map(|n| n.guest_ip.clone()) {
-                self.register_provider_route(name, provides.as_deref(), &guest_ip, guest_payload)
+                match self
+                    .register_provider_route(&claim_owner, provides.as_deref(), |scheme| {
+                        Arc::new(VmCapsuleProvider::new(
+                            scheme,
+                            guest_ip,
+                            VM_PROVIDER_PORT,
+                            guest_payload,
+                        ))
+                    })
                     .await
+                {
+                    Ok(route) => route,
+                    Err(error) => {
+                        vm.stop().await?;
+                        return Err(error);
+                    }
+                }
             } else {
                 None
             };
@@ -1192,6 +1112,7 @@ impl Supervisor {
                     vsock_cid: cid,
                     started_at: std::time::Instant::now(),
                     provider_route,
+                    claim_owner,
                     backend: CapsuleBackend::Vm(Box::new(vm)),
                 },
             );
@@ -1238,16 +1159,21 @@ impl Supervisor {
             env_vars.push(("ELASTOS_TOKEN".into(), session.token));
         }
 
+        let claim_owner = ClaimOwner::Capsule {
+            name: name.to_string(),
+            signer_did: None,
+        };
         // Register provider route using CarrierServiceProvider
         let provider_route = self
-            .register_carrier_service_route(
-                name,
-                provides.as_deref(),
-                &binary_path,
-                env_vars,
-                config,
-            )
-            .await;
+            .register_provider_route(&claim_owner, provides.as_deref(), |scheme| {
+                Arc::new(CarrierServiceProvider::new(
+                    scheme,
+                    binary_path.display().to_string(),
+                    env_vars,
+                    config,
+                ))
+            })
+            .await?;
 
         eprintln!(
             "[supervisor] Launched carrier service '{}': handle={} binary={}",
@@ -1266,6 +1192,7 @@ impl Supervisor {
                     vsock_cid: cid,
                     started_at: std::time::Instant::now(),
                     provider_route,
+                    claim_owner,
                     backend: CapsuleBackend::HostProcess,
                 },
             );
@@ -1303,7 +1230,10 @@ impl Supervisor {
         };
 
         if let Some(route) = capsule.provider_route.as_ref() {
-            if let Err(error) = self.unregister_provider_route(route).await {
+            if let Err(error) = self
+                .unregister_provider_route(&capsule.claim_owner, route)
+                .await
+            {
                 let mut running = self.running.write().await;
                 running.insert(handle.to_string(), capsule);
                 return Err(error);
@@ -1347,7 +1277,10 @@ impl Supervisor {
         };
 
         if let Some(route) = capsule.provider_route.as_ref() {
-            if let Err(error) = self.unregister_provider_route(route).await {
+            if let Err(error) = self
+                .unregister_provider_route(&capsule.claim_owner, route)
+                .await
+            {
                 let mut running = self.running.write().await;
                 running.insert(handle.to_string(), capsule);
                 return Err(error);
@@ -2477,7 +2410,9 @@ mod tests {
             data_dir,
             Arc::downgrade(&registry),
         ));
-        registry.register(content_provider.clone()).await;
+        provider_claims::register_builtin(&registry, "content", content_provider.clone())
+            .await
+            .unwrap();
         registry
             .register_sub_provider("content", content_provider)
             .await
@@ -2672,6 +2607,10 @@ mod tests {
             handle: handle.to_string(),
             vsock_cid: 0,
             started_at: std::time::Instant::now(),
+            claim_owner: ClaimOwner::Capsule {
+                name: "fixture".into(),
+                signer_did: None,
+            },
             provider_route: Some(route),
             backend: CapsuleBackend::Vm(Box::new(vm)),
         }
@@ -2683,6 +2622,10 @@ mod tests {
             handle: handle.to_string(),
             vsock_cid: 0,
             started_at: std::time::Instant::now(),
+            claim_owner: ClaimOwner::Capsule {
+                name: "fixture".into(),
+                signer_did: None,
+            },
             provider_route: Some(route),
             backend: CapsuleBackend::HostProcess,
         }
@@ -3232,5 +3175,117 @@ mod tests {
 
         supervisor.reap_dead_capsules().await.unwrap();
         assert!(!supervisor.running.read().await.contains_key(handle));
+    }
+}
+
+#[cfg(test)]
+mod claim_lifecycle_tests {
+    use super::*;
+    fn owner(name: &str) -> ClaimOwner {
+        ClaimOwner::Capsule {
+            name: name.into(),
+            signer_did: None,
+        }
+    }
+    fn provider(scheme: String) -> Arc<dyn elastos_runtime::provider::Provider> {
+        Arc::new(VmCapsuleProvider::new(
+            scheme,
+            "127.0.0.1".into(),
+            VM_PROVIDER_PORT,
+            serde_json::json!({}),
+        ))
+    }
+    #[tokio::test]
+    async fn claim_guard_route_registration_and_all_cleanup_callers() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = Supervisor::new(
+            home.path().into(),
+            ComponentsManifest {
+                extra: Default::default(),
+                model_catalog: None,
+                collaboration_network: None,
+                external: Default::default(),
+                capsules: Default::default(),
+                profiles: Default::default(),
+            },
+        );
+        supervisor.set_provider_registry(registry.clone());
+        let holder = owner("holder");
+        let route = supervisor
+            .register_provider_route(&holder, Some("http://*"), provider)
+            .await
+            .unwrap()
+            .unwrap();
+        supervisor
+            .register_provider_route(&holder, Some("http://*"), provider)
+            .await
+            .unwrap();
+        let error = supervisor
+            .register_provider_route(&owner("other"), Some("http://*"), provider)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("http"));
+        let error = supervisor
+            .register_provider_route(&owner("other"), Some("localhost://*"), provider)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("localhost"));
+        for action in ["stop", "reap", "wait"] {
+            let manifest: elastos_common::CapsuleManifest = serde_json::from_value(serde_json::json!({
+                "schema":"elastos.capsule/v1", "name":"fixture", "version":"0.1.0", "role":"app", "type":"microvm", "entrypoint":"rootfs.ext4"
+            })).unwrap();
+            let config =
+                VmConfig::from_manifest(&manifest, home.path(), &home.path().join("vmlinux"));
+            let vm = RunningVm::new(config, manifest, home.path().join("fixture.sock"));
+            supervisor.running.write().await.insert(
+                "fixture".into(),
+                RunningCapsule {
+                    name: "fixture".into(),
+                    handle: "fixture".into(),
+                    vsock_cid: 0,
+                    started_at: std::time::Instant::now(),
+                    provider_route: Some(route.clone()),
+                    claim_owner: owner("other"),
+                    backend: CapsuleBackend::Vm(Box::new(vm)),
+                },
+            );
+            let result = match action {
+                "stop" => supervisor.stop_capsule("fixture").await,
+                "reap" => supervisor.reap_dead_capsules().await,
+                _ => supervisor.wait_for_exit("fixture").await.map(|_| ()),
+            };
+            assert!(result.unwrap_err().to_string().contains("http"), "{action}");
+            assert!(registry.get("http").await.is_some(), "{action}");
+            assert!(
+                supervisor.running.read().await.contains_key("fixture"),
+                "{action}"
+            );
+            supervisor
+                .running
+                .write()
+                .await
+                .get_mut("fixture")
+                .unwrap()
+                .claim_owner = holder.clone();
+            match action {
+                "stop" => supervisor.stop_capsule("fixture").await.unwrap(),
+                "reap" => supervisor.reap_dead_capsules().await.unwrap(),
+                _ => {
+                    let _ = supervisor.wait_for_exit("fixture").await;
+                }
+            }
+            assert!(registry.get("http").await.is_none(), "{action}");
+            supervisor
+                .register_provider_route(&holder, Some("http://*"), provider)
+                .await
+                .unwrap();
+        }
+        supervisor
+            .unregister_provider_route(&holder, &route)
+            .await
+            .unwrap();
     }
 }

@@ -4799,11 +4799,15 @@ pub(crate) mod tests {
             Some(crate::local_apps::LOCAL_APPS_CHECKING.to_string()),
         );
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 crate::local_apps::LOCAL_APPS_CHECKING.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let provider = Arc::new(CapturingProvider::default());
         let mut ctx = bridge_context();
         ctx.provider_registry = registry.clone();
@@ -4815,7 +4819,9 @@ pub(crate) mod tests {
         let ready = provider.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            registry.register(ready).await;
+            crate::provider_claims::replace_builtin(&registry, "test", ready)
+                .await
+                .expect("test provider claim");
             crate::local_apps::set_local_apps_refusal(&data, None);
         });
         let read = authorize_and_dispatch_resource_invoke(
@@ -4844,11 +4850,15 @@ pub(crate) mod tests {
         let sentence = "Users/secret.bin is not readable. Make it readable, then restart.";
         crate::local_apps::set_local_apps_refusal(home.path(), Some(sentence.to_string()));
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 sentence.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let source: Arc<dyn crate::inspect_provider::InspectSource> =
             Arc::new(crate::inspect_provider::RegistryInspectSource::new(
                 Arc::downgrade(&registry),
@@ -4859,7 +4869,9 @@ pub(crate) mod tests {
                 source,
                 Arc::downgrade(&registry),
             ));
-        registry.register(inspect.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", inspect.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("inspect", inspect)
             .await
@@ -9259,7 +9271,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let object_uri = format!("{root}/.AppData/Agents/demo-agent/tasks/task-1/journal");
         for precondition in [
             serde_json::json!({ "create_only": true }),
@@ -9369,7 +9383,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let object_uri = format!("{root}/.AppData/Agents/demo-agent/tasks/task-1/journal");
         for uri in ODD_JOURNAL_URIS {
             let response =
@@ -9405,7 +9421,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let other = format!("{root}/Documents/note.txt");
         for precondition in [
             serde_json::json!({ "create_only": true }),
@@ -9606,7 +9624,9 @@ pub(crate) mod tests {
         let root = crate::auth::principal_localhost_root("person:local:journal-owner");
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         journal_write(
             &ctx,
             &object_uri,
@@ -10097,9 +10117,13 @@ pub(crate) mod tests {
         ctx.manifest_capabilities = any_action(vec![
             "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
         ]);
-        ctx.provider_registry
-            .register(Arc::new(FailingProvider))
-            .await;
+        crate::provider_claims::replace_builtin(
+            &ctx.provider_registry,
+            "test",
+            Arc::new(FailingProvider),
+        )
+        .await
+        .expect("test provider claim");
         let resource = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let token = bridge_token(&ctx, resource, Action::Read);
         let line = serde_json::json!({
@@ -10170,7 +10194,9 @@ pub(crate) mod tests {
         let agent = crate::agents::tests::plant_for_dispatch(temp.path(), owner, owner);
         let (ctx, _) = submit_plan_bridge(temp.path(), &agent).await;
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let root = crate::auth::principal_stored_localhost_root(Some(temp.path()), &agent).unwrap();
         let journal = format!("{root}/.AppData/Agents/agent-host/tasks/demo/journal");
         let journal_self = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/demo/journal";
@@ -10547,7 +10573,9 @@ pub(crate) mod tests {
     async fn resource_invoke_localhost_uses_envelope_token_and_redacts_body_token() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let preview = resource_invoke_dispatch(
             &serde_json::json!({
@@ -10609,7 +10637,9 @@ pub(crate) mod tests {
             "localhost://Users/self".to_string(),
         ]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
 
         for area in ["Users", "UsersAI"] {
             let root = format!("localhost://{area}");
@@ -10767,7 +10797,9 @@ pub(crate) mod tests {
     async fn resource_invoke_validates_canonical_operation_action_not_token_action() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let write_token = bridge_token(&ctx, uri, Action::Write);
         let line = serde_json::json!({
@@ -10816,7 +10848,9 @@ pub(crate) mod tests {
             "localhost://Local/SharedByLocalUsersAndBots/Home/allowed/*".to_string(),
         ]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/denied/a.md";
         let read_token = bridge_token(&ctx, uri, Action::Read);
         let line = serde_json::json!({
@@ -10855,7 +10889,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec![WALLET_STATUS_RESOURCE.to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let token = bridge_token(&ctx, WALLET_STATUS_RESOURCE, Action::Read);
         let line = serde_json::json!({
             "id": 37,
@@ -10889,7 +10925,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec!["elastos://wallet/*".to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let response = handle_component_resource_request(
             r#"{"id":35,"request":{"type":"resource_invoke","uri":"elastos://wallet/meta/status","operation":"wallet_contract","token":"caller-token","body":{"principal_id":"caller-selected-principal","request":{"operation":{"kind":"list_accounts"}}}}}"#,
             ctx,
@@ -10926,7 +10964,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec!["elastos://wallet/*".to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
 
         for (id, uri, operation) in [
             (38, "elastos://wallet/account/list", "accounts"),
@@ -11059,7 +11099,9 @@ pub(crate) mod tests {
         let capsule = ctx.capsule_id.clone();
         crate::runtime::Runtime::bind_detached_plan_for_test(&mut ctx, &capsule, principal);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         (ctx, provider)
     }
 
@@ -11567,7 +11609,9 @@ pub(crate) mod tests {
     async fn resource_invoke_localhost_rejects_missing_envelope_token_even_with_body_token() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let line = serde_json::json!({
             "id": 32,

@@ -1,0 +1,8 @@
+id: S1-reserved
+file: elastos/crates/elastos-server/src/provider_claims.rs
+test: provider_claims::tests::reserved_unheld_and_held_refused
+--- old
+|| RESERVED_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+--- new
+|| (false && RESERVED_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()))
+--- end
