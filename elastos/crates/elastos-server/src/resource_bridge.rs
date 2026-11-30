@@ -10207,6 +10207,18 @@ pub(crate) mod tests {
                     resource: "localhost://UsersAI/self/Documents/*".to_string(),
                     actions: Some(vec![elastos_common::AskAction::Write]),
                 },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Execute]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/runs/sha256/*".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
             ]
         );
         let temp = tempfile::tempdir().unwrap();
