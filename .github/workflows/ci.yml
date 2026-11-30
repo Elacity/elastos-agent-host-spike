@@ -84,7 +84,7 @@ jobs:
         run: ./scripts/test-source-gate.sh release
       - name: lab red-team plant anchors
         run: ./scripts/test-source-gate.sh redteam
-      - name: bus v2 WIT and fixture drift
+      - name: bus v2 WIT and fixture contract
         run: ./scripts/test-source-gate.sh bus-wit
       - name: trusted code list
         run: ./scripts/test-source-gate.sh trusted

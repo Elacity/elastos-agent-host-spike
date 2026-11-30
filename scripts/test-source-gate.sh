@@ -84,6 +84,7 @@ trusted() {
 
 bus_wit() {
   node scripts/check-elastos-bus-wit.mjs
+  node --test scripts/check-elastos-bus-wit.test.mjs
 }
 
 release() {

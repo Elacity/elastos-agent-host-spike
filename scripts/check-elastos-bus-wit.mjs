@@ -6,19 +6,6 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-assert.deepEqual(
-  readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit")),
-  readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit")),
-  "Bus v2 runtime WIT must match the proof WIT byte for byte",
-);
-const witPath = resolve(repoRoot, "elastos/wit/elastos-bus-v1.wit");
-const fixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v1");
-const wit = readFileSync(witPath, "utf8");
-const witSha256 = createHash("sha256").update(wit).digest("hex");
-const fixtureManifest = JSON.parse(readFileSync(resolve(fixtureRoot, "capsule.json"), "utf8"));
-const fixtureArtifact = readFileSync(resolve(fixtureRoot, fixtureManifest.entrypoint));
-const componentBuilder = readFileSync(resolve(repoRoot, "scripts/build-component-capsule.sh"), "utf8");
-const productCatalog = readFileSync(resolve(repoRoot, "components.json"), "utf8");
 
 // Extracts the body of `kind name { ... }` from the given WIT text. Walks
 // brace depth so nested records inside an interface or a one-line interface
@@ -43,172 +30,213 @@ const includes = (text, value, message = `${value} missing`) => {
   assert.ok(text.includes(value), message);
 };
 
-includes(wit, "package elastos:bus@1.0.0;");
-includes(wit, "Manifest contract id: elastos:bus@v1.");
-
-const world = section(wit, "world", "product-capsule-v1");
-for (const imported of ["runtime", "identity", "capabilities", "providers"]) {
-  includes(world, `import ${imported};`, `world must import ${imported}`);
-}
-includes(world, "export lifecycle;", "world must export lifecycle");
-
-const requiredInterfaces = {
-  runtime: ["info: func() -> runtime-info;"],
-  identity: ["context: func() -> identity-context;"],
-  capabilities: ["request: func(request: capability-request) -> result<capability-grant, bus-error>;"],
-  providers: ["invoke: func(request: invoke-request) -> result<invoke-response, bus-error>;"],
-  lifecycle: ["run: func() -> result<_, bus-error>;"],
-};
-for (const [interfaceName, required] of Object.entries(requiredInterfaces)) {
-  const body = section(wit, "interface", interfaceName);
-  for (const value of required) includes(body, value, `${interfaceName} must define ${value}`);
-}
-
-const providerRequest = section(wit, "record", "invoke-request");
-assert.ok(!/\bprovider\b/.test(providerRequest), "invoke request must select a resource, not a provider");
-
-assert.equal(fixtureManifest.runtime_abi, "elastos.component/v1");
-assert.equal(fixtureManifest.bus_contract, "elastos:bus@v1");
-assert.equal(fixtureManifest.execution, "component");
-assert.equal(fixtureManifest.wit_world_sha256, witSha256, "fixture must bind the checked-in WIT");
-assert.ok(!productCatalog.includes("bus-v1-conformance"), "test fixture must not enter components.json");
-
-const artifactText = fixtureArtifact.toString("latin1");
-for (const hostPath of [/\/Users\/[^/\0]+\//, /\/home\/[^/\0]+\//, /[A-Za-z]:\\Users\\/]) {
-  assert.ok(!hostPath.test(artifactText), "component artifact must not embed a developer home path");
-}
-
-const v2WitSha256 = createHash("sha256")
-  .update(readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit")))
-  .digest("hex");
-const v2FixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v2");
-const v2FixtureManifest = JSON.parse(
-  readFileSync(resolve(v2FixtureRoot, "capsule.json"), "utf8"),
-);
-const v2FixtureArtifact = readFileSync(resolve(v2FixtureRoot, v2FixtureManifest.entrypoint));
-
-assert.equal(v2FixtureManifest.runtime_abi, "elastos.component/v1");
-assert.equal(v2FixtureManifest.bus_contract, "elastos:bus@2.0.0");
-assert.equal(v2FixtureManifest.execution, "component");
-assert.equal(
-  v2FixtureManifest.wit_world_sha256,
-  v2WitSha256,
-  "v2 fixture must bind the checked-in runtime WIT",
-);
-assert.ok(!productCatalog.includes("bus-v2-conformance"), "test fixture must not enter components.json");
-
-const v2ArtifactText = v2FixtureArtifact.toString("latin1");
-for (const hostPath of [/\/Users\/[^/\0]+\//, /\/home\/[^/\0]+\//, /[A-Za-z]:\\Users\\/]) {
-  assert.ok(!hostPath.test(v2ArtifactText), "component artifact must not embed a developer home path");
-}
-
-for (const required of ["mktemp -d", "--locked", "--remap-path-prefix", "CARGO_TARGET_DIR"]) {
-  includes(componentBuilder, required, `component builder must use ${required}`);
-}
-includes(
-  componentBuilder,
-  'COMPONENTIZE_ARGS+=("$BUS_CONTRACT")',
-  "component builder must pass the bus contract to the componentize tool",
-);
-
-// Bus v2 guards: the runtime WIT must keep the product-capsule-v2 world and
-// the exact host interfaces the runtime binds, and the componentize tool plus
-// the runtime validator must admit exactly those interfaces.
-const v2WitPath = resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit");
-const v2Wit = readFileSync(v2WitPath, "utf8");
-includes(v2Wit, "package elastos:bus@2.0.0;", "v2 WIT package declaration missing");
-const v2World = section(v2Wit, "world", "product-capsule-v2");
-const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui", "credentials"];
-for (const imported of v2WorldImports) {
-  includes(v2World, `import ${imported};`, `v2 world must import ${imported}`);
-}
-includes(v2World, "export lifecycle;", "v2 world must export lifecycle");
-
-const v2RequiredInterfaces = {
-  types: [
-    "variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }",
-    "record grant { id: grant-id, %resource: resource-uri, actions: list<string>, expires-at-ms: option<u64> }",
-  ],
-  runtime: ["info: func() -> runtime-info;"],
-  identity: ["context: func() -> identity-context;"],
-  capabilities: [
-    "request: async func(%resource: string, actions: list<string>, reason: string) -> result<grant, bus-error>;",
-  ],
-  providers: [
-    "invoke: async func(request: invoke-request, body: option<stream<u8>>)",
-    "-> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>;",
-  ],
-  clock: ["now-ms: func() -> u64;"],
-  random: ["fill: func(len: u32) -> list<u8>;"],
-  ui: ["present: async func(media-type: string, document: list<u8>) -> result<_, bus-error>;"],
-  credentials: ["presented: func() -> list<credential>;"],
-  lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
-};
-for (const [interfaceName, required] of Object.entries(v2RequiredInterfaces)) {
-  const body = section(v2Wit, "interface", interfaceName);
-  for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
-}
-
-// Guests import the eight world interfaces plus the types interface for the
-// shared record and variant definitions, so all nine names form the authority
-// table. The componentize tool and the runtime validator must both carry it.
-const expectedV2Table = [...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`).sort();
-const extractTable = (source, tableName) => {
+// Extracts every string literal inside the `const <tableName>` slice literal.
+// It deliberately does not pre-filter entries by shape: any literal an author
+// adds to an allowlist must reach the caller's comparison, so a smuggled
+// authority fails the check instead of being silently skipped.
+export const extractTable = (source, tableName) => {
   const start = source.indexOf(`const ${tableName}`);
   assert.ok(start >= 0, `${tableName} table must exist`);
-  const end = source.indexOf("];", start);
-  assert.ok(end > start, `${tableName} table must be a slice literal`);
-  return [...source.slice(start, end).matchAll(/"(elastos:bus\/[a-z-]+@2\.0\.0)"/g)]
+  const open = source.indexOf("= &[", start);
+  assert.ok(open > start, `${tableName} table must be a slice literal`);
+  const end = source.indexOf("];", open);
+  assert.ok(end > open, `${tableName} table must end with ];`);
+  return [...source.slice(open, end).matchAll(/"([^"]+)"/g)]
     .map((match) => match[1])
     .sort();
 };
-const componentizeTool = readFileSync(
-  resolve(repoRoot, "elastos/tools/componentize/src/main.rs"),
-  "utf8",
-);
-assert.deepEqual(
-  extractTable(componentizeTool, "ALLOWED_BUS_V2_INTERFACES"),
-  expectedV2Table,
-  "componentize tool table must match the v2 WIT world imports",
-);
-includes(componentizeTool, '"elastos:bus/lifecycle@2.0.0"', "componentize tool must require the lifecycle export");
-const runtimeValidator = readFileSync(
-  resolve(repoRoot, "elastos/crates/elastos-server/src/component.rs"),
-  "utf8",
-);
-assert.deepEqual(
-  extractTable(runtimeValidator, "ALLOWED_BUS_V2_IMPORTS"),
-  expectedV2Table,
-  "runtime admission table must match the v2 WIT world imports",
-);
 
-for (const stale of ["elastos.component-bus/v1", "component-bus-fixture"]) {
-  assert.ok(!wit.includes(stale), `WIT contains stale identifier ${stale}`);
-  assert.ok(!v2Wit.includes(stale), `v2 WIT contains stale identifier ${stale}`);
-  assert.ok(!componentBuilder.includes(stale), `builder contains stale identifier ${stale}`);
+function checkBusWit() {
+  assert.deepEqual(
+    readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit")),
+    readFileSync(resolve(repoRoot, "examples/bus2-proof/wit/bus2.wit")),
+    "Bus v2 runtime WIT must match the proof WIT byte for byte",
+  );
+  const witPath = resolve(repoRoot, "elastos/wit/elastos-bus-v1.wit");
+  const fixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v1");
+  const wit = readFileSync(witPath, "utf8");
+  const witSha256 = createHash("sha256").update(wit).digest("hex");
+  const fixtureManifest = JSON.parse(readFileSync(resolve(fixtureRoot, "capsule.json"), "utf8"));
+  const fixtureArtifact = readFileSync(resolve(fixtureRoot, fixtureManifest.entrypoint));
+  const componentBuilder = readFileSync(resolve(repoRoot, "scripts/build-component-capsule.sh"), "utf8");
+  const productCatalog = readFileSync(resolve(repoRoot, "components.json"), "utf8");
+
+  includes(wit, "package elastos:bus@1.0.0;");
+  includes(wit, "Manifest contract id: elastos:bus@v1.");
+
+  const world = section(wit, "world", "product-capsule-v1");
+  for (const imported of ["runtime", "identity", "capabilities", "providers"]) {
+    includes(world, `import ${imported};`, `world must import ${imported}`);
+  }
+  includes(world, "export lifecycle;", "world must export lifecycle");
+
+  const requiredInterfaces = {
+    runtime: ["info: func() -> runtime-info;"],
+    identity: ["context: func() -> identity-context;"],
+    capabilities: ["request: func(request: capability-request) -> result<capability-grant, bus-error>;"],
+    providers: ["invoke: func(request: invoke-request) -> result<invoke-response, bus-error>;"],
+    lifecycle: ["run: func() -> result<_, bus-error>;"],
+  };
+  for (const [interfaceName, required] of Object.entries(requiredInterfaces)) {
+    const body = section(wit, "interface", interfaceName);
+    for (const value of required) includes(body, value, `${interfaceName} must define ${value}`);
+  }
+
+  const providerRequest = section(wit, "record", "invoke-request");
+  assert.ok(!/\bprovider\b/.test(providerRequest), "invoke request must select a resource, not a provider");
+
+  assert.equal(fixtureManifest.runtime_abi, "elastos.component/v1");
+  assert.equal(fixtureManifest.bus_contract, "elastos:bus@v1");
+  assert.equal(fixtureManifest.execution, "component");
+  assert.equal(fixtureManifest.wit_world_sha256, witSha256, "fixture must bind the checked-in WIT");
+  assert.ok(!productCatalog.includes("bus-v1-conformance"), "test fixture must not enter components.json");
+
+  const artifactText = fixtureArtifact.toString("latin1");
+  for (const hostPath of [/\/Users\/[^/\0]+\//, /\/home\/[^/\0]+\//, /[A-Za-z]:\\Users\\/]) {
+    assert.ok(!hostPath.test(artifactText), "component artifact must not embed a developer home path");
+  }
+
+  const v2WitSha256 = createHash("sha256")
+    .update(readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit")))
+    .digest("hex");
+  const v2FixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v2");
+  const v2FixtureManifest = JSON.parse(
+    readFileSync(resolve(v2FixtureRoot, "capsule.json"), "utf8"),
+  );
+  const v2FixtureArtifact = readFileSync(resolve(v2FixtureRoot, v2FixtureManifest.entrypoint));
+
+  assert.equal(v2FixtureManifest.runtime_abi, "elastos.component/v1");
+  assert.equal(v2FixtureManifest.bus_contract, "elastos:bus@2.0.0");
+  assert.equal(v2FixtureManifest.execution, "component");
+  assert.equal(
+    v2FixtureManifest.wit_world_sha256,
+    v2WitSha256,
+    "v2 fixture must bind the checked-in runtime WIT",
+  );
+  assert.ok(!productCatalog.includes("bus-v2-conformance"), "test fixture must not enter components.json");
+
+  const v2ArtifactText = v2FixtureArtifact.toString("latin1");
+  for (const hostPath of [/\/Users\/[^/\0]+\//, /\/home\/[^/\0]+\//, /[A-Za-z]:\\Users\\/]) {
+    assert.ok(!hostPath.test(v2ArtifactText), "component artifact must not embed a developer home path");
+  }
+
+  for (const required of ["mktemp -d", "--locked", "--remap-path-prefix", "CARGO_TARGET_DIR"]) {
+    includes(componentBuilder, required, `component builder must use ${required}`);
+  }
+  includes(
+    componentBuilder,
+    'COMPONENTIZE_ARGS+=("$BUS_CONTRACT")',
+    "component builder must pass the bus contract to the componentize tool",
+  );
+
+  // Bus v2 guards: the runtime WIT must keep the product-capsule-v2 world and
+  // the exact host interfaces the runtime binds, and the componentize tool plus
+  // the runtime validator must admit exactly those interfaces.
+  const v2WitPath = resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit");
+  const v2Wit = readFileSync(v2WitPath, "utf8");
+  includes(v2Wit, "package elastos:bus@2.0.0;", "v2 WIT package declaration missing");
+  const v2World = section(v2Wit, "world", "product-capsule-v2");
+  const v2WorldImports = ["runtime", "identity", "capabilities", "providers", "clock", "random", "ui", "credentials"];
+
+  // The world must carry exactly these items: an extra import or export would
+  // silently widen the authority the runtime binds.
+  const worldItems = (body) => ({
+    imports: [...body.matchAll(/\bimport\s+([^;{}]+);/g)].map((match) => match[1].trim()).sort(),
+    exports: [...body.matchAll(/\bexport\s+([^;{}]+);/g)].map((match) => match[1].trim()).sort(),
+  });
+  const v2WorldItems = worldItems(v2World);
+  assert.deepEqual(
+    v2WorldItems.imports,
+    [...v2WorldImports].sort(),
+    "v2 world must import exactly the interfaces the runtime binds",
+  );
+  assert.deepEqual(
+    v2WorldItems.exports,
+    ["lifecycle"],
+    "v2 world must export exactly the lifecycle interface",
+  );
+
+  const v2RequiredInterfaces = {
+    types: [
+      "variant bus-error { denied(string), not-found(string), invalid(string), unavailable(string), timeout(string), conflict(string), internal(string) }",
+      "record grant { id: grant-id, %resource: resource-uri, actions: list<string>, expires-at-ms: option<u64> }",
+    ],
+    runtime: ["info: func() -> runtime-info;"],
+    identity: ["context: func() -> identity-context;"],
+    capabilities: [
+      "request: async func(%resource: string, actions: list<string>, reason: string) -> result<grant, bus-error>;",
+    ],
+    providers: [
+      "invoke: async func(request: invoke-request, body: option<stream<u8>>)",
+      "-> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>;",
+    ],
+    clock: ["now-ms: func() -> u64;", "sleep-until-ms: async func(deadline: u64);"],
+    random: ["fill: func(len: u32) -> list<u8>;"],
+    ui: ["present: async func(media-type: string, document: list<u8>) -> result<_, bus-error>;"],
+    credentials: ["presented: func() -> list<credential>;"],
+    lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
+  };
+  for (const [interfaceName, required] of Object.entries(v2RequiredInterfaces)) {
+    const body = section(v2Wit, "interface", interfaceName);
+    for (const value of required) includes(body, value, `v2 ${interfaceName} must define ${value}`);
+  }
+
+  // Guests import the eight world interfaces plus the types interface for the
+  // shared record and variant definitions, so all nine names form the authority
+  // table. The componentize tool and the runtime validator must both carry it.
+  const expectedV2Table = [...v2WorldImports, "types"].map((name) => `elastos:bus/${name}@2.0.0`).sort();
+  const componentizeTool = readFileSync(
+    resolve(repoRoot, "elastos/tools/componentize/src/main.rs"),
+    "utf8",
+  );
+  assert.deepEqual(
+    extractTable(componentizeTool, "ALLOWED_BUS_V2_INTERFACES"),
+    expectedV2Table,
+    "componentize tool table must match the v2 WIT world imports",
+  );
+  includes(componentizeTool, '"elastos:bus/lifecycle@2.0.0"', "componentize tool must require the lifecycle export");
+  const runtimeValidator = readFileSync(
+    resolve(repoRoot, "elastos/crates/elastos-server/src/component.rs"),
+    "utf8",
+  );
+  assert.deepEqual(
+    extractTable(runtimeValidator, "ALLOWED_BUS_V2_IMPORTS"),
+    expectedV2Table,
+    "runtime admission table must match the v2 WIT world imports",
+  );
+
+  for (const stale of ["elastos.component-bus/v1", "component-bus-fixture"]) {
+    assert.ok(!wit.includes(stale), `WIT contains stale identifier ${stale}`);
+    assert.ok(!v2Wit.includes(stale), `v2 WIT contains stale identifier ${stale}`);
+    assert.ok(!componentBuilder.includes(stale), `builder contains stale identifier ${stale}`);
+  }
+
+  const v2ProviderRequest = section(v2Wit, "record", "invoke-request");
+  assert.ok(!/\bprovider\b/.test(v2ProviderRequest), "v2 invoke request must select a resource, not a provider");
+
+  const forbiddenAuthorityPatterns = [
+    /\bwasi:/i,
+    /\bfilesystem\b/i,
+    /\bpreopen\b/i,
+    /\bpath\b/i,
+    /\bnetwork\b/i,
+    /\bsocket\b/i,
+    /\btcp\b/i,
+    /\budp\b/i,
+    /\bhttp\b/i,
+    /\burl\b/i,
+    /\bgateway\b/i,
+    /\benv\b/i,
+    /\bprovider-id\b/i,
+  ];
+  for (const forbidden of forbiddenAuthorityPatterns) {
+    assert.ok(!forbidden.test(wit), `WIT must not expose ${forbidden}`);
+    assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
+  }
+
+  console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);
 }
 
-const v2ProviderRequest = section(v2Wit, "record", "invoke-request");
-assert.ok(!/\bprovider\b/.test(v2ProviderRequest), "v2 invoke request must select a resource, not a provider");
-
-const forbiddenAuthorityPatterns = [
-  /\bwasi:/i,
-  /\bfilesystem\b/i,
-  /\bpreopen\b/i,
-  /\bpath\b/i,
-  /\bnetwork\b/i,
-  /\bsocket\b/i,
-  /\btcp\b/i,
-  /\budp\b/i,
-  /\bhttp\b/i,
-  /\burl\b/i,
-  /\bgateway\b/i,
-  /\benv\b/i,
-  /\bprovider-id\b/i,
-];
-for (const forbidden of forbiddenAuthorityPatterns) {
-  assert.ok(!forbidden.test(wit), `WIT must not expose ${forbidden}`);
-  assert.ok(!forbidden.test(v2Wit), `v2 WIT must not expose ${forbidden}`);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  checkBusWit();
 }
-
-console.log(`PASS ElastOS Bus WIT sha256=${witSha256}`);
