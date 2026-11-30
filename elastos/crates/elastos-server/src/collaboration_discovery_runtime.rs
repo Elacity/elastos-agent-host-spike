@@ -8518,6 +8518,21 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        // A process restart creates a fresh registry. Withdraw the old service's
+        // scheme routes as well as its sub-provider routes in this reused fixture.
+        for scheme in [
+            "collaboration",
+            "collaboration-direct",
+            "collaboration-profile",
+        ] {
+            crate::provider_claims::unregister(
+                &local_registry,
+                &crate::provider_claims::ClaimOwner::Builtin(scheme),
+                scheme,
+            )
+            .await
+            .unwrap();
+        }
         let restarted_service = CollaborationDiscoveryService::new(
             SigningKey::from_bytes(&local_service.authority.signing_key.to_bytes()),
             local_service.network_profile(),
@@ -9226,6 +9241,14 @@ pub(crate) mod tests {
             .unwrap();
         let foreign_ticket = ticket_from_peer_provider(&foreign_registry).await;
         let effects = Arc::new(CountingDiscoveryProvider::default());
+        // The counting fixture takes the route only after its built-in owner releases it.
+        crate::provider_claims::unregister(
+            &registry,
+            &crate::provider_claims::ClaimOwner::Builtin("collaboration"),
+            "collaboration",
+        )
+        .await
+        .unwrap();
         crate::provider_claims::replace_builtin(&registry, "test", effects.clone())
             .await
             .expect("test provider claim");

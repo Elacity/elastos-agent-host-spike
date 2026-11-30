@@ -3,12 +3,8 @@ file: elastos/crates/elastos-server/src/provider_claims.rs
 test: hook1_registration_and_provides_sites_are_the_known_set_today
 note: one extra production registry claim in the policy module
 --- old
-    registry
-        .register(&ClaimOwner::Builtin(name).key()?, provider, false)
-        .await
+    let result = registry.register(&owner.key()?, provider, false).await;
 --- new
-    registry.register(&ClaimOwner::Builtin(name).key()?, provider.clone(), false).await?;
-    registry
-        .register(&ClaimOwner::Builtin(name).key()?, provider, false)
-        .await
+    registry.register(&owner.key()?, provider.clone(), false).await?;
+    let result = registry.register(&owner.key()?, provider, false).await;
 --- end

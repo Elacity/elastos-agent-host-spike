@@ -780,3 +780,50 @@ fn set_schema_const(value: &mut Value, key: &str, number: i64) {
         _ => {}
     }
 }
+
+#[tokio::test]
+async fn scheme_case_rule_applies_to_uri_and_raw_dispatch() {
+    use elastos_runtime::provider::{Provider, ResourceRequest, ResourceResponse};
+    struct CaseProvider(&'static str);
+    #[async_trait::async_trait]
+    impl Provider for CaseProvider {
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Ok(ResourceResponse::Data(self.0.as_bytes().to_vec()))
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![self.0]
+        }
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        async fn send_raw(&self, _: &Value) -> Result<Value, ProviderError> {
+            Ok(serde_json::json!({"route": self.0}))
+        }
+    }
+    let registry = ProviderRegistry::new();
+    for scheme in ["localhost", "webspace"] {
+        provider_claims::register_builtin(&registry, scheme, Arc::new(CaseProvider(scheme)))
+            .await
+            .unwrap();
+    }
+    for scheme in ["localhost", "LOCALHOST", "LocalHost"] {
+        let response = registry
+            .route(
+                &format!("{scheme}://WebSpaces/probe"),
+                "lab",
+                ResourceAction::Read,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer(response), b"webspace", "URI: {scheme}");
+        let response = registry
+            .send_raw(
+                scheme,
+                &serde_json::json!({"op":"read", "path":"WebSpaces/probe"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["route"], "webspace", "raw: {scheme}");
+    }
+}

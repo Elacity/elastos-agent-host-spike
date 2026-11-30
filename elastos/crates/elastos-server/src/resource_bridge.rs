@@ -6840,7 +6840,8 @@ pub(crate) mod tests {
     /// pinned by `(file, count)` with the same walker as the r3 row above: the
     /// field, the request literal, the HTTP entrance's refusal read, the
     /// gateway's in-process literal, the supervisor's destructure and moves,
-    /// and the one serialisation read. The
+    /// the register_started_vm_route parameter and its whole-value move into
+    /// VmCapsuleProvider, and the one serialisation read. The
     /// serialisation is also pinned once as an exact literal, so the read
     /// cannot move or grow an inspection. A new use, a new file or a second
     /// read turns this row red and forces a ruling. These are review triggers,
@@ -6855,7 +6856,7 @@ pub(crate) mod tests {
             expected_counts(&[
                 ("elastos-server/src/api/handlers/supervisor_api.rs", 7),
                 ("elastos-server/src/gateway_cmd.rs", 1),
-                ("elastos-server/src/supervisor.rs", 6),
+                ("elastos-server/src/supervisor.rs", 8),
                 ("elastos-server/src/supervisor_protocol.rs", 1),
             ]),
             "guest_payload uses"

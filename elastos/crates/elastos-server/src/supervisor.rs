@@ -168,7 +168,9 @@ impl Supervisor {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        format!("vm-{}-{}-{}", name, cid, millis)
+        static NEXT_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let instance = NEXT_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("vm-{name}-{cid}-{millis}-{instance}")
     }
 
     fn resolve_external_install_path(
@@ -1126,7 +1128,7 @@ impl Supervisor {
 
         let claim_owner = ClaimOwner::Capsule {
             name: name.to_string(),
-            signer_did: None,
+            instance: handle.to_string(),
         };
         let provider_route = self
             .register_started_vm_route(
@@ -1198,7 +1200,7 @@ impl Supervisor {
 
         let claim_owner = ClaimOwner::Capsule {
             name: name.to_string(),
-            signer_did: None,
+            instance: handle.to_string(),
         };
         // Register provider route using CarrierServiceProvider
         let provider_route = self
@@ -2646,7 +2648,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             claim_owner: ClaimOwner::Capsule {
                 name: "fixture".into(),
-                signer_did: None,
+                instance: handle.to_string(),
             },
             provider_route: Some(route),
             backend: CapsuleBackend::Vm(Box::new(vm)),
@@ -2661,7 +2663,7 @@ mod tests {
             started_at: std::time::Instant::now(),
             claim_owner: ClaimOwner::Capsule {
                 name: "fixture".into(),
-                signer_did: None,
+                instance: handle.to_string(),
             },
             provider_route: Some(route),
             backend: CapsuleBackend::HostProcess,
@@ -3221,7 +3223,7 @@ mod claim_lifecycle_tests {
     fn owner(name: &str) -> ClaimOwner {
         ClaimOwner::Capsule {
             name: name.into(),
-            signer_did: None,
+            instance: name.into(),
         }
     }
     fn provider(scheme: String) -> Arc<dyn elastos_runtime::provider::Provider> {
@@ -3254,6 +3256,70 @@ mod claim_lifecycle_tests {
         supervisor.set_provider_registry(registry);
         supervisor
     }
+    #[test]
+    fn launch_handles_are_distinct_for_the_same_provider() {
+        let handles: HashSet<_> = (0..1000)
+            .map(|_| Supervisor::unique_handle("fixture", 0))
+            .collect();
+        assert_eq!(handles.len(), 1000);
+    }
+
+    #[tokio::test]
+    async fn double_carrier_launch_refuses_second_and_stop_preserves_foreign_route() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = fixture_supervisor(home.path(), registry.clone());
+        let capsule_dir = home.path().join("fixture");
+        std::fs::create_dir(&capsule_dir).unwrap();
+        std::fs::write(capsule_dir.join("fixture"), b"fixture").unwrap();
+        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "fixture-cid").unwrap();
+        supervisor.registry.capsules.insert(
+            "fixture".into(),
+            CapsuleEntry {
+                extra: Default::default(),
+                cid: "fixture-cid".into(),
+                sha256: String::new(),
+                size: 0,
+                repository: None,
+                platforms: vec![],
+            },
+        );
+        let manifest = fixture_manifest();
+        // The carrier starts its child on first use; this exercises real launch bookkeeping.
+        let (first, _) = supervisor
+            .launch_carrier_service("fixture", &capsule_dir, &manifest, serde_json::json!({}))
+            .await
+            .unwrap();
+        let held = registry.get("http").await.unwrap();
+        let error = supervisor
+            .launch_carrier_service("fixture", &capsule_dir, &manifest, serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"));
+        assert_eq!(supervisor.running.read().await.len(), 1);
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &held));
+        let first_owner = supervisor.running.read().await[&first].claim_owner.clone();
+        provider_claims::unregister(&registry, &first_owner, "http")
+            .await
+            .unwrap();
+        let foreign = provider("http".into());
+        provider_claims::register_capsule(&registry, &owner("foreign"), foreign.clone())
+            .await
+            .unwrap();
+        assert!(supervisor
+            .stop_capsule(&first)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("http"));
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &foreign));
+        provider_claims::unregister(&registry, &owner("foreign"), "http")
+            .await
+            .unwrap();
+        supervisor.stop_capsule(&first).await.unwrap();
+        assert!(supervisor.running.read().await.is_empty());
+    }
+
     #[tokio::test]
     async fn refused_vm_launch_stops_vm_and_removes_overlay() {
         let home = tempfile::tempdir().unwrap();

@@ -2,7 +2,7 @@ id: S1-builtin-duplicate
 file: elastos/crates/elastos-server/src/provider_claims.rs
 test: provider_claims::tests::builtin_once_duplicate_refused_and_localhost_transitions
 --- old
-.register(&ClaimOwner::Builtin(name).key()?, provider, false)
+    let result = registry.register(&owner.key()?, provider, false).await;
 --- new
-.register(&ClaimOwner::Builtin(name).key()?, provider, true)
+    let result = registry.register(&owner.key()?, provider, true).await;
 --- end

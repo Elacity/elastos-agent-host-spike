@@ -72,4 +72,6 @@
 # +7: round 39 shares one close-range step, which close_except calls. Measured 27 Nov 2026.
 # +41: P2-10 S1 keeps normalized scheme claims and their owners under one registry lock.
 # +4: P2-10 S1 round 3 refuses whitespace-padded schemes before the atomic claim.
-13613
+# -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
+# against its baseline. Round 5 changes server policy and tests only.
+13612

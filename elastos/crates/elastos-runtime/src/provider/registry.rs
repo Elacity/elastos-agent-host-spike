@@ -5689,7 +5689,7 @@ mod claim_guard_tests {
         registry.unregister("owner", "http").await.unwrap();
     }
     #[tokio::test]
-    async fn claim_guard_invalid_claims_are_atomic() {
+    async fn registry_claim_guard_invalid_claims_are_atomic() {
         let registry = ProviderRegistry::new();
         for (owner, schemes) in [
             ("", vec!["http"]),

@@ -22,19 +22,14 @@ pub const RESERVED_SCHEMES: &[&str] = &[
 #[derive(Clone, Debug)]
 pub enum ClaimOwner {
     Builtin(&'static str),
-    Capsule {
-        name: String,
-        signer_did: Option<String>,
-    },
+    Capsule { name: String, instance: String },
 }
 impl ClaimOwner {
     fn key(&self) -> Result<String, ProviderError> {
         match self {
             Self::Builtin(name) => Ok(format!("builtin:{name}")),
-            Self::Capsule { name, signer_did }
-                if !name.trim().is_empty() && !name.contains(':') =>
-            {
-                Ok(format!("capsule:{name}:{signer_did:?}"))
+            Self::Capsule { name, instance } if !name.trim().is_empty() && !name.contains(':') => {
+                Ok(format!("capsule:{name}:{instance:?}"))
             }
             Self::Capsule { name, .. } => Err(ProviderError::PermissionDenied(format!(
                 "invalid capsule claim '{name}'"
@@ -47,52 +42,82 @@ pub async fn register_builtin(
     name: &'static str,
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
-    registry
-        .register(&ClaimOwner::Builtin(name).key()?, provider, false)
-        .await
+    let owner = ClaimOwner::Builtin(name);
+    let schemes = provider.schemes();
+    let result = registry.register(&owner.key()?, provider, false).await;
+    audit(&owner, &schemes, false, result)
 }
 pub async fn replace_builtin(
     registry: &ProviderRegistry,
     name: &'static str,
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
-    registry
-        .register(&ClaimOwner::Builtin(name).key()?, provider, true)
-        .await
+    let owner = ClaimOwner::Builtin(name);
+    let schemes = provider.schemes();
+    let result = registry.register(&owner.key()?, provider, true).await;
+    audit(&owner, &schemes, false, result)
 }
 pub async fn register_capsule(
     registry: &ProviderRegistry,
     owner: &ClaimOwner,
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
-    if !matches!(owner, ClaimOwner::Capsule { .. }) {
-        return Err(ProviderError::PermissionDenied(
-            "capsule owner required".into(),
-        ));
-    }
-    for scheme in provider.schemes() {
-        let normalized = scheme.to_ascii_lowercase();
-        if [
-            RESERVED_SCHEMES,
-            RESERVED_SUB_NAMES,
-            RESERVED_RUNTIME_PROVIDER_TARGETS,
-        ]
-        .iter()
-        .any(|reserved| reserved.contains(&normalized.as_str()))
-        {
-            return Err(ProviderError::PermissionDenied(format!(
-                "reserved scheme '{scheme}'"
-            )));
+    let schemes = provider.schemes();
+    let result = async {
+        if !matches!(owner, ClaimOwner::Capsule { .. }) {
+            return Err(ProviderError::PermissionDenied(
+                "capsule owner required".into(),
+            ));
         }
+        for scheme in &schemes {
+            let normalized = scheme.to_ascii_lowercase();
+            if [
+                RESERVED_SCHEMES,
+                RESERVED_SUB_NAMES,
+                RESERVED_RUNTIME_PROVIDER_TARGETS,
+            ]
+            .iter()
+            .any(|reserved| reserved.contains(&normalized.as_str()))
+            {
+                return Err(ProviderError::PermissionDenied(format!(
+                    "reserved scheme '{scheme}'"
+                )));
+            }
+        }
+        registry.register(&owner.key()?, provider, true).await
     }
-    registry.register(&owner.key()?, provider, true).await
+    .await;
+    audit(owner, &schemes, false, result)
 }
+
 pub async fn unregister(
     registry: &ProviderRegistry,
     owner: &ClaimOwner,
     scheme: &str,
 ) -> Result<(), ProviderError> {
-    registry.unregister(&owner.key()?, scheme).await
+    let result = async { registry.unregister(&owner.key()?, scheme).await }.await;
+    audit(owner, &[scheme], true, result)
+}
+
+// Debug formatting keeps untrusted names on one audit line. Provider payloads stay private.
+fn audit(
+    owner: &ClaimOwner,
+    schemes: &[&str],
+    withdrawal: bool,
+    result: Result<(), ProviderError>,
+) -> Result<(), ProviderError> {
+    match (&result, withdrawal) {
+        (Ok(()), false) => {
+            eprintln!("[provider-claims] granted schemes={schemes:?} owner={owner:?}")
+        }
+        (Ok(()), true) => {
+            eprintln!("[provider-claims] withdrawal schemes={schemes:?} owner={owner:?}")
+        }
+        (Err(error), _) => eprintln!(
+            "[provider-claims] refused schemes={schemes:?} owner={owner:?} reason={error:?}"
+        ),
+    }
+    result
 }
 
 #[cfg(test)]
@@ -112,10 +137,10 @@ mod tests {
             "capsule-provider"
         }
     }
-    fn capsule(name: &str, signer: Option<&str>) -> ClaimOwner {
+    fn capsule(name: &str, instance: Option<&str>) -> ClaimOwner {
         ClaimOwner::Capsule {
             name: name.into(),
-            signer_did: signer.map(str::to_string),
+            instance: instance.unwrap_or("fixture").to_string(),
         }
     }
     fn provider(schemes: Vec<&'static str>) -> Arc<dyn Provider> {
@@ -153,7 +178,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn claim_guard_invalid_claims_are_atomic() {
+    async fn server_claim_guard_invalid_claims_are_atomic() {
         let registry = ProviderRegistry::new();
         for (owner, schemes) in [
             ("", vec!["http"]),
@@ -221,14 +246,14 @@ mod tests {
     #[tokio::test]
     async fn own_reclaim_foreign_claim_and_withdrawal() {
         let registry = ProviderRegistry::new();
-        let owner = capsule("app", Some("did:a"));
+        let owner = capsule("app", Some("handle-a"));
         let first = provider(vec!["http"]);
         register_capsule(&registry, &owner, first.clone())
             .await
             .unwrap();
         for other in [
-            capsule("other", Some("did:a")),
-            capsule("app", Some("did:b")),
+            capsule("other", Some("handle-a")),
+            capsule("app", Some("handle-b")),
             capsule("app", None),
         ] {
             let error = register_capsule(&registry, &other, provider(vec!["http"]))
@@ -248,6 +273,84 @@ mod tests {
         unregister(&registry, &owner, "http").await.unwrap();
         assert!(registry.get("http").await.is_none());
     }
+    #[tokio::test]
+    async fn same_capsule_two_instances_keep_their_own_routes() {
+        let registry = ProviderRegistry::new();
+        let first_owner = capsule("app", Some("handle-1"));
+        let second_owner = capsule("app", Some("handle-2"));
+        let first = provider(vec!["http"]);
+        register_capsule(&registry, &first_owner, first.clone())
+            .await
+            .unwrap();
+        let error = register_capsule(&registry, &second_owner, provider(vec!["http"]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"));
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        // A failed second launch owns nothing and cannot withdraw the first route.
+        assert!(unregister(&registry, &second_owner, "http").await.is_err());
+        unregister(&registry, &first_owner, "http").await.unwrap();
+        let second = provider(vec!["http"]);
+        register_capsule(&registry, &second_owner, second.clone())
+            .await
+            .unwrap();
+        // A delayed stop from the first launch cannot withdraw the new route.
+        assert!(unregister(&registry, &first_owner, "http").await.is_err());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &second));
+        unregister(&registry, &second_owner, "http").await.unwrap();
+        assert!(registry.schemes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn claim_audit_fixture() {
+        if std::env::var_os("ELASTOS_CLAIM_AUDIT_FIXTURE").is_none() {
+            return;
+        }
+        let registry = ProviderRegistry::new();
+        let owner = capsule("audit-app", Some("audit-handle"));
+        register_capsule(&registry, &owner, provider(vec!["http"]))
+            .await
+            .unwrap();
+        assert!(
+            register_capsule(&registry, &owner, provider(vec!["localhost"]))
+                .await
+                .is_err()
+        );
+        unregister(&registry, &owner, "http").await.unwrap();
+    }
+
+    #[test]
+    fn claim_audit_records_grant_withdrawal_and_refusal() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "provider_claims::tests::claim_audit_fixture",
+                "--nocapture",
+            ])
+            .env("ELASTOS_CLAIM_AUDIT_FIXTURE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for (event, scheme) in [
+            ("granted", "http"),
+            ("refused", "localhost"),
+            ("withdrawal", "http"),
+        ] {
+            let lines: Vec<_> = stderr
+                .lines()
+                .filter(|line| line.contains(&format!("[provider-claims] {event} ")))
+                .collect();
+            assert_eq!(lines.len(), 1, "{stderr}");
+            assert!(
+                lines[0].contains(scheme)
+                    && lines[0].contains("audit-app")
+                    && lines[0].contains("audit-handle"),
+                "{stderr}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn reserved_unheld_and_held_refused() {
         let registry = ProviderRegistry::new();
