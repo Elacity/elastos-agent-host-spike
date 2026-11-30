@@ -7798,12 +7798,12 @@ pub fn promote_passkey_to_admin(
     })
 }
 
-pub fn demote_passkey_to_guest(
+pub(crate) fn demote_passkey_to_guest(
     data_dir: &Path,
     proof_binding_id: &str,
     updated_at: u64,
 ) -> anyhow::Result<PrincipalRecord> {
-    mutate_auth_state(data_dir, |state| {
+    let demoted = mutate_auth_state(data_dir, |state| {
         let index = active_passkey_role_target(state, proof_binding_id)?;
         let target = &state.principals[index];
         if target.role != RuntimePrincipalRole::Admin {
@@ -7827,7 +7827,8 @@ pub fn demote_passkey_to_guest(
             RuntimePrincipalRole::Guest,
             updated_at,
         ))
-    })
+    })?;
+    Ok(demoted)
 }
 
 pub fn ensure_recovered_root_reassignable(
