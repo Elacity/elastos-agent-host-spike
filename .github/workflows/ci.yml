@@ -206,7 +206,7 @@ jobs:
             cargo-audit audit --db "$db" --file "../$lock" || failed=1
             echo "::endgroup::"
           done
-          # audit.toml ignores RUSTSEC-2026-0620 for the curve25519-dalek 4.1.3 copies only (not
+          # The reviewed exceptions ignore RUSTSEC-2026-0620 for the curve25519-dalek 4.1.3 copies only (not
           # built on our stable toolchain). The affected 5.0.0 must never come back: fail on it here.
           for lock in "${locks[@]}"; do
             if grep -A1 '^name = "curve25519-dalek"$' "../$lock" | grep -q '^version = "5\.0\.0"$'; then
