@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
-import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
@@ -18,7 +18,7 @@ import {
   watchBrowserDisconnect,
   SmokeAssertionError,
 } from "./product-smoke-browser.mjs";
-import { runLayoutSmokeAttempt } from "./people-product-layout-smoke.mjs";
+import { runLayoutSmokeAttempt } from "./lib/people-product-layout-smoke.mjs";
 
 test("behaviour cache paths follow test-behaviour.sh", () => {
   assert.equal(
@@ -395,4 +395,33 @@ test("a smoke deadline kills the browser before the process exits", async () => 
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.deepEqual(seen, ["kill", "server", "profile", ["exit", 1]]);
   clearTimeout(timer);
+});
+
+test("the people layout smoke entry runs main unconditionally, with no main-guard", () => {
+  const entryPath = join(dirname(fileURLToPath(import.meta.url)), "people-product-layout-smoke.mjs");
+  const entry = readFileSync(entryPath, "utf8");
+  // A guard comparing import.meta.url with process.argv[1] silently skips
+  // every assertion when the script runs through a symlinked path.
+  assert.ok(!entry.includes("import.meta.url"), "the entry must not compare import.meta.url");
+  assert.ok(entry.includes("await main()"), "the entry must call main() unconditionally");
+});
+
+test("the smoke runs through a symlinked path instead of exiting 0 silently", async () => {
+  const scriptsDir = dirname(fileURLToPath(import.meta.url));
+  const scratch = mkdtempSync(join(tmpdir(), "people-smoke-symlink-"));
+  const symlink = join(scratch, "people-product-layout-smoke.mjs");
+  symlinkSync(join(scriptsDir, "people-product-layout-smoke.mjs"), symlink);
+  try {
+    // An invalid deadline fails closed inside main() before any browser or
+    // server exists, so a nonzero exit proves main() ran through the symlink.
+    // Under the old main-guard this exact spawn exited 0 with no output.
+    const result = spawnSync(process.execPath, [symlink], {
+      env: { ...process.env, PEOPLE_SMOKE_DEADLINE_MS: "not-a-number" },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /PEOPLE_SMOKE_DEADLINE_MS/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
