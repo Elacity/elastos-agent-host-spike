@@ -7,15 +7,38 @@
 //! performed. Post-fix the operation reads once, so `rest` is never observed
 //! and [`reads`] stays at 1.
 //!
+//! A step may also be [`Reading::Live`]: the real wall clock at the moment of
+//! the read. A test uses it for the reads that judge stamps made by parties
+//! on the real clock (child providers, in-process mocks), so a fixed script
+//! value never falls behind those stamps when a loaded machine is slow.
+//!
 //! The script lives in a thread-local, so a test that arms it cannot leak the
 //! value into a concurrently running test on another thread.
 
 use std::cell::Cell;
 
+/// One scripted clock reading.
+#[derive(Clone, Copy)]
+pub(crate) enum Reading {
+    /// Exactly this value.
+    At(u64),
+    /// The real wall clock when the read happens.
+    Live,
+}
+
+impl Reading {
+    fn value(self) -> u64 {
+        match self {
+            Self::At(value) => value,
+            Self::Live => crate::auth::now_ts(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Script {
     /// Readings in order. The last one repeats for every later read.
-    steps: [u64; 4],
+    steps: [Reading; 4],
     len: u8,
     reads: u64,
 }
@@ -40,13 +63,13 @@ impl Drop for ClockGuard {
 /// Script `first` for the operation's first clock read and `rest` for every
 /// later read.
 pub(crate) fn arm(first: u64, rest: u64) -> ClockGuard {
-    arm_steps(&[first, rest])
+    arm_steps(&[Reading::At(first), Reading::At(rest)])
 }
 
 /// Script up to four readings. The last one repeats after the list is used.
-pub(crate) fn arm_steps(steps: &[u64]) -> ClockGuard {
+pub(crate) fn arm_steps(steps: &[Reading]) -> ClockGuard {
     assert!(!steps.is_empty() && steps.len() <= 4);
-    let mut stored = [0; 4];
+    let mut stored = [Reading::Live; 4];
     stored[..steps.len()].copy_from_slice(steps);
     SCRIPT.with(|slot| {
         slot.set(Some(Script {
@@ -66,7 +89,7 @@ fn step_index(script: &Script) -> usize {
 pub(crate) fn next() -> Option<u64> {
     SCRIPT.with(|slot| {
         let mut script = slot.get()?;
-        let value = script.steps[step_index(&script)];
+        let value = script.steps[step_index(&script)].value();
         script.reads += 1;
         slot.set(Some(script));
         Some(value)
@@ -83,7 +106,7 @@ pub(crate) fn set_next(value: u64) {
             return;
         };
         let index = step_index(&script);
-        script.steps[index] = value;
+        script.steps[index] = Reading::At(value);
         slot.set(Some(script));
     });
 }

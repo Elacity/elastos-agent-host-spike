@@ -1103,6 +1103,37 @@ async fn passkey_list_inner(
     })
 }
 
+#[cfg(test)]
+static PASSKEY_REVOKE_FOLLOWUP: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The next last-passkey revoke stores the revocation, then fails the
+/// credential removal before any later audit row.
+#[cfg(test)]
+pub(in crate::api) fn fail_next_passkey_revoke_followup(data_dir: &std::path::Path) {
+    PASSKEY_REVOKE_FOLLOWUP
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(data_dir.to_path_buf());
+}
+
+#[cfg(test)]
+fn take_passkey_revoke_followup(data_dir: &std::path::Path) -> bool {
+    PASSKEY_REVOKE_FOLLOWUP
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(data_dir)
+}
+
+#[cfg(test)]
+#[test]
+fn the_revoke_followup_hook_can_be_armed() {
+    let dir = std::env::temp_dir();
+    fail_next_passkey_revoke_followup(&dir);
+    assert!(take_passkey_revoke_followup(&dir));
+}
+
 async fn passkey_revoke_inner(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1116,40 +1147,73 @@ async fn passkey_revoke_inner(
     // The identity lock serializes every credential-store change with the one
     // auth write that checks and revokes.
     let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
+    let manager = manager.lock().await;
     let now = crate::auth::now_ts();
-    crate::auth::revoke_passkey_for_actor(
+    let actor_record =
+        crate::auth::load_principal_for_proof_binding(&state.data_dir, actor_proof_binding_id)?;
+    let gate = super::gateway::grant_answer_gate().lock().await;
+    let revoked = crate::auth::revoke_passkey_for_actor(
         &state.data_dir,
         context.principal_id(),
         actor_proof_binding_id,
         &proof_binding_id,
         now,
     )?;
-    // The credential follows the committed revocation; when an earlier
-    // attempt already removed it, there is nothing left to do.
-    if let Some(credential_id) = manager
+    drop(gate);
+    let credential_id = manager
         .credentials()
         .into_iter()
         .find(|credential| passkey_proof_binding_id(credential) == proof_binding_id)
-        .map(|credential| credential.credential_id)
-    {
-        manager.revoke_credential(&credential_id)?;
-    }
+        .map(|credential| credential.credential_id);
     drop(manager);
-    let actor = context.principal_id().to_string();
-    crate::auth::append_audit_event(
-        &state.data_dir,
-        audit_event(AuditEventInput {
-            event_type: "auth.passkey.revoked",
-            principal_id: Some(actor),
-            proof_binding_id: Some(proof_binding_id.clone()),
-            session_id: Some(context.session_id().to_string()),
-            result: "ok",
-            reason: "passkey credential revoked",
-            occurred_at: now,
-            ..AuditEventInput::default()
-        }),
-    )?;
+    // An owner whose standing cannot be read is treated as no longer admin.
+    let still_admin = crate::agents::owner_is_admin_now(&state.data_dir, &revoked.principal_id);
+    let stopped = if !matches!(still_admin, Ok(true)) {
+        super::gateway::stop_agents_after_admin_lost(
+            &state.data_dir,
+            &context,
+            &actor_record,
+            &revoked.principal_id,
+            "passkey revoked",
+        )
+        .await
+    } else {
+        Ok(())
+    };
+    // Credential removal and the audit row run even when the stop failed.
+    // The stop's error is the one the route reports.
+    let follow_up = async {
+        #[cfg(test)]
+        if take_passkey_revoke_followup(&state.data_dir) {
+            anyhow::bail!("injected passkey revoke follow-up failure");
+        }
+        // The credential follows the committed revocation; when an earlier
+        // attempt already removed it, there is nothing left to do.
+        let manager = state.identity_manager()?;
+        let mut manager = manager.lock().await;
+        if let Some(credential_id) = credential_id {
+            manager.revoke_credential(&credential_id)?;
+        }
+        drop(manager);
+        let actor = context.principal_id().to_string();
+        crate::auth::append_audit_event(
+            &state.data_dir,
+            audit_event(AuditEventInput {
+                event_type: "auth.passkey.revoked",
+                principal_id: Some(actor),
+                proof_binding_id: Some(proof_binding_id.clone()),
+                session_id: Some(context.session_id().to_string()),
+                result: "ok",
+                reason: "passkey credential revoked",
+                occurred_at: now,
+                ..AuditEventInput::default()
+            }),
+        )?;
+        Ok(())
+    }
+    .await;
+    stopped.and(follow_up)?;
+    still_admin?;
 
     let clear_current_cookie = context.proof_binding_id() == Some(proof_binding_id.as_str());
     Ok((
@@ -1230,12 +1294,19 @@ async fn passkey_demote_guest_inner(
     }
 
     let now = crate::auth::now_ts();
-    let demoted = crate::auth::demote_passkey_to_guest(&state.data_dir, &proof_binding_id, now)?;
-    crate::auth::append_audit_event(
+    // An Inbox approval reads the owner's role under this same gate.
+    // The route stops the agents itself, so the direct-demote hook stays quiet.
+    let gate = super::gateway::grant_answer_gate().lock().await;
+    let demoted = {
+        let _hold = crate::agents::OwnerDemotedHold::suppress();
+        crate::agents::demote_passkey_and_stop_owner(&state.data_dir, &proof_binding_id, now)?
+    };
+    drop(gate);
+    let audited = crate::auth::append_audit_event(
         &state.data_dir,
         audit_event(AuditEventInput {
             event_type: "auth.passkey.demoted",
-            principal_id: Some(actor.principal_id),
+            principal_id: Some(actor.principal_id.clone()),
             proof_binding_id: Some(demoted.proof_binding_id.clone()),
             session_id: Some(context.session_id().to_string()),
             result: "ok",
@@ -1243,7 +1314,17 @@ async fn passkey_demote_guest_inner(
             occurred_at: now,
             ..AuditEventInput::default()
         }),
-    )?;
+    );
+    let stopped = super::gateway::stop_agents_after_admin_lost(
+        &state.data_dir,
+        &context,
+        &actor,
+        &demoted.principal_id,
+        "owner demoted",
+    )
+    .await;
+    audited?;
+    stopped?;
 
     Ok(PasskeyDemoteResponse {
         status: "demoted".to_string(),
@@ -11480,7 +11561,7 @@ mod tests {
 
         // The role stays one per account: the owner's other passkey is not
         // "another admin" that lets the owner be demoted.
-        let err = crate::auth::demote_passkey_to_guest(
+        let err = crate::agents::demote_passkey_and_stop_owner(
             temp.path(),
             &added.proof_binding_id,
             crate::auth::now_ts(),
@@ -11494,7 +11575,7 @@ mod tests {
             crate::auth::now_ts(),
         )
         .unwrap();
-        crate::auth::demote_passkey_to_guest(
+        crate::agents::demote_passkey_and_stop_owner(
             temp.path(),
             &added.proof_binding_id,
             crate::auth::now_ts(),
@@ -11589,8 +11670,12 @@ mod tests {
         let owner_binding = records_for(temp.path(), &owner.principal_id)[0]
             .proof_binding_id
             .clone();
-        crate::auth::demote_passkey_to_guest(temp.path(), &owner_binding, crate::auth::now_ts())
-            .unwrap();
+        crate::agents::demote_passkey_and_stop_owner(
+            temp.path(),
+            &owner_binding,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
         let err = complete_passkey_add_for(&state, &owner, &begin, b"late-passkey")
             .await
             .err()
