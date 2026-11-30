@@ -1646,14 +1646,22 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("holder took the store lock");
 
-        // A second writer on Home A waits for the held lock.
+        // A second writer on Home A waits for the held lock. It signals once
+        // it holds the lock Arc and is about to block on the mutex, so the
+        // wait below is proof the writer is contending, not a timing guess.
         let (a_written_tx, a_written_rx) = std::sync::mpsc::channel();
+        let (contending_tx, contending_rx) = std::sync::mpsc::channel();
         let second_dir = home_a.path().to_path_buf();
         let second_writer = std::thread::spawn(move || {
+            let lock = inspect_action_store_mutex(&second_dir).unwrap();
+            contending_tx.send(()).unwrap();
+            drop(lock);
             write_inspect_action_record(&second_dir, &pending_record("inspect-second")).unwrap();
             a_written_tx.send(()).unwrap();
         });
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        contending_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second Home A writer reached the store lock");
         assert!(
             a_written_rx.try_recv().is_err(),
             "a second Home A writer must wait for the held lock"
@@ -1669,6 +1677,12 @@ mod tests {
             b_done_tx.send(()).unwrap();
         });
         let b_done = b_done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        // Home B's real store work gave the second Home A writer time to
+        // finish if the lock were per-record; it must still be waiting.
+        assert!(
+            a_written_rx.try_recv().is_err(),
+            "a second Home A writer must wait for the held lock"
+        );
 
         release_tx.send(()).unwrap();
         holder.join().unwrap();
@@ -1678,9 +1692,8 @@ mod tests {
             b_done.is_ok(),
             "home B store work must not wait behind home A's lock"
         );
-        assert!(
-            a_written_rx.try_recv().is_ok(),
-            "the second Home A writer finished after the release"
-        );
+        a_written_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second Home A writer finished after the release");
     }
 }

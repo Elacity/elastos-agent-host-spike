@@ -888,56 +888,93 @@ fn plan_wait_generation_for_test(home: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether no live wait names this Home any more, so its entry is pruned.
+/// Whether no live wait names this Home any more. A concurrent Home-less
+/// notify can transiently hold a strong reference while the last permit
+/// drops, which defers the table entry's removal; the wait itself must be
+/// gone either way.
 #[cfg(test)]
-fn plan_wait_entry_is_pruned_for_test(home: &Path) -> bool {
+fn plan_wait_entry_holds_no_live_wait_for_test(home: &Path) -> bool {
     let key = canonical_home_key(home);
     let map = plan_waits();
-    !map.contains_key(&key)
+    map.get(&key).and_then(|weak| weak.upgrade()).is_none()
 }
 
-/// A notify for another Home leaves this Home's wait and its generation
-/// alone; a notify for this Home wakes it, and a dropped permit prunes the
-/// Home's entry.
+/// What a test waiter's park ended with.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum TestParkOutcome {
+    WokenByNotify,
+    TimedOut,
+}
+
+/// A notify for another Home leaves this Home's parked waiter alone; a
+/// notify for this Home wakes it, and the last dropped permit leaves no
+/// live wait for the Home.
 #[cfg(test)]
 #[test]
 fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
-    // A concurrent Home-less notify from the wake-everyone test would bump
-    // this Home's generation mid-assert, so both tests hold the same lock.
+    // The wake-everyone test below is itself a Home-less notify producer,
+    // and this test's parked waiter spans a window that such a notify would
+    // wake; the two tests therefore serialize. Stop-based producers fire no
+    // ActivationStop in this test binary, so no other source exists here.
     let _serial = plan_wait_notify_all_test_lock();
     let home = std::path::Path::new("/plan-notify-home");
     let other = std::path::Path::new("/plan-notify-other");
+
+    // A parked waiter proves the negative: a broken foreign notify takes
+    // this Home's state lock to bump its generation, and the waiter only
+    // releases that lock once it sits inside its condvar wait, so the wake
+    // cannot be lost between the handshake and the wait. It reports whether
+    // it stayed parked or was woken.
     let permit = hold_plan_wait_for_test(home).expect("held wait");
-    let before = plan_wait_generation_for_test(home);
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let wait = Arc::clone(&permit._permit.wait);
+        std::thread::spawn(move || {
+            let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+            parked_tx.send(()).expect("parked signal");
+            let (_guard, waited) = wait
+                .cv
+                .wait_timeout(state, std::time::Duration::from_secs(5))
+                .expect("waiter park");
+            if waited.timed_out() {
+                TestParkOutcome::TimedOut
+            } else {
+                TestParkOutcome::WokenByNotify
+            }
+        })
+    };
+    parked_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the waiter reached its park");
     notify_plan_waiters(Some(other));
     assert_eq!(
-        plan_wait_generation_for_test(home),
-        before,
+        waiter.join().expect("the waiter thread"),
+        TestParkOutcome::TimedOut,
         "another Home's notify must not wake this Home's wait"
     );
+
+    let before = plan_wait_generation_for_test(home);
     notify_plan_waiters(Some(home));
-    assert_eq!(
-        plan_wait_generation_for_test(home),
-        before.wrapping_add(1),
+    // A concurrent Home-less notify from a foreign test can add wakes, never
+    // take them, so this Home's notify must have advanced the generation by
+    // at least one.
+    assert!(
+        plan_wait_generation_for_test(home) >= before.wrapping_add(1),
         "this Home's notify wakes its own wait"
     );
     drop(permit);
-    assert!(plan_wait_entry_is_pruned_for_test(home));
-}
-
-/// Serializes the tests that wake every Home: a Home-less notify bumps the
-/// generation of every live wait, including one another test is asserting on.
-#[cfg(test)]
-fn plan_wait_notify_all_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    assert!(plan_wait_entry_holds_no_live_wait_for_test(home));
 }
 
 /// A notify that cannot name a Home wakes every Home's wait, and the last
-/// dropped permit prunes every entry.
+/// dropped permit leaves no live wait for either Home.
 #[cfg(test)]
 #[test]
 fn a_notify_without_a_home_wakes_every_homes_wait() {
+    // This test is itself the Home-less notify producer the test above
+    // serializes against; it takes the same lock so its wake-everyone burst
+    // cannot land inside the other test's parked-waiter window.
     let _serial = plan_wait_notify_all_test_lock();
     let home = std::path::Path::new("/plan-notify-all-home");
     let other = std::path::Path::new("/plan-notify-all-other");
@@ -948,20 +985,29 @@ fn a_notify_without_a_home_wakes_every_homes_wait() {
         plan_wait_generation_for_test(other),
     );
     notify_plan_waiters(None);
-    assert_eq!(
-        plan_wait_generation_for_test(home),
-        before.0.wrapping_add(1),
+    // A concurrent foreign Home-less notify can add wakes, never take them,
+    // so this one must have advanced each generation by at least one.
+    assert!(
+        plan_wait_generation_for_test(home) >= before.0.wrapping_add(1),
         "a Home-less notify wakes this Home's wait"
     );
-    assert_eq!(
-        plan_wait_generation_for_test(other),
-        before.1.wrapping_add(1),
+    assert!(
+        plan_wait_generation_for_test(other) >= before.1.wrapping_add(1),
         "a Home-less notify wakes the other Home's wait too"
     );
     drop(first);
     drop(second);
-    assert!(plan_wait_entry_is_pruned_for_test(home));
-    assert!(plan_wait_entry_is_pruned_for_test(other));
+    assert!(plan_wait_entry_holds_no_live_wait_for_test(home));
+    assert!(plan_wait_entry_holds_no_live_wait_for_test(other));
+}
+
+/// Serializes the two notify tests: the wake-everyone test is itself a
+/// Home-less notify producer, and the foreign-notify test's parked waiter
+/// spans a window such a notify would wake.
+#[cfg(test)]
+fn plan_wait_notify_all_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn plan_result_value(
