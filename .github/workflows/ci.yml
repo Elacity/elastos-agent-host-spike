@@ -967,6 +967,10 @@ jobs:
               - 'elastos/crates/elastos-common/**'
               - 'elastos/crates/elastos-guest/**'
               - 'elastos/crates/elastos-identity/**'
+              - 'elastos/crates/elastos-compute/**'
+              - 'elastos/crates/elastos-model-contract/**'
+              - 'elastos/crates/elastos-namespace/**'
+              - 'elastos/crates/elastos-storage/**'
               # Targeted, not the whole elastos-server crate (which would
               # fire this 60-minute job on most PRs): exactly the modules
               # this smoke actually exercises -- Carrier transport/dial,

@@ -354,11 +354,11 @@ enum CliCommand {
     Provision {
         base_path: String,
         trusted_runtime_issuer: String,
+        launcher_handshake: bool,
     },
 }
 
-fn parse_cli_command() -> Result<CliCommand, ()> {
-    let mut args = env::args().skip(1);
+fn parse_cli_command(mut args: impl Iterator<Item = String>) -> Result<CliCommand, ()> {
     let Some(command) = args.next() else {
         return Ok(CliCommand::Serve);
     };
@@ -367,10 +367,12 @@ fn parse_cli_command() -> Result<CliCommand, ()> {
     }
     let mut base_path = None;
     let mut trusted_runtime_issuer = None;
+    let mut launcher_handshake = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--base-path" => base_path = args.next(),
             "--trusted-runtime-issuer" => trusted_runtime_issuer = args.next(),
+            "--launcher-handshake" => launcher_handshake = true,
             _ => return Err(()),
         }
     }
@@ -378,6 +380,7 @@ fn parse_cli_command() -> Result<CliCommand, ()> {
         (Some(base_path), Some(trusted_runtime_issuer)) => Ok(CliCommand::Provision {
             base_path,
             trusted_runtime_issuer,
+            launcher_handshake,
         }),
         _ => Err(()),
     }
@@ -549,20 +552,28 @@ fn run_provider_loop<R: BufRead, W: Write>(
 }
 
 fn main() {
-    match parse_cli_command() {
+    match parse_cli_command(env::args().skip(1)) {
         Ok(CliCommand::Serve) => {}
         Ok(CliCommand::Provision {
             base_path,
             trusted_runtime_issuer,
+            launcher_handshake,
         }) => {
-            if run_provision_command(&base_path, &trusted_runtime_issuer).is_err() {
+            if run_provision_cli(
+                &base_path,
+                &trusted_runtime_issuer,
+                launcher_handshake,
+                &mut io::stdin(),
+            )
+            .is_err()
+            {
                 eprintln!("custody-provider: provisioning failed");
                 std::process::exit(1);
             }
             return;
         }
         Err(()) => {
-            eprintln!("custody-provider: usage: custody-provider provision --base-path <abs-root> --trusted-runtime-issuer <0x...>");
+            eprintln!("custody-provider: usage: custody-provider provision --base-path <abs-root> --trusted-runtime-issuer <0x...> [--launcher-handshake]");
             std::process::exit(2);
         }
     }
@@ -572,6 +583,36 @@ fn main() {
     let mut stdout = io::stdout();
     let mut provider = CustodyProvider::new();
     run_provider_loop(&mut input, &mut stdout, &mut provider);
+}
+
+/// The Runtime starts provisioning with `--launcher-handshake`. Its Linux
+/// launcher refuses a child that exits before the executable and confinement
+/// check, even with status 0, and it holds the write end of this stdin until
+/// that check passes. Reading stdin to its end first means provisioning does
+/// no work, and cannot exit, before the check. A direct run leaves the flag
+/// off and never reads stdin. Any bytes on stdin are discarded.
+fn run_provision_cli(
+    base_path: &str,
+    trusted_runtime_issuer: &str,
+    launcher_handshake: bool,
+    stdin: &mut impl io::Read,
+) -> Result<(), ()> {
+    if launcher_handshake {
+        wait_for_launcher_check(stdin).map_err(|_| ())?;
+    }
+    run_provision_command(base_path, trusted_runtime_issuer)
+}
+
+fn wait_for_launcher_check(stdin: &mut impl io::Read) -> io::Result<()> {
+    let mut discard = [0u8; 512];
+    loop {
+        match stdin.read(&mut discard) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn run_provision_command(base_path: &str, trusted_runtime_issuer: &str) -> Result<(), ()> {
@@ -685,6 +726,62 @@ mod tests {
         }
 
         fn consume(&mut self, _amount: usize) {}
+    }
+
+    struct UnreadStdin;
+
+    impl io::Read for UnreadStdin {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            panic!("a direct provisioning run must not read stdin");
+        }
+    }
+
+    fn provision_args(extra: &[&str]) -> impl Iterator<Item = String> {
+        let base = [
+            "provision",
+            "--base-path",
+            "/state",
+            "--trusted-runtime-issuer",
+            "0x00",
+        ];
+        base.iter()
+            .chain(extra)
+            .map(|arg| arg.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// Only the Runtime's `--launcher-handshake` makes provisioning wait for
+    /// stdin. A direct run never reads it, so it cannot block on it.
+    #[test]
+    fn provision_reads_stdin_only_with_the_launcher_handshake() {
+        assert!(matches!(
+            parse_cli_command(provision_args(&[])),
+            Ok(CliCommand::Provision {
+                launcher_handshake: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli_command(provision_args(&["--launcher-handshake"])),
+            Ok(CliCommand::Provision {
+                launcher_handshake: true,
+                ..
+            })
+        ));
+        let issuer = runtime_issuer_hex(0x42);
+        // The relative root fails provisioning after the handshake step.
+        assert!(run_provision_cli("relative", &issuer, false, &mut UnreadStdin).is_err());
+
+        let mut stdin = Cursor::new(vec![7u8; 2000]);
+        assert!(run_provision_cli("relative", &issuer, true, &mut stdin).is_err());
+        assert_eq!(stdin.position(), 2000, "stdin is read to its end");
+
+        let temp = temp_root();
+        let root = fs::canonicalize(temp.path()).unwrap().join("state");
+        let root_text = root.to_str().unwrap();
+        assert!(run_provision_cli(root_text, &issuer, true, &mut FailingReader).is_err());
+        assert!(!root.exists(), "a failed handshake provisions nothing");
     }
 
     #[test]

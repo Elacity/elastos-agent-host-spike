@@ -1087,7 +1087,7 @@ fn argument_is_object(head: &str) -> bool {
 }
 
 /// Release musl helpers, started by `spawn_path_allow` on Linux. The CI step
-/// sets `ELASTOS_MUSL_HELPER_FENCE` and the three binary paths. A normal
+/// sets `ELASTOS_MUSL_HELPER_FENCE` and the four binary paths. A normal
 /// `cargo test` leaves the flag unset and does not look for those binaries.
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -1462,6 +1462,48 @@ async fn musl_release_helpers_start_under_the_fence() {
     }
     chain.bridge().shutdown().await.unwrap();
     recovery_kit_round_trip(&object_bin).await;
+
+    // Custody provisioning and protocol sessions share the same fence. Init
+    // loads the state root, so a missing `geteuid` or metadata call fails here.
+    let custody_bin = binary("ELASTOS_MUSL_CUSTODY");
+    let custody_parent = data.join("protected-content/custody-provider");
+    std::fs::create_dir_all(&custody_parent).unwrap();
+    for path in [data.join("protected-content"), custody_parent.clone()] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let state = custody_parent.join("inactive");
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+    let mut issuer = String::from("0x");
+    for byte in signing.verifying_key().to_bytes() {
+        issuer.push_str(&format!("{byte:02x}"));
+    }
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let provisioned = elastos_runtime::provider::ProviderBridge::spawn_custody_provision(
+        &pinned(&custody_bin, &data),
+        &data,
+        &issuer,
+        8 * 1024,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("musl custody provision: {err}"));
+    let receipt: serde_json::Value = serde_json::from_slice(&provisioned).unwrap();
+    assert_eq!(receipt["status"], "ok", "{receipt}");
+    let custody = elastos_runtime::provider::ProviderBridge::spawn_path_allow(
+        "custody-provider",
+        &authority(),
+        &pinned(&custody_bin, &data),
+        &data,
+        elastos_runtime::provider::BridgeProviderConfig::default(),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("musl custody init failed: {err}"));
+    let status = exchange(custody.bridge(), serde_json::json!({"op": "status"})).await;
+    assert_eq!(status["status"], "ok", "{status}");
+    assert_eq!(status["data"]["provider"], "custody", "{status}");
+    assert_eq!(status["data"]["configured"], true, "{status}");
+    custody.bridge().shutdown().await.unwrap();
     eprintln!("musl helper fence: started");
 }
 

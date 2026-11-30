@@ -1,7 +1,7 @@
 //! Protocol-speaking provider used by the slice 10 rows.
 //!
 //! The test substitutes `@@PID_FILE@@` (a path inside its storage root, or
-//! empty), `@@MODE@@` (`ok` or `reject_init`), and `@@STDERR_REPORT@@` (a path
+//! empty), `@@MODE@@` (`ok`, `reject_init`, or `hang`), and `@@STDERR_REPORT@@` (a path
 //! inside the storage root, or empty) before compiling this file.
 //!
 //! The confined child's standard error is `/dev/null`, so a pid written there
@@ -16,6 +16,14 @@ const MODE: &str = "@@MODE@@";
 const STDERR_REPORT: &str = "@@STDERR_REPORT@@";
 
 fn main() {
+    if MODE == "hang" {
+        // Stay alive through Init and Shutdown so the bridge's timeout is what
+        // kills this process. The looping grandchild was forked before exec.
+        let mut rest = [0u8; 1];
+        loop {
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut rest);
+        }
+    }
     if !STDERR_REPORT.is_empty() {
         use std::os::fd::FromRawFd;
         let mut stderr = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });

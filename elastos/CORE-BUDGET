@@ -70,4 +70,33 @@
 # RequestHandler, CapsuleIoBridge, prepare_fetched_capsule). Measured 27 Nov 2026.
 # Merge of origin/spike/agent-host 75616ff93 (#1871) into the P2-4 fences. Both notes stay. Measured 27 Nov 2026.
 # +7: round 39 shares one close-range step, which close_except calls. Measured 27 Nov 2026.
-13568
+# +42: P2-4 slice P1 starts the custody provider on its path allow-list. The
+# Runtime table gains the custody id, its state root, the two metadata
+# parents, the Init base path, and the syscall and profile arms. Measured
+# 27 Nov 2026.
+# +85: custody provisioning shares the fenced launch, bounded output, and child reap.
+# +2: the raw fenced-entry export for custody protocol tests is counted as core code.
+# +56: P2-4 P1 round 8 puts each provider in its own process group and kills that
+# group when the bridge times the child out or drops it. Measured 28 Nov 2026.
+# +80: P2-4 P1 round 9 signals a provider group only while its leader is unreaped,
+# then reaps it. The Linux pidfd still names that leader after the number is
+# reused. Measured 29 Nov 2026.
+# +30: P2-4 P1 round 10 types every provider signal target: a ProviderPid is above
+# 1, not this process and not its group, so no group kill can be kill(-1) or
+# kill(0). Measured 29 Nov 2026.
+# +23: P2-4 P1 round 11 still kills the group of a macOS provider whose leader
+# exited by itself: macOS getpgid fails for that unreaped leader, so waitid
+# confirms it is still our child before the group signal. Measured 29 Nov 2026.
+# +5: round 11 kills and reaps a ForkChild on drop when its reaper never ran,
+# and the macOS launch converts the child pid with try_from, ending and reaping
+# a child whose pid does not fit. Measured 29 Nov 2026.
+# +73: P2-4 P1 round 13 makes a provisioning provider that exits before the
+# Linux launch check deterministic. The launcher keeps the reaped child's own exit
+# code on an empty report (ExitedBeforeCheck; the start is still refused), the
+# path-allow start returns that code beside its text (StartRefusal), and
+# provisioning gives one line for a nonzero exit on either side of the check.
+# Measured 29 Nov 2026.
+# +1: custody provisioning passes --launcher-handshake, so the provider waits
+# for stdin to close before it works or exits and cannot lose the Linux launch
+# check (Gemini custody race finding on round 13). Measured 30 Nov 2026.
+13965
