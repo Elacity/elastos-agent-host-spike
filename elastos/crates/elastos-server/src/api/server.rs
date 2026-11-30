@@ -83,6 +83,9 @@ pub struct ServerConfig {
     /// Optional admitted public data-capsule tree served at `/capsule-data/`.
     /// Runtime data roots stay private and are never mounted here.
     pub data_dir: Option<PathBuf>,
+    /// Home folder for the local-apps refusal. `data_dir` is the public tree
+    /// and is a different folder on `elastos run` and the MicroVM serve path.
+    pub local_apps_dir: Option<PathBuf>,
     pub tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
     /// Capsule supervisor for VM-based capsule lifecycle (supervisor path only)
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
@@ -95,6 +98,11 @@ pub struct ServerConfig {
     pub attach_secret: Option<String>,
     /// Operator-approved host helpers that must live as long as this API server.
     pub host_helpers: Vec<HostHelperProcess>,
+    /// Serve the stored-agent routes on this Runtime.
+    pub agents_only: bool,
+    /// A listener this process already holds. The plain server uses it and
+    /// does not bind again. `None` binds `addr`.
+    pub listener: Option<TcpListener>,
 }
 
 pub struct HostHelperProcess {
@@ -169,6 +177,9 @@ pub(crate) fn shell_capability_routes(
 /// `start_server_with_sessions` serves this router, and the test server
 /// builds it too, so tests reach the routes `elastos serve` serves.
 pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
+    if config.agents_only {
+        return crate::api::agent_plane::router(config);
+    }
     let ServerConfig {
         runtime,
         session_registry,
@@ -183,11 +194,14 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         addr,
         capsule_dir,
         data_dir,
+        local_apps_dir,
         tls_config,
         supervisor,
         ready_tx: _,
         attach_secret,
         host_helpers: _,
+        agents_only: _,
+        listener: _,
     } = config;
     if let Some(home) = data_dir.as_deref() {
         crate::runtime::wire_home_runtime(home, &runtime.plan_book);
@@ -399,8 +413,10 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
     // File-backed localhost routes (require valid session, optional - only if provider_registry is provided)
     // Public contract: rooted `localhost://...` paths.
+    let refusal_dir = local_apps_dir.or(data_dir.clone()).unwrap_or_default();
     let storage_routes = if let Some(registry) = provider_registry {
         let storage_state = handlers::storage::ProviderStorageState {
+            data_dir: refusal_dir.clone(),
             registry: registry.clone(),
             audit_log: audit_log.clone(),
             capability_manager: Some(capability_manager.clone()),
@@ -409,6 +425,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 
         // Generic provider proxy: POST /api/provider/:scheme/:op
         let proxy_state = handlers::provider::ProviderProxyState {
+            data_dir: refusal_dir,
             registry,
             capability_manager: Some(capability_manager.clone()),
         };
@@ -518,7 +535,8 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         ))
         .layer(Extension(data_dir.clone()))
         .layer(Extension(capsule_audit_log))
-        .layer(Extension(runtime.clone()));
+        .layer(Extension(runtime.clone()))
+        .layer(Extension(routes::AgentsOnly(false)));
 
     // One read of a resident's stored frame. The shell is the attach shell.
     let frame_routes = Router::new()
@@ -581,8 +599,12 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
 /// Start the HTTP API server on the router `build_router` makes from `config`.
 pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Result<()> {
     let _host_helpers = std::mem::take(&mut config.host_helpers);
+    let bound = config.listener.take();
     let (ready_tx, tls_config) = (config.ready_tx.take(), config.tls_config.clone());
     let (addr, has_capsule) = (config.addr.clone(), config.capsule_dir.is_some());
+    if tls_config.is_some() && bound.is_some() {
+        anyhow::bail!("a bound listener is served without TLS");
+    }
     let app = build_router(config)?;
 
     // Start server with or without TLS
@@ -600,7 +622,10 @@ pub async fn start_server_with_sessions(mut config: ServerConfig) -> anyhow::Res
             .serve(app.into_make_service())
             .await?;
     } else {
-        let listener = TcpListener::bind(&addr).await?;
+        let listener = match bound {
+            Some(listener) => listener,
+            None => TcpListener::bind(&addr).await?,
+        };
         tracing::info!("API server listening on http://{} (sessions enabled)", addr);
         if has_capsule {
             tracing::info!("Web capsule available at http://{}", addr);
@@ -634,25 +659,52 @@ pub(crate) mod tests {
         pending_store: Arc<PendingRequestStore>,
         data_dir: Option<PathBuf>,
     ) -> Router {
-        build_router(ServerConfig {
+        build_test_router(TestRouterConfig {
             runtime,
             session_registry,
             capability_manager,
             capability_store,
             pending_store,
-            namespace_store: None,
+            local_apps_dir: data_dir.clone(),
+            data_dir,
             provider_registry: None,
+        })
+    }
+
+    struct TestRouterConfig {
+        runtime: Arc<Runtime>,
+        session_registry: Arc<SessionRegistry>,
+        capability_manager: Arc<CapabilityManager>,
+        capability_store: Arc<elastos_runtime::capability::CapabilityStore>,
+        pending_store: Arc<PendingRequestStore>,
+        local_apps_dir: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+        provider_registry: Option<Arc<ProviderRegistry>>,
+    }
+
+    fn build_test_router(config: TestRouterConfig) -> Router {
+        build_router(ServerConfig {
+            runtime: config.runtime,
+            session_registry: config.session_registry,
+            capability_manager: config.capability_manager,
+            capability_store: config.capability_store,
+            pending_store: config.pending_store,
+            namespace_store: None,
+            provider_registry: config.provider_registry,
             audit_log: None,
             identity_state: None,
             docs_dir: None,
             addr: "127.0.0.1:0".to_string(),
             capsule_dir: None,
-            data_dir,
+            local_apps_dir: config.local_apps_dir,
+            data_dir: config.data_dir,
             tls_config: None,
             supervisor: None,
             ready_tx: None,
             attach_secret: None,
             host_helpers: Vec::new(),
+            agents_only: false,
+            listener: None,
         })
         .expect("the test server's router builds")
     }
@@ -696,6 +748,155 @@ pub(crate) mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The socket passed in is the socket that answers. `addr` is a port this
+    /// test does not bind, so a drop-and-bind would miss the request.
+    #[tokio::test]
+    async fn a_bound_listener_is_the_socket_that_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            storage,
+            Vec::new(),
+            None,
+        ));
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(start_server_with_sessions(ServerConfig {
+            runtime,
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            namespace_store: None,
+            provider_registry: None,
+            audit_log: None,
+            identity_state: None,
+            docs_dir: None,
+            addr: "127.0.0.1:1".to_string(),
+            capsule_dir: None,
+            data_dir: None,
+            local_apps_dir: None,
+            tls_config: None,
+            supervisor: None,
+            ready_tx: Some(ready_tx),
+            attach_secret: None,
+            host_helpers: Vec::new(),
+            agents_only: false,
+            listener: Some(listener),
+        }));
+        let _stop = AbortOnDrop(task.abort_handle());
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx).await;
+        assert!(
+            ready.ok().and_then(Result::ok).is_some(),
+            "the server did not keep the bound listener"
+        );
+        let url = format!("http://127.0.0.1:{port}/api/health");
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let mut status = 0;
+        for _ in 0..50 {
+            if let Ok(response) = client.get(&url).send().await {
+                status = response.status().as_u16();
+                if status == 200 {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(status, 200, "health on the bound port {port} was {status}");
+    }
+
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_apps_refusal_uses_the_home_before_the_public_tree() {
+        use axum::body::Body;
+        use axum::http::header::AUTHORIZATION;
+        use elastos_runtime::session::SessionType;
+        use elastos_storage::providers::LocalFSProvider;
+        use tower::ServiceExt;
+
+        let _guard = crate::local_apps::lock_local_apps_for_test();
+        let home = tempfile::tempdir().unwrap();
+        let public = tempfile::tempdir().unwrap();
+        let home_sentence =
+            "Users/home-secret.bin is not readable. Make it readable, then restart.";
+        let public_sentence =
+            "Users/public-secret.bin is not readable. Make it readable, then restart.";
+        crate::local_apps::set_local_apps_refusal(home.path(), Some(home_sentence.to_string()));
+        crate::local_apps::set_local_apps_refusal(public.path(), Some(public_sentence.to_string()));
+        let storage = Arc::new(
+            LocalFSProvider::new(home.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Runtime::with_providers_and_component(storage, Vec::new(), None);
+        let audit = Arc::new(AuditLog::new());
+        let sessions = Arc::new(SessionRegistry::new(audit.clone()));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let (store, metrics) = (
+            Arc::new(elastos_runtime::capability::CapabilityStore::new()),
+            Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        );
+        let manager = Arc::new(CapabilityManager::new(
+            store.clone(),
+            audit.clone(),
+            metrics,
+        ));
+        let pending = Arc::new(PendingRequestStore::new(audit));
+        let app = build_test_router(TestRouterConfig {
+            runtime: Arc::new(runtime),
+            session_registry: sessions,
+            capability_manager: manager,
+            capability_store: store,
+            pending_store: pending,
+            local_apps_dir: Some(home.path().to_path_buf()),
+            data_dir: Some(public.path().to_path_buf()),
+            provider_registry: Some(Arc::new(ProviderRegistry::new())),
+        });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/localhost")
+                    .header(AUTHORIZATION, format!("Bearer {}", shell.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(text, home_sentence);
+        assert!(!text.contains("public-secret.bin"), "{text}");
     }
 
     #[tokio::test]

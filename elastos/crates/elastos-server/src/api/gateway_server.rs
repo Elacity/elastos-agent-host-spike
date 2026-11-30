@@ -94,7 +94,7 @@ pub(crate) async fn start_gateway_server_with_ready(
     .await
 }
 
-async fn start_gateway_server_with_shutdown(
+pub(super) async fn start_gateway_server_with_shutdown(
     addr: &str,
     provider_registry: Option<Arc<ProviderRegistry>>,
     collaboration: GatewayCollaborationContext,
@@ -108,9 +108,11 @@ async fn start_gateway_server_with_shutdown(
         std::io::ErrorKind::Unsupported,
         "gateway child ownership and private local control are unsupported on Windows",
     ))?;
-    crate::auth::verify_auth_audit_chain_ready(&data_dir)?;
+    crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
+    crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
     let listener = TcpListener::bind(addr).await?;
     let local_control_registry = provider_registry.clone();
+    let agent_providers = provider_registry.clone();
     let gateway_api_url = if addr.parse::<axum::http::uri::Authority>()?.port_u16() == Some(0) {
         trusted_gateway_api_url(&listener.local_addr()?.to_string())?
     } else {
@@ -137,16 +139,35 @@ async fn start_gateway_server_with_shutdown(
     // holds it, leftover coordinates are not an owner. With no host lock, only
     // coordinates whose update generation and kernel start name a live process
     // keep that process's plans.
-    if another_live_gateway_owner(&data_dir) {
+    // A refused file prepare leaves `ElastOS` unmade, so the owner can move the
+    // five encrypted roots aside and recover. Every agent start step below loads
+    // auth state, which makes `ElastOS`, so none of them runs on this start.
+    let files_refused = crate::local_apps::refusal_leaves_elastos_unmade(&data_dir);
+    if files_refused {
+        eprintln!(
+            "[gateway] local files were refused and ElastOS is unmade; left agent plans, grants and stops unchanged"
+        );
+    } else if another_live_gateway_owner(&data_dir) {
         eprintln!(
             "[gateway] another live gateway owns this data directory; left its plans unchanged"
         );
-    } else if let Err(error) =
-        super::gateway_inspect_actions::settle_agent_plans_lost_before_start(&data_dir)
-    {
-        browser_lifecycle_reconciler.cancel();
-        let _ = browser_lifecycle_reconciler.join().await;
-        return Err(error);
+    } else {
+        // A failed append is logged and the Home still starts. The next start
+        // reads the chain again and settles whatever is still open.
+        if let Err(error) =
+            super::gateway_inspect_actions::settle_agent_plans_lost_before_start(&data_dir)
+        {
+            eprintln!("[gateway] plan settle skipped: {error:#}");
+        }
+        if let Err(error) = super::gateway_inbox::settle_unminted_agent_grants(&data_dir).await {
+            eprintln!("[gateway] grant settle skipped: {error:#}");
+        }
+        if let Err(error) = crate::agent_record_audit::reconcile_owed_stops(&data_dir) {
+            eprintln!("[gateway] owed stop reconcile skipped: {error:#}");
+        }
+        if let Err(error) = super::gateway_agents::confirm_stopping_rows(&data_dir).await {
+            eprintln!("[gateway] stopping confirm skipped: {error:#}");
+        }
     }
     let home_url = format!("{gateway_api_url}/home/");
     let app = gateway_router_with_api_url(state, gateway_api_url);
@@ -171,6 +192,23 @@ async fn start_gateway_server_with_shutdown(
         }
         None => None,
     };
+    // The agent Runtime starts only when this build has agents and the owner
+    // has already allowed them. Allow brings it up later, without a second
+    // Home start. Off takes it down.
+    // A refused file prepare keeps it down: reading the owner's choice loads auth.
+    if crate::agents::build_allows() {
+        if files_refused {
+            eprintln!(
+                "[gateway] agent runtime stayed down: local files were refused and ElastOS is unmade"
+            );
+        } else if crate::agents::home_enabled(&data_dir) {
+            if let Err(error) =
+                crate::api::agent_plane::ensure_running(&data_dir, agent_providers).await
+            {
+                tracing::info!(%error, "agent runtime stayed down");
+            }
+        }
+    }
     // Every Home start, local or public and whoever launched it, publishes its
     // coordinates here. Cleanup then proves this Home ready before removing files.
     let backup_cleanup = gateway_local_control.as_ref().map(|_| {
@@ -215,6 +253,7 @@ async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
+    super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();
     }
@@ -1146,7 +1185,7 @@ mod trusted_gateway_tests {
         let _ = held.wait();
         assert!(listened, "gateway did not listen");
         assert_eq!(
-            status, "unknown",
+            status, "unresolved",
             "a locked restart left the stranded plan {status}"
         );
     }
@@ -1168,7 +1207,7 @@ mod trusted_gateway_tests {
         let _ = held.kill();
         let _ = held.wait();
         assert!(listened, "gateway did not listen");
-        assert_eq!(status, "unknown", "a bare pid kept the plan {status}");
+        assert_eq!(status, "unresolved", "a bare pid kept the plan {status}");
     }
 
     /// Another process holds the data directory host lock. Its plan stays
@@ -1299,7 +1338,7 @@ mod trusted_gateway_tests {
                     value["status"].as_str().unwrap().to_string()
                 })
                 .collect();
-            if statuses == ["unknown", "unknown", "pending"]
+            if statuses == ["unresolved", "unresolved", "instance ended"]
                 || server.is_finished()
                 || tokio::time::Instant::now() >= read_deadline
             {
@@ -1352,15 +1391,98 @@ mod trusted_gateway_tests {
         };
         assert!(
             listened
-                && statuses == ["unknown", "unknown", "pending"]
+                && statuses == ["unresolved", "unresolved", "instance ended"]
                 && result.as_ref().is_ok_and(|value| {
-                    value["status"] == "unknown"
+                    value["status"] == "unresolved"
                         && value["dispatch_result"]["reason"]
                             == "a dispatch cannot survive a restart"
                 })
                 && dispatch_text.contains("not approved")
-                && after == "unknown",
+                && after == "unresolved",
             "stranded plans stayed {statuses:?}; result {result_text}; dispatch {dispatch_text}; after {after}; listened {listened}; server {joined:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    static REFUSED_START_READY: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
+
+    #[cfg(unix)]
+    fn record_refused_start_ready(_: &str) {
+        if let Some(ready) = REFUSED_START_READY.lock().unwrap().take() {
+            let _ = ready.send(());
+        }
+    }
+
+    #[cfg(unix)]
+    fn inspect_action_files(data: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(data.join("inspect-actions"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A refused file prepare leaves `ElastOS` unmade, so the owner can move the
+    /// five encrypted roots aside and recover. Home still starts. Its agent start
+    /// steps make no `ElastOS` and leave the plan files as they were.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_file_prepare_start_leaves_elastos_and_plans_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().to_path_buf();
+        plant_dispatching_plan(&data);
+        assert!(
+            !data.join("ElastOS").exists(),
+            "planting a plan made ElastOS"
+        );
+        let before = inspect_action_files(&data);
+        crate::local_apps::set_local_apps_refusal(
+            &data,
+            Some("the local file key does not match".to_string()),
+        );
+        assert!(crate::local_apps::refusal_leaves_elastos_unmade(&data));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        *REFUSED_START_READY.lock().unwrap() = Some(ready_tx);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let addr = unused_localhost_address();
+        let task_data = data.clone();
+        let server = tokio::spawn(async move {
+            start_gateway_server_with_shutdown(
+                &addr,
+                None,
+                GatewayCollaborationContext::default(),
+                task_data.join("cache"),
+                task_data,
+                Some(record_refused_start_ready),
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+        let ready = tokio::time::timeout(Duration::from_secs(20), ready_rx).await;
+        let made_at_start = data.join("ElastOS").exists();
+        let after_start = inspect_action_files(&data);
+        let _ = stop_tx.send(());
+        let joined = tokio::time::timeout(Duration::from_secs(20), server).await;
+        let made_at_stop = data.join("ElastOS").exists();
+        let after_stop = inspect_action_files(&data);
+        crate::local_apps::set_local_apps_refusal(&data, None);
+        assert!(
+            ready.is_ok_and(|sent| sent.is_ok()),
+            "a refused prepare start did not open Home: {joined:?}"
+        );
+        assert!(
+            !made_at_start && !made_at_stop,
+            "a refused prepare start made ElastOS (start {made_at_start}, stop {made_at_stop})"
+        );
+        assert!(
+            after_start == before && after_stop == before,
+            "a refused prepare start changed inspect-actions/"
         );
     }
 }

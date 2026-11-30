@@ -214,7 +214,9 @@ async function boot() {
     ...init,
     headers: shellHeaders(init.body ? { "content-type": "application/json" } : {}),
   }), (agent) => requestPasskeyStepUp("agent.start", { agent_id: agent.agent_id })).load;
-  if (document.querySelector('.settings-content[data-settings="agents"].active')) loadAgents();
+  // The sidebar starts hidden. This probe shows it when the build has agents
+  // and leaves it hidden on a default build. Boot does not wait for the list.
+  loadAgents();
   configureAppearanceEditor();
   configureAppearancePreferences();
   configureGuestAccess();
@@ -540,6 +542,10 @@ function configureSettingsSearch() {
 
 function settingsSectionMatches(section, query) {
   if (!section) {
+    return false;
+  }
+  const hidden = document.querySelector(`.settings-sidebar-item[data-settings="${section}"]`);
+  if (hidden && hidden.hidden) {
     return false;
   }
   if (!query) {
@@ -2103,7 +2109,7 @@ function renderTechnicalInspectList(entries) {
 
     const state = document.createElement("span");
     state.className = "technical-inspect-state";
-    state.textContent = humanizeName(readText(entry.state));
+    state.textContent = technicalStateText(entry.state);
     button.append(body, state);
     technicalInspectListNode.append(button);
   }
@@ -2143,7 +2149,7 @@ function renderTechnicalObject(object) {
   appendTechnicalSection(technicalInspectDetailNode, "Identity", [
     ["Identifier", readText(object && object.id)],
     ["Author", readText(provenance.author)],
-    ["State", humanizeName(readText(object && object.state))],
+    ["State", technicalStateText(object && object.state)],
     ["Type", humanizeName(readText(object && object.type))],
     ["Role", humanizeName(readText(manifest.role))],
     ["Version", readText(manifest.version)],
@@ -2463,6 +2469,11 @@ function showTechnicalApprovalStatus(section, message, tone) {
   status.textContent = text;
   status.dataset.tone = tone;
   status.hidden = !text;
+}
+
+function technicalStateText(state) {
+  const text = readText(state);
+  return text.endsWith(".") || text.includes(". ") ? text : humanizeName(text);
 }
 
 function humanizeName(value) {
