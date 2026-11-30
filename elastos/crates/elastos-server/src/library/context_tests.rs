@@ -1580,3 +1580,295 @@ fn row_4a2_r15_compress_writes_under_the_admitted_root_without_auth() {
     }
     assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
 }
+
+const STUB_SPACE: &str = "localhost://WebSpaces/Stub";
+const STUB_ENTRY: &[u8] = b"from spaces";
+
+/// A Spaces resolver with one built-in mount holding one zip. It records
+/// every request, so a row can prove that nothing reached it.
+#[derive(Default)]
+struct StubSpaces {
+    requests: std::sync::Mutex<Vec<Value>>,
+}
+
+fn stub_zip() -> Vec<u8> {
+    zip_of(&[("s.txt", STUB_ENTRY)])
+}
+
+#[async_trait::async_trait]
+impl Provider for StubSpaces {
+    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider("raw requests only".into()))
+    }
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["webspace"]
+    }
+    fn name(&self) -> &'static str {
+        "stub-spaces"
+    }
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let path = request["path"].as_str().unwrap_or_default();
+        let zip = format!("{STUB_SPACE}/Pack.zip");
+        let entry = |name: &str, is_file: bool| {
+            let size = if is_file { stub_zip().len() } else { 0 };
+            json!({"name": name, "path": name, "is_file": is_file, "is_dir": !is_file,
+                   "size": size, "resolver": "builtin", "cache_state": "content_cached",
+                   "readonly": true})
+        };
+        let data = match request["op"].as_str() {
+            Some("list") if path == "localhost://WebSpaces" => json!([entry("Stub", false)]),
+            Some("list") if path == STUB_SPACE => json!([entry("Pack.zip", true)]),
+            Some("stat") => entry(path, path == zip),
+            Some("read") if path == zip => json!({ "content": stub_zip() }),
+            _ => return Ok(json!({"status":"error", "code":"stub", "message":"unsupported"})),
+        };
+        Ok(json!({ "status": "ok", "data": data }))
+    }
+}
+
+async fn spaces_registry() -> (Arc<ProviderRegistry>, Arc<StubSpaces>) {
+    let registry = Arc::new(ProviderRegistry::new());
+    let spaces = Arc::new(StubSpaces::default());
+    registry.register(spaces.clone()).await;
+    (registry, spaces)
+}
+
+/// Home's Auth holds another principal; `r4_fixture::ID` has no record.
+fn unstored_home() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    crate::auth::store_test_human_principal(dir.path(), "person:local:other");
+    let index = published_index_path(dir.path());
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    std::fs::write(index, b"shared index sentinel").unwrap();
+    dir
+}
+
+async fn spaces_request(
+    data_dir: &Path,
+    registry: &Arc<ProviderRegistry>,
+    request: Value,
+) -> Value {
+    let mut request = request;
+    request["principal_id"] = json!(r4_fixture::ID);
+    handle_object_provider_runtime_request(data_dir, registry.clone(), &request).await
+}
+
+fn spaces_extract(destination_uri: &str, policy: &str) -> Value {
+    json!({"op":"archive_extract_entries", "principal_id": r4_fixture::ID,
+           "uri": format!("{STUB_SPACE}/Pack.zip"), "destination_uri": destination_uri,
+           "entries": ["s.txt"], "conflict_policy": policy})
+}
+
+#[tokio::test]
+async fn row_4b_r16_webspace_mount_ops_need_no_local_root() {
+    let dir = unstored_home();
+    let (registry, _) = spaces_registry().await;
+    let auth = make_auth_unreadable(dir.path());
+    let zip = format!("{STUB_SPACE}/Pack.zip");
+    for request in [
+        json!({"op":"list", "uri":STUB_SPACE}),
+        json!({"op":"stat", "uri":zip}),
+        json!({"op":"read", "uri":zip}),
+        json!({"op":"sync", "uri":zip}),
+    ] {
+        let response = spaces_request(dir.path(), &registry, request.clone()).await;
+        assert_eq!(response["status"], "ok", "{request}: {response}");
+    }
+    let root = json!({"op":"list", "uri":"localhost://WebSpaces"});
+    let listed = spaces_request(dir.path(), &registry, root).await;
+    assert_eq!(listed["status"], "ok", "{listed}");
+    let names: Vec<&str> = listed["data"]["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|object| object["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Stub"], "no Localhost pointer without a root");
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[tokio::test]
+async fn row_4b_r17_spaces_root_pointer_uses_the_admitted_context() {
+    const POINTER_ROOT: &str = "localhost://Users/stored-pointer-root";
+    let dir = tempfile::tempdir().unwrap();
+    r4_fixture::store(dir.path(), PrincipalKind::Human);
+    r4_fixture::set_kind(
+        dir.path(),
+        r4_fixture::ID,
+        PrincipalKind::Human,
+        POINTER_ROOT,
+    );
+    let admitted = LibraryContext::existing(dir.path(), r4_fixture::ID).unwrap();
+    assert_eq!(admitted.root(), POINTER_ROOT);
+    let context = supplied(r4_fixture::ID, POINTER_ROOT);
+    let id_root = crate::auth::principal_localhost_root(r4_fixture::ID);
+    let decoy = rooted_localhost_fs_path(dir.path(), &id_root).unwrap();
+    let (registry, _) = spaces_registry().await;
+    let auth = make_auth_unreadable(dir.path());
+    let list = || {
+        serde_json::from_value(json!({"op":"list", "principal_id": r4_fixture::ID,
+                                      "uri":"localhost://WebSpaces"}))
+        .unwrap()
+    };
+    let listed = handle_library_webspace_request(dir.path(), &registry, Some(&context), list())
+        .await
+        .unwrap();
+    let objects = listed["objects"].as_array().unwrap();
+    let pointer = objects.iter().find(|o| o["name"] == "Localhost").unwrap();
+    assert_eq!(pointer["uri"], POINTER_ROOT);
+    assert_eq!(pointer["metadata"]["target_uri"], POINTER_ROOT);
+    assert_eq!(pointer["metadata"]["authority"], "signed-principal-root");
+    let other = supplied("person:local:other", POINTER_ROOT);
+    let refused = handle_library_webspace_request(dir.path(), &registry, Some(&other), list())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Library context principal does not match the request"
+    );
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+    assert!(!decoy.exists(), "the ID-derived root was touched");
+}
+
+#[tokio::test]
+async fn row_4b_r18_mixed_extract_refuses_unstored_before_read_or_write() {
+    let dir = unstored_home();
+    let (registry, spaces) = spaces_registry().await;
+    let root = crate::auth::principal_localhost_root(r4_fixture::ID);
+    let before = snapshot(dir.path());
+    let request = spaces_extract(&format!("{root}/Documents/Out"), "keep_both");
+    let response = spaces_request(dir.path(), &registry, request).await;
+    assert_eq!(response["status"], "error", "{response}");
+    let message = response["message"].as_str().unwrap();
+    assert!(message.contains("has no stored record"), "{message}");
+    assert!(
+        spaces.requests.lock().unwrap().is_empty(),
+        "the resolver was asked before admission"
+    );
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+#[tokio::test]
+async fn row_4b_r19_mixed_extract_writes_through_the_supplied_store() {
+    let (dir, context) = archive_fixture();
+    let (registry, spaces) = spaces_registry().await;
+    let out = format!("{}/Documents/Out", context.root());
+    let landed = rooted_localhost_fs_path(dir.path(), &format!("{out}/s.txt")).unwrap();
+    let extract = || serde_json::from_value(spaces_extract(&out, "keep_both")).unwrap();
+    // The mutation guard runs before the resolver is asked for anything.
+    let metadata_only = LibraryContext {
+        authority: LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .unwrap()
+            .authority,
+        store: &ExplicitStore,
+    };
+    let guarded =
+        handle_library_webspace_request(dir.path(), &registry, Some(&metadata_only), extract())
+            .await
+            .unwrap_err();
+    assert_eq!(guarded.to_string(), METADATA_ONLY_TEXT);
+    assert!(spaces.requests.lock().unwrap().is_empty());
+    let refusing = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    let refused =
+        handle_library_webspace_request(dir.path(), &registry, Some(&refusing), extract())
+            .await
+            .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("the store refused the write"),
+        "{refused:#}"
+    );
+    assert!(!landed.exists(), "a file bypassed the store");
+    let auth = make_auth_unreadable(dir.path());
+    let done = handle_library_webspace_request(dir.path(), &registry, Some(&context), extract())
+        .await
+        .unwrap();
+    assert_eq!(done["written"][0]["uri"], format!("{out}/s.txt"));
+    assert_eq!(std::fs::read(&landed).unwrap(), STUB_ENTRY);
+    assert_eq!(
+        last_event_op(dir.path(), &context),
+        "archive_extract_entries"
+    );
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+    let id_root = crate::auth::principal_localhost_root(r4_fixture::ID);
+    assert!(!rooted_localhost_fs_path(dir.path(), &id_root)
+        .unwrap()
+        .exists());
+}
+
+#[tokio::test]
+async fn row_4b_r20_webspace_write_back_refuses_unstored_before_remote_write() {
+    let dir = unstored_home();
+    let (registry, spaces) = spaces_registry().await;
+    let before = snapshot(dir.path());
+    let request = spaces_extract(STUB_SPACE, "replace");
+    let response = spaces_request(dir.path(), &registry, request).await;
+    assert_eq!(response["status"], "error", "{response}");
+    let message = response["message"].as_str().unwrap();
+    assert!(message.contains("has no stored record"), "{message}");
+    assert!(
+        spaces.requests.lock().unwrap().is_empty(),
+        "the resolver was asked before admission"
+    );
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+#[test]
+fn row_4b_r21_http_upload_body_uses_the_supplied_store() {
+    let (dir, context) = archive_fixture();
+    let uri = format!("{}/Documents/up.txt", context.root());
+    let path = rooted_localhost_fs_path(dir.path(), &uri).unwrap();
+    let refusing = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    let refused =
+        handle_library_upload_bytes(dir.path(), &refusing, &uri, None, None, b"bytes").unwrap_err();
+    assert_eq!(refused.to_string(), "the store refused the write");
+    assert!(!path.exists(), "a file bypassed the store");
+    let auth = make_auth_unreadable(dir.path());
+    let uploaded =
+        handle_library_upload_bytes(dir.path(), &context, &uri, None, None, b"bytes").unwrap();
+    assert_eq!(uploaded["data"]["object"]["uri"], uri);
+    assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
+    assert_eq!(last_event_op(dir.path(), &context), "write");
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn row_4b_r22_http_download_body_uses_the_supplied_store() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    seed(dir.path(), &format!("{documents}/d.txt"), b"download");
+    seed(dir.path(), &format!("{documents}/a.txt"), b"alpha");
+    let auth = make_auth_unreadable(dir.path());
+    let one = handle_library_download_bytes_with_format(
+        dir.path(),
+        &context,
+        &format!("{documents}/d.txt"),
+        LibraryArchiveFormat::TarGz,
+    )
+    .unwrap();
+    assert_eq!(
+        (one.filename.as_str(), one.bytes.as_slice()),
+        ("d.txt", &b"download"[..])
+    );
+    let uris = [format!("{documents}/a.txt"), format!("{documents}/d.txt")];
+    let selection = handle_library_download_selection_bytes_with_format(
+        dir.path(),
+        &context,
+        &uris,
+        LibraryArchiveFormat::Zip,
+    )
+    .unwrap();
+    assert_eq!(selection.filename, "Documents Selection.zip");
+    let expected = files(&[("a.txt", b"alpha"), ("d.txt", b"download")]);
+    assert_eq!(
+        archive_files(&selection.bytes, LibraryArchiveFormat::Zip),
+        expected
+    );
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}

@@ -5570,6 +5570,77 @@ async fn test_library_gateway_webspace_archive_writeback_requires_mutable_write_
     assert_eq!(String::from_utf8(bytes).unwrap(), "zip alpha");
 }
 
+// P2-4 H2b slice 4b R23: a local archive extracted into a writable Space
+// reaches the runtime's mixed handler, not the local object provider.
+#[tokio::test]
+async fn test_library_gateway_local_archive_extracts_into_a_writable_space() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(library_webspace_test_state(dir.path()).await);
+    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
+    let token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
+    let root = crate::auth::principal_localhost_root(&authority.principal_id);
+    let zip_uri = format!("{root}/Documents/Local.zip");
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    writer
+        .start_file("local.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"from localhost").unwrap();
+    let zip_bytes = writer.finish().unwrap().into_inner();
+    let (write_status, write) = post_library(
+        app.clone(),
+        &token,
+        "write",
+        json!({
+            "uri": zip_uri,
+            "data": base64::engine::general_purpose::STANDARD.encode(&zip_bytes),
+        }),
+    )
+    .await;
+    assert_eq!(write_status, StatusCode::OK);
+    assert_eq!(write["status"], "ok", "{write}");
+
+    let destination = "localhost://WebSpaces/OperatorMutable/Folder";
+    let (extract_status, extract) = post_library(
+        app.clone(),
+        &token,
+        "archive_extract_entries",
+        json!({
+            "uri": zip_uri,
+            "destination_uri": destination,
+            "entries": ["local.txt"],
+            "conflict_policy": "replace",
+        }),
+    )
+    .await;
+    assert_eq!(extract_status, StatusCode::OK);
+    assert_eq!(extract["status"], "ok", "{extract}");
+    assert_eq!(
+        extract["data"]["written"][0]["webspace"]["write_back"],
+        "resolver_synced"
+    );
+    assert_eq!(
+        extract["data"]["written"][0]["uri"],
+        format!("{destination}/local.txt")
+    );
+
+    let (read_status, read) = post_library(
+        app,
+        &token,
+        "read",
+        json!({
+            "uri": format!("{destination}/local.txt"),
+        }),
+    )
+    .await;
+    assert_eq!(read_status, StatusCode::OK);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(read["data"]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes, b"from localhost");
+}
+
 #[tokio::test]
 async fn test_library_gateway_webspace_sync_caches_adapter_bytes_without_foreground_read() {
     let dir = tempfile::tempdir().unwrap();
