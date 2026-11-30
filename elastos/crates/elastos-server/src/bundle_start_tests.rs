@@ -619,8 +619,11 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
     // whose pinned WIT hash `manifest.validate()` has already checked; a
     // start by its CID is then refused by the one named refusal of a
     // resident, before anything is loaded, and nothing is left running.
-    let walked = elastos_bundle_identity::checked_bundle_within(&folder, BUNDLE_WALK_BUDGET);
-    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked.unwrap()).unwrap();
+    // (The test's own walk goes by another name, as the others here do, so
+    // the server's census of its walks counts only the server's.)
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let walked = walk(&folder, BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
     assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
     let cid = home.stage(&folder, &publisher).await;
     let refusal = home.run(&cid, None).await.unwrap_err();
