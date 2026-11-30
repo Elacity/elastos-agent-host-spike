@@ -895,7 +895,12 @@ mod tests {
                 let end = start.saturating_add(length).min(self.note.len());
                 Ok(serde_json::json!({
                     "status": "ok",
-                    "data": { "content": String::from_utf8_lossy(&self.note[start..end]) }
+                    "data": { "content": {
+                        "b64": base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &self.note[start..end],
+                        )
+                    } }
                 }))
             }
         }
