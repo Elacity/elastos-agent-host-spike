@@ -329,7 +329,8 @@ fn socket(url: &str) -> std::net::SocketAddr {
 
 async fn port_closed(url: &str) {
     let addr = socket(url);
-    for _ in 0..50 {
+    // A hang bound only (10s): the loop ends as soon as the listener is gone.
+    for _ in 0..500 {
         if tokio::net::TcpStream::connect(addr).await.is_err() {
             return;
         }
@@ -1316,15 +1317,10 @@ async fn route_panic_child() {
 async fn task_panic_child() {
     let home = Home::open();
     let gateway = Gateway::start(&home.data).await;
-    crate::api::agent_plane::plant_task_panic();
-    let mut fault = None;
-    for _ in 0..100 {
-        fault = crate::api::agent_plane::task_fault(&home.data);
-        if fault.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let done = crate::api::agent_plane::plant_task_panic(&home.data);
+    // A hang bound only: the notice fires once Home has finished the ended task.
+    let _ = tokio::time::timeout(Duration::from_secs(30), done.notified()).await;
+    let fault = crate::api::agent_plane::task_fault(&home.data);
     let launch = super::super::gateway_home_runtime::launch_runtime_agent(
         &home.data,
         std::path::Path::new("."),
@@ -2562,7 +2558,7 @@ async fn disable_racing_list_keeps_the_stopping_plane() {
     )
     .expect("effect hold");
     plain_launch_refused(&home.data).await;
-    crate::api::agent_plane::arm_stop_gap();
+    crate::api::agent_plane::arm_stop_gap(&home.data);
     let token = system_token(&home);
     let disable = home_http(
         &gateway.addr,
@@ -3854,6 +3850,11 @@ fn owe_failed_agent_off(home: &Home, agent: &str) {
     );
 }
 
+/// How long a deadlock test waits for a route to answer. It bounds a hang
+/// only: a deadlocked route never answers, while a host running 24-32 test
+/// threads answers late. 15s was too short under that load.
+const ROUTE_HANG_BOUND: Duration = Duration::from_secs(60);
+
 async fn wait_live_run_released(runtime: &crate::runtime::Runtime, agent: &str) {
     for _ in 0..500 {
         if !runtime.agent_live_run_held(agent) {
@@ -3898,8 +3899,9 @@ async fn agents_off_answers_with_a_failed_agent_off_owed() {
     let agent = home.create_agent("Owed", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
     owe_failed_agent_off(&home, &agent);
+    // A hang bound only: a deadlock never answers, a slow host answers late.
     let (status, body) = tokio::time::timeout(
-        Duration::from_secs(15),
+        ROUTE_HANG_BOUND,
         home_http(
             &gateway.addr,
             &system_token(&home),
@@ -3946,12 +3948,12 @@ async fn a_failed_agent_off_retry_does_not_deadlock_a_loading_start() {
         .expect("the retry did not reach its stop");
     stop.release.notify_one();
     load.release.notify_one();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(15), listed)
+    let (status, body) = tokio::time::timeout(ROUTE_HANG_BOUND, listed)
         .await
         .expect("the retry deadlocked against a loading start")
         .expect("list task");
     assert_eq!(status, 200, "{body}");
-    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(15), started)
+    let (launch_status, launch_body) = tokio::time::timeout(ROUTE_HANG_BOUND, started)
         .await
         .expect("the loading start deadlocked against the retry")
         .expect("start task");
@@ -3976,7 +3978,8 @@ async fn a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(retire:
     let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
     let first = home.launch(&agent, &dir).await;
     let mut up = false;
-    for _ in 0..50 {
+    // A hang bound only (10s): the loop ends as soon as the session is live.
+    for _ in 0..500 {
         if capsule_live(&gateway.agent_url, &gateway.secret, &first).await {
             up = true;
             break;
@@ -4022,12 +4025,12 @@ async fn a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(retire:
         .expect("the second start did not load");
     load.release.notify_one();
     stop.release.notify_one();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(15), routed)
+    let (status, body) = tokio::time::timeout(ROUTE_HANG_BOUND, routed)
         .await
         .expect("the route deadlocked against a loading start")
         .expect("route task");
     assert_eq!(status, 200, "{body}");
-    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(15), started)
+    let (launch_status, launch_body) = tokio::time::timeout(ROUTE_HANG_BOUND, started)
         .await
         .expect("the loading start deadlocked against the route")
         .expect("start task");
@@ -6454,17 +6457,14 @@ async fn a_panicked_runtime_signs_the_stop_and_stop_reports_it() {
     let agent = home.create_agent("Live", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
     let session = home.launch(&agent, &dir).await;
-    crate::api::agent_plane::plant_task_panic();
-    let mut signed = false;
-    for _ in 0..100 {
-        signed = stopped_rows(&home.data)
-            .iter()
-            .any(|row| row.session_id.as_deref() == Some(session.as_str()));
-        if signed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let done = crate::api::agent_plane::plant_task_panic(&home.data);
+    // A hang bound only: the notice fires once Home has finished the ended task.
+    tokio::time::timeout(Duration::from_secs(30), done.notified())
+        .await
+        .expect("the planted panic did not end the task");
+    let signed = stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.session_id.as_deref() == Some(session.as_str()));
     assert!(signed, "the panic path did not sign the stop");
     let before = stopped_rows(&home.data).len();
     let (status, body) = post_json(
