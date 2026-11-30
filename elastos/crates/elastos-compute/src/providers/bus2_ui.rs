@@ -4,11 +4,12 @@
 //! no blocklist. A string is text. An image is a grant id. Script, a URI,
 //! and raw bytes are not values of this type.
 //!
-//! Bounds: 32 blocks, 64 spans, 32 list items, depth 2, 1000 text bytes in
-//! one string, 16 KiB of text and resource names in one document. Depth 1 is
-//! the document. A list item's blocks are depth 2. A list at depth 2 holds
-//! spans only. A text may contain newline and tab. Any other C0 control is
-//! refused by name. A document that passes here fits the 48 KiB answer.
+//! Bounds: 32 blocks, 64 spans, 32 list items, 32 quote paragraphs, depth 2,
+//! 1000 text bytes in one string, 16 KiB of text and resource names in one
+//! document. Depth 1 is the document. A list item's blocks are depth 2. A
+//! list at depth 2 holds spans only. A text may contain newline and tab. Any
+//! other C0 control is refused by name. A document that passes here fits the
+//! 48 KiB answer.
 //!
 //! A picture goes when the grant is revoked or the app stops. A token's own
 //! expiry is honoured when it has one, and today's read grants have none.
@@ -20,8 +21,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 pub use elastos_frame_rules::{
-    is_image, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS,
-    MAX_TEXT_BYTES,
+    is_image, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS,
+    MAX_QUOTE_PARAGRAPHS, MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,8 +111,8 @@ struct HeldGrant {
     resource: String,
     actions: Vec<String>,
     /// What a finished read of this grant found: an image or not. `None`
-    /// until a read finishes. A present can spend a once grant's only use,
-    /// so a picture is not required to have been read first.
+    /// until a read finishes. Only a finished read decides the type, so a
+    /// picture needs a read of image bytes first.
     image: Option<bool>,
     uses_left: Option<u32>,
     expires_at_ms: Option<u64>,
@@ -276,13 +277,13 @@ impl GrantBook {
     }
 
     /// `id` still backs a picture of `resource`: held unexpired, with read,
-    /// for that resource, and no finished read of it found other bytes.
+    /// for that resource, and a finished read of it found image bytes.
     pub fn backs_picture(&self, id: &str, resource: &str) -> bool {
         self.holds_unexpired(id)
             && self.grants.iter().any(|grant| {
                 grant.id == id
                     && grant.resource == resource
-                    && grant.image != Some(false)
+                    && grant.image == Some(true)
                     && grant.actions.iter().any(|action| action == "read")
             })
     }
@@ -307,6 +308,7 @@ struct Counts {
     blocks: usize,
     spans: usize,
     items: usize,
+    paragraphs: usize,
     text: usize,
 }
 
@@ -328,6 +330,7 @@ pub fn present_blocks(
         blocks: 0,
         spans: 0,
         items: 0,
+        paragraphs: 0,
         text: 0,
     };
     let mut out = Vec::with_capacity(blocks.len());
@@ -377,8 +380,14 @@ fn check_block(
             Ok(Block::Code { text })
         }
         Block::Quote { paragraphs } => {
-            let mut out = Vec::with_capacity(paragraphs.len());
+            let mut out = Vec::new();
             for paragraph in paragraphs {
+                counts.paragraphs += 1;
+                if counts.paragraphs > MAX_QUOTE_PARAGRAPHS {
+                    return Err(PresentError::Invalid(format!(
+                        "a document has at most {MAX_QUOTE_PARAGRAPHS} quote paragraphs"
+                    )));
+                }
                 out.push(check_spans(paragraph, counts)?);
             }
             Ok(Block::Quote { paragraphs: out })
@@ -471,7 +480,7 @@ fn image_grant(grant: &str, book: &GrantBook, now_ms: u64) -> Result<String, Pre
     let held = found.map(|item| elastos_frame_rules::ImageGrant {
         resource: item.resource.as_str(),
         read: item.actions.iter().any(|action| action == "read"),
-        image: item.image != Some(false),
+        image: item.image == Some(true),
         expires_at_ms: item.expires_at_ms,
     });
     if let Some(refusal) =
@@ -651,6 +660,7 @@ struct Caps {
     blocks: usize,
     spans: usize,
     items: usize,
+    paragraphs: usize,
     text: usize,
 }
 
@@ -692,6 +702,7 @@ pub fn accept_frame(bytes: &[u8], max: usize) -> Vec<Value> {
         blocks: 0,
         spans: 0,
         items: 0,
+        paragraphs: 0,
         text: 0,
     };
     let mut out = Vec::new();
@@ -734,6 +745,9 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
             let paragraphs = object.get("paragraphs")?.as_array()?;
             let mut clean = Vec::new();
             for paragraph in paragraphs {
+                if !take(&mut caps.paragraphs, 1, MAX_QUOTE_PARAGRAPHS) {
+                    return None;
+                }
                 clean.push(clean_spans(paragraph, caps)?);
             }
             Some(json!({ "kind": "quote", "paragraphs": clean }))
@@ -876,6 +890,32 @@ mod tests {
         assert!(
             matches!(expired, PresentError::Denied(ref message) if message.contains("expired"))
         );
+    }
+
+    #[test]
+    fn an_unread_grant_does_not_back_a_picture() {
+        let (mut book, photo) = book_with_photo();
+        book.hold("g-unread", photo, "read");
+        let unread = present_blocks(vec![Block::image("g-unread", "")], &book, 0).unwrap_err();
+        assert!(
+            matches!(&unread, PresentError::Denied(message) if message.contains("is not an image"))
+        );
+        book.note_bytes("g-unread", b"\x89PNG\r\n\x1a\n");
+        let read = present_blocks(vec![Block::image("g-unread", "")], &book, 0).unwrap();
+        assert_eq!(read.nodes, vec![Block::image("g-unread", photo)]);
+    }
+
+    #[test]
+    fn quote_paragraphs_are_capped() {
+        let (book, _) = book_with_photo();
+        let many = vec![Vec::new(); MAX_QUOTE_PARAGRAPHS + 1];
+        let error = present_blocks(vec![Block::Quote { paragraphs: many }], &book, 0).unwrap_err();
+        assert!(
+            matches!(&error, PresentError::Invalid(message) if message.contains("32 quote paragraphs"))
+        );
+        let fits = vec![Vec::new(); MAX_QUOTE_PARAGRAPHS];
+        let frame = present_blocks(vec![Block::Quote { paragraphs: fits }], &book, 0).unwrap();
+        assert_eq!(frame.nodes.len(), 1);
     }
 
     #[test]

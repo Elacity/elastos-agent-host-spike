@@ -356,3 +356,36 @@ test("a deadline aborts the fetch", async () => {
     clearInterval(timer);
   }
 });
+
+test("a frame that answers after an app switch is dropped", async () => {
+  const panel = root();
+  panel.dataset.app = "AppA";
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const timer = startHomeFrame(
+    panel,
+    () => {
+      calls += 1;
+      if (calls === 1) {
+        return gate.then(() => ({
+          nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "stale" }] }],
+        }));
+      }
+      return new Promise(() => {});
+    },
+    20,
+    { deadlineMs: 100 },
+  );
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    panel.dataset.app = "AppB";
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(!texts(panel).join("").includes("stale"), texts(panel).join(""));
+  } finally {
+    clearInterval(timer);
+  }
+});

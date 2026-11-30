@@ -4,36 +4,37 @@
 //! after a read of an image. Refusal words match the Runtime. There is no
 //! media type and no document JSON. A new `present` replaces the frame.
 //!
-//! Bounds match the Runtime: 32 blocks, 64 spans, 32 list items, depth 2,
-//! 1000 text bytes in one string, 16 KiB of text in one document.
+//! Bounds match the Runtime: 32 blocks, 64 spans, 32 list items, 32 quote
+//! paragraphs, depth 2, 1000 text bytes in one string, 16 KiB of text in one
+//! document, and a drawn frame that fits the 48 KiB answer.
 
 use crate::elastos::bus::ui::{Block, Item, Nested, Span};
 use crate::{BusError, HostState};
 
 pub use elastos_frame_rules::{
-    is_image, ANSWER_DOES_NOT_FIT, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_SPANS,
-    MAX_TEXT_BYTES,
+    is_image, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES,
+    MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 /// A drawn frame. Images name a grant and a resource, never the bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Frame {
     pub nodes: Vec<Node>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Piece {
     pub style: String,
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum ListItem {
     Spans(Vec<Piece>),
     Blocks(Vec<Node>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Node {
     Heading {
         level: u8,
@@ -64,6 +65,7 @@ struct Counts {
     blocks: usize,
     spans: usize,
     items: usize,
+    paragraphs: usize,
     text: usize,
 }
 
@@ -72,6 +74,8 @@ pub fn note_read(state: &mut HostState, id: &str, bytes: &[u8]) {
 }
 
 pub fn revoke(state: &mut HostState, id: &str) {
+    state.grants.retain(|grant| grant.id != id);
+    state.seen_image.remove(id);
     elastos_frame_rules::push_revoke(&mut state.revoked, &mut state.dropped, id);
 }
 
@@ -86,13 +90,18 @@ pub fn check_document(state: &HostState, document: &[Block]) -> Result<Frame, Bu
         blocks: 0,
         spans: 0,
         items: 0,
+        paragraphs: 0,
         text: 0,
     };
     let mut nodes = Vec::with_capacity(document.len());
     for block in document {
         nodes.push(check_block(state, block, 1, &mut counts)?);
     }
-    Ok(Frame { nodes })
+    let frame = Frame { nodes };
+    if serde_json::to_vec(&frame).is_ok_and(|answer| answer.len() > MAX_ANSWER_BYTES) {
+        return Err(BusError::Invalid(ANSWER_DOES_NOT_FIT.into()));
+    }
+    Ok(frame)
 }
 
 fn check_block(
@@ -128,8 +137,14 @@ fn check_block(
             Ok(Node::Code { text: text.clone() })
         }
         Block::Quote(paragraphs) => {
-            let mut out = Vec::with_capacity(paragraphs.len());
+            let mut out = Vec::new();
             for paragraph in paragraphs {
+                counts.paragraphs += 1;
+                if counts.paragraphs > MAX_QUOTE_PARAGRAPHS {
+                    return Err(BusError::Invalid(format!(
+                        "a document has at most {MAX_QUOTE_PARAGRAPHS} quote paragraphs"
+                    )));
+                }
                 out.push(pieces(paragraph, counts)?);
             }
             Ok(Node::Quote { paragraphs: out })
@@ -202,8 +217,14 @@ fn check_nested(state: &HostState, block: &Nested, counts: &mut Counts) -> Resul
             Ok(Node::Code { text: text.clone() })
         }
         Nested::Quote(paragraphs) => {
-            let mut out = Vec::with_capacity(paragraphs.len());
+            let mut out = Vec::new();
             for paragraph in paragraphs {
+                counts.paragraphs += 1;
+                if counts.paragraphs > MAX_QUOTE_PARAGRAPHS {
+                    return Err(BusError::Invalid(format!(
+                        "a document has at most {MAX_QUOTE_PARAGRAPHS} quote paragraphs"
+                    )));
+                }
                 out.push(pieces(paragraph, counts)?);
             }
             Ok(Node::Quote { paragraphs: out })

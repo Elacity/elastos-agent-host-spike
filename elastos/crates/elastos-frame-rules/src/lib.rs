@@ -9,6 +9,7 @@ pub const MAX_TEXT_BYTES: usize = 1000;
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 pub const MAX_ANSWER_BYTES: usize = 48 * 1024;
 pub const MAX_REVOKED: usize = 32;
+pub const MAX_QUOTE_PARAGRAPHS: usize = 32;
 
 pub const CONTROL: &str = "a text has a control character other than newline or tab";
 /// The refusal of a document whose encoded answer is over [`MAX_ANSWER_BYTES`].
@@ -71,13 +72,15 @@ pub fn image_refusal(
     if revoked.iter().any(|kept| kept == id) {
         return Some(Refusal::Denied(format!("{id} was revoked")));
     }
+    if dropped.iter().any(|kept| kept == id) {
+        return Some(Refusal::Denied(format!(
+            "{id} is not among the {MAX_REVOKED}"
+        )));
+    }
     let Some(held) = held else {
-        let text = if dropped.iter().any(|kept| kept == id) {
-            format!("{id} is not among the {MAX_REVOKED}")
-        } else {
-            format!("{id} is not a grant this guest holds")
-        };
-        return Some(Refusal::Denied(text));
+        return Some(Refusal::Denied(format!(
+            "{id} is not a grant this guest holds"
+        )));
     };
     if !held.read {
         return Some(Refusal::Denied(format!("{id} does not allow read")));
@@ -113,4 +116,25 @@ pub fn read_refusal(
         return Some(format!("{id} expired"));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_id_is_refused_even_when_a_stale_book_still_holds_it() {
+        let revoked = vec!["gone".to_string()];
+        let dropped = vec!["old".to_string()];
+        let held = ImageGrant {
+            resource: "localhost://photo",
+            read: true,
+            image: true,
+            expires_at_ms: None,
+        };
+        assert!(matches!(
+            &image_refusal("old", &revoked, &dropped, Some(held), 0),
+            Some(Refusal::Denied(text)) if text.contains("not among the 32")
+        ));
+    }
 }

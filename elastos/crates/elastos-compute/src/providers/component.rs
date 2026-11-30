@@ -5108,7 +5108,7 @@ mod tests {
         assert!(state.grants.lock().expect("grant book").blocks_read("once"));
         let doc = r#"{"frame":[{"image":{"grant":"once"}}]}"#;
         let err = state
-            .present_document(typed_doc(&doc))
+            .present_document(typed_doc(doc))
             .expect_err("a spent grant is not presented");
         assert!(format!("{err:?}").contains("spent"), "{err:?}");
 
@@ -5120,7 +5120,7 @@ mod tests {
         assert!(state.grants.lock().expect("grant book").blocks_read("old"));
         let doc = r#"{"frame":[{"image":{"grant":"old"}}]}"#;
         let err = state
-            .present_document(typed_doc(&doc))
+            .present_document(typed_doc(doc))
             .expect_err("an expired grant is not presented");
         assert!(format!("{err:?}").contains("expired"), "{err:?}");
     }
@@ -5141,9 +5141,15 @@ mod tests {
         );
         let once = |state: &mut ComponentState, id: &str| {
             let pending = one_read_grant(state);
-            state
+            let grant = state
                 .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
-                .expect("once grant")
+                .expect("once grant");
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .note_bytes(&grant.id, b"\x89PNG\r\n\x1a\n");
+            grant
         };
         let read_of = |id: &str| v2::elastos::bus::types::InvokeRequest {
             resource: "localhost://Local/a".into(),
@@ -5430,6 +5436,10 @@ mod tests {
             uses_left,
             expires_at_ms,
         );
+        grants
+            .lock()
+            .expect("grant book")
+            .note_bytes(grant, b"\x89PNG\r\n\x1a\n");
         let mut state = ComponentState::new(Some(use_spent_host()), id.into(), None);
         state.grants = grants;
         state.frames = provider.frames.clone();
@@ -6092,6 +6102,7 @@ mod tests {
         docs_book.lock().unwrap().note_bytes("g2", png);
         docs_book.lock().unwrap().note_bytes("g3", b"plain text");
         other_book.lock().unwrap().hold("g9", photo, "read");
+        other_book.lock().unwrap().note_bytes("g9", png);
         let image = |grant: &str| Block::Image {
             grant: grant.into(),
             alt: "a cat".into(),
@@ -6733,8 +6744,13 @@ mod tests {
             &v2::elastos::bus::types::Event::GrantRevoked(revoked.id.clone()),
         );
         let present = |state: &mut ComponentState, document: &str| {
-            state.present_document(typed_doc(&document))
+            state.present_document(typed_doc(document))
         };
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes(&read.id, b"\x89PNG\r\n\x1a\n");
         present(&mut state, r#"{"frame":[{"text":"one"}]}"#).unwrap();
         let second = format!(
             r#"{{"frame":[{{"image":{{"grant":"{}"}}}},{{"text":"two"}}]}}"#,
@@ -6825,9 +6841,15 @@ mod tests {
         );
         let once = |state: &mut ComponentState, id: &str| {
             let pending = one_read_grant(state);
-            state
+            let grant = state
                 .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
-                .expect("once")
+                .expect("once");
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .note_bytes(&grant.id, b"\x89PNG\r\n\x1a\n");
+            grant
         };
         let held = |state: &ComponentState, id: &str| {
             !state.grants.lock().expect("grant book").blocks_read(id)
@@ -6958,10 +6980,16 @@ mod tests {
         );
         let once = |state: &mut ComponentState, id: &str| {
             let pending = one_read_grant(state);
-            state
+            let grant = state
                 .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
                 .expect("once")
-                .id
+                .id;
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .note_bytes(&grant, b"\x89PNG\r\n\x1a\n");
+            grant
         };
         let frame_of = |ids: &[&str]| {
             let nodes: Vec<_> = ids
@@ -8578,6 +8606,11 @@ mod tests {
         state.present_gate = Some(gate.clone());
         hold_note_grant(&state.grants);
         let book = state.grants.clone();
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes("grant-token", b"\x89PNG\r\n\x1a\n");
         let frames = state.frames.clone();
         let id = state.capsule_id.clone();
         let revoker_gate = gate.clone();
@@ -8863,6 +8896,11 @@ mod tests {
         provider
             .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
             .await;
+        provider.instances.read().await[&handle.id]
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes("g", b"\x89PNG\r\n\x1a\n");
         provider
             .instances
             .write()

@@ -161,6 +161,10 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     busy = true;
     const controller = typeof AbortController === "undefined" ? null : new AbortController();
     let timer = 0;
+    // The frame answers the app this tick asked about. A switch to another
+    // app while the read is in flight drops the late answer, so its blocks
+    // and its picture reads stay under the app that started them.
+    const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
@@ -172,6 +176,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
         }),
       ]);
       failures = 0;
+      const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+      if (current !== app) return;
       paintFrame(root, frame, options.readImage);
     } catch {
       failures += 1;

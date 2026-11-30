@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bus2_host::elastos::bus::ui::{Block, Image, Item, Nested, Span};
 use bus2_host::objects::request_grant;
-use bus2_host::ui::{check_document, note_read, revoke};
+use bus2_host::ui::{check_document, note_read, revoke, MAX_QUOTE_PARAGRAPHS};
 use bus2_host::{
     run_resident, BusError, Event, Frame, HostState, Limits, Node, Outcome, Piece, StubObject,
     Ticker,
@@ -201,4 +201,32 @@ fn bounds_refuse_an_empty_document_and_a_long_string() {
         ))])],
     ));
     assert!(check_document(&state, &[nested]).is_ok());
+}
+
+#[test]
+fn quote_paragraphs_are_capped() {
+    let state = state();
+    let many = vec![Vec::new(); MAX_QUOTE_PARAGRAPHS + 1];
+    match refused(&state, &[Block::Quote(many)]) {
+        BusError::Invalid(why) => assert!(why.contains("32 quote paragraphs"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let fits = vec![Vec::new(); MAX_QUOTE_PARAGRAPHS];
+    assert!(check_document(&state, &[Block::Quote(fits)]).is_ok());
+}
+
+#[test]
+fn a_revoked_grant_cannot_be_reused_after_the_ring_moves_on() {
+    let mut state = state();
+    let photo = request_grant(&mut state, PHOTO.into(), vec!["read".into()]).unwrap();
+    note_read(&mut state, &photo.id, PNG);
+    assert!(check_document(&state, &image(&photo.id)).is_ok());
+    revoke(&mut state, &photo.id);
+    for n in 0..40 {
+        revoke(&mut state, &format!("old-{n}"));
+    }
+    match refused(&state, &image(&photo.id)) {
+        BusError::Denied(why) => assert!(why.contains("not among the 32"), "{why}"),
+        other => panic!("{other:?}"),
+    }
 }
