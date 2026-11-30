@@ -7,9 +7,6 @@
 # Linux keeps it at .local/share/elastos.
 # Carrier is not disabled. config.toml sets carrier_bind_addr to 127.0.0.1:0,
 # a free loopback port, so Carrier does not bind UDP 4433.
-# A15R_UNIT_TEST_BIN optionally points at a prebuilt elastos-server test
-# binary; when it is an existing executable, the journey's unit row runs it
-# with the same test filter instead of cargo test.
 set -u
 # macOS tar must not add AppleDouble files beside the committed page bytes.
 export COPYFILE_DISABLE=1

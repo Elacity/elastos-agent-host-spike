@@ -5,10 +5,8 @@
 // `--only u3-create` is the create proof. It does not start a guest.
 // POST /api/apps/system/agents/launch is the full journey's route, after
 // enable, create, activate, and passkey step-up operation agent.start.
-// A15R_UNIT_TEST_BIN optionally points at a prebuilt elastos-server test
-// binary (cargo test -p elastos-server --lib --features prototype-agents).
-// When it is an existing executable, the unit row runs it with the same test
-// filter instead of cargo test, so a cold compile cannot time the row out.
+// The unit row first compiles its cargo test with --no-run and no time limit,
+// then runs the timed test, so a cold compile cannot time the row out.
 
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -37,13 +35,13 @@ import {
   noGuestProof,
   packageVersion,
   pageFolderProof,
-  resolveUnitRowCommand,
   playwrightPin,
-  unitRowFailureReason,
-  redactInstall,
   redactDidAndAddress,
+  redactInstall,
   removeStaleReceipt,
   throwawayAllowed,
+  unitRowCommand,
+  unitRowFailureReason,
 } from "./a15r-installed-journey-proof.mjs";
 
 const out = process.env.A15R_OUT;
@@ -1421,27 +1419,52 @@ function coveredByUnitRow() {
   const row = "a_panicking_host_call_leaves_the_session_and_home_up";
   const mid = "a_stop_while_the_effect_is_held";
   const repoRoot = root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const cmd = resolveUnitRowCommand(process.env, repoRoot, [row, mid]);
-  if (!cmd.ok) {
+  const cmd = unitRowCommand(repoRoot, [row, mid]);
+  const env = {
+    ...process.env,
+    CARGO_NET_OFFLINE: "1",
+    // Lab note: a CARGO_TARGET_DIR equal to the repo build-dir (target-build) can deadlock cargo.
+    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(repoRoot, "target-build"),
+  };
+  const fixed = {
+    "mid-step stop covered by a unit row, not installed": mid,
+    "installed rows that hold a step the gateway awaits": "stop_while_an_ask_waits, home_restart_history",
+    "host-call panic on the installed Home": "not run: a release build has no panic switch",
+  };
+  // Compile first with no time limit; only the test run below is timed.
+  const prepareStarted = Date.now();
+  const built = spawnSync(cmd.bin, cmd.prepareArgs, {
+    cwd: cmd.cwd,
+    env,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const prepareOutput = `${built.stdout || ""}\n${built.stderr || ""}`.slice(-6000);
+  const prepareReason = unitRowFailureReason(built, prepareOutput, []);
+  const prepare = {
+    command: `${cmd.bin} ${cmd.prepareArgs.join(" ")}`,
+    time_limit: "none",
+    exit: built.status ?? null,
+    signal: built.signal || "",
+    duration_ms: Date.now() - prepareStarted,
+    result: prepareReason === "" ? "pass" : "fail",
+    reason: prepareReason,
+  };
+  if (prepareReason !== "") {
     return {
       row,
-      command: cmd.bin,
+      prepare,
+      command: `${cmd.bin} ${cmd.args.join(" ")}`,
       source_commit: process.env.A15R_SOURCE_COMMIT || "",
       result: "fail",
-      reason: cmd.reason,
-      output: cmd.reason,
-      "mid-step stop covered by a unit row, not installed": mid,
-      "installed rows that hold a step the gateway awaits": "stop_while_an_ask_waits, home_restart_history",
-      "host-call panic on the installed Home": "not run: a release build has no panic switch",
+      reason: `compile step failed: ${prepareReason}`,
+      output: prepareOutput,
+      ...fixed,
     };
   }
   const result = spawnSync(cmd.bin, cmd.args, {
     cwd: cmd.cwd,
-    env: {
-      ...process.env,
-      CARGO_NET_OFFLINE: "1",
-      CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(repoRoot, "target-build"),
-    },
+    env,
     encoding: "utf8",
     timeout: 600000,
   });
@@ -1449,14 +1472,13 @@ function coveredByUnitRow() {
   const reason = unitRowFailureReason(result, output, [row, mid]);
   return {
     row,
+    prepare,
     command: `${cmd.bin} ${cmd.args.join(" ")}`,
     source_commit: process.env.A15R_SOURCE_COMMIT || "",
     result: reason === "" ? "pass" : "fail",
     reason,
     output,
-    "mid-step stop covered by a unit row, not installed": mid,
-    "installed rows that hold a step the gateway awaits": "stop_while_an_ask_waits, home_restart_history",
-    "host-call panic on the installed Home": "not run: a release build has no panic switch",
+    ...fixed,
   };
 }
 
@@ -2694,13 +2716,18 @@ function inboxFrame() {
   return shellFrame().frameLocator("#inbox-rail-frame");
 }
 
-async function openInboxRail(failName) {
+// soft: throw instead of failing failName, for best-effort screenshots.
+async function openInboxRail(failName, soft = false) {
+  const stop = (detail) => {
+    if (soft) throw new Error(detail);
+    halt(failName, detail);
+  };
   const shell = shellFrame();
   const button = shell.locator("#toolbar-inbox");
   try {
     await button.waitFor({ state: "visible", timeout: 20000 });
   } catch (error) {
-    halt(failName, productFault(`Inbox #toolbar-inbox (${error.message})`));
+    stop(productFault(`Inbox #toolbar-inbox (${error.message})`));
   }
   const already = (await button.getAttribute("aria-expanded")) === "true";
   if (!already) await button.click();
@@ -2708,7 +2735,7 @@ async function openInboxRail(failName) {
   try {
     await frame.waitFor({ state: "visible", timeout: 20000 });
   } catch (error) {
-    halt(failName, productFault(`Inbox rail (${error.message})`));
+    stop(productFault(`Inbox rail (${error.message})`));
   }
   if (already) {
     const refresh = shell.locator("#inbox-rail-refresh");
@@ -2721,7 +2748,9 @@ async function openInboxRail(failName) {
 // already 1280x800 when this runs. Switching form factors closes every open
 // shell layer, so the rail is reopened for the phone shot and left closed
 // for the desktop layout at the end; the caller reopens it if needed.
-async function shotInbox(name, failName, waitForActionId = "") {
+// Best effort: a shot that cannot be taken is recorded as skipped and never
+// fails the step that asked for it.
+async function shotInbox(name, waitForActionId = "") {
   const dir = path.join(out, "screenshots");
   fs.mkdirSync(dir, { recursive: true });
   const rail = shellFrame().locator("#inbox-rail");
@@ -2736,12 +2765,17 @@ async function shotInbox(name, failName, waitForActionId = "") {
   await take("desktop", path.join(dir, `${name}-desktop.png`));
   await adminPage.setViewportSize({ width: 390, height: 844 }).catch(() => {});
   await rail.waitFor({ state: "hidden", timeout: 1000 }).catch(() => {});
-  const inbox = await openInboxRail(failName);
-  if (waitForActionId) {
+  let inbox = null;
+  try {
+    inbox = await openInboxRail(name, true);
+  } catch (error) {
+    screenshots.push({ name: `${name}-phone`, status: "skipped", detail: clip(`Inbox rail did not open: ${error.message}`) });
+  }
+  if (inbox && waitForActionId) {
     await inbox.locator(`[data-action-id="${waitForActionId}"]`).first()
       .waitFor({ state: "visible", timeout: 10000 }).catch(() => {});
   }
-  await take("phone", path.join(dir, `${name}-phone.png`));
+  if (inbox) await take("phone", path.join(dir, `${name}-phone.png`));
   await adminPage.setViewportSize({ width: 1280, height: 800 }).catch(() => {});
   await rail.waitFor({ state: "hidden", timeout: 1000 }).catch(() => {});
 }
@@ -2757,7 +2791,7 @@ async function pageInboxPost(actionId, failName, timeout = 60000, shots = null) 
   if (shots?.before) {
     // The rail is open on the desktop layout: capture the card, then reopen
     // the rail that the form-factor switch closed.
-    await shotInbox(shots.before, failName, actionId);
+    await shotInbox(shots.before, actionId);
     inbox = await openInboxRail(failName);
     button = inbox.locator(`[data-action-id="${actionId}"]`);
     try {
@@ -2780,7 +2814,7 @@ async function pageInboxPost(actionId, failName, timeout = 60000, shots = null) 
     // approveAgentPlan reloads the inbox after the POST answers; wait until
     // the pending card is gone so the shot shows the post-approval inbox.
     await button.first().waitFor({ state: "detached", timeout: 15000 }).catch(() => {});
-    await shotInbox(shots.after, failName);
+    await shotInbox(shots.after);
   }
   return { ...result, body };
 }

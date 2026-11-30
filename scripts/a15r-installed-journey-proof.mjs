@@ -408,7 +408,8 @@ export function unitRowFailureReason(result, output, expectedRows) {
   if (result?.signal) return `killed by signal ${result.signal}`;
   if (result?.status !== 0) {
     const reason = `exit status ${result?.status ?? "unknown"}`;
-    const failedLine = String(output || "").split("\n").find((line) => line.includes("FAILED"));
+    const failedLine = String(output || "").split("\n")
+      .find((line) => line.includes("FAILED") || /^error(\[|:)/.test(line.trim()));
     return failedLine ? `${reason}: ${failedLine.trim()}` : reason;
   }
   const rows = Array.isArray(expectedRows) ? expectedRows : [];
@@ -417,48 +418,20 @@ export function unitRowFailureReason(result, output, expectedRows) {
   return "";
 }
 
-// The unit row normally compiles with cargo test. A15R_UNIT_TEST_BIN points
-// at an already built elastos-server test binary so a cold compile cannot
-// time the row out. An unusable value fails closed; a silent fallback to
-// cargo test could hide a stale binary behind a pass.
-export function resolveUnitRowCommand(env, repoRoot, expectedRows) {
+// The unit row's cargo test command. prepareArgs compile the same test target
+// with --no-run (the caller runs it with no time limit), so a cold compile
+// cannot time out the timed run of args that follows.
+export function unitRowCommand(repoRoot, expectedRows) {
   const rows = Array.isArray(expectedRows) ? expectedRows : [];
-  const raw = String(env?.A15R_UNIT_TEST_BIN || "").trim();
-  if (raw === "") {
-    return {
-      ok: true,
-      mode: "cargo",
-      bin: "cargo",
-      args: [
-        "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
-        "--offline", "--locked", "--", ...rows,
-      ],
-      cwd: path.join(repoRoot, "elastos"),
-      reason: "",
-    };
-  }
-  const resolved = path.resolve(raw);
-  const crateDir = path.join(repoRoot, "elastos", "crates", "elastos-server");
-  try {
-    if (!fs.statSync(resolved).isFile()) throw new Error("not a file");
-    fs.accessSync(resolved, fs.constants.X_OK);
-  } catch {
-    return {
-      ok: false,
-      mode: "prebuilt",
-      bin: raw,
-      args: [...rows],
-      cwd: "",
-      reason: `A15R_UNIT_TEST_BIN is not an existing executable: ${raw}`,
-    };
-  }
+  const base = [
+    "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
+    "--offline", "--locked",
+  ];
   return {
-    ok: true,
-    mode: "prebuilt",
-    bin: resolved,
-    args: [...rows],
-    cwd: fs.existsSync(crateDir) ? crateDir : path.join(repoRoot, "elastos"),
-    reason: "",
+    bin: "cargo",
+    cwd: path.join(repoRoot, "elastos"),
+    prepareArgs: [...base, "--no-run"],
+    args: [...base, "--", ...rows],
   };
 }
 

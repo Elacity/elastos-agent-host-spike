@@ -67,10 +67,10 @@ import {
   pageFolderProof,
   playwrightPin,
   redactDidAndAddress,
-  resolveUnitRowCommand,
-  removeStaleReceipt,
   redactInstall,
+  removeStaleReceipt,
   throwawayAllowed,
+  unitRowCommand,
   unitRowFailureReason,
 } from "./a15r-installed-journey-proof.mjs";
 
@@ -678,41 +678,48 @@ test("unit row failure reason names the cause", () => {
   );
 });
 
-test("unit row command honours A15R_UNIT_TEST_BIN", () => {
+test("unit row compiles first with the same cargo test command", () => {
   const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
   const rows = ["row_one", "row_two"];
-  const cargo = resolveUnitRowCommand({}, repoRoot, rows);
-  assert.equal(cargo.ok, true);
-  assert.equal(cargo.mode, "cargo");
-  assert.equal(cargo.bin, "cargo");
-  assert.deepEqual(cargo.args, [
+  const cmd = unitRowCommand(repoRoot, rows);
+  const base = [
     "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
-    "--offline", "--locked", "--", ...rows,
-  ]);
-  assert.equal(cargo.cwd, path.join(repoRoot, "elastos"));
+    "--offline", "--locked",
+  ];
+  assert.equal(cmd.bin, "cargo");
+  assert.equal(cmd.cwd, path.join(repoRoot, "elastos"));
+  assert.deepEqual(cmd.args, [...base, "--", ...rows]);
+  assert.deepEqual(cmd.prepareArgs, [...base, "--no-run"]);
+  assert.equal(
+    unitRowFailureReason({ status: 101 }, "error[E0425]: cannot find value `x`\n", []),
+    "exit status 101: error[E0425]: cannot find value `x`",
+  );
+  assert.equal(unitRowFailureReason({ status: 0 }, "Finished\n", []), "");
+});
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a15r-unit-bin-"));
-  try {
-    const bin = path.join(dir, "fake-test-bin");
-    fs.writeFileSync(bin, "#!/bin/sh\nexit 0\n");
-    fs.chmodSync(bin, 0o755);
-    const prebuilt = resolveUnitRowCommand({ A15R_UNIT_TEST_BIN: bin }, repoRoot, rows);
-    assert.equal(prebuilt.ok, true, prebuilt.reason);
-    assert.equal(prebuilt.mode, "prebuilt");
-    assert.equal(prebuilt.bin, path.resolve(bin));
-    assert.deepEqual(prebuilt.args, rows);
-
-    const missing = resolveUnitRowCommand({ A15R_UNIT_TEST_BIN: path.join(dir, "nope") }, repoRoot, rows);
-    assert.equal(missing.ok, false);
-    assert.match(missing.reason, /A15R_UNIT_TEST_BIN/);
-
-    const plain = path.join(dir, "plain.txt");
-    fs.writeFileSync(plain, "x");
-    const notExecutable = resolveUnitRowCommand({ A15R_UNIT_TEST_BIN: plain }, repoRoot, rows);
-    assert.equal(notExecutable.ok, false);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+test("the receipt notice and the compile-first unit row are wired in", () => {
+  const journey = fs.readFileSync(new URL("./a15r-installed-journey.mjs", import.meta.url), "utf8");
+  const shell = fs.readFileSync(new URL("./a15r-installed-journey.sh", import.meta.url), "utf8");
+  const body = (name) => {
+    const start = journey.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `${name} is defined`);
+    const next = journey.slice(start + 1).search(/\n(async )?function /);
+    return next < 0 ? journey.slice(start) : journey.slice(start, start + 1 + next);
+  };
+  const receipt = body("writeReceipt");
+  assert.match(receipt, /notice: proved \? "" : fullModeNotice\(\{ assertions, unitRow/);
+  assert.match(receipt, /const unitRow = coveredByUnitRow\(\)/);
+  const unit = body("coveredByUnitRow");
+  assert.match(unit, /unitRowCommand\(repoRoot, \[row, mid\]\)/);
+  const prepareAt = unit.indexOf("spawnSync(cmd.bin, cmd.prepareArgs");
+  const runAt = unit.indexOf("spawnSync(cmd.bin, cmd.args");
+  assert.ok(prepareAt >= 0 && runAt > prepareAt, "the compile step runs before the timed test");
+  assert.doesNotMatch(unit.slice(prepareAt, runAt), /timeout:/, "the compile step has no time limit");
+  assert.match(unit.slice(runAt), /timeout: 600000/);
+  assert.match(unit, /reason: `compile step failed: \$\{prepareReason\}`/);
+  assert.match(body("shotInbox"), /openInboxRail\(name, true\)/);
+  assert.doesNotMatch(journey, /A15R_UNIT_TEST_BIN/);
+  assert.doesNotMatch(shell, /A15R_UNIT_TEST_BIN/);
 });
 
 test("the gateway pid owns the listening port", async () => {
