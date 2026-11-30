@@ -133,14 +133,18 @@ impl Home {
         id
     }
 
-    async fn launch(&self, agent_id: &str, dir: &Path) -> String {
-        let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+    fn grant(&self, agent_id: &str) -> String {
+        super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
             &self.data,
             agent_id,
             HOST,
             &self.context,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn launch(&self, agent_id: &str, dir: &Path) -> String {
+        let grant = self.grant(agent_id);
         super::super::gateway_home_runtime::launch_runtime_agent(&self.data, dir, agent_id, &grant)
             .await
             .unwrap()
@@ -934,6 +938,120 @@ async fn two_agents_keep_their_own_roots_and_stop_retires_only_one() {
     let kept = crate::agents::stored_agent(&home.data, &home.owner, &first).unwrap();
     assert!(kept.record.retired_at.is_none());
     assert!(kept.active);
+    plane.shutdown().await;
+}
+
+/// U4 on the agent package: admission looks up a stored agent, and one Agent
+/// Host runs two of them side by side, each as itself. The plane's Runtime
+/// refuses an id no record holds and a grant minted for the other agent, and
+/// no launch writes an agent record or a sign-in principal.
+#[tokio::test]
+async fn admission_looks_up_stored_agents_and_one_host_runs_two_as_themselves() {
+    let home = Home::open();
+    let dir = home._temp.path().join("probe");
+    let cid = sign_probe(&dir);
+    let first = home.create_agent("A", &cid);
+    let second = home.create_agent("B", &cid);
+    let stored_ids = || {
+        let mut ids: Vec<String> = crate::agents::list(&home.data, &home.caller())
+            .unwrap()
+            .into_iter()
+            .map(|view| view.agent_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let principals = || {
+        crate::auth::load_auth_state(&home.data)
+            .unwrap()
+            .principals
+            .len()
+    };
+    let mut created = vec![first.clone(), second.clone()];
+    created.sort();
+    assert_eq!(stored_ids(), created, "two stored agents");
+    let principals_before = principals();
+    let plane = home.plane().await;
+    let runtime = plane.runtime();
+
+    // An id in the right shape that no record holds, carried by a valid
+    // grant: the lookup refuses it, starts nothing and creates no agent.
+    let unknown = "agent:v2:ffffffffffffffffffffffffffffffff";
+    let (status, body) = post_launch(
+        &plane.url,
+        &plane.secret,
+        &dir,
+        unknown,
+        &home.grant(unknown),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("the caller owns no agent with that id"),
+        "the unknown id is refused by the lookup: {body}"
+    );
+
+    // A's own grant does not start B.
+    let (status, body) = post_launch(
+        &plane.url,
+        &plane.secret,
+        &dir,
+        &second,
+        &home.grant(&first),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("agent launch grant binding mismatch"),
+        "A's grant is refused as B's launch: {body}"
+    );
+    assert!(
+        runtime.list_capsules().await.is_empty(),
+        "a refused launch started a guest"
+    );
+
+    let first_session = home.launch(&first, &dir).await;
+    let second_session = home.launch(&second, &dir).await;
+    assert_ne!(first_session, second_session, "two sessions");
+    assert!(
+        capsule_live(&plane.url, &plane.secret, &first_session).await,
+        "first agent is not running"
+    );
+    assert!(
+        capsule_live(&plane.url, &plane.secret, &second_session).await,
+        "second agent is not running beside the first"
+    );
+    let rows = runtime.list_capsules().await;
+    let row = |session: &str| {
+        rows.iter()
+            .find(|row| row.session_id == session)
+            .unwrap_or_else(|| panic!("no row for {session}: {rows:?}"))
+    };
+    let (row_a, row_b) = (row(&first_session), row(&second_session));
+    assert_eq!(row_a.name, HOST, "A runs on the one Agent Host");
+    assert_eq!(row_b.name, HOST, "B runs on the one Agent Host");
+    assert_eq!(
+        row_a.principal.as_deref(),
+        Some(first.as_str()),
+        "A's guest runs as A's stored id"
+    );
+    assert_eq!(
+        row_b.principal.as_deref(),
+        Some(second.as_str()),
+        "B's guest runs as B's stored id"
+    );
+    assert_eq!(stored_ids(), created, "no launch created an agent");
+    assert_eq!(
+        principals(),
+        principals_before,
+        "no launch wrote a principal into the sign-in file"
+    );
+    super::super::gateway_agents::end_live_agent(&home.data, &first)
+        .await
+        .unwrap();
+    super::super::gateway_agents::end_live_agent(&home.data, &second)
+        .await
+        .unwrap();
     plane.shutdown().await;
 }
 
