@@ -1539,7 +1539,14 @@ jobs:
         if: matrix.os == 'ubuntu-24.04' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag')))
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth 1 origin "refs/tags/$CI_MIXED_VERSION_TAG:refs/tags/$CI_MIXED_VERSION_TAG"
+          # Fork adaptation: this fork never carries v* tags (a v* push would
+          # start the release jobs), so the released tag is fetched read-only
+          # from the upstream repository instead of origin. The empty
+          # extraheader drops the checkout's token for this one fetch, so the
+          # public read sends no credentials; nothing is pushed.
+          git -c http.https://github.com/.extraheader= fetch --no-tags --depth 1 \
+            https://github.com/elastos/elastos-runtime.git \
+            "refs/tags/$CI_MIXED_VERSION_TAG:refs/tags/$CI_MIXED_VERSION_TAG"
           git worktree add --detach "$RUNNER_TEMP/released-tree" "refs/tags/$CI_MIXED_VERSION_TAG"
           git -C "$RUNNER_TEMP/released-tree" rev-parse HEAD
       - name: install the released Runtime beside the candidate

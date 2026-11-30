@@ -342,6 +342,8 @@ pub(crate) mod test_seams {
             .insert(data_dir.to_path_buf());
     }
 
+    /// Only the Unix-only `public_` tests run the real step.
+    #[cfg(unix)]
     pub(crate) fn publish_for_real(data_dir: &Path) {
         table()
             .lock()
@@ -357,5 +359,6 @@ pub(crate) mod test_seams {
     }
 }
 
-#[cfg(test)]
+// The tests use the Unix-only public store fixtures.
+#[cfg(all(test, unix))]
 pub(crate) mod tests;

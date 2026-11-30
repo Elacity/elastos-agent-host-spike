@@ -182,12 +182,10 @@ impl RemoteObjectUploadStaging {
                 ProviderInvocationTransport::Local
             } else {
                 let route = PoolMemberRouteV2::new(peer.to_owned())?;
+                crate::custody_pool_resolver::remember_kept_card_ticket(registry, &tickets, peer)
+                    .await;
                 ProviderInvocationTransport::Carrier(
-                    crate::custody_pool_resolver::carrier_route_for(
-                        &route,
-                        PoolCallClass::Control,
-                        &tickets,
-                    ),
+                    crate::custody_pool_resolver::carrier_route_for(&route, PoolCallClass::Control),
                 )
             };
             outstanding.push((recipient, transport));

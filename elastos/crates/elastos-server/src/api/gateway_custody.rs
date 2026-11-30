@@ -238,7 +238,7 @@ pub(super) async fn custody_summary(
             &state.data_dir,
             state.provider_registry.as_ref(),
             state.carrier_endpoint.as_ref(),
-            Some(&launch.context.principal_id),
+            Some(launch.context.principal_id()),
         )
         .await,
     )

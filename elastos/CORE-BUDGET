@@ -70,4 +70,10 @@
 # RequestHandler, CapsuleIoBridge, prepare_fetched_capsule). Measured 27 Nov 2026.
 # Merge of origin/spike/agent-host 75616ff93 (#1871) into the P2-4 fences. Both notes stay. Measured 27 Nov 2026.
 # +7: round 39 shares one close-range step, which close_except calls. Measured 27 Nov 2026.
-13568
+# +458: the upstream v2.0.2 sync brings upstream's provider bridge, registry and dispatch
+# growth, plus the sync's bridge_protocol and std_command ports and the chain Init log
+# (every accepted Init recorded in order under the restart lock; a restart replays what
+# does not fold, and fails closed past 8). The
+# planned move of the public-IPFS and chain-config JSON helpers out of registry.rs will
+# lower it again. Measured on the sync branch 1 Dec 2026.
+14026

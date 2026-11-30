@@ -19,9 +19,9 @@ mod replay_store;
 mod secrets;
 mod share_wrap;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod delivery_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod node_store_pool_tests;
 #[cfg(test)]
 mod test_support;
@@ -74,7 +74,7 @@ pub use reconstruct::{
 };
 pub use remote_object::{RemoteObjectSealerV1, RemoteSealedObjectV1};
 pub use remote_upload::RemoteSealUploadV1;
-pub use replay_store::DurableReplayClaimStoreV1;
+pub use replay_store::{DurableReplayClaimStoreV1, PoolContributionInputsV1};
 pub use secrets::{
     ContentEncryptionKeyV1, NodeCustodySecretKeyV1, RecipientPublicKeyV1, RecipientSecretKeyV1,
 };

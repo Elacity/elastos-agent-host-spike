@@ -58,6 +58,9 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_gateway_launch_for", (true, "")),
         ("require_gateway_launch", (true, "")),
         ("require_runtime_wallet_authority", (true, "")),
+        // Upstream 2.0.2: an app capsule's own launch token, for the apps the
+        // caller names (agents refused), like require_runtime_wallet_authority.
+        ("require_app_runtime_wallet_authority", (true, "")),
         (
             "require_internal_shell_runtime_wallet_authority",
             (true, ""),
@@ -1498,6 +1501,8 @@ fn home_sources_name_only_the_listed_protected_key_and_share_symbols() {
             || file == "elastos-server/src/api/auth_gateway.rs"
             || file == "elastos-server/src/api/viewer_gateway.rs"
             || file == "elastos-server/src/api/gateway_provider_proxy.rs"
+            // Upstream 2.0.2 split the proxy into these three files.
+            || file.starts_with("elastos-server/src/api/gateway_provider_proxy/")
             || file.starts_with("elastos-server/src/api/gateway_home_")
         {
             files.insert(file, text);
@@ -1523,7 +1528,23 @@ fn home_sources_name_only_the_listed_protected_key_and_share_symbols() {
             }
         }
     }
-    let open: BTreeMap<(String, String), usize> = BTreeMap::new();
+    // OPEN rows for P2-4 follow-up. Upstream 2.0.2's creator publish (moved
+    // into the proxy's creator_publish.rs) names two public types whose names
+    // match the protected pattern: a pool's public identity and a royalty
+    // split. Neither is key or share material.
+    let open: BTreeMap<(String, String), usize> = [
+        (
+            "elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
+            "CustodyPoolIdentityV1",
+        ),
+        (
+            "elastos-server/src/api/gateway_provider_proxy/creator_publish.rs",
+            "RuntimeMintRoyaltyShare",
+        ),
+    ]
+    .into_iter()
+    .map(|(file, name)| ((file.to_string(), name.to_string()), 1))
+    .collect();
     assert_eq!(
         hits, open,
         "new Home key/share symbol; record an OPEN row for P2-4 follow-up"

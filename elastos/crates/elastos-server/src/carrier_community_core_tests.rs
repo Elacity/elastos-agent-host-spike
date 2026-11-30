@@ -199,6 +199,7 @@ impl LocalHub {
             nonce: random_gossip_nonce(),
             signature: None,
             sender_session_id: None,
+            signed_author: None,
         })
         .unwrap();
         let (reply, received) = oneshot::channel();

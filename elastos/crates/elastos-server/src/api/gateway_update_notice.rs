@@ -282,7 +282,7 @@ pub(super) async fn notification_with_cache(
         state.accounts.clear();
         write_state(&path, &state).ok()?;
     }
-    let account = state.accounts.get(&context.principal_id);
+    let account = state.accounts.get(context.principal_id());
     if account.is_some_and(|account| account.dismissed) {
         return None;
     }
@@ -297,6 +297,7 @@ pub(super) async fn notification_with_cache(
         read: account.is_some_and(|account| account.read),
         created_at: offer.observed_at,
         action_ref: None,
+        request_binding: None,
         passkey_approval: false,
         step_up_request: None,
     })
@@ -326,12 +327,12 @@ pub(super) async fn acknowledge(
     let mut state = read_state(&path)?;
     if state.release_cid.as_deref() == Some(release) {
         anyhow::ensure!(
-            state.accounts.contains_key(&context.principal_id) || state.accounts.len() < 256,
+            state.accounts.contains_key(context.principal_id()) || state.accounts.len() < 256,
             "Home could not save your choice for this update notice."
         );
         let account = state
             .accounts
-            .entry(context.principal_id.clone())
+            .entry(context.principal_id().to_string())
             .or_default();
         account.read = true;
         account.dismissed |= dismiss;

@@ -440,13 +440,12 @@ pub fn validate_remote_carrier_exit(exit: &RemoteCarrierExitConfig) -> Result<()
             exit.id
         ));
     }
-    let Some(connect_ticket) = &exit.connect_ticket else {
-        return Err(format!(
-            "remote Carrier Exit '{}' must declare connect_ticket for Browser Carrier stream dial",
-            exit.id
-        ));
-    };
-    validate_carrier_connect_ticket(connect_ticket)?;
+    // P2-9: the stream dials the peer DID; a ticket is optional. A ticket the
+    // grant still carries only adds addresses for that DID, so it is checked
+    // when present and never required.
+    if let Some(connect_ticket) = &exit.connect_ticket {
+        validate_carrier_connect_ticket(connect_ticket)?;
+    }
     Ok(())
 }
 
@@ -724,7 +723,8 @@ mod tests {
             "max_active_streams": 2
         }]});
         assert!(parse_config(valid.clone()).is_ok());
-        for field in ["grant_id", "allowed_principals", "connect_ticket"] {
+        // A ticket is optional (P2-9: a grant without one dials the peer DID).
+        for field in ["grant_id", "allowed_principals"] {
             let mut config = valid.clone();
             config["remote_carrier_exits"][0]
                 .as_object_mut()

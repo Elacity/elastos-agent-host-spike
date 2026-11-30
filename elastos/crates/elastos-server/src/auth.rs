@@ -130,10 +130,11 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod wallet_signin;
+// The frozen rc.1 wallet sign-in fixture is reached through a test-only child
+// module: a `#[path]` leaving this folder here would make the trusted-code
+// count (scripts/trusted-code.py) refuse this listed file.
 #[cfg(test)]
-#[rustfmt::skip]
-#[path = "../tests/fixtures/wallet_signin_rc1.rs"]
-mod wallet_signin_rc1;
+mod rc1_fixture;
 
 const AUTH_STATE_SCHEMA: &str = "elastos.auth.state/v1";
 pub(crate) const AUTH_SESSION_TTL_SECS: u64 = 12 * 60 * 60;
@@ -10248,15 +10249,6 @@ pub(crate) fn principal_root_home_relative_path(localhost_root: &str, object_uri
             .and_then(|rest| rest.strip_prefix('/'))
             .filter(|rest| !rest.is_empty())
             .unwrap_or(object_uri),
-    )
-}
-
-pub(crate) fn principal_root_disk_folder(data_dir: &Path, object_uri: &str) -> String {
-    printable_path(
-        rooted_localhost_fs_path(data_dir, object_uri)
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(data_dir),
     )
 }
 

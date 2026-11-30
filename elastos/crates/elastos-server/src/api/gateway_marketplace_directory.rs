@@ -317,7 +317,7 @@ pub(in crate::api::gateway) async fn marketplace_catalog_items(
         Ok(mut items) => {
             mark_held_market_catalog_items(
                 &state.data_dir,
-                &context.principal_id,
+                context.principal_id(),
                 chain_namespace.as_deref(),
                 &mut items,
             );

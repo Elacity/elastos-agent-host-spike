@@ -446,7 +446,6 @@ async fn resolver_sources_order_own_served_known() {
 #[test]
 fn buyer_routes_every_member_by_peer_did() {
     let verified = descriptor(1).verify(NOW).unwrap();
-    let buyer = KeptCardTickets::default();
     for member in verified.members() {
         for (class, wait) in [
             (PoolCallClass::Control, POOL_CONTROL_REPLY_WAIT_MS),
@@ -454,7 +453,7 @@ fn buyer_routes_every_member_by_peer_did() {
             (PoolCallClass::SealUpload, POOL_READ_REPLY_WAIT_MS),
             (PoolCallClass::SealFinalize, POOL_CONTROL_REPLY_WAIT_MS),
         ] {
-            match carrier_route_for(member.route(), class, &buyer) {
+            match carrier_route_for(member.route(), class) {
                 ProviderCarrierRoute::PeerDid {
                     peer_did,
                     timeout_ms,
@@ -470,34 +469,40 @@ fn buyer_routes_every_member_by_peer_did() {
     }
 }
 
-/// A pool member that kept another member's node card dials that card's
-/// ticket, still naming the peer and bounding the answer wait (S4-Q7); a
-/// member without a kept card is reached by its peer DID.
+/// A pool member that kept another member's node card still reaches that
+/// member by its peer DID (P2-9: one dialling route), naming the peer and
+/// bounding the answer wait (S4-Q7); the card's ticket is only remembered
+/// for that DID before the call.
 #[test]
 fn pool_member_dials_a_kept_card_and_bounds_its_answer_wait() {
     let carded = PoolMemberRouteV2::new("did:key:z6MkPoolNode02".to_string()).unwrap();
-    let kept = KeptCardTickets::from([(
-        "did:key:z6MkPoolNode02".to_string(),
-        "card-ticket".to_string(),
-    )]);
-    match carrier_route_for(&carded, PoolCallClass::Control, &kept) {
-        ProviderCarrierRoute::ConnectTicket {
-            connect_ticket,
+    match carrier_route_for(&carded, PoolCallClass::Control) {
+        ProviderCarrierRoute::PeerDid {
             peer_did,
             timeout_ms,
             reply_wait_ms,
         } => {
-            assert_eq!(connect_ticket, "card-ticket");
-            assert_eq!(peer_did.as_deref(), Some("did:key:z6MkPoolNode02"));
+            assert_eq!(peer_did, "did:key:z6MkPoolNode02");
             assert_eq!(timeout_ms, Some(POOL_CONNECT_TIMEOUT_MS));
             assert_eq!(reply_wait_ms, Some(POOL_CONTROL_REPLY_WAIT_MS));
         }
-        other => panic!("a kept-card route: {other:?}"),
+        other => panic!("a kept-card member is reached by peer DID: {other:?}"),
     }
     assert!(matches!(
-        carrier_route_for(&bootstrap(), PoolCallClass::Read, &kept),
+        carrier_route_for(&bootstrap(), PoolCallClass::Read),
         ProviderCarrierRoute::PeerDid { .. }
     ));
+    let source = include_str!("../custody_pool_resolver.rs");
+    assert!(!source.contains(concat!("ProviderCarrierRoute::", "ConnectTicket")));
+    let call = &source[source.find("    async fn call(").unwrap()..];
+    let remember = call
+        .find("remember_kept_card_ticket(")
+        .expect("call remembers");
+    let invoke = call.find(".invoke_provider(").expect("call invokes");
+    assert!(
+        remember < invoke,
+        "the kept ticket is remembered before the call"
+    );
     // No verified route: nothing was sent. Anything else after an acting op
     // may have acted; `describe` never acts.
     let unavailable = ProviderError::Unavailable("no route".into());
@@ -858,11 +863,12 @@ impl elastos_runtime::provider::ProviderCarrierInvoker for DescriptorDispatchCar
         let response = crate::carrier::carrier_provider_invoke_registry(
             &self.remote,
             &data,
-            &self.source,
+            &crate::carrier::iroh_transport_observation(&self.source).unwrap(),
             crate::carrier::CarrierProviderCaller::Peer {
                 data_dir: &self.remote_home,
                 network: None,
             },
+            None,
         )
         .await
         .map_err(|error| ProviderError::Provider(error.to_string()))?;

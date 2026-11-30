@@ -150,12 +150,20 @@ pub(in crate::api) fn parent_person(app: &str) -> ParentPerson {
     let (_, child_did) = elastos_identity::load_or_create_did(child.path()).unwrap();
     assert_ne!(parent_did, child_did);
     let grant = sign_in_on_parent(parent.path());
-    let signed_in = HomeLaunchTokenContext {
-        principal_id: grant.principal_id.clone(),
-        session_id: grant.session_id.clone(),
-        proof_binding_id: Some(grant.proof_binding_id.clone()),
-        grant_id: grant.grant_id.clone(),
-    };
+    // The parent's stored root for the signed-in person, as the parent's
+    // launch builds its context (never a hand-built context, G2).
+    let root = crate::auth::ResolvedPrincipalRoot::resolve(
+        parent.path(),
+        parent.path(),
+        &grant.principal_id,
+    )
+    .unwrap();
+    let signed_in = HomeLaunchTokenContext::resolved(
+        root,
+        grant.session_id.clone(),
+        Some(grant.proof_binding_id.clone()),
+        grant.grant_id.clone(),
+    );
     let token =
         issue_home_projection_launch_token_with_context(parent.path(), app, app, &signed_in)
             .unwrap();
@@ -164,9 +172,10 @@ pub(in crate::api) fn parent_person(app: &str) -> ParentPerson {
     // `home_launch_auth_data_dir` names, which is the parent's.
     let child_auth_dir = home_launch_auth_data_dir(child.path());
     assert_eq!(child_auth_dir, parent.path());
-    let on_child = verify_with_signer(&token, &[app], parent_did, &child_auth_dir).unwrap();
+    let on_child =
+        verify_with_signer(child.path(), &token, &[app], parent_did, &child_auth_dir).unwrap();
     // The same token is refused when the signer expected is the child's own.
-    let own = verify_with_signer(&token, &[app], child_did, &child_auth_dir);
+    let own = verify_with_signer(child.path(), &token, &[app], child_did, &child_auth_dir);
     assert!(
         own.is_err(),
         "the child's own DID does not verify the token"
@@ -175,7 +184,7 @@ pub(in crate::api) fn parent_person(app: &str) -> ParentPerson {
     let on_parent = require_carried_home_launch_token(parent.path(), &token, &[app]).unwrap();
     assert_eq!(on_child.context, on_parent.context);
     assert_eq!(on_child.context, signed_in);
-    assert_eq!(on_child.context.principal_id, PERSON);
+    assert_eq!(on_child.context.principal_id(), PERSON);
     assert_eq!(on_child.launch_context.authority_actor, "home");
     assert_eq!(on_child.launch_context.executable_actor, app);
     let proof = on_child.context.proof_binding_id.as_deref().unwrap();

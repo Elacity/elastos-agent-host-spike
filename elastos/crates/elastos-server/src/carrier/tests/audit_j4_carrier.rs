@@ -72,11 +72,7 @@ async fn audit_j4_f2_a_kept_card_member_that_is_offline_reads_as_unreachable() {
     let route = PoolMemberRouteV2::new(member_did.clone()).unwrap();
 
     // The same offline member by peer DID (a buyer's route): fails over.
-    let by_did = crate::custody_pool_resolver::carrier_route_for(
-        &route,
-        PoolCallClass::Control,
-        &Default::default(),
-    );
+    let by_did = crate::custody_pool_resolver::carrier_route_for(&route, PoolCallClass::Control);
     assert!(matches!(by_did, ProviderCarrierRoute::PeerDid { .. }));
     let did_error = registry
         .invoke_provider(audit_pool_call(by_did))
@@ -89,25 +85,24 @@ async fn audit_j4_f2_a_kept_card_member_that_is_offline_reads_as_unreachable() {
         "peer DID route: {did_error:?} -> {did_mapped:?}"
     );
 
-    // By the kept card's ticket (the owner Home's route).
+    // With the kept card's ticket remembered for the member's DID (the owner
+    // Home's route, P2-9): the call still dials the peer DID.
     let kept: crate::custody_pool_resolver::KeptCardTickets =
         [(member_did.clone(), ticket)].into_iter().collect();
-    let by_ticket =
-        crate::custody_pool_resolver::carrier_route_for(&route, PoolCallClass::Control, &kept);
-    assert!(matches!(
-        by_ticket,
-        ProviderCarrierRoute::ConnectTicket { .. }
-    ));
+    crate::custody_pool_resolver::remember_kept_card_ticket(&registry, &kept, &member_did).await;
+    let by_kept_card =
+        crate::custody_pool_resolver::carrier_route_for(&route, PoolCallClass::Control);
+    assert!(matches!(by_kept_card, ProviderCarrierRoute::PeerDid { .. }));
     let started = std::time::Instant::now();
     let error = registry
-        .invoke_provider(audit_pool_call(by_ticket))
+        .invoke_provider(audit_pool_call(by_kept_card))
         .await
         .unwrap_err();
     let mapped = crate::custody_pool_resolver::pool_call_failure(POOL_OP_SESSION_PREPARE, &error);
     consumer.close().await;
     assert!(
         matches!(mapped, PoolTransportError::Unreachable),
-        "J4-F2: the offline member by ticket failed after {:?} with {error:?}, read as \
+        "J4-F2: the offline member by its kept card failed after {:?} with {error:?}, read as \
          {mapped:?}; prepare_fails_over = {}",
         started.elapsed(),
         crate::protected_content_pool_open::prepare_fails_over(&mapped)

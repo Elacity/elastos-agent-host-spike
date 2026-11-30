@@ -89,7 +89,7 @@ struct Outcome {
 /// The three steps in the module comment, in `dir`, with the authority built
 /// from `required`.
 async fn drive(row: &str, dir: &std::path::Path, required: &RequiredHomeLaunchToken) -> Outcome {
-    let authority = runtime_wallet_authority(required).unwrap();
+    let authority = runtime_wallet_authority(dir, required).unwrap();
     assert_eq!(authority.verified_context().principal_id(), PERSON);
     assert_eq!(authority.verified_context().actor(), WALLET_CAPSULE_ID);
     let state = ParentPerson::state_on(dir);
@@ -174,7 +174,7 @@ async fn cs_child_transaction_effect_save_for_the_parent_person() {
     let person = parent_person(WALLET_CAPSULE_ID);
     let child = person.child.path();
     person.assert_child_holds_only(ROW, &[]);
-    let authority = runtime_wallet_authority(&person.on_child).unwrap();
+    let authority = runtime_wallet_authority(child, &person.on_child).unwrap();
     assert_eq!(authority.verified_context().principal_id(), PERSON);
     let state = ParentPerson::state_on(child);
 

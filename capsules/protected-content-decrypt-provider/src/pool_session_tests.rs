@@ -350,12 +350,14 @@ fn node_contribution(
         .claim_or_replay_pool_contributions(
             operation,
             &decision,
-            provisioned.node_share(),
-            &support::node_signing_key(node),
-            &node_secret,
-            NOW + 5,
-            NOW + 30,
-            NOW + 6,
+            elastos_protected_content_custody::PoolContributionInputsV1 {
+                node_share: provisioned.node_share(),
+                node_signing_key: &support::node_signing_key(node),
+                node_custody_secret: &node_secret,
+                issued_at: NOW + 5,
+                expires_at: NOW + 30,
+                now: NOW + 6,
+            },
         )
         .unwrap()
         .remove(0)

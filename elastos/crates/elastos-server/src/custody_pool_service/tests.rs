@@ -817,11 +817,12 @@ impl Harness {
         carrier_provider_invoke_registry(
             &self.registry,
             &invoke,
-            &buyer_endpoint(),
+            &crate::carrier::iroh_transport_observation(&buyer_endpoint()).unwrap(),
             CarrierProviderCaller::Peer {
                 data_dir: self.peer_dir.path(),
                 network: None,
             },
+            None,
         )
         .await
         .unwrap()

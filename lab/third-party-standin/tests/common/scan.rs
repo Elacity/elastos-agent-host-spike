@@ -58,11 +58,14 @@ pub fn registration_sites() -> Vec<Site> {
     let register = join(&["reg", "ister"]);
     let sub = join(&["register_sub_", "provider"]);
     let runtime = join(&["register_runtime_", "provider_target"]);
+    // Upstream 2.0.2's registry door for a scheme route that may replace an
+    // unheld earlier one; the supervisor's scheme routes register through it.
+    let unheld = join(&["register_unheld_", "replacing"]);
     let mut counts: BTreeMap<(String, String, String), u32> = BTreeMap::new();
     for (file, source) in production_sources() {
         let blank = blank_source(&source);
         let fns = production_fns(&blank);
-        for method in [&register, &sub, &runtime] {
+        for method in [&register, &sub, &runtime, &unheld] {
             for (function, _) in method_calls(&blank, &fns, method, true) {
                 *counts
                     .entry((file.clone(), function, method.clone()))

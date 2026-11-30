@@ -16,13 +16,14 @@
 //! same-epoch sequence update reaches the reader before Wallet approval.
 //!
 //! [`RegistryPoolSessionTransport`] carries the pool session ops over the
-//! Runtime's Carrier provider plane (S4-Q6), with a bounded answer wait on
-//! both route kinds (S4-Q7).
+//! Runtime's Carrier provider plane (S4-Q6), with a bounded answer wait
+//! (S4-Q7).
 //!
-//! Item 10: descriptors and pool addresses carry no member tickets. A buyer
-//! reaches every member by its peer DID through Carrier discovery. A pool
+//! Item 10: descriptors and pool addresses carry no member tickets. Every
+//! member is reached by its peer DID (P2-9: one dialling route). A pool
 //! member that kept another member's node card (the owner that formed the
-//! pool) dials that card's ticket.
+//! pool) first remembers that card's non-empty ticket for the card's peer
+//! DID, which only adds addresses for that DID; the call still dials the DID.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -108,48 +109,59 @@ impl RegistryPoolSessionTransport {
     }
 }
 
-/// A member route as a Carrier route (item 10): the ticket of a kept card
-/// for that peer, else the peer DID through Carrier discovery. Both bound
-/// the answer wait (S4-Q7).
+/// A member route as a Carrier route (item 10): always the peer DID through
+/// Carrier (P2-9: one dialling route). A kept card's ticket only adds
+/// addresses for that DID: [`remember_kept_card_ticket`] hands it to Carrier
+/// before the call. The route bounds the answer wait (S4-Q7).
 pub(crate) fn carrier_route_for(
     route: &PoolMemberRouteV2,
     class: PoolCallClass,
-    kept_card_tickets: &KeptCardTickets,
 ) -> ProviderCarrierRoute {
     let reply_wait_ms = match class {
         PoolCallClass::Control | PoolCallClass::SealFinalize => POOL_CONTROL_REPLY_WAIT_MS,
         PoolCallClass::Read | PoolCallClass::SealUpload => POOL_READ_REPLY_WAIT_MS,
     };
-    carrier_route_with_reply_wait(route, reply_wait_ms, kept_card_tickets)
+    carrier_route_with_reply_wait(route, reply_wait_ms)
 }
 
 /// STAB-36 (J3-F3): an epoch node's route for one release call, as
 /// [`carrier_route_for`] builds it, with the release's shorter answer wait.
-pub(crate) fn epoch_node_release_route(
-    route: &PoolMemberRouteV2,
-    kept_card_tickets: &KeptCardTickets,
-) -> ProviderCarrierRoute {
-    carrier_route_with_reply_wait(route, POOL_RELEASE_REPLY_WAIT_MS, kept_card_tickets)
+pub(crate) fn epoch_node_release_route(route: &PoolMemberRouteV2) -> ProviderCarrierRoute {
+    carrier_route_with_reply_wait(route, POOL_RELEASE_REPLY_WAIT_MS)
 }
 
 fn carrier_route_with_reply_wait(
     route: &PoolMemberRouteV2,
     reply_wait_ms: u64,
-    kept_card_tickets: &KeptCardTickets,
 ) -> ProviderCarrierRoute {
-    let reply_wait_ms = Some(reply_wait_ms);
-    match kept_card_tickets.get(route.peer_did()) {
-        Some(ticket) => ProviderCarrierRoute::ConnectTicket {
-            connect_ticket: ticket.clone(),
-            peer_did: Some(route.peer_did().to_string()),
-            timeout_ms: Some(POOL_CONNECT_TIMEOUT_MS),
-            reply_wait_ms,
-        },
-        None => ProviderCarrierRoute::PeerDid {
-            peer_did: route.peer_did().to_string(),
-            timeout_ms: Some(POOL_CONNECT_TIMEOUT_MS),
-            reply_wait_ms,
-        },
+    ProviderCarrierRoute::PeerDid {
+        peer_did: route.peer_did().to_string(),
+        timeout_ms: Some(POOL_CONNECT_TIMEOUT_MS),
+        reply_wait_ms: Some(reply_wait_ms),
+    }
+}
+
+/// P2-9: a pool member that kept another member's node card remembers that
+/// card's non-empty ticket for the card's peer DID before it calls; the call
+/// still dials the DID. Carrier accepts a ticket only when its endpoints are
+/// that peer's key. A refused or unusable ticket adds no addresses and the
+/// call goes on by discovery.
+pub(crate) async fn remember_kept_card_ticket(
+    registry: &ProviderRegistry,
+    kept_card_tickets: &KeptCardTickets,
+    peer_did: &str,
+) {
+    let Some(ticket) = kept_card_tickets.get(peer_did) else {
+        return;
+    };
+    if ticket.trim().is_empty() {
+        return;
+    }
+    if let Err(error) = registry
+        .remember_carrier_peer_ticket(peer_did, ticket)
+        .await
+    {
+        tracing::debug!(%peer_did, %error, "kept card ticket not remembered; dialling by peer DID");
     }
 }
 
@@ -178,6 +190,7 @@ impl PoolSessionTransport for RegistryPoolSessionTransport {
             return Err(PoolTransportError::Refused("invalid_request".into()));
         };
         object.insert("op".into(), Value::String(op.to_string()));
+        remember_kept_card_ticket(&self.registry, &self.kept_card_tickets, route.peer_did()).await;
         let answer = self
             .registry
             .invoke_provider(ProviderInvocation {
@@ -188,11 +201,7 @@ impl PoolSessionTransport for RegistryPoolSessionTransport {
                 transfer: ProviderTransfer::Json,
                 range: None,
                 progress: None,
-                transport: ProviderInvocationTransport::Carrier(carrier_route_for(
-                    route,
-                    class,
-                    &self.kept_card_tickets,
-                )),
+                transport: ProviderInvocationTransport::Carrier(carrier_route_for(route, class)),
             })
             .await
             .map_err(|error| {

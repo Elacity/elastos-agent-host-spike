@@ -210,7 +210,7 @@ pub(super) async fn public_metadata_enable(
     consent::write_consent(
         data_dir,
         ConsentState::Enabled,
-        &launch.context.principal_id,
+        launch.context.principal_id(),
         &guard,
     )?;
     // The consent stands whatever the start does; the supervisor retries a
@@ -237,7 +237,7 @@ pub(super) async fn public_metadata_stop(
     launch: &RequiredHomeLaunchToken,
 ) -> anyhow::Result<String> {
     let data_dir = state.data_dir.clone();
-    let principal = launch.context.principal_id.clone();
+    let principal = launch.context.principal_id().to_string();
     require_public_ipfs_admin(&data_dir, &launch.context)?;
     let Some(registry) = state.provider_registry.clone() else {
         return Err(refusal_of(&PublicMetadataError::not_ready(

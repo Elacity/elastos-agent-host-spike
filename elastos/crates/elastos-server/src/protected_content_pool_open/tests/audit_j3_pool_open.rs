@@ -22,7 +22,7 @@ fn audit_j3_f3_one_slow_epoch_node_leaves_room_for_a_replacement_inside_the_rele
         .iter()
         .next()
         .expect("a member");
-    let transport = epoch_node_transport(member, &[], &KeptCardTickets::new());
+    let transport = epoch_node_transport(member, &[]);
     let ProviderInvocationTransport::Carrier(route) = transport else {
         panic!("a buyer reaches an epoch node over Carrier");
     };

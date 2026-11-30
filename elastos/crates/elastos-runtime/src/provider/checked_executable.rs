@@ -238,23 +238,45 @@ impl PreparedExecutable {
 
     #[cfg(target_os = "linux")]
     pub(super) fn configure_command(&self, command: &mut tokio::process::Command) {
-        use std::os::unix::process::CommandExt as _;
-        // The kernel loads a native executable from /proc/self/fd/N before
-        // close-on-exec runs, so an ELF provider inherits no extra descriptor.
-        if !self.script {
-            return;
+        self.keep_script_descriptor(command.as_std_mut());
+    }
+
+    /// A blocking command that runs the checked bytes, for a host helper the
+    /// server starts itself (the local Exit helpers). It runs the same path
+    /// and the same Linux pre-exec as a provider start, so nothing reopens
+    /// the installed file after the check. The caller holds `self` until the
+    /// child is reaped.
+    pub fn std_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(self.exec_path());
+        self.keep_script_descriptor(&mut command);
+        command
+    }
+
+    /// Only a Linux script needs its descriptor after exec; elsewhere the
+    /// command runs the checked path as it is.
+    fn keep_script_descriptor(&self, command: &mut std::process::Command) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // The kernel loads a native executable from /proc/self/fd/N before
+            // close-on-exec runs, so an ELF provider inherits no extra descriptor.
+            if !self.script {
+                return;
+            }
+            let fd = self.fd();
+            // A script interpreter reopens /proc/self/fd/N after exec, so the
+            // child's descriptor must survive exec. The parent retains CLOEXEC.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
-        let fd = self.fd();
-        // A script interpreter reopens /proc/self/fd/N after exec, so the
-        // child's descriptor must survive exec. The parent retains CLOEXEC.
-        unsafe {
-            command.as_std_mut().pre_exec(move || {
-                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = command;
     }
 }
 

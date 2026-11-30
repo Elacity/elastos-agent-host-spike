@@ -4763,11 +4763,12 @@ impl CopyFixture {
         crate::carrier::carrier_provider_invoke_registry(
             &self.registry,
             &invocation,
-            endpoint,
+            &crate::carrier::iroh_transport_observation(endpoint).unwrap(),
             crate::carrier::CarrierProviderCaller::Peer {
                 data_dir: &self.member.data_dir,
                 network: None,
             },
+            None,
         )
         .await
         .unwrap()
@@ -4804,7 +4805,7 @@ impl CopyFixture {
             registry: &self.registry,
             data_dir: &self.member.data_dir,
             network: None,
-            source: peer,
+            transport: &crate::carrier::iroh_transport_observation(peer).unwrap(),
             request: &serde_json::json!({ "cid": cid }),
             count_read: true,
         })
@@ -5561,7 +5562,7 @@ async fn reads_of_kept_copies_are_rate_limited_per_peer() {
             registry: &fixture.registry,
             data_dir: &fixture.member.data_dir,
             network: None,
-            source: &busy,
+            transport: &crate::carrier::iroh_transport_observation(&busy).unwrap(),
             request: &serde_json::json!({ "cid": item.content.cid }),
             count_read: false,
         })
@@ -6086,11 +6087,12 @@ async fn guard_an_accepted_minters_import_exact_is_refused() {
                 "source": "carrier-availability", "target": "content",
                 "operation": operation, "transfer": "json", "request": request,
             }),
-            &home_endpoint(0xe6),
+            &crate::carrier::iroh_transport_observation(&home_endpoint(0xe6)).unwrap(),
             crate::carrier::CarrierProviderCaller::Peer {
                 data_dir: &fixture.member.data_dir,
                 network: None,
             },
+            None,
         )
         .await
         .unwrap();

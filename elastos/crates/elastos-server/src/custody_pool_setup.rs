@@ -4616,6 +4616,7 @@ pub(crate) mod tests {
         assert!(serving.provider_running);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn summary_reports_local_profile_name() {
         use crate::collaboration_profile_authority::tests::write_test_profile;

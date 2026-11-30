@@ -7,14 +7,21 @@ use std::path::{Path, PathBuf};
 pub(super) const WINDOWS_CHECKED_PROVIDER: &str =
     "verified native providers are not supported on Windows yet";
 
+/// No value of this type exists on Windows: `verify_at_spawn` always
+/// refuses, so no command is ever built from a prepared executable here.
 #[derive(Debug)]
 pub struct PreparedExecutable {
-    exec_path: PathBuf,
+    never: std::convert::Infallible,
 }
 
 impl PreparedExecutable {
     pub(super) fn exec_path(&self) -> &Path {
-        &self.exec_path
+        match self.never {}
+    }
+
+    /// The shared start code names this; on Windows it cannot be reached.
+    pub fn std_command(&self) -> std::process::Command {
+        match self.never {}
     }
 }
 
@@ -76,13 +83,9 @@ impl CheckedExecutable {
     }
 
     pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
-        // A stored admission refusal and a fresh pin both stop here.
-        // The prepared value is dropped. Windows does not open or start the file.
+        // A stored admission refusal and a fresh pin both stop here. No
+        // prepared value can be made. Windows does not open or start the file.
         let _ = &self.refusal;
-        let prepared = PreparedExecutable {
-            exec_path: self.path.clone(),
-        };
-        let _ = prepared.exec_path();
         Err(WINDOWS_CHECKED_PROVIDER.to_owned())
     }
 }

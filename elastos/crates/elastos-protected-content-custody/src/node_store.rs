@@ -1895,7 +1895,7 @@ fn lower_hex_digest(digest: Digest32) -> String {
 }
 
 /// The entry digest, for tests that re-seal a tampered entry.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn test_integrity_digest(payload: &[u8]) -> [u8; STORE_DIGEST_BYTES] {
     store_integrity_digest(payload)
 }

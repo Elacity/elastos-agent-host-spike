@@ -426,6 +426,7 @@ fn stored_agent(owner: &str, id: &str) -> StoredAgent {
             proof_binding: binding,
             display_name: "Helper".to_string(),
             initial_profile_display_name: None,
+            passkey_added_from: None,
             role: RuntimePrincipalRole::Guest,
             localhost_root: root.clone(),
             kind: PrincipalKind::Agent,

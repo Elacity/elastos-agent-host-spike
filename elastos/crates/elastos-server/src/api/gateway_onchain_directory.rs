@@ -362,7 +362,7 @@ impl OnchainDirectory {
         )?;
         self.append_policy_audit(
             data_dir,
-            &context.principal_id,
+            context.principal_id(),
             &context.session_id,
             "requested",
             "External HTTP access requested",
@@ -401,7 +401,7 @@ impl OnchainDirectory {
         self.append_audit(
             data_dir,
             DirectoryAuditEntry {
-                principal_id: &context.principal_id,
+                principal_id: context.principal_id(),
                 session_id: &context.session_id,
                 request_id,
                 stream: "fetch",

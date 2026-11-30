@@ -116,12 +116,14 @@ fn claim(
         .claim_or_replay_pool_contributions(
             operation,
             &decision,
-            share,
-            &crate::test_support::node_signing_key(1),
-            &pool_node_custody_secret(1),
-            NOW + 5,
-            NOW + 30,
-            NOW + 6,
+            crate::PoolContributionInputsV1 {
+                node_share: share,
+                node_signing_key: &crate::test_support::node_signing_key(1),
+                node_custody_secret: &pool_node_custody_secret(1),
+                issued_at: NOW + 5,
+                expires_at: NOW + 30,
+                now: NOW + 6,
+            },
         )
         .map(|contributions| contributions.len())
 }

@@ -279,6 +279,12 @@ fn hook2_wallet_bridge_browser_capsule_uses_are_the_known_set_today() {
     let proxy = "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs";
     let mut uses = ident_inventory(bridge, &ident);
     uses.extend(ident_inventory(proxy, &ident));
+    // Upstream 2.0.2 split the provider proxy; its parts are read too.
+    for part in ["creator_publish", "custody_buy", "library_transfer"] {
+        let file =
+            format!("elastos/crates/elastos-server/src/api/gateway_provider_proxy/{part}.rs");
+        uses.extend(ident_inventory(&file, &ident));
+    }
     uses.sort();
     assert!(
         uses.iter().any(|site| {

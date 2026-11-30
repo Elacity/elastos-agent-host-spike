@@ -1131,7 +1131,7 @@ fn own_member_route_is_local() {
     let own = [node_public_key(2)];
     let member = pool.resolved.descriptor.member(node_public_key(2)).unwrap();
     assert!(matches!(
-        epoch_node_transport(member, &own, &KeptCardTickets::new()),
+        epoch_node_transport(member, &own),
         ProviderInvocationTransport::Local
     ));
 }
@@ -1143,7 +1143,7 @@ fn own_member_route_is_local() {
 fn servers_are_reached_by_peer_did_with_a_bounded_wait() {
     let pool = pool(1);
     for member in pool.resolved.descriptor.members() {
-        match epoch_node_transport(member, &[], &KeptCardTickets::new()) {
+        match epoch_node_transport(member, &[]) {
             ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
                 peer_did,
                 timeout_ms,
@@ -1158,46 +1158,35 @@ fn servers_are_reached_by_peer_did_with_a_bounded_wait() {
     }
 }
 
-/// A pool member reaches the epoch nodes whose cards it kept by their
-/// tickets, still with a bounded wait; the others by peer DID.
+/// A pool member reaches every epoch node, including one whose card it
+/// kept, by its peer DID with a bounded wait (P2-9: one dialling route). A
+/// kept card's ticket is only remembered for that DID, never dialled.
 #[test]
 fn pool_member_routes_epoch_nodes_with_its_kept_cards() {
     let pool = pool(1);
-    let kept_member = pool.resolved.descriptor.member(node_public_key(3)).unwrap();
-    let mut kept = KeptCardTickets::new();
-    kept.insert(
-        kept_member.route().peer_did().to_string(),
-        "kept-ticket-3".to_string(),
-    );
     for member in pool.resolved.descriptor.members() {
-        let transport = epoch_node_transport(member, &[], &kept);
-        if member.node_public_key() == node_public_key(3) {
-            match transport {
-                ProviderInvocationTransport::Carrier(ProviderCarrierRoute::ConnectTicket {
-                    connect_ticket,
-                    peer_did,
-                    reply_wait_ms,
-                    ..
-                }) => {
-                    assert_eq!(connect_ticket, "kept-ticket-3");
-                    assert_eq!(peer_did.as_deref(), Some(member.route().peer_did()));
-                    assert!(reply_wait_ms.is_some());
-                }
-                other => panic!("a kept card routes by its ticket, not {other:?}"),
+        match epoch_node_transport(member, &[]) {
+            ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                peer_did,
+                timeout_ms,
+                reply_wait_ms,
+            }) => {
+                assert_eq!(peer_did, member.route().peer_did());
+                assert!(timeout_ms.is_some(), "the connect is bounded");
+                assert!(reply_wait_ms.is_some(), "the answer wait is bounded");
             }
-        } else {
-            assert!(matches!(
-                transport,
-                ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid { .. })
-            ));
+            other => panic!("a kept card member is reached by peer DID, not {other:?}"),
         }
     }
-    // pcr reads the kept cards once per open and routes through them.
+    // pcr reads the kept cards once per open and remembers a kept card's
+    // ticket for its DID before the release dials that DID.
     assert!(
         fn_body(RUNTIME_SOURCE, "open_runtime_custody_pool_viewer").contains(
             "kept_card_tickets: crate::custody_pool_setup::kept_card_tickets(input.data_dir)"
         )
     );
+    assert!(fn_body(RUNTIME_SOURCE, "epoch_adapters").contains("remember_kept_card_ticket("));
+    assert!(!RUNTIME_SOURCE.contains("ConnectTicket"));
 }
 
 #[test]

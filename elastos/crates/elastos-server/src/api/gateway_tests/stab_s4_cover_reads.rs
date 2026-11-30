@@ -292,7 +292,7 @@ async fn stab_s4_protected_publication_serves_its_cover_to_any_peer() {
                     registry,
                     data_dir: dir,
                     network: None,
-                    source: &stranger,
+                    transport: &crate::carrier::iroh_transport_observation(&stranger).unwrap(),
                     request: &json!({ "cid": cid }),
                     count_read: true,
                 },

@@ -19,12 +19,13 @@ const CHANNEL_OPERATION: &str = "system.source.switch-channel";
 async fn linked_start_journey_fresh_start_after_update_keeps_summary_and_updates_again() {
     let mut fixture = crate::update_controller::tests::LinkedStartFixture::new(true);
     let owner = passkey_authority_with_name(fixture.data(), Some("owner"));
-    let context = HomeLaunchTokenContext {
-        principal_id: owner.principal_id,
-        session_id: owner.session_id,
-        proof_binding_id: Some(owner.proof_binding_id),
-        grant_id: owner.grant_id,
-    };
+    let context = HomeLaunchTokenContext::for_test(
+        owner.principal_id,
+        owner.session_id,
+        Some(owner.proof_binding_id),
+        owner.grant_id,
+        crate::auth::PrincipalKind::Human,
+    );
     fixture.start().await;
     fixture.update("0.7.1").await;
     fixture.stop().await;
@@ -2236,12 +2237,13 @@ async fn update_notice_task_shares_one_worker_with_system_and_skips_sleep_backlo
         tokio::task::yield_now().await;
         notice_tick(&wall, 1180).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let context = HomeLaunchTokenContext {
-            principal_id: owner.principal_id.clone(),
-            session_id: owner.session_id.clone(),
-            proof_binding_id: Some(owner.proof_binding_id.clone()),
-            grant_id: owner.grant_id.clone(),
-        };
+        let context = HomeLaunchTokenContext::for_test(
+            owner.principal_id.clone(),
+            owner.session_id.clone(),
+            Some(owner.proof_binding_id.clone()),
+            owner.grant_id.clone(),
+            crate::auth::PrincipalKind::Human,
+        );
         for _ in 0..3 {
             let count = calls.clone();
             let ready = release.clone();

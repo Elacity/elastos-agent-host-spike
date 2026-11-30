@@ -61,7 +61,7 @@ const SLOW_PROVIDER_REQUEST_MS: u64 = 1_000;
 const PENDING_REQUEST_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Timeout for provider init (10 seconds)
-const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Timeout for provider shutdown (5 seconds)
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2104,6 +2104,26 @@ impl ProviderBridge {
             .unwrap_or(0)
     }
 
+    /// What the next chain restart sends: the first Init's `extra`, the
+    /// kept Inits, and whether the log overflowed.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) fn chain_restart_plan(
+        &self,
+    ) -> Option<(serde_json::Value, Vec<serde_json::Value>, bool)> {
+        self.chain_resolver()
+            .map(|resolver| resolver.restart_plan())
+    }
+
     /// Kill the forked helper without a protocol shutdown. A call that is
     /// already on the pipe then ends, and the caller retries.
     pub(super) async fn abandon_child_for_restart(&self) {
@@ -2985,7 +3005,14 @@ impl ProviderBridge {
         } else {
             None
         };
+        // A chain Init holds the resolver's Init order from dispatch to record.
+        let recorder = accepted.as_ref().and_then(|_| self.chain_resolver());
+        let _order = match &recorder {
+            Some(resolver) => Some(resolver.init_order().lock().await),
+            None => None,
+        };
         let hop = self.prepare_chain_dispatch().await?;
+        let observed = hop.observed;
         let result = match hop.target.clone() {
             Some(bridge) => tokio::time::timeout(REQUEST_TIMEOUT, bridge.request_raw(req)).await,
             None => tokio::time::timeout(REQUEST_TIMEOUT, self.request_raw(req)).await,
@@ -2996,8 +3023,10 @@ impl ProviderBridge {
         };
         let result = self.finish_chain_dispatch(hop, result);
         if matches!(result, Ok(ProviderResponse::Ok { .. })) {
-            if let (Some(config), Some(resolver)) = (accepted, self.chain_resolver()) {
-                resolver.record_accepted(config);
+            if let (Some(config), Some(resolver)) = (accepted, &recorder) {
+                let raw = serde_json::to_value(&config).map_err(BridgeError::Serde)?;
+                self.race_restart_before_record().await?;
+                resolver.record_accepted(observed, &raw).await?;
             }
         }
         result
@@ -3023,6 +3052,15 @@ impl ProviderBridge {
         let dispatch_run = recorded_run.clone();
         #[cfg(not(target_os = "macos"))]
         let dispatch_run = None;
+        // A raw chain Init (the Runtime's refresh) holds the resolver's Init
+        // order from dispatch to record.
+        let recorder = (request["op"] == "init")
+            .then(|| self.chain_resolver())
+            .flatten();
+        let _order = match &recorder {
+            Some(resolver) => Some(resolver.init_order().lock().await),
+            None => None,
+        };
         let hop = match self.prepare_chain_dispatch().await {
             Ok(hop) => hop,
             Err(error) => {
@@ -3044,6 +3082,7 @@ impl ProviderBridge {
                     .await
             }
         };
+        let observed = hop.observed;
         let line = match self.finish_chain_dispatch(hop, line) {
             Ok(line) => line,
             Err(error) => {
@@ -3070,16 +3109,15 @@ impl ProviderBridge {
         }
         #[cfg(target_os = "macos")]
         self.retire_terminal_model_run(&response);
-        // A raw Init is the Runtime's chain refresh. It names only the keys
-        // it changes and the helper keeps the rest, so the resolver merges it
-        // into the accepted config a restart uses, never replaces it.
-        if response["status"] == "ok" && request["op"] == "init" {
-            if let Some(resolver) = self.chain_resolver() {
-                if let Ok(config) =
-                    serde_json::from_value::<ProviderConfig>(request["config"].clone())
-                {
-                    resolver.record_refreshed(config);
-                }
+        // A raw Init is the Runtime's chain refresh. The resolver records it
+        // as sent (a flat Init has no `extra`), in the order the helper took
+        // it; a restart since the dispatch is `chain_resolver_changed`.
+        if response["status"] == "ok" {
+            if let Some(resolver) = &recorder {
+                self.race_restart_before_record().await?;
+                resolver
+                    .record_accepted(observed, &request["config"])
+                    .await?;
             }
         }
         Ok(response)
@@ -3122,6 +3160,30 @@ impl ProviderBridge {
 
     #[cfg(not(test))]
     async fn race_restart_during_dispatch(&self) -> Result<(), BridgeError> {
+        let _ = self;
+        Ok(())
+    }
+
+    /// Test seam: a resolver change after the helper accepted an Init and
+    /// before the Init is recorded.
+    #[cfg(test)]
+    async fn race_restart_before_record(&self) -> Result<(), BridgeError> {
+        if !super::chain_resolver::take_race_before_record() {
+            return Ok(());
+        }
+        if let Some(path) = super::chain_resolver::resolv_override() {
+            let next = path.with_extension("race");
+            let _ = std::fs::write(&next, b"nameserver 192.0.2.98\n");
+            let _ = std::fs::rename(&next, &path);
+        }
+        if let Some(resolver) = self.chain_resolver() {
+            resolver.before(self).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    async fn race_restart_before_record(&self) -> Result<(), BridgeError> {
         let _ = self;
         Ok(())
     }

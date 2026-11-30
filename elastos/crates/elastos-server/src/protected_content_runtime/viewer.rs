@@ -3026,37 +3026,42 @@ struct RuntimePoolOpenPorts<'a> {
 
 impl RuntimePoolOpenPorts<'_> {
     /// One adapter per epoch node, routed by the descriptor: this Home's
-    /// own node in process, others over Carrier (ticket, else peer DID).
-    fn epoch_adapters(
+    /// own node in process, others over Carrier by peer DID (P2-9). A node
+    /// whose card this Home kept has that card's ticket remembered for its
+    /// DID first; the ticket is never dialled.
+    async fn epoch_adapters(
         &self,
     ) -> anyhow::Result<Vec<(NodePublicKey, RuntimeCustodyRegistryAdapter)>> {
-        self.resolved
-            .epoch
-            .signed_epoch()
-            .statement()
-            .nodes()
-            .iter()
-            .map(|node| {
-                let key = node.node_public_key();
-                let member = self
-                    .resolved
-                    .descriptor
-                    .member(key)
-                    .ok_or_else(release_unavailable_missing!())?;
-                Ok((
-                    key,
-                    RuntimeCustodyRegistryAdapter::new(
-                        self.registry.clone(),
-                        crate::protected_content_pool_open::epoch_node_transport(
-                            member,
-                            self.own_node_keys,
-                            &self.kept_card_tickets,
-                        ),
-                        self.diagnostics.clone(),
-                    ),
-                ))
-            })
-            .collect()
+        let mut adapters = Vec::new();
+        for node in self.resolved.epoch.signed_epoch().statement().nodes() {
+            let key = node.node_public_key();
+            let member = self
+                .resolved
+                .descriptor
+                .member(key)
+                .ok_or_else(release_unavailable_missing!())?;
+            let transport = crate::protected_content_pool_open::epoch_node_transport(
+                member,
+                self.own_node_keys,
+            );
+            if matches!(transport, ProviderInvocationTransport::Carrier(_)) {
+                crate::custody_pool_resolver::remember_kept_card_ticket(
+                    &self.registry,
+                    &self.kept_card_tickets,
+                    member.route().peer_did(),
+                )
+                .await;
+            }
+            adapters.push((
+                key,
+                RuntimeCustodyRegistryAdapter::new(
+                    self.registry.clone(),
+                    transport,
+                    self.diagnostics.clone(),
+                ),
+            ));
+        }
+        Ok(adapters)
     }
 }
 
@@ -3175,7 +3180,7 @@ impl crate::protected_content_pool_open::PoolOpenPorts for RuntimePoolOpenPorts<
         operation: &elastos_protected_content_contracts::SignedRuntimeReleaseOperationV2,
         now: u64,
     ) -> anyhow::Result<RuntimeReleaseCoordinatorOutcome> {
-        let adapters = self.epoch_adapters()?;
+        let adapters = self.epoch_adapters().await?;
         let selected = adapters
             .iter()
             .map(|(key, adapter)| RuntimeSelectedProvider::new(*key, adapter, adapter))
@@ -3208,7 +3213,7 @@ impl crate::protected_content_pool_open::PoolOpenPorts for RuntimePoolOpenPorts<
         operation_hash: Digest32,
         now: u64,
     ) -> anyhow::Result<RuntimeReleaseCoordinatorOutcome> {
-        let adapters = self.epoch_adapters()?;
+        let adapters = self.epoch_adapters().await?;
         let selected = adapters
             .iter()
             .map(|(key, adapter)| RuntimeSelectedProvider::new(*key, adapter, adapter))

@@ -46,7 +46,6 @@ use elastos_runtime::provider::ProviderInvocationTransport;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 
-use crate::custody_pool_resolver::KeptCardTickets;
 use crate::protected_content_runtime::{
     runtime_custody_open_denied, runtime_custody_open_unavailable, RuntimeCustodyAccessAt,
     RuntimeCustodyOpenProgress, RuntimeCustodyPoolContentUnavailable,
@@ -424,22 +423,21 @@ pub(crate) fn wanted_servers(resolved: &ResolvedPoolV1) -> usize {
 }
 
 /// Where the release coordinator reaches one epoch node: this Home's own
-/// node in process; a member whose card this Home kept by that card's
-/// ticket; else by its peer DID through Carrier discovery (item 10: the
-/// descriptor carries no tickets). Both Carrier routes bound the wait, to
-/// the release's answer wait (STAB-36), so a slow node leaves room for its
-/// replacement inside the release operation.
+/// node in process; any other member by its peer DID through Carrier (item
+/// 10: the descriptor carries no tickets; P2-9: one dialling route). A
+/// member whose card this Home kept has that card's ticket remembered for
+/// its DID first (`remember_kept_card_ticket`). The Carrier route bounds the
+/// wait to the release's answer wait (STAB-36), so a slow node leaves room
+/// for its replacement inside the release operation.
 pub(crate) fn epoch_node_transport(
     member: &PoolMemberV2,
     own_node_keys: &[NodePublicKey],
-    kept_card_tickets: &KeptCardTickets,
 ) -> ProviderInvocationTransport {
     if own_node_keys.contains(&member.node_public_key()) {
         return ProviderInvocationTransport::Local;
     }
     ProviderInvocationTransport::Carrier(crate::custody_pool_resolver::epoch_node_release_route(
         member.route(),
-        kept_card_tickets,
     ))
 }
 

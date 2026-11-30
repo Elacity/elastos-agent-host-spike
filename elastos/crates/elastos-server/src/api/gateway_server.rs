@@ -603,6 +603,7 @@ mod trusted_gateway_tests {
                 .arg("60")
                 .spawn()
                 .unwrap(),
+            executable: None,
         };
         let helper_pid = helper.child.id();
         let child_root = root.clone();
@@ -665,6 +666,7 @@ mod trusted_gateway_tests {
                 .arg("60")
                 .spawn()
                 .unwrap(),
+            executable: None,
         };
         let helper_pid = helper.child.id();
         let server = tokio::spawn(async move {
@@ -710,6 +712,7 @@ mod trusted_gateway_tests {
                     .arg("60")
                     .spawn()
                     .unwrap(),
+                executable: None,
             };
             let response = reqwest::Client::builder()
                 .no_proxy()
@@ -1360,6 +1363,7 @@ mod trusted_gateway_tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data.join("cache"),
             data_dir: data.clone(),

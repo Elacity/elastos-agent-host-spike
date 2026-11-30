@@ -1646,7 +1646,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn wallet_signin_names_rc1_journal_and_real_undo_signin() {
-        use super::super::wallet_signin_rc1 as rc1;
+        use super::super::rc1_fixture::wallet_signin_rc1 as rc1;
         for (old, new) in [
             ("metamask", "wallet-metamask"),
             ("walletconnect", "wallet-walletconnect"),

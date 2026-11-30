@@ -10,6 +10,7 @@ use elastos_protected_content_contracts::{
     CanonicalContract, Digest32, EvmContractAddressV1, RightsExpectedItemV1, RightsPolicyBodyV1,
     RightsPolicyIdentityV1, WalletAddress,
 };
+#[cfg(unix)]
 use nix::unistd::geteuid;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -472,7 +473,7 @@ fn parse_token_id(value: &str) -> Result<[u8; 32], RuntimePolicySealError> {
         .ok_or(RuntimePolicySealError::InvalidItem)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use ed25519_dalek::SigningKey;
     use elastos_protected_content_contracts::{

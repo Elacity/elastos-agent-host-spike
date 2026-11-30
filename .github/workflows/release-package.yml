@@ -63,9 +63,14 @@ env:
   # Shipped release builds stay hermetic: no compiler wrapper or cache.
   RUSTC_WRAPPER: ''
 
+# Fork adaptation: every job below runs only in the upstream repository
+# (elastos/elastos-runtime), so this fork can never build, attest, upload or
+# publish a release. Upstream's steps are otherwise unchanged; admit keeps its
+# own canonical-repository check.
 jobs:
   admit:
     name: admit the exact source
+    if: github.repository == 'elastos/elastos-runtime'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -105,6 +110,7 @@ jobs:
 
   mac:
     name: Apple silicon N and N+1
+    if: github.repository == 'elastos/elastos-runtime'
     needs: admit
     runs-on: macos-15
     timeout-minutes: 300
@@ -225,6 +231,7 @@ jobs:
 
   engine-llama-amd64:
     name: pinned AMD64 CPU engine
+    if: github.repository == 'elastos/elastos-runtime'
     needs: admit
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -302,6 +309,7 @@ jobs:
 
   engine-llama-arm64:
     name: pinned Jetson CPU engine
+    if: github.repository == 'elastos/elastos-runtime'
     needs: admit
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
@@ -379,6 +387,7 @@ jobs:
 
   linux:
     name: ${{ matrix.platform }} N and N+1
+    if: github.repository == 'elastos/elastos-runtime'
     needs: [admit, engine-llama-arm64, engine-llama-amd64]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
@@ -536,7 +545,7 @@ jobs:
   seed:
     name: matching Linux seed package
     needs: admit
-    if: inputs.seed_package
+    if: github.repository == 'elastos/elastos-runtime' && inputs.seed_package
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -626,6 +635,7 @@ jobs:
 
   attest-platform:
     name: attest inert ${{ matrix.platform }} receipts
+    if: github.repository == 'elastos/elastos-runtime'
     needs: [admit, mac, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -683,7 +693,7 @@ jobs:
   attest-seed:
     name: attest inert seed receipt
     needs: [admit, seed]
-    if: inputs.seed_package
+    if: github.repository == 'elastos/elastos-runtime' && inputs.seed_package
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
