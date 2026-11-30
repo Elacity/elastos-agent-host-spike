@@ -4603,6 +4603,16 @@ impl Runtime {
                 "no program was found under the viewer".to_string(),
             ));
         };
+        // A v2 component is a Home resident: it stays up after its start
+        // returns, and a start by CID gives a resident no lifecycle yet. So
+        // it is refused here, by name, before anything is loaded: asked for
+        // by its own CID or as the core under a page alike.
+        let resident = |it: &VerifiedBundle| {
+            it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        };
+        if resident(&starts) {
+            return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
+        }
         let (manifest, bytes) = starts.into_component();
         let loaded = match manifest.asks.is_empty() {
             true => component.load_admitted_sealed(bytes, manifest).await,
@@ -10094,8 +10104,43 @@ pub(crate) mod tests {
     /// A v1 bridge future runs on the `spawn_blocking` thread that called it.
     /// That thread has a runtime handle entered, so a choice made by
     /// `Handle::try_current` would add a thread for the call.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+    ///
+    /// The thread count is for the whole process, and other tests start
+    /// threads at any time. So the measurement runs in a fresh process of
+    /// this test binary with only this test selected: every thread there
+    /// belongs to this test, and any thread the bridge starts is counted.
+    #[test]
+    fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+        const CHILD: &str = "ELASTOS_TEST_V1_BRIDGE_THREAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let qualified = concat!(
+                module_path!(),
+                "::v1_bridge_on_a_blocking_thread_adds_no_thread"
+            );
+            let name = qualified.split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--color", "never"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "the measuring process failed or did not run the test\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(v1_bridge_on_a_blocking_thread_measured());
+    }
+
+    async fn v1_bridge_on_a_blocking_thread_measured() {
         let handle = tokio::runtime::Handle::current();
         let joined = tokio::task::spawn_blocking(move || {
             assert!(

@@ -400,6 +400,68 @@ function linuxOwnsListener(pid, port) {
 
 export const FULL_MODE_NOTICE = "Full mode needs the agents-in-gateway change. It is not proof of anything until that change is in the gateway.";
 
+// Why the installed-journey unit row failed, from the spawn result and the
+// tail of its output. An empty string means every expected row passed.
+export function unitRowFailureReason(result, output, expectedRows) {
+  if (result?.error?.code === "ETIMEDOUT") return "timed out";
+  if (result?.error) return String(result.error.message || result.error.code);
+  if (result?.signal) return `killed by signal ${result.signal}`;
+  if (result?.status !== 0) {
+    const reason = `exit status ${result?.status ?? "unknown"}`;
+    const failedLine = String(output || "").split("\n")
+      .find((line) => line.includes("FAILED") || /^error(\[|:)/.test(line.trim()));
+    return failedLine ? `${reason}: ${failedLine.trim()}` : reason;
+  }
+  const rows = Array.isArray(expectedRows) ? expectedRows : [];
+  const missing = rows.filter((name) => !String(output || "").includes(`${name} ... ok`));
+  if (missing.length > 0) return `missing passing test rows: ${missing.join(", ")}`;
+  return "";
+}
+
+// The unit row's cargo test command. prepareArgs compile the same test target
+// with --no-run (the caller runs it with no time limit), so a cold compile
+// cannot time out the timed run of args that follows.
+export function unitRowCommand(repoRoot, expectedRows) {
+  const rows = Array.isArray(expectedRows) ? expectedRows : [];
+  const base = [
+    "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
+    "--offline", "--locked",
+  ];
+  return {
+    bin: "cargo",
+    cwd: path.join(repoRoot, "elastos"),
+    prepareArgs: [...base, "--no-run"],
+    args: [...base, "--", ...rows],
+  };
+}
+
+// The receipt notice names the real cause. The agents-in-gateway notice is
+// only right when that gate is the failure; a unit row failure says so.
+export function fullModeNotice({ assertions = [], unitRow = null, agentsInGatewayOk = true, stopped = "" } = {}) {
+  if (!agentsInGatewayOk) return FULL_MODE_NOTICE;
+  const list = Array.isArray(assertions) ? assertions : [];
+  const failed = list.filter((item) => item?.status === "fail").map((item) => item.name);
+  const unreached = list.filter((item) => item?.status === "not reached").map((item) => item.name);
+  const unitFailed = Boolean(unitRow && unitRow.result !== "pass");
+  const unitPart = unitFailed && unitRow?.reason ? `: ${unitRow.reason}` : "";
+  if (failed.length === 0 && unreached.length === 0) {
+    if (!unitFailed) return "";
+    return `Full mode ran and installed assertions passed, but the unit row failed${unitPart}.`;
+  }
+  const firstFailure = failed.length > 0 ? failed.join(", ") : unreached[0];
+  const stoppedPart = stopped ? ` (${stopped})` : "";
+  const unitTail = unitFailed ? `; unit row also failed${unitPart}` : "";
+  return `Full mode failed at ${firstFailure}${stoppedPart}${unitTail}.`;
+}
+
+// The shell-fail receipt notice. The agents-in-gateway notice is only right
+// when the .sh says that gate failed (A15R_AGENTS_IN_GATEWAY_MISSING=1);
+// anything else names the failed row and its reason.
+export function shellFailNotice({ failed = "", reason = "", agentsInGatewayMissing = false } = {}) {
+  if (agentsInGatewayMissing) return FULL_MODE_NOTICE;
+  return `Full mode failed at ${failed || "setup"}: ${reason}`;
+}
+
 // The installed path contains a space (Application Support). Splitting the
 // command on whitespace would read that space as the subcommand.
 export function elastosSubcommand(command, binaries) {
