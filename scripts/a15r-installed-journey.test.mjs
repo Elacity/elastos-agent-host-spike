@@ -56,6 +56,7 @@ import {
   gatewayOwnsListener,
   carrierConfigOk,
   elastosSubcommand,
+  fullModeNotice,
   executableInsideHome,
   FULL_MODE_NOTICE,
   gitTreeHash,
@@ -68,7 +69,10 @@ import {
   redactDidAndAddress,
   redactInstall,
   removeStaleReceipt,
+  shellFailNotice,
   throwawayAllowed,
+  unitRowCommand,
+  unitRowFailureReason,
 } from "./a15r-installed-journey-proof.mjs";
 
 const agentA = "agent:v2:" + "a".repeat(32);
@@ -632,6 +636,120 @@ test("full mode notice names the missing agents-in-gateway route", () => {
   assert.equal(blocked.test(sentence), false);
   const inbox = fs.readFileSync(new URL("../capsules/inbox/browser/inbox.js", import.meta.url), "utf8");
   assert.match(inbox, /text\.startsWith\("Nothing ran\."\)/);
+});
+
+test("full mode notice reports the real cause", () => {
+  const pass = (name) => ({ name, status: "pass", detail: "" });
+  assert.equal(fullModeNotice({ assertions: [pass("step_up_approve")], unitRow: { result: "pass" } }), "");
+  assert.equal(
+    fullModeNotice({ assertions: [pass("step_up_approve")], unitRow: { result: "pass" }, agentsInGatewayOk: false }),
+    FULL_MODE_NOTICE,
+  );
+  const unitOnly = fullModeNotice({
+    assertions: [pass("step_up_approve")],
+    unitRow: { result: "fail", reason: "timed out" },
+  });
+  assert.match(unitOnly, /unit row failed/);
+  assert.match(unitOnly, /timed out/);
+  assert.doesNotMatch(unitOnly, /agents-in-gateway/);
+  const assertionFail = fullModeNotice({
+    assertions: [{ name: "u3_agent_created", status: "fail", detail: "" }],
+    unitRow: { result: "pass" },
+  });
+  assert.match(assertionFail, /u3_agent_created/);
+  const withStopped = fullModeNotice({
+    assertions: [{ name: "u3_agent_started", status: "not reached", detail: "" }],
+    unitRow: null,
+    stopped: "home stopped",
+  });
+  assert.match(withStopped, /u3_agent_started/);
+  assert.match(withStopped, /home stopped/);
+});
+
+test("shell-fail notice uses the gate flag, not the reason text", () => {
+  assert.equal(shellFailNotice({ failed: "release_signed", reason: "x", agentsInGatewayMissing: true }), FULL_MODE_NOTICE);
+  const build = shellFailNotice({
+    failed: "release_signed",
+    reason: "elastos release build failed; see /runs/agents-in-gateway/cargo-elastos.log",
+  });
+  assert.equal(build, "Full mode failed at release_signed: elastos release build failed; see /runs/agents-in-gateway/cargo-elastos.log");
+  assert.notEqual(build, FULL_MODE_NOTICE);
+  assert.equal(shellFailNotice({ reason: "boom" }), "Full mode failed at setup: boom");
+});
+
+test("unit row failure reason names the cause", () => {
+  assert.equal(unitRowFailureReason({ error: { code: "ETIMEDOUT" } }, "", ["row"]), "timed out");
+  assert.equal(unitRowFailureReason({ error: { message: "spawn failed" } }, "", ["row"]), "spawn failed");
+  assert.equal(unitRowFailureReason({ signal: "SIGKILL", status: null }, "", ["row"]), "killed by signal SIGKILL");
+  assert.match(unitRowFailureReason({ status: 1 }, "test row ... FAILED\n", ["row"]), /exit status 1/);
+  assert.match(unitRowFailureReason({ status: 1 }, "test row ... FAILED\n", ["row"]), /FAILED/);
+  assert.equal(unitRowFailureReason({ status: 0 }, "test row ... ok\nmid ... ok\n", ["row", "mid"]), "");
+  assert.equal(
+    unitRowFailureReason({ status: 0 }, "test row ... ok\n", ["row", "mid"]),
+    "missing passing test rows: mid",
+  );
+});
+
+test("unit row compiles first with the same cargo test command", () => {
+  const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+  const rows = ["row_one", "row_two"];
+  const cmd = unitRowCommand(repoRoot, rows);
+  const base = [
+    "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
+    "--offline", "--locked",
+  ];
+  assert.equal(cmd.bin, "cargo");
+  assert.equal(cmd.cwd, path.join(repoRoot, "elastos"));
+  assert.deepEqual(cmd.args, [...base, "--", ...rows]);
+  assert.deepEqual(cmd.prepareArgs, [...base, "--no-run"]);
+  assert.equal(
+    unitRowFailureReason({ status: 101 }, "error[E0425]: cannot find value `x`\n", []),
+    "exit status 101: error[E0425]: cannot find value `x`",
+  );
+  assert.equal(unitRowFailureReason({ status: 0 }, "Finished\n", []), "");
+});
+
+test("the receipt notice and the compile-first unit row are wired in", () => {
+  const journey = fs.readFileSync(new URL("./a15r-installed-journey.mjs", import.meta.url), "utf8");
+  const shell = fs.readFileSync(new URL("./a15r-installed-journey.sh", import.meta.url), "utf8");
+  const body = (name) => {
+    const start = journey.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `${name} is defined`);
+    const next = journey.slice(start + 1).search(/\n(async )?function /);
+    return next < 0 ? journey.slice(start) : journey.slice(start, start + 1 + next);
+  };
+  const receipt = body("writeReceipt");
+  assert.match(receipt, /notice: proved \? "" : fullModeNotice\(\{ assertions, unitRow/);
+  assert.match(receipt, /const unitRow = coveredByUnitRow\(\)/);
+  assert.match(receipt, /const proved = assertions\.every\(\(item\) => item\.status === "pass"\) && unitRow\.result === "pass"/);
+  const unit = body("coveredByUnitRow");
+  assert.match(unit, /unitRowCommand\(repoRoot, \[row, mid\]\)/);
+  assert.match(unit, /CARGO_TARGET_DIR: process\.env\.CARGO_TARGET_DIR \|\| path\.join\(repoRoot, "target"\),/);
+  const prepareAt = unit.indexOf("spawnSync(cmd.bin, cmd.prepareArgs");
+  const runAt = unit.indexOf("spawnSync(cmd.bin, cmd.args");
+  assert.ok(prepareAt >= 0 && runAt > prepareAt, "the compile step runs before the timed test");
+  const before = unit.slice(0, prepareAt);
+  assert.match(before, /const prepareLog = path\.join\(out, "cargo-unit-row\.log"\)/);
+  assert.match(before, /console\.error\(`a15r-installed-journey: compiling the unit row/, "a banner goes out before the compile");
+  assert.match(before, /const logFd = fs\.openSync\(prepareLog, "w"\)/);
+  const prepareCall = unit.slice(prepareAt, runAt);
+  assert.match(prepareCall, /stdio: \["ignore", logFd, logFd\]/, "the compile streams into the log file");
+  assert.match(prepareCall, /readTail\(prepareLog, 6000\)/);
+  assert.doesNotMatch(prepareCall, /timeout:/, "the compile step has no time limit");
+  assert.match(unit.slice(runAt), /timeout: 600000/);
+  assert.match(unit, /reason: `compile step failed: \$\{prepareReason\}`/);
+  const shellFail = body("shellFailReceipt");
+  assert.match(shellFail, /notice: shellFailNotice\(\{/);
+  assert.match(shellFail, /agentsInGatewayMissing: process\.env\.A15R_AGENTS_IN_GATEWAY_MISSING === "1"/);
+  assert.doesNotMatch(shellFail, /reason\.includes\("agents-in-gateway"\)/);
+  assert.match(
+    shell,
+    /export A15R_AGENTS_IN_GATEWAY_MISSING=1\n\s*fail release_signed "full mode refuses to run/,
+    "the .sh flags the agents-in-gateway gate failure",
+  );
+  assert.doesNotMatch(journey, /shotInbox/);
+  assert.doesNotMatch(journey, /A15R_UNIT_TEST_BIN/);
+  assert.doesNotMatch(shell, /A15R_UNIT_TEST_BIN/);
 });
 
 test("the gateway pid owns the listening port", async () => {

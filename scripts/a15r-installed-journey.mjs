@@ -5,6 +5,8 @@
 // `--only u3-create` is the create proof. It does not start a guest.
 // POST /api/apps/system/agents/launch is the full journey's route, after
 // enable, create, activate, and passkey step-up operation agent.start.
+// The unit row first compiles its cargo test with --no-run and no time limit,
+// then runs the timed test, so a cold compile cannot time the row out.
 
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -23,6 +25,7 @@ import {
   elastosSubcommand,
   executableInsideHome,
   gitPorcelain,
+  fullModeNotice,
   guestCapsuleCount,
   headlessShellRevision,
   homeProcessEnv,
@@ -36,7 +39,10 @@ import {
   redactDidAndAddress,
   redactInstall,
   removeStaleReceipt,
+  shellFailNotice,
   throwawayAllowed,
+  unitRowCommand,
+  unitRowFailureReason,
 } from "./a15r-installed-journey-proof.mjs";
 
 const out = process.env.A15R_OUT;
@@ -1410,35 +1416,99 @@ function gitFields() {
   };
 }
 
+// The last bytes of a file, as text ("" if it cannot be read).
+function readTail(file, bytes) {
+  try {
+    const size = fs.statSync(file).size;
+    const length = Math.min(size, bytes);
+    const buffer = Buffer.alloc(length);
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, buffer, 0, length, size - length);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return buffer.toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
 function coveredByUnitRow() {
   const row = "a_panicking_host_call_leaves_the_session_and_home_up";
   const mid = "a_stop_while_the_effect_is_held";
-  const args = [
-    "test", "-p", "elastos-server", "--lib", "--features", "prototype-agents",
-    "--offline", "--locked", "--", row, mid,
-  ];
-  const cwd = path.join(root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "elastos");
-  const result = spawnSync("cargo", args, {
-    cwd,
-    env: {
-      ...process.env,
-      CARGO_NET_OFFLINE: "1",
-      CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(path.dirname(cwd), "target-build"),
-    },
+  const repoRoot = root || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const cmd = unitRowCommand(repoRoot, [row, mid]);
+  const env = {
+    ...process.env,
+    CARGO_NET_OFFLINE: "1",
+    // Same default as the .sh. The repo build-dir (target-build) as the
+    // target dir can deadlock cargo.
+    CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || path.join(repoRoot, "target"),
+  };
+  const fixed = {
+    "mid-step stop covered by a unit row, not installed": mid,
+    "installed rows that hold a step the gateway awaits": "stop_while_an_ask_waits, home_restart_history",
+    "host-call panic on the installed Home": "not run: a release build has no panic switch",
+  };
+  // Compile first with no time limit; only the test run below is timed.
+  // The compile streams live into $OUT/cargo-unit-row.log, so a slow or stuck
+  // compile leaves a trace that survives killing the run.
+  const prepareLog = path.join(out, "cargo-unit-row.log");
+  console.error(`a15r-installed-journey: compiling the unit row (${cmd.bin} ${cmd.prepareArgs.join(" ")}, no time limit); see ${prepareLog}`);
+  const prepareStarted = Date.now();
+  const logFd = fs.openSync(prepareLog, "w");
+  let built;
+  try {
+    built = spawnSync(cmd.bin, cmd.prepareArgs, {
+      cwd: cmd.cwd,
+      env,
+      stdio: ["ignore", logFd, logFd],
+    });
+  } finally {
+    fs.closeSync(logFd);
+  }
+  const prepareOutput = readTail(prepareLog, 6000);
+  const prepareReason = unitRowFailureReason(built, prepareOutput, []);
+  const prepare = {
+    command: `${cmd.bin} ${cmd.prepareArgs.join(" ")}`,
+    log: "cargo-unit-row.log",
+    time_limit: "none",
+    exit: built.status ?? null,
+    signal: built.signal || "",
+    duration_ms: Date.now() - prepareStarted,
+    result: prepareReason === "" ? "pass" : "fail",
+    reason: prepareReason,
+  };
+  if (prepareReason !== "") {
+    return {
+      row,
+      prepare,
+      command: `${cmd.bin} ${cmd.args.join(" ")}`,
+      source_commit: process.env.A15R_SOURCE_COMMIT || "",
+      result: "fail",
+      reason: `compile step failed: ${prepareReason}`,
+      output: prepareOutput,
+      ...fixed,
+    };
+  }
+  const result = spawnSync(cmd.bin, cmd.args, {
+    cwd: cmd.cwd,
+    env,
     encoding: "utf8",
     timeout: 600000,
   });
   const output = `${result.stdout || ""}\n${result.stderr || ""}`.slice(-6000);
-  const passed = result.status === 0 && output.includes(`${row} ... ok`) && output.includes(`${mid} ... ok`);
+  const reason = unitRowFailureReason(result, output, [row, mid]);
   return {
     row,
-    command: `cargo ${args.join(" ")}`,
+    prepare,
+    command: `${cmd.bin} ${cmd.args.join(" ")}`,
     source_commit: process.env.A15R_SOURCE_COMMIT || "",
-    result: passed ? "pass" : "fail",
+    result: reason === "" ? "pass" : "fail",
+    reason,
     output,
-    "mid-step stop covered by a unit row, not installed": mid,
-    "installed rows that hold a step the gateway awaits": "stop_while_an_ask_waits, home_restart_history",
-    "host-call panic on the installed Home": "not run: a release build has no panic switch",
+    ...fixed,
   };
 }
 
@@ -1453,7 +1523,7 @@ function writeReceipt() {
   const receipt = {
     mode: "full",
     proof: proved,
-    notice: proved ? "" : FULL_MODE_NOTICE,
+    notice: proved ? "" : fullModeNotice({ assertions, unitRow, agentsInGatewayOk: true, stopped }),
     model: "offer:fixture",
     route: "POST /api/apps/system/agents/launch",
     step_up_operation: "agent.start",
@@ -3407,7 +3477,11 @@ function shellFailReceipt() {
   const receipt = {
     mode: "full",
     proof: false,
-    notice: FULL_MODE_NOTICE,
+    notice: shellFailNotice({
+      failed,
+      reason: clip(reason),
+      agentsInGatewayMissing: process.env.A15R_AGENTS_IN_GATEWAY_MISSING === "1",
+    }),
     route: "POST /api/apps/system/agents/launch",
     step_up_operation: "agent.start",
     plan_step_up_operation: "agent_plan.approve",
@@ -3580,9 +3654,9 @@ if (invokedDirectly()) {
   } else {
     const full = process.env.A15R_ONLY !== "u3-create";
     if (full) {
-      console.log(FULL_MODE_NOTICE);
       const detected = readAgentsInGateway();
       if (!detected.ok) {
+        console.log(FULL_MODE_NOTICE);
         console.error(detected.reason);
         process.exit(2);
       }
