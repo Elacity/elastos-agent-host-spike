@@ -34,13 +34,13 @@ static FAULTS: OnceLock<Mutex<HashMap<PathBuf, &'static str>>> = OnceLock::new()
 /// A planted task panic, kept per data folder so one test's plant never
 /// lands in another test's agent Runtime. `done` fires once Home has finished
 /// the ended task.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 struct PlantedPanic {
     armed: bool,
     done: Arc<tokio::sync::Notify>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static PLANTED_PANICS: OnceLock<Mutex<HashMap<PathBuf, PlantedPanic>>> = OnceLock::new();
 
 fn faults() -> &'static Mutex<HashMap<PathBuf, &'static str>> {
@@ -80,7 +80,7 @@ fn clear_fault(data_dir: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn planted_panics() -> std::sync::MutexGuard<'static, HashMap<PathBuf, PlantedPanic>> {
     PLANTED_PANICS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -90,7 +90,7 @@ fn planted_panics() -> std::sync::MutexGuard<'static, HashMap<PathBuf, PlantedPa
 
 /// Panic this data folder's agent Runtime task. The notice fires after Home
 /// has finished the ended task, so the caller waits on that, not on time.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn plant_task_panic(data_dir: &Path) -> Arc<tokio::sync::Notify> {
     let done = Arc::new(tokio::sync::Notify::new());
     planted_panics().insert(
@@ -103,7 +103,7 @@ pub(crate) fn plant_task_panic(data_dir: &Path) -> Arc<tokio::sync::Notify> {
     done
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn has_planted_task_panic(data_dir: &Path) -> bool {
     planted_panics()
         .get(data_dir)
@@ -321,8 +321,10 @@ impl Drop for AgentPlane {
         clear_ended_guests(&self.data_dir);
         #[cfg(all(test, unix))]
         clear_registry(&self.data_dir);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         planted_panics().remove(&self.data_dir);
+        #[cfg(all(test, unix))]
+        stop_gaps().remove(&self.data_dir);
     }
 }
 
@@ -1568,6 +1570,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("temp dir");
             assert!(super::installed_provider_registry(dir.path()).is_none());
         }
+        #[cfg(unix)]
         {
             let dir = tempfile::tempdir().expect("temp dir");
             assert!(!super::has_planted_task_panic(dir.path()));
@@ -1599,13 +1602,16 @@ mod tests {
                 super::release_dir_for_test,
             );
         }
-        // A plant on a fresh folder reaches no listener: the plant is kept
-        // per data folder, and no agent Runtime serves this one.
-        let dir = tempfile::tempdir().expect("temp dir");
-        let _done = super::plant_task_panic(dir.path());
-        assert!(super::has_planted_task_panic(dir.path()));
-        super::planted_panics().remove(dir.path());
-        assert!(!super::has_planted_task_panic(dir.path()));
+        #[cfg(unix)]
+        {
+            // A plant on a fresh folder reaches no listener: the plant is
+            // kept per data folder, and no agent Runtime serves this one.
+            let dir = tempfile::tempdir().expect("temp dir");
+            let _done = super::plant_task_panic(dir.path());
+            assert!(super::has_planted_task_panic(dir.path()));
+            super::planted_panics().remove(dir.path());
+            assert!(!super::has_planted_task_panic(dir.path()));
+        }
     }
 
     #[test]
