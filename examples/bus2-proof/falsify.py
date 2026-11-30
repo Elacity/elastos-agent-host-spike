@@ -118,7 +118,7 @@ CASES = [
     (
         "the guest stops on stop-requested",
         "guests/resident/src/lib.rs",
-        [("                Event::StopRequested | Event::GrantRevoked(_) => {}", "                Event::StopRequested => return Ok(()),\n                Event::GrantRevoked(_) => {}")],
+        [("                Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}", "                Event::StopRequested => return Ok(()),\n                Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
         [("lifecycle", "stop_requested_adds_nothing_the_close_cannot_do")],
     ),
     (
@@ -214,48 +214,50 @@ CASES = [
         [("        if bytes.len() + chunk.len() > MAX_PHOTO_BYTES {", "        if false && bytes.len() + chunk.len() > MAX_PHOTO_BYTES {")],
         [("streaming", "a_guest_refuses_more_bytes_than_it_asked_for_even_if_they_arrive")],
     ),
-    # Proof 3: ui.present.
-    (
-        "a document may carry unknown keys",
-        "host/src/ui.rs",
-        [("#[serde(deny_unknown_fields)]\nstruct Document {", "struct Document {")],
-        [("ui", "a_document_that_is_not_the_one_format_is_refused")],
-    ),
-    (
-        "an image may be named by a URI",
-        "host/src/ui.rs",
-        [('["html", "src", "url", "uri", "href", "bytes", "data"]', '["html", "src", "url", "href", "bytes", "data"]')],
-        [("ui", "an_image_by_uri_or_bytes_is_refused")],
-    ),
-    (
-        "scripts and handlers are not named as such",
-        "host/src/ui.rs",
-        [('    if lower == "script" || lower.starts_with("on") {', '    if false {')],
-        [("ui", "a_document_with_script_or_handlers_is_refused")],
-    ),
+    # Proof 3: ui.present, one typed document.
     (
         "an image may use any grant",
         "host/src/ui.rs",
-        [("                    .find(|grant| grant.id == id)", "                    .find(|_| true)")],
+        [("    let found = state.grants.iter().find(|grant| grant.id == id);", "    let found = state.grants.iter().find(|_| true);")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
         "a revoked grant still draws",
         "host/src/ui.rs",
-        [("                if state.revoked.contains(&id) {", "                if false && state.revoked.contains(&id) {")],
+        [("elastos_frame_rules::image_refusal(id, &state.revoked, &state.dropped, held, state.now_ms)",
+          "elastos_frame_rules::image_refusal(id, &[], &state.dropped, held, state.now_ms)")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
         "an image grant may point at any object",
         "host/src/ui.rs",
-        [("                if !is_image(&object.bytes) {", "                if false && !is_image(&object.bytes) {")],
+        [("        image: state.seen_image.get(id).copied().unwrap_or(false),", "        image: true,")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
-        "any media type is taken",
+        "image-ness is not marked when the read completes",
         "host/src/ui.rs",
-        [("    if media_type != UI_MEDIA_TYPE {", "    if false && media_type != UI_MEDIA_TYPE {")],
-        [("ui", "a_document_that_is_not_the_one_format_is_refused")],
+        [("    state.seen_image.insert(id.to_string(), is_image(bytes));", "    let _ = (state, id, bytes);")],
+        [("lib", "objects::tests::image_ness_is_marked_when_the_read_completes")],
+    ),
+    (
+        "an empty document draws",
+        "host/src/ui.rs",
+        [("    if document.is_empty() || document.len() > MAX_BLOCKS {", "    if document.len() > MAX_BLOCKS {")],
+        [("ui", "bounds_refuse_an_empty_document_and_a_long_string")],
+    ),
+    (
+        "a long string is taken",
+        "host/src/ui.rs",
+        [("    if text.len() > MAX_TEXT_BYTES {", "    if false && text.len() > MAX_TEXT_BYTES {")],
+        [("ui", "bounds_refuse_an_empty_document_and_a_long_string")],
+    ),
+    (
+        "a revoked, dropped, or expired grant is streamed",
+        "host/src/objects.rs",
+        [("    ) {\n        return Err(BusError::Denied(why));\n    }\n    let grant = state",
+          "    ) {\n        let _ = why;\n    }\n    let grant = state")],
+        [("lib", "objects::tests::a_closed_grant_is_not_streamed")],
     ),
     # Proof 4: credentials.
     (
@@ -329,7 +331,11 @@ def build(relative):
 def tests_fail(tests):
     # Every named test is run, and each must fail by its own result line
     # (kit.cargo_test_fails reads that line, not Cargo's exit code).
-    results = [kit.cargo_test_fails(ROOT, ["-p", "bus2-host", "--test", target], name) for target, name in tests]
+    # The target "lib" is the host library's own unit tests.
+    results = [
+        kit.cargo_test_fails(ROOT, ["-p", "bus2-host", "--lib"] if target == "lib" else ["-p", "bus2-host", "--test", target], name)
+        for target, name in tests
+    ]
     return all(results)
 
 

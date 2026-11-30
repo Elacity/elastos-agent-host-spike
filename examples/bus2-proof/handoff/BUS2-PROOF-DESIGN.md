@@ -144,7 +144,9 @@ guest that must make its test fail.
 - **The host checks it strictly** and records one frame:
   - the same block, span, item, and text caps as the Runtime;
   - an image must name a grant this guest holds, with `read`, after a read of an image;
-  - a revoked grant, a dropped revoke, and a time expiry use the Runtime's words;
+  - a revoked grant, a dropped revoke, and a time expiry use the Runtime's present words;
+  - a read of such a grant is refused before it streams, also after the revoke took the
+    grant away;
   - no URI, no bytes, no script, and no HTML in the type.
 - **A new `present` replaces the frame.** There is never more than one.
 - A picture goes when the grant is revoked or the app stops. A token's own
@@ -154,7 +156,9 @@ guest that must make its test fail.
   - a good document draws one frame that holds the grant id, not the bytes;
   - each of these is refused with its reason: an image by a grant not held, a revoked grant,
     an expired grant, a grant with no read yet, and text that is not an image.
-- **Falsifiers:** accept unknown keys; accept an image by URI; skip the held-grant check.
+- **Falsifiers:** an image may use any grant; a revoked grant still draws; an image grant
+  may point at any object; image-ness is not marked when the read completes; an empty
+  document draws; a long string is taken; a revoked, dropped, or expired grant is streamed.
 
 ### 4.4 `credentials.presented`: the guest can refuse, never grant
 

@@ -124,6 +124,22 @@ pub fn start_read(
     let grant_id = request
         .grant
         .ok_or_else(|| BusError::Denied(format!("reading {} needs a grant", request.resource)))?;
+    // A revoke takes the grant out of `grants`. The refusal runs first, so a
+    // revoked or dropped id still says so.
+    let expires_at_ms = state
+        .grants
+        .iter()
+        .find(|grant| grant.id == grant_id)
+        .and_then(|grant| grant.expires_at_ms);
+    if let Some(why) = elastos_frame_rules::read_refusal(
+        &grant_id,
+        &state.revoked,
+        &state.dropped,
+        expires_at_ms,
+        state.now_ms,
+    ) {
+        return Err(BusError::Denied(why));
+    }
     let grant = state
         .grants
         .iter()
@@ -137,16 +153,6 @@ pub fn start_read(
     }
     if !grant.actions.iter().any(|action| action == "read") {
         return Err(BusError::Denied(format!("{grant_id} does not allow read")));
-    }
-    let expires_at_ms = grant.expires_at_ms;
-    if let Some(why) = elastos_frame_rules::read_refusal(
-        &grant_id,
-        &state.revoked,
-        &state.dropped,
-        expires_at_ms,
-        state.now_ms,
-    ) {
-        return Err(BusError::Denied(why));
     }
     let guest_cap = guest_cap(&request.params)?;
     let cap = if state.ignore_guest_cap {
@@ -354,6 +360,8 @@ mod tests {
         };
         assert!(why.contains("expired"), "{why}");
         state.grants[0].expires_at_ms = None;
+        // A revoke and an eviction both take the grant out of `grants`.
+        state.grants.retain(|held| held.id != grant.id);
         state.revoked.push(grant.id.clone());
         let Err(BusError::Denied(why)) = start_read(&mut state, request(), false) else {
             panic!("a revoked grant was streamed");
