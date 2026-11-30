@@ -62,6 +62,30 @@ for (const hostPath of [/\/Users\/[^/\0]+\//, /\/home\/[^/\0]+\//, /[A-Za-z]:\\U
   assert.ok(!hostPath.test(artifactText), "component artifact must not embed a developer home path");
 }
 
+const v2WitSha256 = createHash("sha256")
+  .update(readFileSync(resolve(repoRoot, "elastos/wit-bus-v2/elastos-bus-v2.wit")))
+  .digest("hex");
+const v2FixtureRoot = resolve(repoRoot, "elastos/tests/fixtures/components/bus-v2");
+const v2FixtureManifest = JSON.parse(
+  readFileSync(resolve(v2FixtureRoot, "capsule.json"), "utf8"),
+);
+const v2FixtureArtifact = readFileSync(resolve(v2FixtureRoot, v2FixtureManifest.entrypoint));
+
+assert.equal(v2FixtureManifest.runtime_abi, "elastos.component/v1");
+assert.equal(v2FixtureManifest.bus_contract, "elastos:bus@2.0.0");
+assert.equal(v2FixtureManifest.execution, "component");
+assert.equal(
+  v2FixtureManifest.wit_world_sha256,
+  v2WitSha256,
+  "v2 fixture must bind the checked-in runtime WIT",
+);
+assert.ok(!productCatalog.includes("bus-v2-conformance"), "test fixture must not enter components.json");
+
+const v2ArtifactText = v2FixtureArtifact.toString("latin1");
+for (const hostPath of [/\/Users\/[^/\0]+\//, /\/home\/[^/\0]+\//, /[A-Za-z]:\\Users\\/]) {
+  assert.ok(!hostPath.test(v2ArtifactText), "component artifact must not embed a developer home path");
+}
+
 for (const required of ["mktemp -d", "--locked", "--remap-path-prefix", "CARGO_TARGET_DIR"]) {
   includes(componentBuilder, required, `component builder must use ${required}`);
 }
