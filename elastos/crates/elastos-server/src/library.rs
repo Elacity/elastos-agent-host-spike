@@ -665,16 +665,24 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
     }
 }
 
-pub fn handle_library_upload_bytes(
+pub(crate) fn handle_library_upload_bytes(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     mime: Option<&str>,
     if_revision: Option<&str>,
     bytes: &[u8],
 ) -> anyhow::Result<Value> {
-    let object =
-        write_library_file_bytes(data_dir, principal_id, uri, mime, if_revision, false, bytes)?;
+    context.guard_mutation()?;
+    let object = write_library_file_bytes_in_context(
+        data_dir,
+        context,
+        uri,
+        mime,
+        if_revision,
+        false,
+        bytes,
+    )?;
     Ok(provider_ok(json!({
         "object": object,
         "transport": "raw-body",
@@ -700,7 +708,8 @@ pub(crate) async fn handle_library_upload_bytes_runtime(
             "provider_receipt": receipt,
         })));
     }
-    handle_library_upload_bytes(data_dir, principal_id, uri, mime, if_revision, bytes)
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    handle_library_upload_bytes(data_dir, &context, uri, mime, if_revision, bytes)
 }
 
 pub(crate) struct LibraryDownloadBytes {
@@ -747,13 +756,12 @@ impl LibraryArchiveFormat {
 
 pub(crate) fn handle_library_download_bytes_with_format(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
-    let context = LibraryContext::existing(data_dir, principal_id)?;
     let (object, filename, bytes) =
-        library_download_object_in_context(data_dir, &context, uri, archive_format)?;
+        library_download_object_in_context(data_dir, context, uri, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: object.mime,
@@ -763,12 +771,11 @@ pub(crate) fn handle_library_download_bytes_with_format(
 
 pub(crate) fn handle_library_download_selection_bytes_with_format(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uris: &[String],
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
-    let context = LibraryContext::existing(data_dir, principal_id)?;
-    let (filename, bytes) = archive_library_selection(data_dir, &context, uris, archive_format)?;
+    let (filename, bytes) = archive_library_selection(data_dir, context, uris, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: archive_format.mime().to_string(),
@@ -786,7 +793,8 @@ pub(crate) async fn handle_library_download_bytes_runtime(
     if is_webspace_uri(uri) {
         return webspace_download_bytes(data_dir, &registry, uri).await;
     }
-    handle_library_download_bytes_with_format(data_dir, principal_id, uri, archive_format)
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    handle_library_download_bytes_with_format(data_dir, &context, uri, archive_format)
 }
 
 pub(crate) async fn handle_library_download_selection_bytes_runtime(
@@ -798,12 +806,8 @@ pub(crate) async fn handle_library_download_selection_bytes_runtime(
     if uris.iter().any(|uri| is_webspace_uri(uri)) {
         bail!("Spaces selections cannot be archived from Library yet");
     }
-    handle_library_download_selection_bytes_with_format(
-        data_dir,
-        principal_id,
-        uris,
-        archive_format,
-    )
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    handle_library_download_selection_bytes_with_format(data_dir, &context, uris, archive_format)
 }
 
 /// Handle one Library request with Runtime coordination available.
@@ -834,7 +838,12 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
 
     let data_dir = data_dir.to_path_buf();
     if library_request_touches_webspace(&request) {
-        let result = handle_library_webspace_request(&data_dir, &registry, request).await;
+        let context = match webspace_request_context(&data_dir, &request) {
+            Ok(context) => context,
+            Err(err) => return provider_error_from("library_error", &err),
+        };
+        let result =
+            handle_library_webspace_request(&data_dir, &registry, context.as_ref(), request).await;
         return match result {
             Ok(data) => provider_ok(data),
             Err(err) => provider_error_from("library_error", &err),
@@ -1207,13 +1216,39 @@ fn reject_forbidden_protected_content_fields(value: &Value) -> anyhow::Result<()
     Ok(())
 }
 
+/// A pure Spaces operation needs no principal root. The Spaces root list
+/// admits one only for its Localhost pointer and leaves the pointer out when
+/// it cannot. A selected extraction reads or writes the principal's Library,
+/// or its event log, so it admits before anything else.
+fn webspace_request_context(
+    data_dir: &Path,
+    request: &ObjectProviderRequest,
+) -> anyhow::Result<Option<LibraryContext<'static>>> {
+    match request {
+        ObjectProviderRequest::ArchiveExtractEntries { principal_id, .. } => {
+            LibraryContext::existing(data_dir, principal_id).map(Some)
+        }
+        ObjectProviderRequest::List {
+            principal_id,
+            uri: Some(uri),
+        } if clean_webspace_uri(uri).is_ok_and(|uri| uri == "localhost://WebSpaces") => {
+            Ok(LibraryContext::existing(data_dir, principal_id).ok())
+        }
+        _ => Ok(None),
+    }
+}
+
 async fn handle_library_webspace_request(
     data_dir: &Path,
     registry: &ProviderRegistry,
+    context: Option<&LibraryContext<'_>>,
     request: ObjectProviderRequest,
 ) -> anyhow::Result<Value> {
+    if context.is_some_and(|context| context.principal_id() != request.principal_id()) {
+        bail!("Library context principal does not match the request");
+    }
     match request {
-        ObjectProviderRequest::List { principal_id, uri } => {
+        ObjectProviderRequest::List { uri, .. } => {
             let uri = clean_webspace_uri(uri.as_deref().unwrap_or("localhost://WebSpaces"))?;
             webspace_try_refresh_index_from_adapter(data_dir, registry, &uri).await?;
             let data = webspace_provider_data(
@@ -1233,7 +1268,9 @@ async fn handle_library_webspace_request(
                 .map(|entry| webspace_entry_object(data_dir, &uri, entry))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             if uri == "localhost://WebSpaces" {
-                objects.push(localhost_space_pointer_object(data_dir, &principal_id)?);
+                if let Some(context) = context {
+                    objects.push(localhost_space_pointer_object(data_dir, context)?);
+                }
                 sort_spaces_root_objects(&mut objects);
             }
             let object = webspace_stat_object(data_dir, registry, &uri).await?;
@@ -1284,7 +1321,7 @@ async fn handle_library_webspace_request(
             )
         }
         ObjectProviderRequest::ArchiveExtractEntries {
-            principal_id,
+            principal_id: _,
             uri,
             destination_uri,
             entries,
@@ -1292,6 +1329,9 @@ async fn handle_library_webspace_request(
             if_revision,
             cancel,
         } => {
+            let context = context
+                .ok_or_else(|| anyhow!("Spaces archive extraction needs an admitted Library"))?;
+            context.guard_mutation()?;
             let (source_uri, archive_name, bytes) = if is_webspace_uri(uri.as_str()) {
                 let uri = clean_webspace_uri(&uri)?;
                 let (object, bytes) = webspace_read_bytes(data_dir, registry, &uri).await?;
@@ -1299,10 +1339,10 @@ async fn handle_library_webspace_request(
                 let archive_name = object.name.clone();
                 (uri, archive_name, bytes)
             } else {
-                let target = library_target(data_dir, &principal_id, &uri)?;
-                check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+                let target = library_target_in_context(data_dir, context, &uri)?;
+                check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
                 let archive_name = library_archive_name(&target, "selected extraction")?;
-                let bytes = read_library_file_bytes(data_dir, &principal_id, &target)?;
+                let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
                 (target.uri.clone(), archive_name, bytes)
             };
             let request = ArchiveExtractRequest {
@@ -1315,19 +1355,12 @@ async fn handle_library_webspace_request(
             };
             if is_webspace_uri(destination_uri.as_str()) {
                 extract_archive_entries_to_webspace_destination(
-                    data_dir,
-                    registry,
-                    &principal_id,
-                    bytes,
-                    request,
+                    data_dir, registry, context, bytes, request,
                 )
                 .await
             } else {
-                extract_archive_entries_to_local_destination(
-                    data_dir,
-                    &principal_id,
-                    bytes,
-                    request,
+                extract_archive_entries_to_local_destination_in_context(
+                    data_dir, context, bytes, request,
                 )
             }
         }
@@ -3884,11 +3917,9 @@ fn webspace_stat_to_object(
 
 fn localhost_space_pointer_object(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
 ) -> anyhow::Result<LibraryObject> {
-    let uri = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let uri = context.root().to_string();
     let target = library_target_from_root(data_dir, &uri, &uri)?;
     let metadata = fs::metadata(&target.path).ok();
     let modified_at = metadata
@@ -4067,51 +4098,6 @@ fn inferred_webspace_target_uri(uri: &str) -> Option<String> {
     }
 }
 
-// Upload still uses `write_library_file_bytes`. Slice 4b: the WebSpace/local
-// mixed arm keeps `library_target`, `read_library_file_bytes`,
-// `check_revision`, `append_library_event` and
-// `extract_archive_entries_to_local_destination`. Every other operation
-// passes its admitted context.
-fn library_target(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryTarget> {
-    library_target_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-    )
-}
-
-fn read_library_file_bytes(
-    data_dir: &Path,
-    principal_id: &str,
-    target: &LibraryTarget,
-) -> anyhow::Result<Vec<u8>> {
-    read_library_file_bytes_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        target,
-    )
-}
-
-fn write_library_file_bytes(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-    _mime: Option<&str>,
-    if_revision: Option<&str>,
-    create_only: bool,
-    bytes: &[u8],
-) -> anyhow::Result<LibraryObject> {
-    write_library_file_bytes_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-        _mime,
-        if_revision,
-        create_only,
-        bytes,
-    )
-}
-
 #[cfg(all(test, unix))]
 fn copy_library_directory(
     data_dir: &Path,
@@ -4143,20 +4129,6 @@ fn move_library_directory(
         rule,
         from,
         to,
-    )
-}
-
-fn check_revision(
-    data_dir: &Path,
-    principal_id: &str,
-    uri: &str,
-    expected: Option<&str>,
-) -> anyhow::Result<()> {
-    check_revision_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        uri,
-        expected,
     )
 }
 
@@ -4296,22 +4268,6 @@ fn read_runtime_json_with_root<T: serde::de::DeserializeOwned>(
         bail!("Library context root mismatch");
     }
     read_runtime_json_with_root_in_context(data_dir, &context, uri)
-}
-
-fn append_library_event(
-    data_dir: &Path,
-    principal_id: &str,
-    op: &str,
-    uri: &str,
-    details: Value,
-) -> anyhow::Result<LibraryEvent> {
-    append_library_event_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        op,
-        uri,
-        details,
-    )
 }
 
 #[cfg(all(test, unix))]
@@ -6087,21 +6043,6 @@ fn extract_library_archive_entries(
     extract_archive_entries_to_local_destination_in_context(data_dir, context, bytes, request)
 }
 
-// Slice 4b: only the WebSpace/local mixed arm still admits here.
-fn extract_archive_entries_to_local_destination(
-    data_dir: &Path,
-    principal_id: &str,
-    bytes: Vec<u8>,
-    request: ArchiveExtractRequest<'_>,
-) -> anyhow::Result<Value> {
-    extract_archive_entries_to_local_destination_in_context(
-        data_dir,
-        &LibraryContext::existing(data_dir, principal_id)?,
-        bytes,
-        request,
-    )
-}
-
 fn extract_archive_entries_to_local_destination_in_context(
     data_dir: &Path,
     context: &LibraryContext<'_>,
@@ -6440,7 +6381,7 @@ fn apply_selected_archive_write_to_local(
 async fn extract_archive_entries_to_webspace_destination(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     bytes: Vec<u8>,
     request: ArchiveExtractRequest<'_>,
 ) -> anyhow::Result<Value> {
@@ -6514,9 +6455,9 @@ async fn extract_archive_entries_to_webspace_destination(
         outcome,
         cancel_requested: false,
     });
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "archive_extract_entries",
         &destination_uri,
         json!({
@@ -9638,14 +9579,20 @@ mod tests {
             parent.push_str(&format!("/{level}"));
         }
         for writer in ["copy", "move"] {
-            let from = library_target(
-                dir.path(),
-                principal_id,
-                &format!("{root}/Documents/Source-{writer}"),
-            )
-            .unwrap();
-            let to =
-                library_target(dir.path(), principal_id, &format!("{parent}/{writer}")).unwrap();
+            let from = LibraryContext::existing(dir.path(), principal_id)
+                .and_then(|context| {
+                    library_target_in_context(
+                        dir.path(),
+                        &context,
+                        &format!("{root}/Documents/Source-{writer}"),
+                    )
+                })
+                .unwrap();
+            let to = LibraryContext::existing(dir.path(), principal_id)
+                .and_then(|context| {
+                    library_target_in_context(dir.path(), &context, &format!("{parent}/{writer}"))
+                })
+                .unwrap();
             fs::create_dir_all(&from.path).unwrap();
             // The empty source lands 15 folders deep: allowed.
             rule.tree(&from.path, &to.uri).unwrap();
@@ -9890,17 +9837,22 @@ mod tests {
         );
         let root = crate::auth::principal_localhost_root(principal_id);
         let archive_uri = format!("{root}/Documents/Pax.tar");
-        write_library_file_bytes(
-            dir.path(),
-            principal_id,
-            &archive_uri,
-            None,
-            None,
-            false,
-            &bytes,
-        )
-        .unwrap();
-        let target = library_target(dir.path(), principal_id, &archive_uri).unwrap();
+        LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| {
+                write_library_file_bytes_in_context(
+                    dir.path(),
+                    &context,
+                    &archive_uri,
+                    None,
+                    None,
+                    false,
+                    &bytes,
+                )
+            })
+            .unwrap();
+        let target = LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &archive_uri))
+            .unwrap();
         let context = LibraryContext::existing(dir.path(), principal_id).unwrap();
         let whole = extract_library_archive(dir.path(), &context, &target);
         assert_eq!(
@@ -10006,17 +9958,22 @@ mod tests {
             .unwrap();
         writer.write_all(b"extracted").unwrap();
         let bytes = writer.finish().unwrap().into_inner();
-        write_library_file_bytes(
-            dir.path(),
-            principal_id,
-            &archive_uri,
-            None,
-            None,
-            false,
-            &bytes,
-        )
-        .unwrap();
-        let target = library_target(dir.path(), principal_id, &archive_uri).unwrap();
+        LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| {
+                write_library_file_bytes_in_context(
+                    dir.path(),
+                    &context,
+                    &archive_uri,
+                    None,
+                    None,
+                    false,
+                    &bytes,
+                )
+            })
+            .unwrap();
+        let target = LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &archive_uri))
+            .unwrap();
 
         EXTRACT_BEFORE_WRITE_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(|destination: &Path| {
@@ -10033,12 +9990,15 @@ mod tests {
             "Documents/Pack appeared while the archive was being checked, so nothing was \
              extracted. Try again."
         );
-        let theirs = library_target(
-            dir.path(),
-            principal_id,
-            &format!("{root}/Documents/Pack/ok.txt"),
-        )
-        .unwrap();
+        let theirs = LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| {
+                library_target_in_context(
+                    dir.path(),
+                    &context,
+                    &format!("{root}/Documents/Pack/ok.txt"),
+                )
+            })
+            .unwrap();
         assert_eq!(fs::read(&theirs.path).unwrap(), b"theirs");
     }
 
@@ -10703,7 +10663,8 @@ mod tests {
             write["message"], "library create-only write does not accept if_revision",
             "{write}"
         );
-        assert!(!library_target(dir.path(), principal_id, &file_uri)
+        assert!(!LibraryContext::existing(dir.path(), principal_id)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &file_uri))
             .unwrap()
             .path
             .exists());
@@ -10882,7 +10843,10 @@ mod publish_tests {
         }
 
         fn path(&self, path: &str) -> PathBuf {
-            library_target(self.dir.path(), self.principal, &self.uri(path))
+            LibraryContext::existing(self.dir.path(), self.principal)
+                .and_then(|context| {
+                    library_target_in_context(self.dir.path(), &context, &self.uri(path))
+                })
                 .unwrap()
                 .path
         }
@@ -12409,13 +12373,16 @@ mod r5a_tests {
         let agent = home(PrincipalKind::Agent);
         let doc_uri = "localhost://UsersAI/ba287e12925d9408db0f24e3/Documents/e.txt";
         let log_uri = "localhost://UsersAI/ba287e12925d9408db0f24e3/.AppData/LocalHost/.Runtime/Library/events.jsonl";
-        let result = append_library_event(
-            agent.path(),
-            r4_fixture::AGENT_ID,
-            "note",
-            doc_uri,
-            json!({ "marker": "r5b-append" }),
-        );
+        let result =
+            LibraryContext::existing(agent.path(), r4_fixture::AGENT_ID).and_then(|context| {
+                append_library_event_in_context(
+                    agent.path(),
+                    &context,
+                    "note",
+                    doc_uri,
+                    json!({ "marker": "r5b-append" }),
+                )
+            });
         let log_path = rooted_localhost_fs_path(agent.path(), log_uri).unwrap();
         let logged = crate::auth::read_principal_root_object(
             agent.path(),
@@ -12439,13 +12406,15 @@ mod r5a_tests {
         let absent = tempfile::tempdir().unwrap();
         let id_log_uri = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.AppData/LocalHost/.Runtime/Library/events.jsonl";
         let id_path = seed_id_rule_file(absent.path(), id_log_uri, b"id-rule event log");
-        let refused = append_library_event(
-            absent.path(),
-            r4_fixture::ID,
-            "note",
-            doc_uri,
-            json!({ "marker": "r5b-append" }),
-        );
+        let refused = LibraryContext::existing(absent.path(), r4_fixture::ID).and_then(|context| {
+            append_library_event_in_context(
+                absent.path(),
+                &context,
+                "note",
+                doc_uri,
+                json!({ "marker": "r5b-append" }),
+            )
+        });
         assert!(
             refused
                 .as_ref()
@@ -12568,7 +12537,8 @@ mod r5a_tests {
             (PrincipalKind::Human, r4_fixture::HUMAN_ROOT),
         ] {
             let dir = home(kind);
-            let result = localhost_space_pointer_object(dir.path(), r4_fixture::principal_id(kind));
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| localhost_space_pointer_object(dir.path(), &context));
             assert!(
                 result.as_ref().is_ok_and(|object| object.uri == root),
                 "{root}: {result:?}"
@@ -12576,7 +12546,8 @@ mod r5a_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let decoy = id_rule_decoy(dir.path(), r4_fixture::HUMAN_ROOT, b"id-rule space");
-        let result = localhost_space_pointer_object(dir.path(), r4_fixture::ID);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| localhost_space_pointer_object(dir.path(), &context));
         assert!(
             result
                 .as_ref()
@@ -12595,7 +12566,8 @@ mod r5a_tests {
         ] {
             let dir = home(kind);
             let uri = format!("{root}/Documents/a.txt");
-            let result = library_target(dir.path(), r4_fixture::principal_id(kind), &uri);
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .and_then(|context| library_target_in_context(dir.path(), &context, &uri));
             assert!(
                 result.as_ref().is_ok_and(|target| target.uri == uri),
                 "{root}: {}",
@@ -12609,7 +12581,8 @@ mod r5a_tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = format!("{}/Documents/a.txt", r4_fixture::HUMAN_ROOT);
         let decoy = id_rule_decoy(dir.path(), &uri, b"id-rule target");
-        let result = library_target(dir.path(), r4_fixture::ID, &uri);
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .and_then(|context| library_target_in_context(dir.path(), &context, &uri));
         assert!(
             result
                 .as_ref()
