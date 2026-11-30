@@ -645,9 +645,16 @@ impl<'a> RuntimeReleaseCoordinator<'a> {
                     }
                 };
             }
-            let contribution = response
-                .signed_node_contribution()
-                .map_err(|_| RuntimeReleaseCoordinatorError::ProviderResult)?;
+            // A bound response without a contribution is the node refusing
+            // for now (its own clock or share check): like an unreachable
+            // node, it leaves the effect uncertain for the exact resume.
+            let contribution = match response.signed_node_contribution() {
+                Ok(contribution) => contribution,
+                Err(_) => match context.mode {
+                    StartedOperationResolutionMode::InitialDispatch => return Ok(None),
+                    StartedOperationResolutionMode::ExactResume => continue,
+                },
+            };
             validate_contribution_identity(
                 context.authenticated,
                 &node_set,
@@ -1637,6 +1644,59 @@ mod tests {
         assert_eq!(c3.request_count(), 0);
     }
 
+    /// Reads served by [`response_clock_70_s_behind`]; only
+    /// `response_clock_behind_the_operation_is_clamped_at_its_reading` uses it.
+    static BEHIND_RESPONSE_CLOCK_READS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    /// A response clock that has stepped 70 s behind the operation's reading.
+    fn response_clock_70_s_behind() -> u64 {
+        BEHIND_RESPONSE_CLOCK_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        NOW - 70
+    }
+
+    /// Every party reads one scripted clock: the nodes stamp their decisions
+    /// and contributions at `NOW + 4` and `NOW + 5`, the operation reads
+    /// `NOW + 6`, and the response clock reads 70 s behind that. Each response
+    /// check clamps its reading at the operation's, so the stamps verify and
+    /// the release completes. Without the clamp the checks would read
+    /// `NOW - 70` and refuse the stamps as issued in the future.
+    #[tokio::test]
+    async fn response_clock_behind_the_operation_is_clamped_at_its_reading() {
+        let temp = tempdir().unwrap();
+        let operation = signed_runtime_release_operation(0x42);
+        let (wallet_request, wallet_response) = wallet_request_response(&operation);
+        let (r1, r2, r3, c1, c2, c3) = provider_triplet(&operation);
+        let runtime = coordinator(
+            &owner_only_root(&temp),
+            vec![
+                selected(&r1, &c1, 1),
+                selected(&r2, &c2, 2),
+                selected(&r3, &c3, 3),
+            ],
+        )
+        .with_response_clock(response_clock_70_s_behind);
+
+        let outcome = runtime
+            .release(&wallet_request, &wallet_response, operation, NOW + 6)
+            .await
+            .unwrap();
+        match outcome {
+            RuntimeReleaseCoordinatorOutcome::Terminal(
+                RuntimeReleaseTerminalResult::ContributionsReady {
+                    signed_node_contributions,
+                },
+            ) => assert_eq!(signed_node_contributions.len(), 2),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(
+            BEHIND_RESPONSE_CLOCK_READS.load(std::sync::atomic::Ordering::SeqCst) >= 4,
+            "each rights response and each contribution must read the response clock"
+        );
+        assert_eq!(c1.request_count(), 1);
+        assert_eq!(c2.request_count(), 1);
+    }
+
     #[tokio::test]
     async fn runtime_coordination_denial_is_terminal_and_skips_custody() {
         let temp = tempdir().unwrap();
@@ -2376,6 +2436,145 @@ mod tests {
         ));
         assert_eq!(c1.request_count(), 1);
         assert_eq!(c1.request_count() + c2.request_count(), 2);
+    }
+
+    /// The bound `Failure` a custody node answers when its own clock or share
+    /// check refuses the release for now.
+    fn node_refusal(
+        operation: &SignedRuntimeReleaseOperationV1,
+        node_seed: u8,
+    ) -> CustodyProviderResponseV1 {
+        let decision = signed_node_rights_decision(operation, node_seed, RightsDecisionV1::Allowed);
+        let request =
+            CustodyProviderRequestV1::new_release_contribution(operation, &decision).unwrap();
+        let validated = ValidatedCustodyProviderRequestV1::decode_and_validate_at(
+            &request.to_json_vec().unwrap(),
+            runtime_issuer(0x42),
+            node_public_key(node_seed),
+            NOW + 6,
+        )
+        .unwrap();
+        CustodyProviderResponseV1::new_failure(
+            validated.release_contribution().unwrap(),
+            ProviderFailureCodeV1::BackendUnavailable,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn release_node_refusal_stays_nonterminal_and_resumes_exactly() {
+        let temp = tempdir().unwrap();
+        let root = owner_only_root(&temp);
+        let operation = signed_runtime_release_operation(0x42);
+        let (wallet_request, wallet_response) = wallet_request_response(&operation);
+        let r1 = FakeRightsProvider::new(vec![Ok(RightsProviderResponseV1::new_decision(
+            &signed_node_rights_decision(&operation, 1, RightsDecisionV1::Allowed),
+        )
+        .unwrap())]);
+        let r2 = FakeRightsProvider::new(vec![Ok(RightsProviderResponseV1::new_decision(
+            &signed_node_rights_decision(&operation, 2, RightsDecisionV1::Allowed),
+        )
+        .unwrap())]);
+        let contribution = |seed| {
+            Ok(
+                CustodyProviderResponseV1::new_contribution(&signed_node_contribution(
+                    &operation, seed,
+                ))
+                .unwrap(),
+            )
+        };
+        // Node 1 refuses on the first dispatch and on the first resume, then
+        // contributes. Node 2 always contributes.
+        let c1 = FakeCustodyProvider::new(vec![
+            Ok(node_refusal(&operation, 1)),
+            Ok(node_refusal(&operation, 1)),
+            contribution(1),
+        ]);
+        let c2 = FakeCustodyProvider::new(vec![contribution(2), contribution(2), contribution(2)]);
+        let runtime = coordinator(&root, vec![selected(&r1, &c1, 1), selected(&r2, &c2, 2)]);
+
+        let first = runtime
+            .release(
+                &wallet_request,
+                &wallet_response,
+                operation.clone(),
+                NOW + 6,
+            )
+            .await;
+        let operation_hash = match first {
+            Ok(RuntimeReleaseCoordinatorOutcome::Nonterminal {
+                operation_hash,
+                reason: RuntimeReleaseNonterminalReason::ProviderEffectUncertain,
+            }) => operation_hash,
+            other => panic!("a node refusal must stay nonterminal: {other:?}"),
+        };
+        let journal = RuntimeReleaseJournal::new(root.clone());
+        let persisted = journal.load(operation_hash).unwrap();
+        assert!(persisted.provider_effect_started());
+        assert!(persisted.terminal_result().is_none());
+        assert_eq!(persisted.replayable_rights_decisions().len(), 2);
+
+        // A resume that still meets the refusal holds one contribution, below
+        // the threshold of two: it stays nonterminal and releases nothing.
+        let again = runtime.resume_exact(operation_hash, NOW + 6).await;
+        assert!(
+            matches!(
+                again,
+                Ok(RuntimeReleaseCoordinatorOutcome::Nonterminal {
+                    reason: RuntimeReleaseNonterminalReason::ProviderEffectUncertain,
+                    ..
+                })
+            ),
+            "a refusal on resume must stay nonterminal: {again:?}"
+        );
+        assert!(journal
+            .load(operation_hash)
+            .unwrap()
+            .terminal_result()
+            .is_none());
+
+        let resumed = runtime.resume_exact(operation_hash, NOW + 6).await.unwrap();
+        match resumed {
+            RuntimeReleaseCoordinatorOutcome::Terminal(
+                RuntimeReleaseTerminalResult::ContributionsReady {
+                    signed_node_contributions,
+                },
+            ) => assert_eq!(signed_node_contributions.len(), 2),
+            other => panic!("unexpected resumed outcome: {other:?}"),
+        }
+        assert_eq!(c1.request_count(), 3);
+        assert_eq!(r1.request_count() + r2.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn release_rights_denial_stays_terminal_beside_a_node_refusal() {
+        let temp = tempdir().unwrap();
+        let root = owner_only_root(&temp);
+        let operation = signed_runtime_release_operation(0x42);
+        let (wallet_request, wallet_response) = wallet_request_response(&operation);
+        let r1 = FakeRightsProvider::new(vec![Ok(RightsProviderResponseV1::new_decision(
+            &signed_node_rights_decision(&operation, 1, RightsDecisionV1::Denied),
+        )
+        .unwrap())]);
+        let r2 = FakeRightsProvider::new(vec![Ok(RightsProviderResponseV1::new_decision(
+            &signed_node_rights_decision(&operation, 2, RightsDecisionV1::Denied),
+        )
+        .unwrap())]);
+        let c1 = FakeCustodyProvider::new(vec![Ok(node_refusal(&operation, 1))]);
+        let c2 = FakeCustodyProvider::new(vec![Ok(node_refusal(&operation, 2))]);
+        let runtime = coordinator(&root, vec![selected(&r1, &c1, 1), selected(&r2, &c2, 2)]);
+
+        let outcome = runtime
+            .release(&wallet_request, &wallet_response, operation, NOW + 6)
+            .await
+            .unwrap();
+        let RuntimeReleaseCoordinatorOutcome::Terminal(
+            RuntimeReleaseTerminalResult::RightsDenied { .. },
+        ) = outcome
+        else {
+            panic!("a rights denial must stay terminal: {outcome:?}");
+        };
+        assert_eq!(c1.request_count() + c2.request_count(), 0);
     }
 
     #[test]

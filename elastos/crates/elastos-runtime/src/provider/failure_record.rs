@@ -411,6 +411,7 @@ fn launch(
             write_record_and_exit(pipe[1], &error_record(GROUP_TAG, errno));
         }
         spawn_armed_grandchild(&armed_grandchild);
+
         unsafe {
             libc::close(pipe[0]);
         }
@@ -553,6 +554,8 @@ fn launch(
         }
         return Err(empty_report_refusal(pid, reaped, prepared));
     }
+    // A failed pre-exec launch owns only the leader here. Tests that arm a
+    // pre-exec grandchild retain its cleanup guard after this leader is reaped.
     let reason = match read_failure {
         Some(ref error) => {
             format!("seccomp install report refused: the child report could not be read: {error}")
@@ -867,6 +870,17 @@ mod tests {
             storage_dev: meta.dev(),
             storage_ino: meta.ino(),
         }
+    }
+
+    #[test]
+    fn group_setup_failure_names_the_failed_step() {
+        assert_eq!(
+            decode(&error_record(GROUP_TAG, libc::EPERM), None),
+            format!(
+                "provider start is refused: the process group could not be set: errno {}",
+                libc::EPERM
+            )
+        );
     }
 
     #[test]

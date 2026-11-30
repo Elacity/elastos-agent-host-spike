@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
@@ -26,6 +28,49 @@ use elastos_runtime::primitives::audit::AuditEvent;
 use elastos_runtime::primitives::SecureTimestamp;
 use elastos_runtime::provider::ProviderRegistry;
 use elastos_runtime::signature::{hash_content, SignatureVerifier};
+
+/// Test only: the next component host call panics inside the guest's call.
+#[cfg(test)]
+static PLANT_HOST_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static HOST_PANIC_HOLD: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static HOST_PANIC_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// Plant one panic in the next host call a guest makes. The flag is consumed
+/// by that call. Release builds do not carry this.
+#[cfg(test)]
+pub(crate) fn plant_host_panic() {
+    PLANT_HOST_PANIC.store(true, Ordering::Release);
+}
+
+/// Keep that panic inside the host call until [`release_planted_host_panic`].
+/// The wait is the host thread, at most 20 seconds, and it is not guest fuel.
+#[cfg(test)]
+pub(crate) fn hold_planted_host_panic() {
+    HOST_PANIC_RELEASE.store(false, Ordering::Release);
+    HOST_PANIC_HOLD.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn release_planted_host_panic() {
+    HOST_PANIC_RELEASE.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+fn take_planted_host_panic() -> bool {
+    let planted = PLANT_HOST_PANIC.swap(false, Ordering::AcqRel);
+    if planted && HOST_PANIC_HOLD.load(Ordering::Acquire) {
+        let started = std::time::Instant::now();
+        while !HOST_PANIC_RELEASE.load(Ordering::Acquire)
+            && started.elapsed() < std::time::Duration::from_secs(20)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        HOST_PANIC_HOLD.store(false, Ordering::Release);
+    }
+    planted
+}
 
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
@@ -250,6 +295,100 @@ struct AgentModelCeiling {
     key: AgentKey,
 }
 
+/// The start/stop gate for one Runtime: the plane generation and one
+/// generation per agent. Off bumps a generation while it holds the mutex.
+///
+/// Lock order for starting and stopping agents. Every path takes these in
+/// this order, and none waits on an earlier one while it holds a later one:
+///
+/// 1. the gateway's Home locks: `confirm`, then `finish`, then the plane's
+///    `home_gate`;
+/// 2. one agent's launch turn (`launch_turns`);
+/// 3. this gate (`hold_off` takes every gate of one Home in address order);
+/// 4. `agent_launches`, then `stop_marks`, then `live_runs`; the registry;
+///    the agent file lock and the auth lock.
+///
+/// The launch turn comes before this gate because a Start holds its turn
+/// while it loads and takes the gate to register. So the gate is held only
+/// for short steps that wait on nothing above it: reading or raising a
+/// generation, the `refuse_start` read, and registration. Nothing keeps the
+/// gate across a Stop, a record write or a gateway lock. Off, Retire and a
+/// plane stop call `hold_off`, which raises the generation and marks this
+/// Home's Starts refused under the gate, then lets the gate go. The value it
+/// returns keeps new Starts refused until the off flag or the tombstone is
+/// written; it is not a lock, so a Stop under it can wait on a launch turn.
+#[derive(Default)]
+pub(crate) struct StartEpoch {
+    plane: u64,
+    agents: HashMap<String, u64>,
+}
+
+impl StartEpoch {
+    pub(crate) fn bump(&mut self, agent_id: Option<&str>) {
+        match agent_id {
+            Some(agent_id) => {
+                let generation = self.agents.entry(agent_id.to_string()).or_insert(0);
+                *generation = generation.saturating_add(1);
+            }
+            None => {
+                self.plane = self.plane.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// The plane generation and one agent's generation, read under the start gate.
+#[derive(Clone, Copy)]
+struct StartStamp {
+    plane: u64,
+    agent: u64,
+}
+
+/// One admitted Start that has not registered its guest yet.
+struct AdmittedLoad {
+    plane: u64,
+    agent: u64,
+    token: u64,
+}
+
+/// Drops this Start's admitted-load note. A later Start for the same agent
+/// has its own token, so this drop leaves that note in place.
+struct AdmittedLoadGuard<'a> {
+    runtime: &'a Runtime,
+    agent_id: String,
+    token: u64,
+}
+
+impl Drop for AdmittedLoadGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .finish_admitted_load(&self.agent_id, self.token);
+    }
+}
+
+impl<'a> AdmittedLoadGuard<'a> {
+    fn begin(runtime: &'a Runtime, agent_id: &str, stamp: StartStamp) -> Self {
+        static LOAD_TOKENS: AtomicU64 = AtomicU64::new(1);
+        let token = LOAD_TOKENS.fetch_add(1, Ordering::Relaxed);
+        runtime
+            .admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(agent_id.to_string())
+            .or_default()
+            .push(AdmittedLoad {
+                plane: stamp.plane,
+                agent: stamp.agent,
+                token,
+            });
+        Self {
+            runtime,
+            agent_id: agent_id.to_string(),
+            token,
+        }
+    }
+}
+
 /// The main ElastOS runtime
 pub struct Runtime {
     // Keep the storage provider alive for runtime/lifecycle ownership even
@@ -293,6 +432,15 @@ pub struct Runtime {
     /// a turn.
     live_runs: Arc<StdMutex<AgentLiveRuns>>,
     launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
+    /// Off takes this gate, raises the plane or one agent's generation and
+    /// marks new Starts refused, then lets the gate go before it stops. A
+    /// Start reads the generation under the gate, loads outside it, and
+    /// registers under the gate only when that generation and the on flag
+    /// are unchanged. The lock order is at [`StartEpoch`].
+    /// Every in-flight Start for one id keeps its own note. Dropping one
+    /// does not erase the others.
+    start_epoch: Arc<tokio::sync::Mutex<StartEpoch>>,
+    admitted_loads: StdMutex<HashMap<String, Vec<AdmittedLoad>>>,
     /// Reference to the component provider for ABI-specific launch.
     component_provider: Option<Arc<ComponentProvider>>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
@@ -459,19 +607,35 @@ fn new_plan_book() -> Arc<StdMutex<PlanBook>> {
     }))
 }
 
+type PlanHomeSlot = std::sync::Weak<StdMutex<PlanBook>>;
+
+fn plan_homes() -> &'static StdMutex<HashMap<PathBuf, PlanHomeSlot>> {
+    static HOMES: std::sync::OnceLock<StdMutex<HashMap<PathBuf, PlanHomeSlot>>> =
+        std::sync::OnceLock::new();
+    HOMES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn plan_home_key(home: &Path) -> PathBuf {
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
+}
+
+/// The plan book already wired for this Home, when that book is still alive.
+/// The agent plane is the only caller, and that plane listens on Unix.
+#[cfg(unix)]
+pub(crate) fn wired_plan_book(home: &Path) -> Option<Arc<StdMutex<PlanBook>>> {
+    let homes = plan_homes().lock().unwrap_or_else(|err| err.into_inner());
+    homes
+        .get(&plan_home_key(home))
+        .and_then(PlanHomeSlot::upgrade)
+}
+
 /// Within one process, one Home has one plan book for dispatch and Stop.
 /// A second live book fails.
 /// The installed two-process path runs no agent today and its proof comes with the package.
 pub(crate) fn wire_home_runtime(home: &Path, book: &Arc<StdMutex<PlanBook>>) {
-    type Slot = std::sync::Weak<StdMutex<PlanBook>>;
-    static HOMES: std::sync::OnceLock<StdMutex<HashMap<PathBuf, Slot>>> =
-        std::sync::OnceLock::new();
-    let key = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let mut homes = HOMES
-        .get_or_init(|| StdMutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let live = homes.get(&key).and_then(Slot::upgrade);
+    let key = plan_home_key(home);
+    let mut homes = plan_homes().lock().unwrap_or_else(|err| err.into_inner());
+    let live = homes.get(&key).and_then(PlanHomeSlot::upgrade);
     if let Some(found) = live.as_ref() {
         if !Arc::ptr_eq(found, book) {
             panic!("one Home runs plan dispatch and Stop on two Runtimes within one process");
@@ -779,6 +943,8 @@ pub(crate) struct AgentStartFacts<'a> {
     pub(crate) host_cid: &'a str,
     pub(crate) launch_id: &'a str,
     pub(crate) expires_at: u64,
+    /// The Home whose plan waits this Start counts against.
+    pub(crate) data_dir: &'a std::path::Path,
 }
 
 /// One agent session's audit tuple, stored at Start and taken at Stop.
@@ -838,6 +1004,52 @@ struct InstanceAuthority {
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
     data_dir: std::path::PathBuf,
+    /// Home writes `capability_store/pending_revocations`. The plane does not.
+    persist_revocations: bool,
+}
+
+impl InstanceAuthority {
+    /// `Some` for Home's runtime. `None` for the agent plane, whose
+    /// revocations stay in the memory store this authority already holds.
+    fn revocation_dir(&self) -> Option<&std::path::Path> {
+        self.persist_revocations.then_some(self.data_dir.as_path())
+    }
+}
+
+/// Settle one instance. `None` revokes nothing and reports success. `Some`
+/// closes that instance's pending plans, revokes its one-use plan token, and
+/// revokes the grants in its store. `guests` hears each revoked grant.
+async fn settle_instance_authority(
+    authority: Option<&InstanceAuthority>,
+    capsule_id: &str,
+    cause: &str,
+    guests: Option<&elastos_compute::providers::ComponentProvider>,
+) -> std::result::Result<(), String> {
+    match authority {
+        Some(authority) => {
+            let _ = crate::api::gateway::close_instance_plans(
+                &authority.data_dir,
+                capsule_id,
+                "instance ended",
+            );
+            crate::resource_bridge::revoke_plan_one_use_tokens(
+                &authority.capability_manager,
+                &authority.data_dir,
+                capsule_id,
+            )
+            .await;
+            crate::api::handlers::settle::settle_and_revoke_guests(
+                &authority.pending_store,
+                &authority.capability_manager,
+                authority.revocation_dir(),
+                capsule_id,
+                cause,
+                guests,
+            )
+            .await
+        }
+        None => Ok(()),
+    }
 }
 
 /// The cause an activation records when the task watching it went away before
@@ -884,16 +1096,20 @@ impl ActivationStop {
 
     /// The first commit writes the cause. A later commit keeps that cause.
     fn finish(&self, id: u64, reason: &str) {
-        let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
-        if !calls.open.remove(&id) {
-            return;
-        }
-        calls
-            .cause
-            .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
-        calls.committed = calls.committed.saturating_add(1);
-        self.flag.requested.store(true, Ordering::Release);
-        if calls.open.is_empty() {
+        let quiet = {
+            let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
+            if !calls.open.remove(&id) {
+                return;
+            }
+            calls
+                .cause
+                .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
+            calls.committed = calls.committed.saturating_add(1);
+            self.flag.requested.store(true, Ordering::Release);
+            calls.open.is_empty()
+        };
+        crate::resource_bridge::notify_plan_waiters();
+        if quiet {
             self.settled.notify_one();
         }
     }
@@ -1453,6 +1669,9 @@ struct AgentLiveRun {
     runs: Arc<StdMutex<AgentLiveRuns>>,
     agent_id: String,
     token: u64,
+    plane: u64,
+    agent_epoch: u64,
+    data_dir: PathBuf,
 }
 
 impl Drop for AgentLiveRun {
@@ -1634,7 +1853,12 @@ impl ActivationContextHeld {
     /// The stop request is not this method's: the entry's end takes it away
     /// after the write, so a racing stop still finds it.
     async fn release(&mut self) {
-        crate::resource_bridge::forget_agent_plan_dispatch_authority(&self.id.0);
+        crate::resource_bridge::forget_agent_plan_dispatch_authority(
+            self.authority
+                .as_ref()
+                .map(|authority| authority.data_dir.as_path()),
+            &self.id.0,
+        );
         self.component.forget_instance(&self.id).await;
         if let Ok(mut bounds) = self.manifest_capabilities.write() {
             bounds.remove(&self.id.0);
@@ -1693,23 +1917,21 @@ impl ActivationContextHeld {
         let (status, cause) = match self.settled.clone() {
             Some(settled) => settled,
             None => {
+                // The instance has ended. Raise the stop flag before any
+                // revoke, so a dispatch that has not minted its one-use token
+                // sees this end and does not mint. The recorded cause stays
+                // the one this end was given: the flag is not that cause.
+                self.stop.flag.requested.store(true, Ordering::Release);
                 // An activation that already ended has no entry to stop; an
                 // ending one keeps it until its worker sees the stop flag.
                 let _ = self.component.stop(&self.handle).await;
-                let settled = match &self.authority {
-                    Some(authority) => {
-                        crate::api::handlers::settle::settle_and_revoke_guests(
-                            &authority.pending_store,
-                            &authority.capability_manager,
-                            &authority.data_dir,
-                            &self.id.0,
-                            cause,
-                            Some(self.component.as_ref()),
-                        )
-                        .await
-                    }
-                    None => Ok(()),
-                };
+                let settled = settle_instance_authority(
+                    self.authority.as_ref(),
+                    &self.id.0,
+                    cause,
+                    Some(self.component.as_ref()),
+                )
+                .await;
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string()),
                     Err(error) => (
@@ -2050,6 +2272,8 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
+            admitted_loads: StdMutex::new(HashMap::new()),
             component_provider: None,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2083,6 +2307,8 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
+            admitted_loads: StdMutex::new(HashMap::new()),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2210,6 +2436,32 @@ impl Runtime {
     ///
     /// Also configures the component hostcall so component capsules can
     /// communicate with providers through Runtime-controlled authority.
+    /// The plane's grants live in its memory store. An end does not write
+    /// Home's pending revocation list. The plane's listener is Unix-only, so
+    /// this setter is too.
+    #[cfg(unix)]
+    pub(crate) fn keep_revocations_in_memory(&self) {
+        if let Some(authority) = self
+            .instance_authority
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_mut()
+        {
+            authority.persist_revocations = false;
+        }
+    }
+
+    /// The model answer from the registry this Runtime stored. `None` when
+    /// this Runtime has no registry.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn served_model_answer(
+        &self,
+        body: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let registry = self.provider_registry.read().await.clone()?;
+        registry.send_raw("model", body).await.ok()
+    }
+
     pub async fn set_provider_registry(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -2230,6 +2482,7 @@ impl Runtime {
             pending_store: pending_store.clone(),
             capability_manager: capability_manager.clone(),
             data_dir: data_dir.clone(),
+            persist_revocations: true,
         });
         if let Some(ref component) = self.component_provider {
             let tables = ComponentBridgeTables {
@@ -2271,6 +2524,10 @@ impl Runtime {
             // v1 stays on the caller thread. The leg is Caller, so this does
             // not start a thread. v2 awaits `bridge_call` and never comes here.
             component.set_bus_hostcall(Arc::new(move |line, capsule_id, principal_id| {
+                #[cfg(test)]
+                if take_planted_host_panic() {
+                    panic!("planted host panic");
+                }
                 Self::block_on_component_bridge(
                     &host_handle,
                     component_bridge_leg(),
@@ -2520,7 +2777,7 @@ impl Runtime {
     /// beside [`Self::start_local_admitted`] because it is the call the launch
     /// route's F-sync falsifier restores, and the agent rows that assert a
     /// whole run use it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(all(test, unix))]
     pub(crate) async fn run_local_admitted(
         &self,
         path: &Path,
@@ -2544,6 +2801,86 @@ impl Runtime {
             .await
     }
 
+    fn finish_admitted_load(&self, agent_id: &str, token: u64) {
+        let mut loads = self
+            .admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(list) = loads.get_mut(agent_id) else {
+            return;
+        };
+        list.retain(|load| load.token != token);
+        if list.is_empty() {
+            loads.remove(agent_id);
+        }
+    }
+
+    pub(crate) fn admitted_load_in_flight(&self) -> bool {
+        self.admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .any(|list| !list.is_empty())
+    }
+
+    /// The plane binds the Home gate before this runtime accepts a Start.
+    #[cfg(unix)]
+    pub(crate) fn bind_home_epoch(&mut self, epoch: Arc<tokio::sync::Mutex<StartEpoch>>) {
+        self.start_epoch = epoch;
+    }
+
+    pub(crate) fn start_epoch_handle(&self) -> Arc<tokio::sync::Mutex<StartEpoch>> {
+        Arc::clone(&self.start_epoch)
+    }
+
+    async fn open_start(&self, agent_id: &str, data_dir: &Path) -> Result<StartStamp> {
+        let epoch = self.start_epoch.lock().await;
+        let stamp = StartStamp {
+            plane: epoch.plane,
+            agent: epoch.agents.get(agent_id).copied().unwrap_or(0),
+        };
+        if let Some(reason) = crate::agents::refuse_start(data_dir, agent_id) {
+            return Err(ElastosError::InvalidManifest(reason));
+        }
+        Ok(stamp)
+    }
+
+    fn admitted_stamp_held(&self, agent_id: &str, plane: u64, agent: u64) -> bool {
+        self.admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(agent_id)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|load| load.plane == plane && load.agent == agent)
+            })
+    }
+
+    async fn claim_agent_register(
+        &self,
+        run: &AgentLiveRun,
+        component: &ComponentProvider,
+        handle: &CapsuleHandle,
+    ) -> Result<tokio::sync::OwnedMutexGuard<StartEpoch>> {
+        let epoch = Arc::clone(&self.start_epoch).lock_owned().await;
+        let current = epoch.agents.get(&run.agent_id).copied().unwrap_or(0);
+        let same = epoch.plane == run.plane && current == run.agent_epoch;
+        let noted = self.admitted_stamp_held(&run.agent_id, run.plane, run.agent_epoch);
+        let off = crate::agents::refuse_start(&run.data_dir, &run.agent_id);
+        if same && noted && off.is_none() {
+            return Ok(epoch);
+        }
+        drop(epoch);
+        let _ = component.stop(handle).await;
+        let reason = off.unwrap_or_else(|| {
+            format!(
+                "agent '{}' cannot start after it was turned off",
+                run.agent_id
+            )
+        });
+        Err(ElastosError::InvalidManifest(reason))
+    }
+
     /// Consume the short grant once. One live run for this agent refuses
     /// another start. The run is admitted under `live_runs` before any await
     /// that follows, and that admission does not read the registry, so a
@@ -2556,6 +2893,17 @@ impl Runtime {
         admission: crate::agent_admission::AdmissionContext,
         facts: AgentStartFacts<'_>,
     ) -> Result<(CapsuleHandle, Signer)> {
+        if crate::resource_bridge::plan_waits_block_another_start(facts.data_dir) {
+            return Err(ElastosError::InvalidManifest(
+                crate::resource_bridge::PLAN_WAIT_FULL.into(),
+            ));
+        }
+        #[cfg(test)]
+        self.live_run_await("before-epoch").await;
+        let stamp = self.open_start(facts.agent_id, facts.data_dir).await?;
+        let _admitted = AdmittedLoadGuard::begin(self, facts.agent_id, stamp);
+        #[cfg(test)]
+        self.live_run_await("admitted").await;
         let capsules = &self.running_capsules;
         let turn = self.launch_turn(facts.agent_id);
         let _turn = turn.lock().await;
@@ -2595,7 +2943,7 @@ impl Runtime {
                     "agent launch grant was already used".into(),
                 ));
             }
-            let Some(live_run) = self.admit_live_run(facts.agent_id) else {
+            let Some(live_run) = self.admit_live_run(facts.agent_id, stamp, facts.data_dir) else {
                 return Err(ElastosError::InvalidManifest(
                     Self::AGENT_ALREADY_RUNNING.into(),
                 ));
@@ -2842,6 +3190,10 @@ impl Runtime {
             .any(|flight| flight.session_id == session_id)
     }
 
+    pub(crate) fn any_plan_effect_inflight(&self) -> bool {
+        !plan_book(&self.plan_book).inflight.is_empty()
+    }
+
     // A flight whose session has ended or is stopping. A live run's own
     // step is not this, so Start says already running. Routes, Start, and
     // the System list all ask this.
@@ -2907,7 +3259,12 @@ impl Runtime {
     }
 
     /// `Some` is this start's token. `None` means this agent already has one.
-    fn admit_live_run(&self, agent_id: &str) -> Option<AgentLiveRun> {
+    fn admit_live_run(
+        &self,
+        agent_id: &str,
+        stamp: StartStamp,
+        data_dir: &Path,
+    ) -> Option<AgentLiveRun> {
         let mut runs = self.live_runs.lock().unwrap_or_else(|err| err.into_inner());
         if runs.holds(agent_id) {
             return None;
@@ -2917,7 +3274,52 @@ impl Runtime {
             runs: Arc::clone(&self.live_runs),
             agent_id: agent_id.to_string(),
             token,
+            plane: stamp.plane,
+            agent_epoch: stamp.agent,
+            data_dir: data_dir.to_path_buf(),
         })
+    }
+
+    /// Revoke this agent's grants on this Runtime's own store. The guest is
+    /// still running after this returns; the caller that turns the agent off
+    /// stops it next. `None` authority revokes nothing.
+    pub(crate) async fn revoke_live_agent_grants(&self, agent_id: &str, cause: &str) {
+        let sessions: Vec<String> = {
+            let capsules = self.running_capsules.read().await;
+            capsules
+                .values()
+                .filter(|info| {
+                    info.ended_at.is_none() && info.principal.as_deref() == Some(agent_id)
+                })
+                .map(|info| info.id.clone())
+                .collect()
+        };
+        let authority = self
+            .instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let Some(authority) = authority else {
+            return;
+        };
+        let guests = self.component_guests();
+        for session in sessions {
+            let _ = crate::api::handlers::settle::settle_and_revoke_guests(
+                &authority.pending_store,
+                &authority.capability_manager,
+                authority.revocation_dir(),
+                &session,
+                cause,
+                guests.as_deref(),
+            )
+            .await;
+            crate::resource_bridge::revoke_plan_one_use_tokens(
+                &authority.capability_manager,
+                &authority.data_dir,
+                &session,
+            )
+            .await;
+        }
     }
 
     /// Live session ids whose principal is `agent_id`. The capsule name is
@@ -3064,11 +3466,7 @@ impl Runtime {
     }
 
     /// Test only: plant a start record the launch route did not write.
-    ///
-    /// The caller lives in the agents build's launch tests. This allow keeps
-    /// the helper when that build is off, where those tests are not compiled.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) async fn insert_agent_session_for_test(&self, record: AgentSessionRecord) {
         let session_id = record.session_id.clone();
         self.agent_launches
@@ -3205,7 +3603,7 @@ impl Runtime {
         true
     }
 
-    /// The next stop of this session fails before the row ends.
+    /// The next provider stop of this session is reported as a failure.
     #[cfg(all(test, unix))]
     pub(crate) fn arm_failing_capsule_stop(&self, session_id: &str) {
         FAIL_CAPSULE_STOP
@@ -3446,6 +3844,18 @@ impl Runtime {
 
     #[cfg(test)]
     pub(crate) async fn plant_open_agent_stop_for_test(&self, agent_id: &str, session_id: &str) {
+        self.plant_open_agent_row_for_test(agent_id, session_id)
+            .await;
+        self.bind_plan_instance(session_id, agent_id);
+        self.note_planted_live_run(agent_id, session_id);
+    }
+
+    /// A resident row that does not hold this agent's live-run token. A Start
+    /// is still admitted. The settle-stop row uses this so the Start under
+    /// test can launch beside an earlier row and the stop names only the
+    /// session that Start made.
+    #[cfg(test)]
+    pub(crate) async fn plant_open_agent_row_for_test(&self, agent_id: &str, session_id: &str) {
         self.register_capsule(RunningCapsuleInfo {
             id: session_id.to_string(),
             name: "planted".to_string(),
@@ -3470,8 +3880,6 @@ impl Runtime {
             .write()
             .unwrap_or_else(|err| err.into_inner())
             .insert(session_id.to_string(), Arc::new(ActivationStop::new()));
-        self.bind_plan_instance(session_id, agent_id);
-        self.note_planted_live_run(agent_id, session_id);
     }
 
     /// The planted row and the live-run token are one fact. Ending the row
@@ -4195,6 +4603,16 @@ impl Runtime {
                 "no program was found under the viewer".to_string(),
             ));
         };
+        // A v2 component is a Home resident: it stays up after its start
+        // returns, and a start by CID gives a resident no lifecycle yet. So
+        // it is refused here, by name, before anything is loaded: asked for
+        // by its own CID or as the core under a page alike.
+        let resident = |it: &VerifiedBundle| {
+            it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        };
+        if resident(&starts) {
+            return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
+        }
         let (manifest, bytes) = starts.into_component();
         let loaded = match manifest.asks.is_empty() {
             true => component.load_admitted_sealed(bytes, manifest).await,
@@ -4502,6 +4920,12 @@ impl Runtime {
         } else {
             None
         };
+        let register_hold = match (detached_component.as_ref(), carried.as_ref()) {
+            (Some(component), Some(run)) => {
+                Some(self.claim_agent_register(run, component, handle).await?)
+            }
+            _ => None,
+        };
         // The agent id, copied before the token moves into the watcher.
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
@@ -4535,6 +4959,7 @@ impl Runtime {
             if let Some(agent_id) = plan_agent {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
+            drop(register_hold);
             self.watch_activation(
                 id,
                 handle.clone(),
@@ -5021,6 +5446,39 @@ impl Runtime {
         }
     }
 
+    /// Whether this Runtime was given an instance authority. `None` revokes
+    /// nothing and still reports success from the instance end.
+    #[cfg(test)]
+    pub(crate) fn instance_authority_is_set(&self) -> bool {
+        self.instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
+    /// The plane's own pending store and capability manager, when the
+    /// authority was installed. Startup uses this to see whether a sent
+    /// grant is still live.
+    pub(crate) fn instance_authority_plane(
+        &self,
+    ) -> Option<(
+        Arc<elastos_runtime::capability::pending::PendingRequestStore>,
+        Arc<elastos_runtime::capability::CapabilityManager>,
+        std::path::PathBuf,
+    )> {
+        self.instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|authority| {
+                (
+                    Arc::clone(&authority.pending_store),
+                    Arc::clone(&authority.capability_manager),
+                    authority.data_dir.clone(),
+                )
+            })
+    }
+
     /// List all registered capsules, sorted by id. An entry that ended more
     /// than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here.
     pub async fn list_capsules(&self) -> Vec<RunningCapsuleInfo> {
@@ -5050,6 +5508,15 @@ impl Runtime {
         };
         self.purge_unknown_sessions(&removed);
         listed
+    }
+
+    /// Whether `id` is still running. A lock that is busy counts as running,
+    /// so a startup pass does not close that instance's plan.
+    pub(crate) fn capsule_is_running(&self, id: &str) -> bool {
+        match self.running_capsules.try_read() {
+            Ok(capsules) => capsules.get(id).is_some_and(|info| info.ended_at.is_none()),
+            Err(_) => true,
+        }
     }
 
     /// Get a specific capsule by ID
@@ -5157,15 +5624,24 @@ impl Runtime {
 
         let Some(stop) = stop else {
             // No watcher holds this activation: stop it through its provider
-            // and take its entry away, as before. A provider error leaves the
-            // row up, so the plan end is not decided.
-            #[cfg(test)]
-            if self.take_failing_capsule_stop(id) {
-                return Err(ElastosError::Compute("capsule stop failed".into()));
-            }
+            // and take its entry away, as before. A stop that fails still
+            // closes the plan instance: the owner asked to stop, so a later
+            // dispatch cannot run under that failed stop.
             if let Some((handle, provider)) = provider {
                 tracing::info!("Stopping capsule '{}' ({})", info.name, id);
-                provider.stop(handle).await?;
+                #[cfg(test)]
+                self.note_provider_stop_call();
+                let stopped = provider.stop(handle).await;
+                #[cfg(test)]
+                let stopped = if stopped.is_ok() && self.take_failing_capsule_stop(id) {
+                    Err(ElastosError::Compute("provider stop failed".into()))
+                } else {
+                    stopped
+                };
+                if let Err(error) = stopped {
+                    plan_book(&self.plan_book).mark_stopping(id);
+                    return Err(error);
+                }
             }
             // This call removes the row. The end is decided here, for this session.
             plan_book(&self.plan_book).mark_stopping(id);
@@ -5361,6 +5837,90 @@ pub(crate) mod tests {
         Component, ComponentImportSection, ComponentTypeRef as EncodedComponentTypeRef,
         ComponentTypeSection, InstanceType,
     };
+
+    #[test]
+    fn the_host_panic_plant_starts_clear() {
+        assert!(!PLANT_HOST_PANIC.load(Ordering::Acquire));
+        #[cfg(unix)]
+        {
+            let _served = Runtime::served_model_answer;
+            let _ = _served;
+        }
+        assert!(!HOST_PANIC_HOLD.load(Ordering::Acquire));
+        assert!(!HOST_PANIC_RELEASE.load(Ordering::Acquire));
+        // The planters stay distinct and uncalled. Calling one here would arm
+        // a guest that shares this process. A default test build still names
+        // them, so they are not dead code when the agents feature is off.
+        assert!(!std::ptr::fn_addr_eq(
+            plant_host_panic as fn(),
+            hold_planted_host_panic as fn()
+        ));
+        assert!(!std::ptr::fn_addr_eq(
+            hold_planted_host_panic as fn(),
+            release_planted_host_panic as fn()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_new_runtime_has_no_instance_authority() {
+        let (runtime, _dir) = test_runtime().await;
+        assert!(!runtime.instance_authority_is_set());
+        assert!(runtime.instance_authority_plane().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unset_instance_authority_revokes_nothing_and_succeeds() {
+        let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let store = std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = std::sync::Arc::new(elastos_runtime::capability::CapabilityManager::new(
+            store,
+            audit.clone(),
+            std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = std::sync::Arc::new(
+            elastos_runtime::capability::pending::PendingRequestStore::new(audit),
+        );
+        let session = "capsule:none";
+        let resource =
+            elastos_runtime::capability::ResourceId::new("localhost://UsersAI/notes/journal");
+        let request = pending
+            .create_request_with_reason(
+                elastos_runtime::session::SessionId::from_string(session),
+                resource.clone(),
+                elastos_runtime::capability::Action::Write,
+                "store a note".to_string(),
+            )
+            .await;
+        let token = manager.grant(
+            session,
+            resource,
+            elastos_runtime::capability::Action::Write,
+            elastos_runtime::capability::TokenConstraints::default(),
+            None,
+        );
+        pending
+            .grant_request(
+                request.id.as_str(),
+                token.clone(),
+                elastos_runtime::capability::pending::GrantDuration::Session,
+            )
+            .await
+            .unwrap();
+        let unset = super::settle_instance_authority(None, session, "stopped", None).await;
+        assert!(unset.is_ok(), "{unset:?}");
+        assert!(manager.can_still_validate(&token).await);
+        let dir = tempfile::tempdir().unwrap();
+        let authority = super::InstanceAuthority {
+            pending_store: pending,
+            capability_manager: std::sync::Arc::clone(&manager),
+            data_dir: dir.path().to_path_buf(),
+            persist_revocations: true,
+        };
+        let set =
+            super::settle_instance_authority(Some(&authority), session, "stopped", None).await;
+        assert!(set.is_ok(), "{set:?}");
+        assert!(!manager.can_still_validate(&token).await);
+    }
 
     static LAUNCH_RELEASE_PLANT: StdMutex<Option<String>> = StdMutex::new(None);
 
@@ -5669,6 +6229,45 @@ pub(crate) mod tests {
             if let Ok(mut guard) = self.bridge_manifest_capabilities.write() {
                 guard.insert(planted_id.to_string(), bounds);
             }
+        }
+
+        /// What a spend by `other_principal` does on the model account this
+        /// session holds. No account is `UnknownAgent`. An account whose key
+        /// is a different agent is `RunForOtherAgent`. The caller is a Unix
+        /// launch test.
+        #[cfg(unix)]
+        pub(crate) fn other_agent_model_spend(
+            &self,
+            session_id: &str,
+            other_principal: &str,
+        ) -> std::result::Result<(), crate::model_budget::Refusal> {
+            use crate::model_budget::{Refusal, RunKey};
+            use elastos_model_contract::RuntimeCreateBinding;
+            let held = self
+                .bridge_model_token_ceilings
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(session_id)
+                .cloned();
+            let Some(admission) = held else {
+                return Err(Refusal::UnknownAgent);
+            };
+            let binding = RuntimeCreateBinding {
+                schema: elastos_model_contract::RUNTIME_CREATE_BINDING_SCHEMA.to_string(),
+                principal_id: other_principal.to_string(),
+                session_id: session_id.to_string(),
+                capsule_id: "capsule:probe".to_string(),
+                grant_id: "grant:cross".to_string(),
+                request_id: format!("request:{other_principal}"),
+                offer_id: "offer:fixture".to_string(),
+                operation: "text.generate".to_string(),
+                input_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_string(),
+            };
+            let run = RunKey::of(&binding, "rev-test");
+            self.model_budget
+                .reserve(&admission.key, &run, 1)
+                .map(|_| ())
         }
 
         /// The account [`Self::model_dispatch_budget`] would hand this capsule.
@@ -6527,10 +7126,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn start_loaded_refuses_a_non_component_on_the_token_path() {
-        let (runtime, _dir) = test_runtime().await;
+        let (runtime, dir) = test_runtime().await;
         let agent = "agent:v2:0123456789abcdef0123456789abcdef";
         let token = runtime
-            .admit_live_run(agent)
+            .admit_live_run(agent, StartStamp { plane: 0, agent: 0 }, dir.path())
             .expect("the token path has a token");
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("plain-wasm")).unwrap();
@@ -8037,6 +8636,15 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+        // The guest now waits for the owner's decision on its plan. The owner
+        // refuses it, which needs no passkey and has no document effect.
+        let request_id = agent_host_plan_request(&fx).await;
+        crate::api::gateway::deny_agent_plan_request(
+            &fx.data_dir,
+            &fx._home.owner.principal_id,
+            &request_id,
+        )
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), launch)
             .await
             .expect("the agent host must finish after its grants")
@@ -8081,6 +8689,41 @@ pub(crate) mod tests {
             outcomes.contains(&("read".to_string(), "ok".to_string())),
             "{outcomes:?}"
         );
+        let block = crate::api::gateway::agent_plan_approval_block(&fx.data_dir, &request_id)
+            .expect("the refused plan cannot be approved");
+        assert!(block.contains("denied"), "{block}");
+        let document = format!("{root}/Documents/note.txt");
+        let document =
+            elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &document).unwrap();
+        assert!(!document.exists(), "a refused plan writes no document");
+    }
+
+    /// The request id of the guest's submitted plan, read from the owner's
+    /// Inbox card once the guest has submitted it.
+    #[cfg(unix)]
+    async fn agent_host_plan_request(fx: &AgentHostRuntime) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let cards = crate::api::gateway::inbox_request_entries_for_test(
+                    &fx.data_dir,
+                    &fx._home.owner.principal_id,
+                    Some(&fx._home.owner.proof_binding_id),
+                    crate::auth::PrincipalKind::Human,
+                )
+                .await;
+                let card = cards.iter().find_map(|(id, kind, _)| {
+                    (kind == "agent_plan")
+                        .then(|| id.strip_prefix("agent-plan-request:"))
+                        .flatten()
+                });
+                if let Some(request_id) = card {
+                    break request_id.to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the agent host must submit its plan to the owner")
     }
 
     /// A journal written by the agent host's format 1 encoder (examples/
@@ -9461,8 +10104,43 @@ pub(crate) mod tests {
     /// A v1 bridge future runs on the `spawn_blocking` thread that called it.
     /// That thread has a runtime handle entered, so a choice made by
     /// `Handle::try_current` would add a thread for the call.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+    ///
+    /// The thread count is for the whole process, and other tests start
+    /// threads at any time. So the measurement runs in a fresh process of
+    /// this test binary with only this test selected: every thread there
+    /// belongs to this test, and any thread the bridge starts is counted.
+    #[test]
+    fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+        const CHILD: &str = "ELASTOS_TEST_V1_BRIDGE_THREAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let qualified = concat!(
+                module_path!(),
+                "::v1_bridge_on_a_blocking_thread_adds_no_thread"
+            );
+            let name = qualified.split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--color", "never"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "the measuring process failed or did not run the test\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(v1_bridge_on_a_blocking_thread_measured());
+    }
+
+    async fn v1_bridge_on_a_blocking_thread_measured() {
         let handle = tokio::runtime::Handle::current();
         let joined = tokio::task::spawn_blocking(move || {
             assert!(

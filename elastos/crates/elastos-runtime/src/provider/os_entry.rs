@@ -596,7 +596,6 @@ fn macos_launch(
             format!("provider start is refused: cannot start sandbox-exec: {error}")
         })?;
     let Ok(pid) = libc::pid_t::try_from(child.id()) else {
-        // Not a pid ForkChild could own: end and reap it here instead.
         let _ = child.kill();
         let _ = child.wait();
         return Err("provider start is refused: the child pid is out of range".into());

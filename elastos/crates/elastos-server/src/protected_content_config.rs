@@ -1696,7 +1696,7 @@ pub(crate) mod tests {
         let data_dir = dir.path().join("data");
         owner_only_dir(&data_dir);
 
-        install_provision_probe(&data_dir, "std::process::exit(61);");
+        install_checked_provision_probe(&data_dir, "std::process::exit(61);");
         let exit_error = run_provision_custody_node_for_test(
             data_dir.clone(),
             dir.path().join("exit.descriptor.json"),
