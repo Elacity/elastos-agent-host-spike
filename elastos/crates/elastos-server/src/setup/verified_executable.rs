@@ -276,6 +276,23 @@ mod tests {
         dir.keep()
     }
 
+    /// Reaping is best-effort and concurrent: every `hold` and every test
+    /// sweep walks the shared temp directory, so another reaper may hold the
+    /// copy's lock and sit between acquiring it and removing the directory
+    /// when this test's own sweep finds the lock contended. Wait bounded for
+    /// that removal to land instead of assuming this process did the reaping.
+    fn wait_until_reaped(path: &Path, message: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{message}: {} still present after 10s",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn a_dropped_exec_copy_is_reaped_and_a_held_lock_is_kept() {
         let path = private_dir();
@@ -293,7 +310,7 @@ mod tests {
         assert!(path.exists(), "a held private copy was reaped");
         drop(lock);
         reap_dead_exec_copies();
-        assert!(!path.exists(), "an old unlocked copy was left behind");
+        wait_until_reaped(&path, "an old unlocked copy was left behind");
     }
 
     #[test]
@@ -308,7 +325,7 @@ mod tests {
         );
         age(&path.join(EXEC_COPY_LOCK));
         reap_dead_exec_copies();
-        assert!(!path.exists(), "an old unlocked copy was left behind");
+        wait_until_reaped(&path, "an old unlocked copy was left behind");
     }
 
     #[test]
@@ -331,7 +348,7 @@ mod tests {
         fs::set_permissions(&wrong_name, mode).unwrap();
         age(&wrong_name);
         reap_dead_exec_copies();
-        assert!(!old.exists(), "an old lockless copy was left behind");
+        wait_until_reaped(&old, "an old lockless copy was left behind");
         assert!(young.exists(), "a new lockless copy was reaped");
         assert!(
             wrong_mode.exists(),
