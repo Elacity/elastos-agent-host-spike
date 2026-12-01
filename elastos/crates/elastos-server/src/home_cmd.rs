@@ -3854,8 +3854,14 @@ pub(crate) mod tests {
                 }
             };
             // macOS inherits the listener's nonblocking mode. Wait for HTTP
-            // bytes even when accept wins the race with the client's first write.
+            // bytes even when accept wins the race with the client's first write;
+            // the read timeout keeps a silent client from hanging past the deadline.
             socket.set_nonblocking(false)?;
+            socket.set_read_timeout(Some(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .max(std::time::Duration::from_millis(1)),
+            ))?;
             let mut request = [0u8; 1024];
             let mut read = 0;
             while !request[..read]
