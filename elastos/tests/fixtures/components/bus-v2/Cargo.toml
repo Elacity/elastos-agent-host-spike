@@ -1,0 +1,17 @@
+[package]
+name = "elastos-bus-v2-conformance"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+[workspace]

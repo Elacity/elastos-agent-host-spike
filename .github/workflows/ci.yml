@@ -90,6 +90,8 @@ jobs:
         run: ./scripts/test-source-gate.sh release
       - name: lab red-team plant anchors
         run: ./scripts/test-source-gate.sh redteam
+      - name: bus v2 WIT and fixture contract
+        run: ./scripts/test-source-gate.sh bus-wit
       - name: trusted code list
         run: ./scripts/test-source-gate.sh trusted
 
@@ -591,9 +593,16 @@ jobs:
         run: |
           cargo test --locked --test report
           bash tests/demo-gates.sh "${{ runner.temp }}/a14-demo-gates"
+      - name: componentize unit tests and formatting
+        run: |
+          cargo test --locked --manifest-path elastos/tools/componentize/Cargo.toml
+          cargo fmt --manifest-path elastos/tools/componentize/Cargo.toml -- --check
       - name: prepare stand-in probe component
         run: |
           bash scripts/build-component-capsule.sh lab/agent-conformance/probe
+          # Rebuilds the committed Bus v2 fixture in a scratch copy and fails
+          # when the committed component no longer matches its sources.
+          bash scripts/check-bus-v2-fixture-drift.sh
           # The effects rows build the elastos binary offline; fetch its workspace first.
           cargo fetch --locked --manifest-path elastos/Cargo.toml
       # Rong's re-check gate (CI-LS1, 29 Oct): the stand-in effects journeys, plan approval,
