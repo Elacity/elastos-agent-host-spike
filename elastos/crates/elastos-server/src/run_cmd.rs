@@ -118,9 +118,11 @@ pub async fn run_capsule(
                 return run_staged_component(&capsule_dir, capsule_args).await;
             }
             elastos_common::CapsuleType::Data => {
-                let runtime =
-                    crate::create_runtime(crate::default_data_dir().join("storage")).await?;
+                let data_dir = crate::default_data_dir();
                 let addr = crate::find_free_local_addr()?;
+                let _host_lock =
+                    elastos_server::host_lock::acquire_host_process_lock(&data_dir, "run", &addr)?;
+                let runtime = crate::create_runtime(data_dir.join("storage")).await?;
                 return crate::serve_web_capsule(runtime, capsule_dir, &addr, true, Some(20)).await;
             }
             _ => {}

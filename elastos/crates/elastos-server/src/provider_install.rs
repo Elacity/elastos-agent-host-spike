@@ -968,8 +968,18 @@ pub async fn begin_stored_bundle(
         _lock: lock,
     }))
 }
+/// Start every approved provider while this process holds the Home host lock.
+/// A subordinate runtime cannot take that lock, so it starts none.
 #[rustfmt::skip]
 pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
+    if !crate::host_lock::process_holds_host_lock(data_dir) {
+        if approved_providers_present(data_dir) {
+            tracing::warn!(
+                "Approved provider start refused: this process does not hold the host lock"
+            );
+        }
+        return;
+    }
     match with_store(data_dir, false, |store| Ok((store.grants.keys().cloned().collect::<Vec<_>>(), false))) {
         Ok(cids) => for cid in cids { if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await { tracing::warn!(%cid, %error, "Approved provider start refused"); } },
         Err(error) => tracing::warn!(%error, "Approved provider store refused"),
@@ -1141,6 +1151,41 @@ mod startup_wiring_tests {
         after_guard(gateway, "run_gateway_direct_with_ready");
         after_guard(gateway, "run_gateway_public");
         after_guard(serve, "run_serve");
+    }
+
+    fn host_lock_covers(body: &str, label: &str) {
+        let lock_at = body
+            .find("acquire_host_process_lock(")
+            .unwrap_or_else(|| panic!("{label} starts approved providers without the host lock"));
+        let serve_at = body
+            .find("serve_web_capsule(")
+            .unwrap_or_else(|| panic!("{label} does not serve the capsule"));
+        assert!(
+            lock_at < serve_at,
+            "{label} takes the host lock after approved providers can start"
+        );
+        let mut depth = 0i32;
+        for ch in body[lock_at..serve_at].chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    assert!(
+                        depth >= 0,
+                        "{label} drops the host lock before approved providers stop"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn run_and_share_hold_the_host_lock_for_approved_providers() {
+        let run = source_fn(include_str!("run_cmd.rs"), "pub async fn run_capsule");
+        let share = source_fn(include_str!("share_cmd.rs"), "async fn open_capsule_dir");
+        host_lock_covers(run, "elastos run");
+        host_lock_covers(share, "elastos share open");
     }
 
     #[test]

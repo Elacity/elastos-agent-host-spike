@@ -8,13 +8,20 @@ use serde::{Deserialize, Serialize};
 
 /// An exclusive flock held for this guard's scope.
 #[derive(Debug)]
-pub struct FileLock(Option<fs::File>);
+pub struct FileLock {
+    file: Option<fs::File>,
+    /// Canonical data directory when this flock is the Home host lock.
+    host_dir: Option<PathBuf>,
+}
 
 impl FileLock {
     /// Waits until this open file holds the exclusive lock.
     pub(crate) fn exclusive(file: fs::File) -> std::io::Result<Self> {
         file.lock()?;
-        Ok(Self(Some(file)))
+        Ok(Self {
+            file: Some(file),
+            host_dir: None,
+        })
     }
 
     /// Takes the exclusive lock now or fails with `WouldBlock`.
@@ -27,7 +34,12 @@ impl FileLock {
         let deadline = Instant::now() + wait;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Self(Some(file))),
+                Ok(()) => {
+                    return Ok(Self {
+                        file: Some(file),
+                        host_dir: None,
+                    })
+                }
                 Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     std::thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -39,7 +51,24 @@ impl FileLock {
 
     /// Unlocks now and reports the result; dropping instead discards it.
     pub(crate) fn release(mut self) -> std::io::Result<()> {
-        self.0.take().map_or(Ok(()), |file| file.unlock())
+        self.forget_host_dir();
+        self.file.take().map_or(Ok(()), |file| file.unlock())
+    }
+
+    fn record_host(mut self, data_dir: &Path) -> Self {
+        let key = host_lock_key(data_dir);
+        {
+            let mut held = HELD_HOST_LOCKS.lock().expect("host lock record");
+            *held.entry(key.clone()).or_insert(0) += 1;
+        }
+        self.host_dir = Some(key);
+        self
+    }
+
+    fn forget_host_dir(&mut self) {
+        if let Some(dir) = self.host_dir.take() {
+            forget_host_lock(&dir);
+        }
     }
 }
 
@@ -47,19 +76,52 @@ impl std::ops::Deref for FileLock {
     type Target = fs::File;
 
     fn deref(&self) -> &fs::File {
-        self.0.as_ref().expect("only release takes the file")
+        self.file.as_ref().expect("only release takes the file")
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
+        // Clear the in-process record before the flock. A provider start in
+        // this process then cannot treat a released guard as still held.
+        self.forget_host_dir();
         // A command spawned meanwhile by another thread can retain this
         // description until its CLOEXEC fd closes at exec. The guard's scope
         // owns the lock, so release it before closing our fd.
-        if let Some(file) = &self.0 {
+        if let Some(file) = &self.file {
             let _ = file.unlock();
         }
     }
+}
+
+static HELD_HOST_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn host_lock_key(data_dir: &Path) -> PathBuf {
+    fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+}
+
+fn forget_host_lock(data_dir: &Path) {
+    let mut held = HELD_HOST_LOCKS.lock().expect("host lock record");
+    let remaining = held.get(data_dir).copied().unwrap_or(0).saturating_sub(1);
+    if remaining == 0 {
+        held.remove(data_dir);
+    } else {
+        held.insert(data_dir.to_path_buf(), remaining);
+    }
+}
+
+/// This process holds the Home host lock for `data_dir`.
+pub(crate) fn process_holds_host_lock(data_dir: &Path) -> bool {
+    let key = host_lock_key(data_dir);
+    HELD_HOST_LOCKS
+        .lock()
+        .expect("host lock record")
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        > 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,7 +252,7 @@ fn acquire_host_process_lock_inner(
     writeln!(file)?;
     file.sync_data()?;
 
-    Ok(lock)
+    Ok(lock.record_host(data_dir))
 }
 
 pub fn authorize_host_process_start(data_dir: &Path) -> anyhow::Result<()> {
@@ -660,6 +722,17 @@ mod tests {
                 .contains("another ElastOS host already owns"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_holds_host_lock_tracks_the_guard() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(!process_holds_host_lock(temp.path()));
+        let guard = acquire_host_process_lock(temp.path(), "serve", "fixture").expect("host lock");
+        assert!(process_holds_host_lock(temp.path()));
+        drop(guard);
+        assert!(!process_holds_host_lock(temp.path()));
     }
 
     #[cfg(target_os = "macos")]

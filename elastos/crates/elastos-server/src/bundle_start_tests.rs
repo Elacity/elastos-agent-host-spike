@@ -6330,6 +6330,8 @@ int main(void) {
     #[tokio::test]
     async fn start_all_approved_providers_follows_the_grant() {
         let (home, cid) = fixture(true).await;
+        let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture")
+            .expect("host lock");
         let registry = Arc::new(ProviderRegistry::new());
         install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
         assert!(!registry.has_provider("example").await);
@@ -6340,6 +6342,25 @@ int main(void) {
         home.trust(&[]).await;
         install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
         assert!(!registry.has_provider("example").await);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn approved_providers_stay_stopped_when_the_host_lock_is_not_held() {
+        let (home, cid) = fixture(true).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        let started = registry.has_provider("example").await;
+        let root_exists = home.data().join(format!("provider-{cid}")).exists();
+        if started {
+            let _ = stop(&home.runtime, &registry, &cid).await;
+        }
+        assert!(!started, "approved providers started without the host lock");
+        assert!(
+            !root_exists,
+            "provider root was created without the host lock"
+        );
     }
 
     #[tokio::test]
