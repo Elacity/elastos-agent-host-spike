@@ -445,11 +445,15 @@ mod tests {
         }
 
         let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 sentence.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let forwarded = provider_proxy(
             State(ProviderProxyState {
                 registry,
@@ -557,7 +561,9 @@ mod tests {
         for kind in [SessionType::Shell, SessionType::Capsule] {
             let registry = Arc::new(ProviderRegistry::new());
             let provider = Arc::new(CapturingSchemeProvider::new("localhost"));
-            registry.register(provider.clone()).await;
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
             let app = Router::new()
                 .route("/api/provider/:scheme/:op", post(provider_proxy))
                 .layer(Extension(Session::new(kind, None)))
@@ -638,7 +644,9 @@ mod tests {
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(CapturingSchemeProvider::new(scheme));
         if scheme == "localhost" {
-            registry.register(provider.clone()).await;
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
         } else {
             registry
                 .register_sub_provider(scheme, provider.clone())
@@ -894,7 +902,9 @@ mod tests {
         let provider = Arc::new(CapturingSchemeProvider::new(scheme));
         if scheme == "localhost" {
             // localhost is a full provider, not a reserved sub-provider name.
-            registry.register(provider.clone()).await;
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
         } else {
             registry
                 .register_sub_provider(scheme, provider.clone())
@@ -2064,11 +2074,15 @@ mod tests {
         assert_eq!(err.1, "Local apps are off.");
 
         let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 sentence.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let source: Arc<dyn crate::inspect_provider::InspectSource> =
             Arc::new(crate::inspect_provider::RegistryInspectSource::new(
                 Arc::downgrade(&registry),
@@ -2079,7 +2093,9 @@ mod tests {
                 source,
                 Arc::downgrade(&registry),
             ));
-        registry.register(inspect.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", inspect.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("inspect", inspect)
             .await

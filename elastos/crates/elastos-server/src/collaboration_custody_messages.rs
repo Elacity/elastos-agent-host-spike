@@ -440,7 +440,12 @@ impl CollaborationCustodyMessageService {
         let provider: Arc<dyn Provider> = Arc::new(CollaborationCustodyMessageProvider {
             inner: inner.clone(),
         });
-        registry.register(provider.clone()).await;
+        crate::provider_claims::register_builtin(
+            &registry,
+            CUSTODY_MESSAGE_PROVIDER_SCHEME,
+            provider.clone(),
+        )
+        .await?;
         registry
             .register_sub_provider(CUSTODY_MESSAGE_PROVIDER_SCHEME, provider)
             .await?;

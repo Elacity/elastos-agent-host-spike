@@ -299,12 +299,16 @@ async fn local_store_state(
         .await
         .unwrap();
     let holder = Arc::new(HolderFixture::default());
-    registry.register(holder.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", holder.clone())
+        .await
+        .expect("test provider claim");
     let content = Arc::new(crate::content::ContentProvider::new(
         dir.join("content-data"),
         Arc::downgrade(&registry),
     ));
-    registry.register(content.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", content.clone())
+        .await
+        .expect("test provider claim");
     registry
         .register_sub_provider("content", content)
         .await
@@ -470,12 +474,16 @@ async fn direct_delivery_profile_preflight_keeps_the_released_header_names_and_a
 async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
-    registry
-        .register(Arc::new(crate::documents::DocumentsProvider::new(
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(crate::documents::DocumentsProvider::new(
             cache_dir.to_path_buf(),
             Arc::downgrade(&registry),
-        )))
-        .await;
+        )),
+    )
+    .await
+    .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -540,15 +548,27 @@ async fn library_webspace_test_state(cache_dir: &std::path::Path) -> GatewayStat
         )
         .await
         .unwrap();
-    registry
-        .register(Arc::new(MockWebSpaceProvider::default()))
-        .await;
-    registry
-        .register(Arc::new(MockWebSpaceAdapterProvider))
-        .await;
-    registry
-        .register(Arc::new(MockOperatorWebSpaceAdapterProvider))
-        .await;
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockWebSpaceProvider::default()),
+    )
+    .await
+    .expect("test provider claim");
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockWebSpaceAdapterProvider),
+    )
+    .await
+    .expect("test provider claim");
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockOperatorWebSpaceAdapterProvider),
+    )
+    .await
+    .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -616,7 +636,9 @@ impl Provider for UnmountedWebSpaceProvider {
 async fn library_unmounted_operator_webspace_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
-    registry.register(Arc::new(UnmountedWebSpaceProvider)).await;
+    crate::provider_claims::replace_builtin(&registry, "test", Arc::new(UnmountedWebSpaceProvider))
+        .await
+        .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,

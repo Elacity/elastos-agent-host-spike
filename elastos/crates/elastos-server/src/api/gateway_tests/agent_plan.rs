@@ -78,11 +78,15 @@ async fn agent_plan_dispatch_state(
     let mut state = agent_plan_state(dir);
     let calls = Arc::new(TokioMutex::new(Vec::new()));
     let registry = Arc::new(ProviderRegistry::new());
-    registry
-        .register(Arc::new(AgentPlanProvider {
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(AgentPlanProvider {
             calls: calls.clone(),
-        }))
-        .await;
+        }),
+    )
+    .await
+    .expect("test provider claim");
     plan_registries()
         .lock()
         .unwrap()

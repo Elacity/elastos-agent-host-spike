@@ -673,6 +673,16 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/provider_claims.rs",
+      "name": "literal:protected-content-decrypt",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/provider_claims.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/provider_host.rs",
       "name": "custody-provider",
       "slice": 3
@@ -2105,6 +2115,26 @@
     {
       "file": "elastos/crates/elastos-server/src/setup.rs",
       "name": "literal:elacity-reader",
+      "slice": 2
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/chain_resolver.rs",
+      "name": "literal:protected_content_network",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/chain_resolver.rs",
+      "name": "literal:protected_content_runtime_issuer",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/chain_resolver.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/api/gateway_tests/agent_plane.rs",
+      "name": "elacitylabs",
       "slice": 2
     }
   ]

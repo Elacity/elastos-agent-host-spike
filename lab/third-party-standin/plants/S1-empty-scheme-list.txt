@@ -1,0 +1,8 @@
+id: S1-empty-scheme-list
+file: elastos/crates/elastos-runtime/src/provider/registry.rs
+test: provider_claims::tests::server_claim_guard_invalid_claims_are_atomic
+--- old
+        if schemes.is_empty() {
+--- new
+        if false && schemes.is_empty() {
+--- end

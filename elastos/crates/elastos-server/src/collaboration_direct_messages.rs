@@ -6,6 +6,7 @@
 //! Profile. The scoped envelope signer and the route endpoint are verified
 //! independently.
 
+use crate::provider_claims::register_builtin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -851,7 +852,7 @@ impl CollaborationDirectMessageService {
         let provider: Arc<dyn Provider> = Arc::new(CollaborationDirectMessageProvider {
             inner: inner.clone(),
         });
-        registry.register(provider.clone()).await;
+        register_builtin(&registry, "collaboration-direct", provider.clone()).await?;
         registry
             .register_sub_provider(DIRECT_MESSAGE_PROVIDER_SCHEME, provider)
             .await?;

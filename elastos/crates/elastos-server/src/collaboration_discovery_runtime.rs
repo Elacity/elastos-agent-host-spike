@@ -610,7 +610,7 @@ impl CollaborationDiscoveryService {
     ) -> anyhow::Result<Self> {
         let provider: Arc<dyn Provider> =
             Arc::new(CollaborationDiscoveryRelayProvider::new(profile.clone()));
-        registry.register(provider).await;
+        crate::provider_claims::register_builtin(&registry, "collaboration", provider).await?;
         let direct_messages = CollaborationDirectMessageService::new(
             SigningKey::from_bytes(&signing_key.to_bytes()),
             profile.clone(),
@@ -6234,7 +6234,9 @@ pub(crate) mod tests {
         let seed_provider: Arc<dyn Provider> = Arc::new(CollaborationDiscoveryRelayProvider::new(
             seed_profile.clone(),
         ));
-        seed_registry.register(seed_provider).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider)
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -6425,9 +6427,13 @@ pub(crate) mod tests {
             let relay = Arc::new(CollaborationDiscoveryRelayProvider::new(
                 self.network.clone(),
             ));
-            self.registry
-                .register(relay.clone() as Arc<dyn Provider>)
-                .await;
+            crate::provider_claims::replace_builtin(
+                &self.registry,
+                "test",
+                relay.clone() as Arc<dyn Provider>,
+            )
+            .await
+            .unwrap();
             relay
         }
     }
@@ -6673,12 +6679,13 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
         let seed = ProfileRelaySeed::start(temp.path(), &trusted).await;
-        seed.registry
-            .register(
-                Arc::new(OlderCommunityNode::refusing(&seed.network, usize::MAX))
-                    as Arc<dyn Provider>,
-            )
-            .await;
+        crate::provider_claims::replace_builtin(
+            &seed.registry,
+            "test",
+            Arc::new(OlderCommunityNode::refusing(&seed.network, usize::MAX)) as Arc<dyn Provider>,
+        )
+        .await
+        .unwrap();
         let (_registry, service, store, _node) = discovery_service(
             &temp.path().join("home"),
             &trusted,
@@ -6741,9 +6748,13 @@ pub(crate) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let trusted = SigningKey::from_bytes(&generate_keypair().0.to_bytes());
         let seed = ProfileRelaySeed::start(temp.path(), &trusted).await;
-        seed.registry
-            .register(Arc::new(OlderCommunityNode::refusing(&seed.network, 1)) as Arc<dyn Provider>)
-            .await;
+        crate::provider_claims::replace_builtin(
+            &seed.registry,
+            "test",
+            Arc::new(OlderCommunityNode::refusing(&seed.network, 1)) as Arc<dyn Provider>,
+        )
+        .await
+        .unwrap();
         let (_registry, service, store, _node) = discovery_service(
             &temp.path().join("home"),
             &trusted,
@@ -6772,12 +6783,13 @@ pub(crate) mod tests {
         );
 
         // The node now refuses for good: one pass is not enough, two are.
-        seed.registry
-            .register(
-                Arc::new(OlderCommunityNode::refusing(&seed.network, usize::MAX))
-                    as Arc<dyn Provider>,
-            )
-            .await;
+        crate::provider_claims::replace_builtin(
+            &seed.registry,
+            "test",
+            Arc::new(OlderCommunityNode::refusing(&seed.network, usize::MAX)) as Arc<dyn Provider>,
+        )
+        .await
+        .unwrap();
         let _ = service.refresh(&store, &profile, current_timestamp()).await;
         assert!(!service.profile_contact_delivery_unavailable());
         let _ = service.refresh(&store, &profile, current_timestamp()).await;
@@ -7205,7 +7217,9 @@ pub(crate) mod tests {
         let seed_provider: Arc<dyn Provider> = Arc::new(CollaborationDiscoveryRelayProvider::new(
             seed_profile.clone(),
         ));
-        seed_registry.register(seed_provider).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider)
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -7679,7 +7693,9 @@ pub(crate) mod tests {
         let seed_ticket = ticket_from_peer_provider(&seed_registry).await;
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
-        seed_registry.register(seed_provider).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider)
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -7838,7 +7854,9 @@ pub(crate) mod tests {
         let seed_ticket = ticket_from_peer_provider(&seed_registry).await;
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
-        seed_registry.register(seed_provider).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider)
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -8003,7 +8021,9 @@ pub(crate) mod tests {
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
         seed_provider.reject_decisions();
-        seed_registry.register(seed_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider.clone())
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -8191,7 +8211,9 @@ pub(crate) mod tests {
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
         seed_provider.reject_decisions();
-        seed_registry.register(seed_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider.clone())
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -8338,7 +8360,9 @@ pub(crate) mod tests {
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
         seed_provider.reject_requests();
-        seed_registry.register(seed_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider.clone())
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -8552,7 +8576,9 @@ pub(crate) mod tests {
         let seed_ticket = ticket_from_peer_provider(&seed_registry).await;
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
-        seed_registry.register(seed_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider.clone())
+            .await
+            .expect("test provider claim");
 
         let (local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -8764,6 +8790,22 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        // A process restart creates a fresh registry. Withdraw the old service's
+        // scheme routes as well as its sub-provider routes in this reused fixture.
+        for scheme in [
+            "collaboration",
+            "collaboration-direct",
+            "collaboration-profile",
+            "collaboration-custody",
+        ] {
+            crate::provider_claims::unregister(
+                &local_registry,
+                &crate::provider_claims::ClaimOwner::Builtin(scheme),
+                scheme,
+            )
+            .await
+            .unwrap();
+        }
         let restarted_service = CollaborationDiscoveryService::new(
             SigningKey::from_bytes(&local_service.authority.signing_key.to_bytes()),
             local_service.network_profile(),
@@ -8894,7 +8936,9 @@ pub(crate) mod tests {
         let seed_ticket = ticket_from_peer_provider(&seed_registry).await;
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
-        seed_registry.register(seed_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider.clone())
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -8984,7 +9028,9 @@ pub(crate) mod tests {
         let seed_ticket = ticket_from_peer_provider(&seed_registry).await;
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
-        seed_registry.register(seed_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider.clone())
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -9128,7 +9174,9 @@ pub(crate) mod tests {
         let seed_ticket = ticket_from_peer_provider(&seed_registry).await;
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
-        seed_registry.register(seed_provider).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider)
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -9231,7 +9279,9 @@ pub(crate) mod tests {
         let seed_ticket = ticket_from_peer_provider(&seed_registry).await;
         let seed_profile = signed_profile(NETWORK, &trusted, vec![seed_ticket.clone()]);
         let seed_provider = Arc::new(ControllableRelayProvider::new(seed_profile.clone()));
-        seed_registry.register(seed_provider).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider)
+            .await
+            .expect("test provider claim");
 
         let (_local_registry, local_service, local_store, _local_node) = discovery_service(
             &temp.path().join("local"),
@@ -9466,7 +9516,17 @@ pub(crate) mod tests {
             .unwrap();
         let foreign_ticket = ticket_from_peer_provider(&foreign_registry).await;
         let effects = Arc::new(CountingDiscoveryProvider::default());
-        registry.register(effects.clone()).await;
+        // The counting fixture takes the route only after its built-in owner releases it.
+        crate::provider_claims::unregister(
+            &registry,
+            &crate::provider_claims::ClaimOwner::Builtin("collaboration"),
+            "collaboration",
+        )
+        .await
+        .unwrap();
+        crate::provider_claims::replace_builtin(&registry, "test", effects.clone())
+            .await
+            .expect("test provider claim");
 
         let mismatched = CollaborationDiscoveryService {
             community_membership: service.community_membership.clone(),
@@ -12271,7 +12331,9 @@ pub(crate) mod tests {
         let seed_provider: Arc<dyn Provider> = Arc::new(CollaborationDiscoveryRelayProvider::new(
             seed_profile.clone(),
         ));
-        seed_registry.register(seed_provider).await;
+        crate::provider_claims::replace_builtin(&seed_registry, "test", seed_provider)
+            .await
+            .expect("test provider claim");
 
         let (_registry, service, store, _node) = discovery_service(
             &temp.path().join("local"),

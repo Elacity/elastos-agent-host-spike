@@ -12181,7 +12181,9 @@ mod tests {
                 data_dir.path(),
             )),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let transfer = ContentFetchTransfer {
             transfer: ProviderTransfer::Bytes,
             range: None,
@@ -12256,7 +12258,9 @@ mod tests {
                 data_dir.path(),
             )),
         });
-        registry.register(availability).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability)
+            .await
+            .expect("test provider claim");
         let transfer = ContentFetchTransfer {
             transfer: ProviderTransfer::Bytes,
             range: None,
@@ -12307,7 +12311,9 @@ mod tests {
                 "data": null,
             })),
         });
-        registry.register(availability).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability)
+            .await
+            .expect("test provider claim");
         let transfer = ContentFetchTransfer {
             transfer: ProviderTransfer::Bytes,
             range: None,
@@ -12372,7 +12378,9 @@ mod tests {
                 data_dir.path(),
             )),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let response = content
             .send_raw(&json!({
                 "op": "fetch",
@@ -12416,7 +12424,9 @@ mod tests {
                 "message": "no Carrier availability announcement with a fetch ticket is available for this CID",
             })),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let err = content
             .send_raw(&json!({
                 "op": "fetch",
@@ -12440,7 +12450,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(two_holder_availability_body(b"carrier bytes", TEST_CID)),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let response = content
             .send_raw(&json!({
                 "op": "fetch",
@@ -12543,7 +12555,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(body),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let response = content
             .send_raw(&json!({
                 "op": "fetch",
@@ -12753,7 +12767,9 @@ mod tests {
                 "receipts": two_verified_holder_receipts(),
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let hit = content
             .send_raw(&json!({
                 "op": "fetch",
@@ -13381,7 +13397,9 @@ mod tests {
                 federated_abuse_control_exchange: federated_abuse_control_exchange_config,
             },
         ));
-        registry.register(content.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", content.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("content", content.clone())
             .await
@@ -13984,7 +14002,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -14155,7 +14175,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(provider_ok(json!({}))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -14190,7 +14212,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(provider_ok(json!({}))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         for op in ["repair", "ensure"] {
             let response = content
@@ -14227,7 +14251,9 @@ mod tests {
                 "replicas":2, "peer_selection":{"live_multi_peer_proof":true},
             }}))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let publisher = "did:key:z6MkRetainedPublisherFixture";
         let object = "content:retained-object-fixture";
         let published = content
@@ -14289,7 +14315,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(provider_ok(json!({}))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         *ipfs.pin_error.lock().await = Some("blocks are temporarily unavailable".to_string());
         let failed = content
             .send_raw(&json!({"op":"ensure", "cid":TEST_CID,
@@ -14397,7 +14425,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let publish = content
             .send_raw(&json!({
@@ -14571,7 +14601,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(availability_response(3)),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let publish = content
             .send_raw(&json!({
@@ -14696,7 +14728,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let publish = content
             .send_raw(&json!({
@@ -14964,7 +14998,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let publish = content
             .send_raw(&json!({
@@ -15060,7 +15096,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         // Both policies mean the same thing to this peer: the publisher has
         // handed it the object and wants it held. `carrier_block_graph_import`
@@ -15135,7 +15173,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -15200,7 +15240,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -15254,7 +15296,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -15316,7 +15360,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -15770,7 +15816,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -16111,7 +16159,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -16158,14 +16208,18 @@ mod tests {
         let registry = Arc::new(ProviderRegistry::new());
         let content =
             ContentProvider::new(data_dir.path().to_path_buf(), Arc::downgrade(&registry));
-        registry
-            .register(Arc::new(MockAvailabilityProvider {
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(MockAvailabilityProvider {
                 requests: Mutex::new(Vec::new()),
                 response: Mutex::new(provider_ok(json!({
                     "data": base64::engine::general_purpose::STANDARD.encode(b"remote content"),
                 }))),
-            }))
-            .await;
+            }),
+        )
+        .await
+        .expect("test provider claim");
         let response = content
             .send_raw(&json!({
                 "op": "fetch",
@@ -16186,14 +16240,18 @@ mod tests {
         let cid = "QmTHps514SCRS6tLXYihTGabLYHoCBkpByQJg39J3Jpcdw";
         let (_data_dir, registry, ipfs, content) = registry_with_content_and_ipfs().await;
         ipfs.missing_paths.lock().await.push(String::new());
-        registry
-            .register(Arc::new(MockAvailabilityProvider {
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(MockAvailabilityProvider {
                 requests: Mutex::new(Vec::new()),
                 response: Mutex::new(provider_ok(json!({
                     "data": base64::engine::general_purpose::STANDARD.encode(b"other bytes"),
                 }))),
-            }))
-            .await;
+            }),
+        )
+        .await
+        .expect("test provider claim");
         let err = content
             .send_raw(&json!({ "op": "fetch", "cid": cid }))
             .await
@@ -16231,7 +16289,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(provider_ok(json!({}))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let request = json!({ "op": "fetch", "cid": TEST_CID, "path": "weights.gguf",
             "bounded_read": true, "range": { "start": 8, "end": 11 },
             "progress": { "request_id": "bounded-content", "expected_bytes": 4 } });
@@ -16355,7 +16415,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let invoke = |request: Value, transfer: ProviderTransfer| {
             registry.invoke_provider(ProviderInvocation {
                 source: "runtime-model-preparation".into(),
@@ -16503,7 +16565,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(provider_ok(json!({}))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let invocation = |transfer, name| ProviderInvocation {
             source: "fixture-runtime".into(),
             target: "content".into(),
@@ -16603,7 +16667,9 @@ mod tests {
             requests: Mutex::new(Vec::new()),
             response: Mutex::new(provider_error("unavailable", "private-fixture-marker")),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let log = StdArc::new(StdMutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -16710,7 +16776,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         let response = registry
             .invoke_provider(ProviderInvocation {
                 source: "runtime-model-preparation".into(),
@@ -16775,7 +16843,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -16839,7 +16909,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let response = content
             .send_raw(&json!({
@@ -16907,7 +16979,9 @@ mod tests {
                 }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let err = content
             .send_raw(&json!({
@@ -16939,7 +17013,9 @@ mod tests {
                 "availability": { "status": "network_available" }
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         for known_holders_only in [true, false] {
             let mut request = json!({ "op": "fetch", "cid": TEST_CID, "path": "metadata.json" });
@@ -16968,7 +17044,9 @@ mod tests {
                 "unauthorized_provider_peer",
             )),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         let error = content
             .send_raw(&json!({
@@ -17006,7 +17084,9 @@ mod tests {
                 "data": base64::engine::general_purpose::STANDARD.encode(b"remote content"),
             }))),
         });
-        registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
         *ipfs.bounded_read_not_ready.lock().await = true;
         let err = content
             .send_raw(&json!({

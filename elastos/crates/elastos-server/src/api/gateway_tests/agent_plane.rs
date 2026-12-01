@@ -4571,6 +4571,27 @@ async fn revoke_with_failed_admin_read(
                 .unwrap();
         sessions.push(launched.session_id);
     }
+    // Detached launch returns before the guest's first capability request. Park
+    // both guests before the failed read can make their agent records unreadable.
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let (store, _, _) = runtime.instance_authority_plane().expect("authority plane");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut waiting = Vec::new();
+        for session in &sessions {
+            if store.list_session_pending(session).await.is_empty() {
+                waiting.push(session);
+            }
+        }
+        if waiting.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent sessions did not park a pending capability request within 30 seconds: {waiting:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // The owner's only passkey goes by account removal; its approval is
     // issued before the owner-role read is armed to fail.
     let removal = account_removal(&home.data, &other.system_token, &owner.proof_binding_id);

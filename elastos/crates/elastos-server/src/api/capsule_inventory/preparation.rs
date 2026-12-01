@@ -12157,14 +12157,18 @@ server.serve_forever()
                 ),
             ))
             .await;
-        registry
-            .register(Arc::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(
                 crate::carrier::CarrierAvailabilityProvider::with_provider_registry(
                     consumer.gossip_state.clone(),
                     Arc::downgrade(&registry),
                 ),
-            ))
-            .await;
+            ),
+        )
+        .await
+        .expect("test provider claim");
         let silent_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let silent = carrier_fixture::start_holder_runtime(
             91,
@@ -12347,14 +12351,18 @@ server.serve_forever()
                 ),
             ))
             .await;
-        registry
-            .register(Arc::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(
                 crate::carrier::CarrierAvailabilityProvider::with_provider_registry(
                     consumer.gossip_state.clone(),
                     Arc::downgrade(&registry),
                 ),
-            ))
-            .await;
+            ),
+        )
+        .await
+        .expect("test provider claim");
         let served = Arc::new(std::sync::Mutex::new(Vec::new()));
         let holder =
             carrier_fixture::start_content_holder_runtime(94, files.clone(), served.clone()).await;
@@ -12553,15 +12561,19 @@ server.serve_forever()
             }
             // The only holder is announced up front; after it fails a read, wait
             // 1 s (not the product's 30 s) for another before reporting failure.
-            registry
-                .register(Arc::new(
+            crate::provider_claims::replace_builtin(
+                &registry,
+                "test",
+                Arc::new(
                     crate::carrier::CarrierAvailabilityProvider::with_provider_registry(
                         consumer.gossip_state.clone(),
                         Arc::downgrade(&registry),
                     )
                     .with_discovery_wait(std::time::Duration::from_secs(1)),
-                ))
-                .await;
+                ),
+            )
+            .await
+            .expect("test provider claim");
             let mut served_files = files.clone();
             serve(&mut served_files);
             let served = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -12642,15 +12654,19 @@ server.serve_forever()
         async fn in_process_refusing(part: u64, failures: usize, refused: Option<u64>) -> Self {
             let (root, cid, files, registry) = Self::consumer(None).await;
             let served = Arc::new(std::sync::Mutex::new(Vec::new()));
-            registry
-                .register(Arc::new(TransitHolder {
+            crate::provider_claims::replace_builtin(
+                &registry,
+                "test",
+                Arc::new(TransitHolder {
                     files: files.clone(),
                     served: served.clone(),
                     fail_at: part * 65536,
                     failures: failures.into(),
                     refuse_at: refused.map(|part| part * 65536).into(),
-                }))
-                .await;
+                }),
+            )
+            .await
+            .expect("test provider claim");
             Self {
                 root,
                 registry,

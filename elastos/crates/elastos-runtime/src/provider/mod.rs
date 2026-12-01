@@ -85,6 +85,7 @@ pub use registry::{
     ProviderInvocation, ProviderInvocationTransport, ProviderProgress, ProviderRegistration,
     ProviderRegistry, ProviderStreamOptions, ProviderStreamRead, ProviderStreamSession,
     ProviderTransfer, PublicIpfsOp, ResourceAction, ResourceResponse, PUBLIC_IPFS_TARGET,
+    RESERVED_RUNTIME_PROVIDER_TARGETS, RESERVED_SUB_NAMES,
 };
 
 // Re-export for use by external provider implementations

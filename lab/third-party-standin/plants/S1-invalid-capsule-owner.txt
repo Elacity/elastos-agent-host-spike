@@ -1,0 +1,8 @@
+id: S1-invalid-capsule-owner
+file: elastos/crates/elastos-server/src/provider_claims.rs
+test: provider_claims::tests::malformed_owner_refused
+--- old
+            Self::Capsule { name, instance } if !name.trim().is_empty() && !name.contains(':') => {
+--- new
+            Self::Capsule { name, instance } if true || (!name.trim().is_empty() && !name.contains(':')) => {
+--- end

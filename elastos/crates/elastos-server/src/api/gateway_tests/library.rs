@@ -14892,6 +14892,11 @@ mod route_17_two_person_purchases {
             0,
             "the node refusal must have been answered"
         );
+        assert_eq!(
+            fixture.process_fixture.built_refusals(),
+            1,
+            "exactly one node refusal must have been built and returned"
+        );
         assert_eq!(opened["status"], "ok", "{opened}");
         assert_eq!(
             route_17_rights_requests(&fixture).await,
@@ -14903,6 +14908,92 @@ mod route_17_two_person_purchases {
         assert_eq!(record["lifecycle_status"], "active", "{record}");
         crate::protected_content_runtime::tests::assert_no_unresolved_runtime_custody_release_for_test(
             fixture.dir.path(),
+        );
+    }
+
+    /// An approved open whose viewer record is still pending, read back from
+    /// disk with the path to read it again.
+    async fn route_17_approved_pending_open(fixture: &Route17Fixture) -> std::path::PathBuf {
+        fixture.wallet.hold_rights_signatures();
+        let pending = route_17_open_at_wall(fixture).await;
+        fixture
+            .wallet
+            .approve_rights_signature(&route_17_approval_id(&pending));
+        fixture.wallet.clear_requests().await;
+        let record_path = runtime_custody_viewer_record_path_for_test(
+            fixture.dir.path(),
+            &fixture.p.principal_id,
+            fixture.mint_a,
+        );
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["lifecycle_status"], "open_pending", "{record}");
+        record_path
+    }
+
+    /// The same node refuses the dispatch and the one exact resume (the
+    /// loaded-host shape: two refusals in a row). The resume keeps the other
+    /// node's contribution and asks the spare node, so the approved open
+    /// still completes without a second Wallet approval.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_17_a_double_node_refusal_is_completed_by_the_spare_node() {
+        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
+        let record_path = route_17_approved_pending_open(&fixture).await;
+
+        fixture.process_fixture.refuse_next_contributions(2);
+        let opened = route_17_open_at_wall(&fixture).await;
+        assert_eq!(fixture.process_fixture.unanswered_refusals(), 0);
+        assert_eq!(
+            fixture.process_fixture.built_refusals(),
+            2,
+            "the dispatch and the resume must each have met a built refusal"
+        );
+        assert_eq!(opened["status"], "ok", "{opened}");
+        assert_eq!(route_17_rights_requests(&fixture).await, 1);
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["lifecycle_status"], "active", "{record}");
+        crate::protected_content_runtime::tests::assert_no_unresolved_runtime_custody_release_for_test(
+            fixture.dir.path(),
+        );
+    }
+
+    /// Every node refuses: the first node on the dispatch, both decided
+    /// nodes on the resume and the spare node in its top-up, four refusals
+    /// built in all. The open is refused by name, the pending open is
+    /// cleaned up to a terminal record, and no viewer session stays active.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_17_every_node_refusing_ends_the_open_by_name_and_cleans_up() {
+        let _guard = protected_content_gateway_mock_test_guard().lock().await;
+        let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
+        let record_path = route_17_approved_pending_open(&fixture).await;
+
+        fixture.process_fixture.refuse_next_contributions(4);
+        let refused = route_17_open_at_wall(&fixture).await;
+        assert_eq!(
+            fixture.process_fixture.unanswered_refusals(),
+            0,
+            "every armed refusal must have been used"
+        );
+        assert_eq!(
+            fixture.process_fixture.built_refusals(),
+            4,
+            "one dispatch, two resumed and one spare refusal must have been built"
+        );
+        assert_eq!(
+            refused["message"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE,
+            "{refused}"
+        );
+        assert_eq!(route_17_rights_requests(&fixture).await, 1);
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert!(
+            ["closed", "already_absent"].contains(&record["lifecycle_status"].as_str().unwrap()),
+            "the failed open must be cleaned up to a terminal record: {record}"
         );
     }
 

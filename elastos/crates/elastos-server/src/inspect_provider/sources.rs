@@ -262,11 +262,15 @@ mod tests {
         let sentence = "Users/note.bin is not readable. Make it readable or move it out of the folder, then restart.";
         crate::local_apps::set_local_apps_refusal_for_test(Some(sentence.to_string()));
         let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 sentence.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let registry_source = RegistryInspectSource::new(Arc::downgrade(&registry), PathBuf::new());
         let entry = registry_source
             .inspect_get("provider:localhost")

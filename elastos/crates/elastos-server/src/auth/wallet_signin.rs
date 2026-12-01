@@ -529,7 +529,7 @@ fn mutate<T>(
     data: &Path,
     f: impl FnOnce(&AuthState, &mut Store) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let _guard = auth_state_mutation_lock()
+    let _guard = crate::auth_state_files::auth_state_mutation_lock(data)
         .lock()
         .map_err(|_| anyhow!("auth state mutation lock poisoned"))?;
     let lock = lock_auth_state_file(open_auth_state_lock(data)?)?;

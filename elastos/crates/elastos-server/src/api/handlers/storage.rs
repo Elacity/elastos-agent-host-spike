@@ -698,7 +698,9 @@ mod tests {
     async fn storage_http_refuses_empty_paths_except_list() {
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(RecordingLocalhostProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let app = crate::api::server::storage_router()
             .layer(Extension(make_session(SessionType::Shell)))
             .with_state(ProviderStorageState {
@@ -771,7 +773,9 @@ mod tests {
     async fn storage_http_refuses_principal_areas_for_all_operations() {
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(RecordingLocalhostProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let app = crate::api::server::storage_router()
             .layer(Extension(make_session(SessionType::Shell)))
             .with_state(ProviderStorageState {
@@ -1685,7 +1689,9 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let registry = Arc::new(ProviderRegistry::new());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let state = ProviderStorageState {
             data_dir: home.path().to_path_buf(),
             registry,

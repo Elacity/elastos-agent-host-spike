@@ -139,7 +139,9 @@ async fn inspect_test_state(dir: &std::path::Path) -> GatewayState {
     let provider: Arc<dyn Provider> = Arc::new(
         crate::inspect_provider::InspectProvider::with_registry(source, Arc::downgrade(&registry)),
     );
-    registry.register(provider.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+        .await
+        .expect("test provider claim");
     registry
         .register_sub_provider("inspect", provider)
         .await
@@ -168,7 +170,9 @@ async fn inspect_act_test_state(
     let act_provider: Arc<dyn Provider> = Arc::new(MockInspectActProvider {
         calls: calls.clone(),
     });
-    registry.register(act_provider.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", act_provider.clone())
+        .await
+        .expect("test provider claim");
     registry
         .register_sub_provider("exit", act_provider)
         .await
@@ -1545,11 +1549,15 @@ async fn a_private_file_name_reaches_only_an_admin_system() {
     let sentence = "Users/secret.bin is not readable. Make it readable, then restart.";
     crate::local_apps::set_local_apps_refusal(dir.path(), Some(sentence.to_string()));
     let registry = Arc::new(ProviderRegistry::new());
-    registry
-        .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
             sentence.to_string(),
-        )))
-        .await;
+        )),
+    )
+    .await
+    .expect("test provider claim");
     let source: Arc<dyn crate::inspect_provider::InspectSource> =
         Arc::new(crate::inspect_provider::RegistryInspectSource::new(
             Arc::downgrade(&registry),
@@ -1558,7 +1566,9 @@ async fn a_private_file_name_reaches_only_an_admin_system() {
     let provider: Arc<dyn Provider> = Arc::new(
         crate::inspect_provider::InspectProvider::with_registry(source, Arc::downgrade(&registry)),
     );
-    registry.register(provider.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+        .await
+        .expect("test provider claim");
     registry
         .register_sub_provider("inspect", provider)
         .await

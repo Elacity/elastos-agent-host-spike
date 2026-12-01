@@ -6,6 +6,16 @@
 
 use super::*;
 
+/// rc.1 took one process-wide auth mutation lock; the fork keys it per Home
+/// (`auth_state_files::auth_state_mutation_lock`). The pinned fixture keeps its
+/// verbatim zero-argument call, so this test-only host gives it a process-wide
+/// lock of its own; the auth file lock it takes next still serialises it with
+/// every other writer of that Home.
+fn auth_state_mutation_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
+}
+
 #[rustfmt::skip]
 #[path = "../../tests/fixtures/wallet_signin_rc1.rs"]
 pub(in crate::auth) mod wallet_signin_rc1;

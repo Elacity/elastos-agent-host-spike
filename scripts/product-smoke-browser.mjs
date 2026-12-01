@@ -76,3 +76,130 @@ export function productSmokeLaunchOptions(env = process.env, resolveChromium = p
   if (executablePath && existsSync(executablePath)) return { executablePath };
   return {};
 }
+// A failure of the smoke's own assertions, never a browser fault.
+// Crash classification must never mistake this text for a Chromium signal:
+// assertion messages carry page text, DIDs and words like "DESIGN" or
+// "closed", so they carry their own type.
+export class SmokeAssertionError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "SmokeAssertionError";
+  }
+}
+
+// Two Chromium crashes in one smoke; the last recognised signal is named.
+// The final error keeps the original crash as `cause` and repeats its stack
+// in the message, so the smoke's failure output still shows the real crash
+// site instead of only the retry summary.
+export class BrowserCrashError extends Error {
+  constructor(signal, cause) {
+    const stack = cause?.stack ?? "";
+    super(
+      stack
+        ? `Chromium crashed twice; last signal=${signal}\n${stack}`
+        : `Chromium crashed twice; last signal=${signal}`,
+      cause === undefined ? undefined : { cause },
+    );
+    this.name = "BrowserCrashError";
+  }
+}
+
+const SMOKE_CRASH_ATTEMPTS = 2;
+const SMOKE_DEADLINE_MAX_MS = 3_600_000;
+
+// Chromium's own crash signals only: a POSIX signal name, or the exact
+// phrases Playwright reports when the target dies. Assertion text never
+// matches because SmokeAssertionError is rejected before the message is read.
+const CHROMIUM_SIGNAL = /\bSIG(?:SEGV|ABRT|BUS|ILL|FPE|KILL|TERM|TRAP|SYS)\b/;
+const CHROMIUM_CRASH_PHRASES = [
+  /Target crashed/,
+  /Target page, context or browser has been closed/,
+  /Browser has been closed/,
+  /browser has disconnected/,
+];
+
+// Returns the crash signal a failure carries, or null when the failure is
+// not a Chromium crash and must not be retried.
+export function classifyBrowserCrash(error, crashed = false) {
+  if (error?.name === "SmokeAssertionError") return null;
+  const message = String(error?.message ?? "");
+  const signal = CHROMIUM_SIGNAL.exec(message);
+  if (signal) return signal[0];
+  for (const phrase of CHROMIUM_CRASH_PHRASES) {
+    const match = phrase.exec(message);
+    if (match) return match[0];
+  }
+  if (crashed) return "page crash event";
+  return null;
+}
+
+// One retry, and only for a recognised Chromium crash. Layout and identity
+// assertions, timeouts and every other failure propagate unchanged.
+export async function runWithBrowserCrashRetry(runOnce, log = (message) => console.error(message)) {
+  for (let attempt = 1; attempt <= SMOKE_CRASH_ATTEMPTS; attempt += 1) {
+    let crashed = false;
+    try {
+      return await runOnce(() => {
+        crashed = true;
+      }, attempt);
+    } catch (error) {
+      const signal = classifyBrowserCrash(error, crashed);
+      if (signal === null) throw error;
+      if (attempt === SMOKE_CRASH_ATTEMPTS) throw new BrowserCrashError(signal, error);
+      log(`attempt ${attempt + 1}/${SMOKE_CRASH_ATTEMPTS} after Chromium crash: ${signal}`);
+    }
+  }
+  throw new BrowserCrashError("unknown");
+}
+
+// A browser-level disconnect is a crash signal too, but only when the smoke
+// did not close the browser itself: the teardown close fires 'disconnected'
+// as well. Returns a function that removes the listener.
+export function watchBrowserDisconnect(browser, markCrashed, isClosing) {
+  if (!browser) return () => {};
+  const onDisconnected = () => {
+    if (!isClosing()) markCrashed();
+  };
+  browser.on("disconnected", onDisconnected);
+  return () => browser.off("disconnected", onDisconnected);
+}
+
+// A per-smoke deadline in milliseconds: a positive whole number within sane
+// bounds, failing closed on anything else.
+export function parsePositiveMs(value, name) {
+  const raw = value === undefined || value === null ? "" : String(value).trim();
+  const parsed = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isInteger(parsed) || parsed <= 0 || parsed > SMOKE_DEADLINE_MAX_MS) {
+    throw new Error(
+      `${name} must be a positive whole number of milliseconds between 1 and ${SMOKE_DEADLINE_MAX_MS}. Got ${JSON.stringify(value)}`,
+    );
+  }
+  return parsed;
+}
+
+// Arms the smoke's wall-clock deadline. When it fires the browser is killed
+// before the process exits, so no Chromium or profile survives the run.
+// Every hook is injected so unit tests can observe the kill without a browser.
+export function armSmokeDeadline(deadlineMs, { killBrowser, closeServer, removeProfile, exit = (code) => process.exit(code), log = (message) => console.error(message) }) {
+  const timer = setTimeout(() => {
+    log(`Product smoke exceeded its ${deadlineMs} ms deadline; killing the browser before exit.`);
+    try {
+      killBrowser();
+    } catch {
+      // A browser that already exited needs no kill.
+    }
+    try {
+      closeServer();
+    } catch {
+      // The server may already be closed.
+    }
+    try {
+      removeProfile();
+    } catch {
+      // Best effort; the process is exiting regardless.
+    }
+    exit(1);
+  }, deadlineMs);
+  timer.unref?.();
+  return timer;
+}

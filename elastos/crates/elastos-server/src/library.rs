@@ -12770,7 +12770,9 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::downgrade(&registry),
         ));
-        registry.register(content_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", content_provider.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("content", content_provider)
             .await

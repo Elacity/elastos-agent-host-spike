@@ -10,6 +10,7 @@
 //! by Profile DID because the endpoint is exactly what may be changing, and
 //! folding the two together would give Chat identity authority.
 
+use crate::provider_claims::register_builtin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -209,7 +210,7 @@ impl CollaborationProfileUpdateService {
         let provider: Arc<dyn Provider> = Arc::new(CollaborationProfileUpdateProvider {
             inner: inner.clone(),
         });
-        registry.register(provider.clone()).await;
+        register_builtin(&registry, "collaboration-profile", provider.clone()).await?;
         registry
             .register_sub_provider(PROFILE_UPDATE_PROVIDER_SCHEME, provider)
             .await?;
