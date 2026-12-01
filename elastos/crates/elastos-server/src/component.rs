@@ -645,12 +645,16 @@ mod tests {
         let pending = Arc::new(PendingRequestStore::new(audit));
         let registry = Arc::new(ProviderRegistry::new());
         let calls = Arc::new(Mutex::new(Vec::new()));
-        registry
-            .register(Arc::new(NoteProvider {
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(NoteProvider {
                 calls: calls.clone(),
                 note: b"note".to_vec(),
-            }))
-            .await;
+            }),
+        )
+        .await
+        .expect("test provider claim");
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let provider = ComponentProvider::new();
         {
@@ -936,12 +940,16 @@ mod tests {
         let pending = Arc::new(PendingRequestStore::new(audit.clone()));
         let registry = Arc::new(ProviderRegistry::new());
         let calls = Arc::new(Mutex::new(0u32));
-        registry
-            .register(Arc::new(NoteProvider {
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(NoteProvider {
                 calls: calls.clone(),
                 note: b"note".to_vec(),
-            }))
-            .await;
+            }),
+        )
+        .await
+        .expect("test provider claim");
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let provider = Arc::new(ComponentProvider::new());
         {
