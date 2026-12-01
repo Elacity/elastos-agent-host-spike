@@ -336,6 +336,7 @@ jobs:
               holder = processes.spawn([str(runtime), 'serve', '--addr', '127.0.0.1:' + str(holder_port),
                   '--storage-path', str(data / 'storage')], env(home), home, 'holder')
               ready(home, holder, holder_port, full_api=True)
+              processes.observe_providers(holder.pid)
               holder_auth = attach(data, holder, holder_port)
               # The full API exposes the existing peer provider contract. Obtain
               # the real listening Carrier ticket before any idle-stop cycle.
@@ -353,6 +354,7 @@ jobs:
               consumer = processes.spawn([str(consumer_runtime), 'serve', '--addr', '127.0.0.1:' + str(consumer_port),
                   '--storage-path', str(consumer_data / 'storage')], env(consumer_home), consumer_home, 'consumer')
               ready(consumer_home, consumer, consumer_port, full_api=True)
+              processes.observe_providers(consumer.pid)
               assert not (consumer_data / 'bin/ipfs-provider').exists()
               assert not (consumer_data / 'bin/kubo').exists() and not (consumer_data / 'ipfs-repo').exists()
               consumer_auth = attach(consumer_data, consumer, consumer_port)
@@ -401,6 +403,7 @@ jobs:
               gateway = processes.spawn([str(gateway_runtime), 'gateway', '--addr', '127.0.0.1:' + str(gateway_port),
                   '--cache-dir', str(gateway_home / 'gateway-cache')], env(gateway_home), gateway_home, 'gateway')
               ready(gateway_home, gateway, gateway_port)
+              processes.observe_providers(gateway.pid)
               assert read(gateway_home, gateway_port, cids[0], warmup, 'gateway-before-idle')
               gateway_provider = provider_identity(gateway, gateway_data / 'bin/ipfs-provider')
               # The gateway role keeps Kubo up (idle stop disabled); the next step

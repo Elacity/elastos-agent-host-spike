@@ -209,6 +209,7 @@ def main():
         holder = processes.spawn([str(runtime), "gateway", "--addr", "127.0.0.1:" + str(gateway_port),
             "--cache-dir", str(home / "gateway-cache")], environment(home), home, "always-on-holder")
         ready(holder, f"http://127.0.0.1:{gateway_port}/healthz")
+        processes.observe_providers(holder.pid)
         auth = attach(data, holder, "gateway-runtime-coords.json", "gateway")
         ticket_reply = post(auth[0] + "/api/provider/peer/get_ticket", {}, auth[1])
         assert ticket_reply["status"] == "ok"
@@ -225,6 +226,7 @@ def main():
             "--storage-path", str(consumer_data / "storage")], environment(consumer_home), consumer_home,
             "always-on-consumer")
         ready(consumer, f"http://127.0.0.1:{consumer_port}/api/health")
+        processes.observe_providers(consumer.pid)
         consumer_auth = attach(consumer_data, consumer, "runtime-coords.json", "operator")
         assert not any((consumer_data / name).exists() for name in ("bin/ipfs-provider", "bin/kubo", "ipfs-repo"))
         assert get(f"http://127.0.0.1:{gateway_port}/content/{cids[0]}", warmup.stat().st_size) == warmup.read_bytes()

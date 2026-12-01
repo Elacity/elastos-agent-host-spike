@@ -5,11 +5,14 @@ import ast
 import errno
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.dont_write_bytecode = True
 
 
 def load(name, filename):
@@ -63,6 +66,54 @@ class ProviderCensusTests(unittest.TestCase):
                 with self.subTest(matcher=name, count=count), patch.object(observer, "cli_census", return_value=rows):
                     with self.assertRaisesRegex(AssertionError, "exact single native provider generation required"):
                         match()
+
+
+class ProviderRegistrationTests(unittest.TestCase):
+    def test_every_ready_host_registers_providers_for_dead_host_cleanup(self):
+        scripts = Path(__file__).resolve().parent
+        workflow = scripts.parent / ".github/workflows/canary-holder-linux.yml"
+        lines = workflow.read_text().splitlines()
+        first = next(i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'") + 1
+        last = next(i for i in range(first, len(lines)) if lines[i].strip() == "PY")
+        sources = [(scripts / "update-hop-compare.py", (scripts / "update-hop-compare.py").read_text(),
+                    ['host_identity["pid"]', 'published_host["pid"]', 'host["pid"]', 'host.pid']),
+                   (scripts / "holder-idle-ci.py", (scripts / "holder-idle-ci.py").read_text(),
+                    ['holder.pid', 'consumer.pid']),
+                   (workflow, "\n".join(line[10:] for line in lines[first:last]),
+                    ['holder.pid', 'consumer.pid', 'gateway.pid'])]
+        for path, source, expected in sources:
+            calls = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Attribute) and node.func.attr == "observe_providers"]
+            self.assertCountEqual([ast.dump(node.args[0]) for node in calls],
+                                  [ast.dump(ast.parse(value, mode="eval").body) for value in expected])
+            for call in calls:
+                with self.subTest(script=path.name, host=ast.unparse(call.args[0])):
+                    # Execute the actual registration expression, then lose the
+                    # host and all ancestry before cleanup sees its fd-exec child.
+                    manager = observer.CliProcesses(Path("/unused"))
+                    rows = [{"pid": 101, "parent": 100, "group": 101, "command": "/proc/self/fd/9"}]
+                    identities = {100: {"start": "host", "group": 100},
+                                  101: {"start": "provider", "group": 101}}
+                    class Host(dict):
+                        pid = 100
+                    host = Host(pid=100)
+                    namespace = {"processes": manager, "holder": host, "consumer": host,
+                                 "gateway": host, "host": host, "host_identity": host, "published_host": host}
+                    def kill(pid, sig):
+                        rows.clear()
+                    with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+                         patch.object(observer, "cli_process_identity", side_effect=identities.get), \
+                         patch.object(observer.os, "killpg") as groups, \
+                         patch.object(observer.os, "kill", side_effect=kill), \
+                         patch.object(observer.time, "sleep"):
+                        exec(compile(ast.Expression(call), str(path), "eval"), namespace)
+                        self.assertEqual(manager.providers, {101: "provider"})
+                        del identities[100]
+                        rows[0]["parent"] = 1
+                        result = manager.cleanup()
+                    self.assertFalse(result["errors"])
+                    self.assertEqual(result["remaining_pids"], [])
+                    groups.assert_called_once_with(101, observer.signal.SIGTERM)
 
 
 class HolderIdleResultTests(unittest.TestCase):
