@@ -814,7 +814,7 @@ pub(crate) async fn stop_running(data_dir: &Path) -> (Vec<EndedGuest>, anyhow::R
         homes.retain(|_, slot| slot.live.is_some() || slot.retiring.is_some());
     }
     let closed = crate::api::gateway::close_home_plans(&dir, "agents off").map(|_| ());
-    crate::resource_bridge::notify_plan_waiters();
+    crate::resource_bridge::notify_plan_waiters(Some(data_dir));
     (ended, closed)
 }
 

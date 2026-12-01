@@ -2495,17 +2495,23 @@ mod tests {
             Arc::downgrade(&registry),
         ));
         let content_provider_for_status = content_provider.clone();
-        registry.register(content_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", content_provider.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("content", content_provider)
             .await
             .unwrap();
-        registry
-            .register(Arc::new(DocumentsProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(DocumentsProvider::new(
                 dir.path().to_path_buf(),
                 Arc::downgrade(&registry),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let ipfs_provider = Arc::new(MockIpfsProvider::new(TEST_CID));
         registry
             .register_sub_provider("ipfs", ipfs_provider.clone())
@@ -2633,17 +2639,23 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::downgrade(&registry),
         ));
-        registry.register(content_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", content_provider.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("content", content_provider)
             .await
             .unwrap();
-        registry
-            .register(Arc::new(DocumentsProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(DocumentsProvider::new(
                 dir.path().to_path_buf(),
                 Arc::downgrade(&registry),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
 
         let client = DocumentsClient::for_principal(registry, TEST_PRINCIPAL);
         let document = client.create(Some("Live Provider Plane")).await.unwrap();
@@ -2681,12 +2693,16 @@ mod tests {
         let dir = test_home();
         install_test_documents_viewer(dir.path());
         let registry = Arc::new(ProviderRegistry::new());
-        registry
-            .register(Arc::new(DocumentsProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(DocumentsProvider::new(
                 dir.path().to_path_buf(),
                 Arc::downgrade(&registry),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let client = DocumentsClient::for_principal(registry, TEST_PRINCIPAL);
         let document = client.create(Some("Draft")).await.unwrap();
 
