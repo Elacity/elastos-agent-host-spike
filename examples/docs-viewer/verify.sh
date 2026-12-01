@@ -136,8 +136,10 @@ build_guest "${VIEWER_DIR}/bus2" docs-bus2-guest docs_bus2_guest
 (
     cd "${VIEWER_DIR}/bus2"
     cargo fmt --all -- --check
+    cargo clippy --locked -p docs-bus2-guest --all-targets -- -D warnings
     cargo clippy --locked -p docs-bus2-host-test --all-targets -- -D warnings
     cargo clippy --locked --release --target wasm32-unknown-unknown -p docs-bus2-guest -- -D warnings
+    cargo test --locked -p docs-bus2-guest --lib -- --nocapture
     cargo test --locked -p docs-bus2-host-test -- --nocapture
 )
 

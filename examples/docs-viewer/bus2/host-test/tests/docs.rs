@@ -616,3 +616,54 @@ fn a_busy_guest_does_not_starve_the_reader() {
     assert_eq!(busy.ending, Ending::EpochDeadline);
     assert!(busy_ended >= Duration::from_millis(900), "{busy_ended:?}");
 }
+
+#[test]
+fn more_images_than_held_grants_render_the_kept_prefix() {
+    let cap = bus2_host::objects::MAX_HELD_GRANTS;
+    let images: Vec<_> = (0..cap + 9)
+        .map(|at| format!("localhost://Users/self/Pictures/{at}.png"))
+        .collect();
+    let document = images
+        .iter()
+        .enumerate()
+        .map(|(at, uri)| format!("![image {at}]({uri})\n"))
+        .collect::<String>();
+    assert!(document.len() < GUEST_CAP);
+    let mut docs = vec![(NOTES, document.into_bytes())];
+    docs.extend(
+        images
+            .iter()
+            .map(|uri| (uri.as_str(), b"\x89PNG\r\n\x1a\nimage".to_vec())),
+    );
+    let (outcome, _) = read(reader_state(&docs), vec![NOTES], Duration::from_millis(100));
+    assert_eq!(outcome.ending, Ending::Stopped);
+    assert_eq!(outcome.state.frames.len(), 1);
+    let nodes = &outcome.state.frames[0].nodes;
+    assert_eq!(nodes.len(), 32);
+    for (at, node) in nodes[..31].iter().enumerate() {
+        let Node::Image {
+            grant,
+            resource,
+            alt,
+        } = node
+        else {
+            panic!("{node:?}")
+        };
+        assert_eq!(resource, &images[at]);
+        assert_eq!(alt, &format!("image {at}"));
+        assert!(outcome.state.grants.iter().any(|held| held.id == *grant));
+        assert!(!outcome.state.dropped.contains(grant));
+    }
+    assert_eq!(node_line(&nodes[31]), "… more content is not shown");
+    let reads: Vec<_> = outcome
+        .state
+        .reads
+        .iter()
+        .map(|read| read.resource.as_str())
+        .collect();
+    let expected: Vec<_> = std::iter::once(NOTES)
+        .chain(images[..31].iter().map(String::as_str))
+        .collect();
+    assert_eq!(reads, expected);
+    assert_eq!(outcome.state.grants.len(), cap);
+}

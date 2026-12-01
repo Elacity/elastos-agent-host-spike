@@ -21,6 +21,9 @@ pub const READ_CHUNK: usize = 64 * 1024;
 /// The host's own cap on one read, whatever the guest asks for.
 pub const HOST_MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 
+/// Held grants per guest, matching Runtime GrantBook.
+pub const MAX_HELD_GRANTS: usize = 32;
+
 /// An object in the stub's store.
 #[derive(Clone, Debug, Default)]
 pub struct StubObject {
@@ -73,6 +76,14 @@ pub fn request_grant(
         actions,
         expires_at_ms: None,
     };
+    if state.grants.len() == MAX_HELD_GRANTS {
+        let old = state.grants.remove(0);
+        state.seen_image.remove(&old.id);
+        if state.dropped.len() == crate::ui::MAX_REVOKED {
+            state.dropped.remove(0);
+        }
+        state.dropped.push(old.id);
+    }
     state.grants.push(grant.clone());
     Ok(grant)
 }

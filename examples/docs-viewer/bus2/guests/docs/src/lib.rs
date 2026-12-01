@@ -353,7 +353,8 @@ impl Room {
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
             UiBlock::Rule => UiBlock::Rule,
             UiBlock::Image(image) => {
-                // Grants and resource text are checked by nodes_for before fit.
+                // nodes_for supplies the pending URI or the resolved grant,
+                // and the resource byte cost, before each fit.
                 if image.grant.is_empty() || extra > MAX_TEXT_BYTES || extra > self.bytes {
                     self.cut = true;
                     return None;
@@ -515,22 +516,35 @@ async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
                     blocks.push((paragraph(PLAIN_NOT_SHOWN), 0));
                     continue;
                 }
-                let shown = match read_document(&image).await? {
-                    Ok((grant, bytes)) if is_image(&bytes) => {
-                        vec![UiBlock::Image(Image { grant, alt })]
-                    }
-                    Ok(_) => not_shown(&image, "is not an image"),
-                    Err(why) => not_shown(&image, &why),
-                };
-                let extra = match shown.as_slice() {
-                    [UiBlock::Image(_)] => image.len(),
-                    _ => 0,
-                };
-                blocks.extend(shown.into_iter().map(|block| (block, extra)));
+                // Use the URI as a pending image key. Only the fitted prefix
+                // acquires grants, so discarded images cannot evict its grants.
+                let extra = image.len();
+                blocks.push((UiBlock::Image(Image { grant: image, alt }), extra));
             }
         }
     }
-    Ok(fit(blocks))
+    let mut resolved = Vec::new();
+    for block in fit(blocks) {
+        if let UiBlock::Image(Image { grant: image, alt }) = block {
+            let shown = match read_document(&image).await? {
+                Ok((grant, bytes)) if is_image(&bytes) => {
+                    vec![UiBlock::Image(Image { grant, alt })]
+                }
+                Ok(_) => not_shown(&image, "is not an image"),
+                Err(why) => not_shown(&image, &why),
+            };
+            let extra = if matches!(shown.as_slice(), [UiBlock::Image(_)]) {
+                image.len()
+            } else {
+                0
+            };
+            resolved.extend(shown.into_iter().map(|block| (block, extra)));
+        } else {
+            resolved.push((block, 0));
+        }
+    }
+    // A read failure can replace an image with a longer explanatory line.
+    Ok(fit(resolved))
 }
 
 impl exports::elastos::bus::lifecycle::Guest for Reader {
@@ -583,8 +597,7 @@ struct TestGrant {
     expires_at_ms: Option<u64>,
 }
 #[cfg(test)]
-#[allow(dead_code, unused_imports)]
-#[path = "../../../../../bus2-proof/host/src/ui.rs"]
+#[path = "../../../../../bus2-proof/host/src/ui/document.rs"]
 mod host_validator;
 
 #[cfg(test)]

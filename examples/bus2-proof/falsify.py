@@ -217,20 +217,20 @@ CASES = [
     # Proof 3: ui.present, one typed document.
     (
         "an image may use any grant",
-        "host/src/ui.rs",
+        "host/src/ui/document.rs",
         [("    let found = state.grants.iter().find(|grant| grant.id == id);", "    let found = state.grants.iter().find(|_| true);")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
         "a revoked grant still draws",
-        "host/src/ui.rs",
+        "host/src/ui/document.rs",
         [("elastos_frame_rules::image_refusal(id, &state.revoked, &state.dropped, held, state.now_ms)",
           "elastos_frame_rules::image_refusal(id, &[], &state.dropped, held, state.now_ms)")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
         "an image grant may point at any object",
-        "host/src/ui.rs",
+        "host/src/ui/document.rs",
         [("        image: state.seen_image.get(id).copied().unwrap_or(false),", "        image: true,")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
@@ -242,13 +242,13 @@ CASES = [
     ),
     (
         "an empty document draws",
-        "host/src/ui.rs",
+        "host/src/ui/document.rs",
         [("    if document.is_empty() || document.len() > MAX_BLOCKS {", "    if document.len() > MAX_BLOCKS {")],
         [("ui", "bounds_refuse_an_empty_document_and_a_long_string")],
     ),
     (
         "a long string is taken",
-        "host/src/ui.rs",
+        "host/src/ui/document.rs",
         [("    if text.len() > MAX_TEXT_BYTES {", "    if false && text.len() > MAX_TEXT_BYTES {")],
         [("ui", "bounds_refuse_an_empty_document_and_a_long_string")],
     ),
