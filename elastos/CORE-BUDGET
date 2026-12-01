@@ -84,4 +84,8 @@
 # +48: P2-10 slice 4 round 4 refuses a full scheme interner by the name
 # provider_scheme_interner_full, on the provider and at registration.
 # Measured 1 Dec 2026.
-13842
+# +8: P2-10 slice 4 round 5 copies an approved bundle executable into its
+# private slot even when that file is executable. Every other provider keeps
+# the verified inode.
+# Measured 2 Dec 2026.
+13850

@@ -727,6 +727,10 @@ pub async fn start_approved_provider_bundle(
     let checked = CheckedExecutable::pinned(&slot.join(&admitted.manifest.entrypoint), &checksum)
         .map_err(anyhow::Error::msg)?
         .with_home_data_dir(data_dir);
+    // Only this approved bundle is copied when its slot is already executable.
+    // Other providers keep the resolution they had before that copy.
+    #[cfg(unix)]
+    let checked = checked.require_private_copy();
     let mut running = runtime.running_bundle_providers.lock().await;
     anyhow::ensure!(
         !running.contains_key(&scheme)
@@ -1235,6 +1239,28 @@ mod startup_wiring_tests {
             .find("session.shutdown")
             .expect("shutdown follows the observed exit");
         assert!(shutdown > 0);
+    }
+
+    #[test]
+    fn approved_bundle_requires_the_private_copy() {
+        let body = source_fn(
+            include_str!("provider_install.rs"),
+            "pub async fn start_approved_provider_bundle",
+        );
+        let home = body.find("with_home_data_dir(").expect("home");
+        let copy = body
+            .find("require_private_copy()")
+            .expect("an approved bundle requires the private copy");
+        let spawn = body.find("spawn_confined(").expect("spawn");
+        assert!(home < copy && copy < spawn);
+        let native = source_fn(
+            include_str!("binaries.rs"),
+            "pub fn checked_native_provider_with_data_dir",
+        );
+        assert!(
+            !native.contains("require_private_copy"),
+            "a native provider took the bundle private copy"
+        );
     }
 
     fn source_fn<'a>(text: &'a str, signature: &str) -> &'a str {

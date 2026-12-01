@@ -263,6 +263,10 @@ pub struct CheckedExecutable {
     refusal: Option<String>,
     siblings: Vec<&'static str>,
     home_data_dir: Option<PathBuf>,
+    /// An approved bundle provider sets this. On Linux that executable is
+    /// copied into a private slot even when the staged file is executable.
+    /// Every other provider leaves it unset and keeps the verified inode.
+    private_copy_required: bool,
 }
 
 impl CheckedExecutable {
@@ -279,6 +283,7 @@ impl CheckedExecutable {
             refusal: None,
             siblings: Vec::new(),
             home_data_dir: None,
+            private_copy_required: false,
         })
     }
 
@@ -289,12 +294,22 @@ impl CheckedExecutable {
             refusal: Some(reason),
             siblings: Vec::new(),
             home_data_dir: None,
+            private_copy_required: false,
         }
     }
 
     /// Bind the verified provider's private copy to the Home it serves.
     pub fn with_home_data_dir(mut self, data_dir: &Path) -> Self {
         self.home_data_dir = Some(data_dir.to_path_buf());
+        self
+    }
+
+    /// Copy this executable into its private slot even when the file is
+    /// already executable. An approved bundle provider asks for this, so a
+    /// same-uid chmod cannot fexecve the live inode. Other providers leave
+    /// the flag unset and keep the resolution they already had.
+    pub fn require_private_copy(mut self) -> Self {
+        self.private_copy_required = true;
         self
     }
 
@@ -321,6 +336,7 @@ impl CheckedExecutable {
             refusal: self.refusal.clone(),
             siblings: self.siblings.clone(),
             home_data_dir: self.home_data_dir.clone(),
+            private_copy_required: self.private_copy_required,
         }
     }
 
@@ -382,10 +398,12 @@ impl CheckedExecutable {
         if hash.finalize().as_slice() != self.digest {
             return Err("provider executable differs from verified release checksum".into());
         }
-        // A bundle names its Home. Copy that executable even when the slot is
-        // already executable, so a same-uid chmod cannot fexecve the live inode.
+        // An approved bundle asks for a private copy even when its slot is
+        // already executable, so a same-uid chmod cannot fexecve the live
+        // inode. Every other provider keeps the verified inode when that
+        // file is executable.
         #[cfg(target_os = "linux")]
-        if self.home_data_dir.is_none() && opened.mode() & 0o100 != 0 {
+        if !self.private_copy_required && opened.mode() & 0o100 != 0 {
             return Self::linux_prepared(file, None, None);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -698,6 +716,7 @@ impl CheckedExecutable {
             refusal: None,
             siblings: Vec::new(),
             home_data_dir: path.parent().map(Path::to_path_buf),
+            private_copy_required: false,
         }
     }
 }
@@ -795,6 +814,7 @@ mod readonly_linux_tests {
         let prepared = CheckedExecutable::pinned(&slot, &checksum)
             .unwrap()
             .with_home_data_dir(home.path())
+            .require_private_copy()
             .verify_at_spawn()
             .unwrap();
         assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
@@ -853,6 +873,56 @@ mod readonly_linux_tests {
         assert!(
             !directory.exists(),
             "recovery removes the copy after the lock and directory owner are gone"
+        );
+    }
+
+    #[test]
+    fn executable_with_a_home_keeps_the_verified_inode() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = std::fs::read("/bin/true").unwrap();
+        std::fs::write(&slot, &bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .verify_at_spawn()
+            .unwrap();
+        assert!(
+            prepared._private_dir.is_none(),
+            "a Home copied an executable that did not ask for a private slot"
+        );
+        assert_eq!(
+            prepared.file.metadata().unwrap().ino(),
+            slot.metadata().unwrap().ino(),
+            "the verified inode was replaced"
+        );
+    }
+
+    #[test]
+    fn foreign_executable_is_the_verified_inode() {
+        let prepared = CheckedExecutable::for_test(Path::new("/bin/true"))
+            .verify_at_spawn()
+            .expect("an executable outside a Home is the verified inode");
+        assert!(prepared._private_dir.is_none());
+    }
+}
+
+#[cfg(test)]
+mod copy_gate {
+    #[test]
+    fn linux_copy_follows_the_bundle_flag_not_the_home() {
+        let text = include_str!("checked_executable.rs");
+        let gate = ["home_data_dir", ".is_none()"].concat();
+        assert!(
+            !text.contains(&gate),
+            "a Home data directory copied every executable provider"
+        );
+        assert!(
+            text.contains("!self.private_copy_required && opened.mode() & 0o100 != 0"),
+            "Linux no longer keeps an executable inode unless the bundle flag is set"
         );
     }
 }
