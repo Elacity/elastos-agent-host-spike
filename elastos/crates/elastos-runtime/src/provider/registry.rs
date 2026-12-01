@@ -718,6 +718,25 @@ pub const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "collaboration.shared",
 ];
 
+fn bundle_namespace(name: &str) -> bool {
+    !RESERVED_SUB_NAMES.contains(&name)
+        && !RESERVED_RUNTIME_PROVIDER_TARGETS.contains(&name)
+        && ![
+            "launch",
+            "operator-drive-adapter",
+            "localhost",
+            "elastos",
+            "webspace",
+            "content",
+            "documents",
+            "inspect",
+            "collaboration",
+            "collaboration-direct",
+            "collaboration-profile",
+        ]
+        .contains(&name)
+}
+
 type SchemeClaim = (String, Arc<dyn Provider>);
 
 /// Registry of providers
@@ -1226,7 +1245,7 @@ impl ProviderRegistry {
         // elastos:// sub-dispatch: try sub-provider before main lookup
         if scheme == "elastos" {
             if let Some((sub_name, sub_path)) = Self::split_sub_path(&path) {
-                if let Some(provider) = self.get_sub_provider(sub_name).await {
+                if let Some(provider) = self.namespace_provider(sub_name).await {
                     let request = ResourceRequest {
                         uri: uri.to_string(),
                         _scheme: sub_name.to_string(),
@@ -1258,6 +1277,14 @@ impl ProviderRegistry {
         };
 
         provider.handle(request).await
+    }
+
+    async fn namespace_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        match self.get_sub_provider(name).await {
+            Some(provider) => Some(provider),
+            None if bundle_namespace(&name.to_ascii_lowercase()) => self.get(name).await,
+            None => None,
+        }
     }
 
     /// Parse a URI into scheme and path
@@ -1361,7 +1388,7 @@ impl ProviderRegistry {
         }
         if scheme == "elastos" {
             let (route, _) = Self::split_sub_path(&path)?;
-            let provider = self.get_sub_provider(route).await?;
+            let provider = self.namespace_provider(route).await?;
             return Some(ProviderRegistration {
                 route_kind: "elastos-sub-provider".to_string(),
                 route: route.to_string(),
@@ -5617,6 +5644,88 @@ mod claim_guard_tests {
     fn claim(schemes: Vec<&'static str>) -> Arc<dyn Provider> {
         Arc::new(Claims(schemes))
     }
+    #[tokio::test]
+    async fn bundle_elastos_namespace_routes_only_unreserved_claims() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("capsule:fixture", claim(vec!["example"]), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .route(
+                "elastos://example/read",
+                "fixture",
+                ResourceAction::Read,
+                None
+            )
+            .await
+            .is_ok());
+        assert!(registry
+            .registration_for_uri("elastos://example/read")
+            .await
+            .is_some());
+        for reserved in RESERVED_SUB_NAMES
+            .iter()
+            .chain(RESERVED_RUNTIME_PROVIDER_TARGETS)
+            .chain(
+                [
+                    "localhost",
+                    "launch",
+                    "webspace",
+                    "documents",
+                    "collaboration",
+                ]
+                .iter(),
+            )
+        {
+            registry
+                .register("builtin:fixture", claim(vec![reserved]), false)
+                .await
+                .unwrap();
+            assert!(
+                registry
+                    .route(
+                        &format!("elastos://{reserved}/read"),
+                        "fixture",
+                        ResourceAction::Read,
+                        None
+                    )
+                    .await
+                    .is_err(),
+                "{reserved}"
+            );
+            assert!(
+                registry
+                    .registration_for_uri(&format!("elastos://{reserved}/read"))
+                    .await
+                    .is_none(),
+                "{reserved}"
+            );
+            assert!(
+                registry
+                    .registration_for_uri(&format!(
+                        "elastos://{}/read",
+                        reserved.to_ascii_uppercase()
+                    ))
+                    .await
+                    .is_none(),
+                "{reserved}"
+            );
+        }
+        registry
+            .register("builtin:fixture", claim(vec!["elastos"]), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .registration_for_uri("elastos://elastos/read")
+            .await
+            .is_none());
+        assert!(registry
+            .registration_for_uri("elastos://ELASTOS/read")
+            .await
+            .is_none());
+    }
+
     struct DropProbe(std::sync::Weak<ProviderRegistry>);
     impl Drop for DropProbe {
         fn drop(&mut self) {

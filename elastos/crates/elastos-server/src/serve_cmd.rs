@@ -128,7 +128,7 @@ pub async fn run_serve(
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
 
-                let infra = crate::setup_server_infrastructure().await?;
+                let infra = crate::setup_server_infrastructure(&runtime).await?;
                 let mut collaboration_service = infra.collaboration_service;
                 let mut carrier_service = infra.carrier_service;
                 let audit_log = infra.audit_log.clone();
@@ -305,7 +305,7 @@ pub async fn run_serve(
 
             if manifest.capsule_type == elastos_common::CapsuleType::Wasm {
                 refuse_bounded_v2(&manifest)?;
-                let infra = crate::setup_server_infrastructure().await?;
+                let infra = crate::setup_server_infrastructure(&runtime).await?;
                 let mut collaboration_service = infra.collaboration_service;
                 let mut carrier_service = infra.carrier_service;
                 runtime
@@ -341,7 +341,7 @@ pub async fn run_serve(
         return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
     }
 
-    let infra = crate::setup_server_infrastructure().await?;
+    let infra = crate::setup_server_infrastructure(&runtime).await?;
     let collaboration_context = infra.collaboration_context.clone();
     let mut collaboration_service = infra.collaboration_service;
     let mut carrier_service = infra.carrier_service;

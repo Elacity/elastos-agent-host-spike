@@ -559,6 +559,7 @@ struct ForkChild {
     #[cfg(target_os = "linux")]
     pidfd: OwnedFd,
     status: oneshot::Receiver<i32>,
+    exit_status: tokio::sync::watch::Receiver<Option<i32>>,
     /// True once the status was received; the waitpid task has reaped the pid,
     /// so `Drop` must not signal it again.
     reaped: bool,
@@ -942,13 +943,14 @@ fn pause_after_creating_root(parent: &OwnedFd, name: &std::ffi::CStr) {
 fn pause_after_creating_root(_parent: &OwnedFd, _name: &std::ffi::CStr) {}
 
 impl ForkChild {
-    fn start(pid: libc::pid_t) -> Result<Self, BridgeError> {
+    fn start(pid: libc::pid_t, prepared: Option<PreparedExecutable>) -> Result<Self, BridgeError> {
         #[cfg(target_os = "linux")]
         let pidfd = match open_pidfd(pid) {
             Ok(pidfd) => pidfd,
             Err(_) => return Err(refuse_child_without_process_handle(pid)),
         };
         let (sender, status) = oneshot::channel();
+        let (exit_sender, exit_status) = tokio::sync::watch::channel(None);
         #[cfg(target_os = "macos")]
         let exited = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "macos")]
@@ -970,6 +972,8 @@ impl ForkChild {
                     break;
                 }
             }
+            drop(prepared);
+            let _ = exit_sender.send(Some(word));
             let _ = sender.send(word);
         });
         Ok(Self {
@@ -977,6 +981,7 @@ impl ForkChild {
             #[cfg(target_os = "linux")]
             pidfd,
             status,
+            exit_status,
             reaped: false,
             #[cfg(target_os = "macos")]
             exited,
@@ -1789,7 +1794,11 @@ impl ProviderBridge {
                 None
             }
         };
-        let fork = ForkChild::start(launched.pid)?;
+        #[cfg(all(not(elastos_unsupported_os_check), target_os = "linux"))]
+        let prepared = Some(launched.prepared);
+        #[cfg(not(all(not(elastos_unsupported_os_check), target_os = "linux")))]
+        let prepared = None;
+        let fork = ForkChild::start(launched.pid, prepared)?;
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
             use std::io::Write as _;
@@ -1833,6 +1842,18 @@ impl ProviderBridge {
     /// the plan and the fork. The child's stdin and stdout are fresh pipes. A
     /// refusal returns `Err` and starts nothing; there is no fallback to the
     /// plain `spawn`.
+    pub async fn exited(&self) -> Option<i32> {
+        let mut status = self.fork.lock().await.as_ref()?.exit_status.clone();
+        loop {
+            if let Some(code) = *status.borrow_and_update() {
+                return Some(code);
+            }
+            if status.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
     pub async fn spawn_confined(
         component_key: &str,
         authority: &ProviderAuthority,
@@ -3374,7 +3395,7 @@ impl ProviderBridge {
 /// A provider that delegates to a capsule process via ProviderBridge.
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
-    /// Leaked once at construction — providers live for program lifetime.
+    /// Interned once per distinct scheme, with a process-wide bound.
     scheme_static: &'static str,
 }
 
@@ -3387,7 +3408,7 @@ impl CapsuleProvider {
 
     /// Create a new CapsuleProvider with a custom scheme name.
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
-        let scheme_static = Box::leak(scheme.into().into_boxed_str()) as &'static str;
+        let scheme_static = super::bridge_protocol::intern_scheme(scheme.into());
         Self {
             bridge,
             scheme_static,
@@ -6394,7 +6415,7 @@ int main(void) {
         REAP_HOLD_PID.store(pid, std::sync::atomic::Ordering::Release);
         let release = Release(pid);
         REAP_WAIT_STARTED.store(false, std::sync::atomic::Ordering::Release);
-        let fork = match ForkChild::start(pid) {
+        let fork = match ForkChild::start(pid, None) {
             Ok(fork) => fork,
             Err(error) => {
                 REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);
@@ -6481,7 +6502,7 @@ int main(void) {
         }
         REAP_HOLD_PID.store(pid, std::sync::atomic::Ordering::Release);
         let _release = Release(pid);
-        let fork = match ForkChild::start(pid) {
+        let fork = match ForkChild::start(pid, None) {
             Ok(fork) => fork,
             Err(error) => {
                 REAP_HOLD_PID.store(0, std::sync::atomic::Ordering::Release);

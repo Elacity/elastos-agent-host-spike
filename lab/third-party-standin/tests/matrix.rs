@@ -490,6 +490,7 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
         run,
         &["run_bundle"],
         &[
+            &join(&["start_approved_", "provider_bundle"]),
             &join(&["create_", "runtime"]),
             &run_by,
             &registration_or_answer[0],

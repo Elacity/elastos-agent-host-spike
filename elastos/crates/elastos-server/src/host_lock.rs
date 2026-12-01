@@ -129,7 +129,7 @@ pub fn acquire_host_process_lock(
         authorize_host_process_start(data_dir)?;
     }
     let lock = acquire_host_process_lock_inner(data_dir, role, addr)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Err(reason) = elastos_runtime::provider::recover_verified_copies(data_dir) {
         tracing::warn!("provider copy recovery skipped: {reason}");
     }

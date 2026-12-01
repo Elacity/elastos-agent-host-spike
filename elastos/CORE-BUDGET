@@ -74,4 +74,6 @@
 # +4: P2-10 S1 round 3 refuses whitespace-padded schemes before the atomic claim.
 # -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
 # against its baseline. Round 5 changes server policy and tests only.
-13612
+# +101: P2-10 slice 4 adds confined bundle-provider routing, explicit rights,
+# exit notification, Linux read-only executable copies, and bounded scheme interning.
+13713

@@ -65,6 +65,16 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     vec![
         TrustColumn {
+            file: "elastos-server/src/provider_install.rs",
+            function: "start_approved_provider_bundle",
+            call: concat!("ProviderBridge::spawn", "_confined"),
+            class: "n/a",
+            trust_root: "publisher-did-signature+home-device-approval",
+            verified_when: "at-every-start",
+            evidence: "verify_approval(data_dir, &expected)".into(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-runtime/src/provider/failure_record.rs",
             function: "launch",
             call: "libc::fexecve",
@@ -1801,8 +1811,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // "release-signature or source Home dev-pinned image" stays one row
     // and is not added into this number.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
-    assert_eq!(columns.len(), 105);
-    assert_eq!(classes.get("n/a"), Some(&56));
+    assert_eq!(columns.len(), 106);
+    assert_eq!(classes.get("n/a"), Some(&57));
     assert_eq!(classes.get("os-tool"), Some(&2));
     assert_eq!(classes.get("other"), Some(&37));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -1810,6 +1820,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
+    assert_eq!(
+        roots.get("publisher-did-signature+home-device-approval"),
+        Some(&1)
+    );
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&48));
@@ -1826,10 +1840,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&41));
+    assert_eq!(times.get("at-every-start"), Some(&42));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&36));
+        assert_eq!(times.get("at-every-start"), Some(&37));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }

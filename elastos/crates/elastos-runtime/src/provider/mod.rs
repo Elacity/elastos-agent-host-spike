@@ -74,7 +74,7 @@ mod seccomp_program;
 pub use bridge::{
     CapsuleProvider, Confined, ProviderBridge, ProviderConfig as BridgeProviderConfig,
 };
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
 pub use checked_executable::CheckedExecutable;
 pub use registry::{

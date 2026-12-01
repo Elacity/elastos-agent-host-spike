@@ -83,6 +83,10 @@ impl ProviderBridge {
         Err(BridgeError::Refused(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 
+    pub async fn exited(&self) -> Option<i32> {
+        None
+    }
+
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         Ok(())
     }
@@ -102,7 +106,7 @@ impl CapsuleProvider {
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
         Self {
             bridge,
-            scheme: Box::leak(scheme.into().into_boxed_str()),
+            scheme: super::bridge_protocol::intern_scheme(scheme.into()),
         }
     }
 

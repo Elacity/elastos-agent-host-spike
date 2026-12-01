@@ -1820,8 +1820,10 @@ fn print_first_run_welcome(data_dir: &std::path::Path) {
     println!();
 }
 
-async fn setup_server_infrastructure() -> anyhow::Result<server_infra::ServerInfrastructure> {
-    server_infra::setup_server_infrastructure().await
+async fn setup_server_infrastructure(
+    runtime: &Runtime,
+) -> anyhow::Result<server_infra::ServerInfrastructure> {
+    server_infra::setup_server_infrastructure(runtime).await
 }
 
 // z32_encode removed — now using iroh::PublicKey::to_string() directly for node IDs.
@@ -1961,7 +1963,7 @@ async fn serve_web_capsule(
         None
     };
 
-    let infra = setup_server_infrastructure().await?;
+    let infra = setup_server_infrastructure(&runtime).await?;
     let mut collaboration_service = infra.collaboration_service;
     let mut carrier_service = infra.carrier_service;
     let runtime = Arc::new(runtime);

@@ -1,16 +1,13 @@
 //! An executable pinned by the caller's verified release metadata.
 use sha2::{Digest, Sha256};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{Seek, SeekFrom};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt as _;
 #[cfg(target_os = "linux")]
-use std::os::{
-    fd::{AsRawFd, FromRawFd},
-    unix::fs::FileExt as _,
-};
+use std::os::unix::fs::FileExt as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::unix::fs::PermissionsExt as _;
 use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -29,23 +26,23 @@ pub struct PreparedExecutable {
     /// provider that resolves `current_exe()` after Init still finds itself.
     /// The bridge keeps the lock until it reaps the provider. The lock is
     /// close-on-exec so the provider and its descendants receive no access to it.
-    #[cfg(target_os = "macos")]
-    _private_dir: tempfile::TempDir,
-    #[cfg(target_os = "macos")]
-    _liveness_lock: std::fs::File,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _private_dir: Option<tempfile::TempDir>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _liveness_lock: Option<std::fs::File>,
     exec_path: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const COPY_PREFIX: &str = "elastos-provider-";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const COPY_LOCK: &str = ".copy-live.lock";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn copy_root(data_dir: &Path) -> PathBuf {
     data_dir.join("provider-copies")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn private_copy_root(data_dir: &Path, create: bool) -> Result<Option<PathBuf>, String> {
     if create {
         std::fs::create_dir_all(data_dir)
@@ -94,7 +91,7 @@ fn private_copy_root(data_dir: &Path, create: bool) -> Result<Option<PathBuf>, S
     Ok(Some(root))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn create_copy_lock(directory: &Path) -> Result<std::fs::File, String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -124,7 +121,7 @@ fn create_copy_lock(directory: &Path) -> Result<std::fs::File, String> {
 
 /// Recover only copies whose own lock is free. Commands that start providers
 /// without the Home host lock can still own copies in this directory.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
     let Some(root) = private_copy_root(data_dir, false)? else {
         return Ok(());
@@ -327,6 +324,33 @@ impl CheckedExecutable {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_prepared(
+        file: std::fs::File,
+        private_dir: Option<tempfile::TempDir>,
+        liveness_lock: Option<std::fs::File>,
+    ) -> Result<PreparedExecutable, String> {
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err(format!(
+                "provider executable descriptor cannot be held: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut magic = [0; 2];
+        let read = file
+            .read_at(&mut magic, 0)
+            .map_err(|e| format!("provider executable cannot be read: {e}"))?;
+        Ok(PreparedExecutable {
+            file,
+            script: read == 2 && magic == *b"#!",
+            exec_path: format!("/proc/self/fd/{fd}").into(),
+            _private_dir: private_dir,
+            _liveness_lock: liveness_lock,
+        })
+    }
+
     pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
         if let Some(reason) = &self.refusal {
             return Err(reason.clone());
@@ -359,27 +383,10 @@ impl CheckedExecutable {
             return Err("provider executable differs from verified release checksum".into());
         }
         #[cfg(target_os = "linux")]
-        {
-            // An fd below 3 could be replaced by the child's standard I/O.
-            let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-            if fd < 0 {
-                return Err(format!(
-                    "provider executable descriptor cannot be held: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            let mut magic = [0u8; 2];
-            let read = file
-                .read_at(&mut magic, 0)
-                .map_err(|e| format!("provider executable cannot be read: {e}"))?;
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            Ok(PreparedExecutable {
-                file,
-                script: read == 2 && magic == *b"#!",
-                exec_path: format!("/proc/self/fd/{fd}").into(),
-            })
+        if opened.mode() & 0o100 != 0 {
+            return Self::linux_prepared(file, None, None);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let data_dir = self
                 .home_data_dir
@@ -443,11 +450,18 @@ impl CheckedExecutable {
                     }
                 }
             }
-            Ok(PreparedExecutable {
-                _private_dir: private_dir,
-                _liveness_lock: liveness_lock,
-                exec_path,
-            })
+            #[cfg(target_os = "linux")]
+            {
+                Self::linux_prepared(copy, Some(private_dir), Some(liveness_lock))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Ok(PreparedExecutable {
+                    _private_dir: Some(private_dir),
+                    _liveness_lock: Some(liveness_lock),
+                    exec_path,
+                })
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Err("provider executable execution is unsupported on this OS".into())
@@ -516,7 +530,12 @@ int main(void) {
             .with_home_data_dir(home.path())
             .verify_at_spawn()
             .unwrap();
-        let flags = unsafe { libc::fcntl(prepared._liveness_lock.as_raw_fd(), libc::F_GETFD) };
+        let flags = unsafe {
+            libc::fcntl(
+                prepared._liveness_lock.as_ref().unwrap().as_raw_fd(),
+                libc::F_GETFD,
+            )
+        };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
         let mut child = tokio::process::Command::new(prepared.exec_path())
             .kill_on_drop(true)
@@ -730,5 +749,32 @@ mod symlink_home_tests {
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
         let error = private_copy_root(&link, false).unwrap_err();
         assert!(error.contains("unsafe ownership or permissions"), "{error}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod readonly_linux_tests {
+    use super::*;
+    #[test]
+    fn readonly_staged_executable_uses_locked_executable_copy() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(&slot, bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .verify_at_spawn()
+            .unwrap();
+        assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
+        assert!(prepared._liveness_lock.is_some());
+        let directory = prepared._private_dir.as_ref().unwrap().path().to_path_buf();
+        assert_eq!(directory.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o444);
+        drop(prepared);
+        assert!(!directory.exists());
     }
 }

@@ -52,7 +52,10 @@ pub(super) struct Launched {
     pub omitted_libraries: Vec<String>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
-    #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux")
+    ))]
     pub prepared: super::checked_executable::PreparedExecutable,
 }
 
@@ -191,6 +194,7 @@ fn start_path_allow_os(
             to_child: stdio.to_child,
             from_child: stdio.from_child,
             omitted_libraries,
+            prepared: verified,
         })
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -340,7 +344,7 @@ fn dispatch(
     // then forks. Allocation finishes before the fork. This function adds
     // nothing between fork and exec.
     let args: &[&std::ffi::CStr] = &[];
-    let pid = failure_record::start(
+    let (pid, prepared) = failure_record::start(
         provider,
         admitted,
         checked,
@@ -360,6 +364,7 @@ fn dispatch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+        prepared,
     })
 }
 

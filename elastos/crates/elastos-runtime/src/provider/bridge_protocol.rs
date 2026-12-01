@@ -148,3 +148,50 @@ impl std::fmt::Display for BridgeError {
 }
 
 impl std::error::Error for BridgeError {}
+
+/// Each scheme has one process-lifetime allocation; exhausted capacity refuses a claim.
+pub(super) fn intern_scheme(scheme: String) -> &'static str {
+    static SCHEMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::OnceLock::new();
+    let mut schemes = SCHEMES
+        .get_or_init(Default::default)
+        .lock()
+        .expect("scheme interner lock");
+    if let Some(existing) = schemes.get(scheme.as_str()) {
+        return existing;
+    }
+    if schemes.len() == 256 {
+        return "";
+    }
+    let scheme = Box::leak(scheme.into_boxed_str());
+    schemes.insert(scheme);
+    scheme
+}
+
+#[cfg(test)]
+mod scheme_tests {
+    use super::*;
+    #[test]
+    fn schemes_are_reused_and_bounded() {
+        const MARKER: &str = "ELASTOS_INTERNER_LIMIT_TEST";
+        if std::env::var_os(MARKER).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::bridge_protocol::scheme_tests::schemes_are_reused_and_bounded",
+                ])
+                .env(MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let first = intern_scheme("example".into());
+        assert!(std::ptr::eq(first, intern_scheme("example".into())));
+        for index in 1..256 {
+            assert!(!intern_scheme(format!("fixture-{index}")).is_empty());
+        }
+        assert!(intern_scheme("over-capacity".into()).is_empty());
+        assert!(std::ptr::eq(first, intern_scheme("example".into())));
+    }
+}

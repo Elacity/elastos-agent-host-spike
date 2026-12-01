@@ -160,6 +160,26 @@ pub async fn run_capsule(
 pub async fn run_bundle(cid: &str) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let runtime = crate::create_runtime(data_dir.join("storage")).await?;
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    match elastos_server::provider_install::start_approved_provider_bundle(
+        &runtime, &registry, &data_dir, cid,
+    )
+    .await
+    {
+        Ok(()) => {
+            println!("{}", serde_json::json!({"cid": cid, "started": "provider"}));
+            let signal = tokio::signal::ctrl_c().await;
+            elastos_server::provider_install::stop_approved_provider_bundle(
+                &runtime, &registry, cid,
+            )
+            .await?;
+            signal?;
+            return Ok(());
+        }
+        Err(error)
+            if error.is::<elastos_server::provider_install::ProviderBundleKindMismatch>() => {}
+        Err(error) => return Err(error),
+    }
     let (handle, accepted) = runtime
         .run_by_bundle(&data_dir, cid, Vec::new(), None)
         .await?;
