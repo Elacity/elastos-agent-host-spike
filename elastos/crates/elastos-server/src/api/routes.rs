@@ -4833,10 +4833,16 @@ pub(crate) mod tests {
             return;
         }
         let home = ProbeLaunch::new(&["a"]).await;
+        let early = home.runtime.arm_watch_pause_for_test("sees-stop");
         let (spin_dir, spin_cid) = home.spin_host();
         let spinning = home.create_agent_for_host("no-reason", &spin_cid);
         let run = home.launch_from(&spin_dir, &spinning).await.unwrap().0;
         assert_eq!(run.status, "starting");
+        tokio::time::timeout(std::time::Duration::from_secs(10), early.entered.notified())
+            .await
+            .expect("the watcher pauses before copying the stop-target budget");
+        home.runtime.prepare_stop_target_for_test(&run.id).await;
+        drop(early);
         home.wait_running(&run.id).await;
 
         let (status, _) = stop_route(&home, &run.id, None).await;
@@ -4846,11 +4852,11 @@ pub(crate) mod tests {
         assert_eq!(entry.cause.as_deref(), Some("stopped: user"));
     }
 
-    /// The worker exhausts its fuel before the bodyless stop commits. The
-    /// watcher must join that stop's result before it records the ending.
+    /// The worker exits before any stop intent. A delayed watcher keeps the
+    /// fuel failure even when the user stop commits before the end is stored.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_bodyless_stop_after_fuel_exit_records_the_user_reason() {
+    async fn a_bodyless_stop_after_fuel_exit_keeps_the_failure() {
         if crate::agents::require_build().is_err() {
             return;
         }
@@ -4879,6 +4885,108 @@ pub(crate) mod tests {
             .expect("the provider accepts the stop before its reason is committed");
         assert!(home.runtime.requested_stop_for_test(&run.id).is_none());
         outcome.release.notify_one();
+        commit.release();
+        let (status, body) = stop.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let end = home.wait_ended(&run.id).await;
+        assert_eq!(end.status, "failed", "{end:?}");
+        assert!(end.cause.as_deref().unwrap().contains("fuel-exhausted"));
+        assert!(matches!(
+            stops_of(&home, &run.id).as_slice(),
+            [elastos_runtime::primitives::audit::StopReason::Error(_)]
+        ));
+    }
+
+    /// Force intent -> engine fuel exit -> provider success -> reason commit.
+    /// This covers a limit winning the engine stop-flag race, independently
+    /// of scheduler speed or the spin fixture's small default fuel budget.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bodyless_stop_intent_before_fuel_exit_keeps_the_user_reason() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&["a"]).await);
+        let early = home.runtime.arm_watch_pause_for_test("sees-stop");
+        let outcome = home.runtime.arm_watch_pause_for_test("outcome-ready");
+        let (dir, cid) = home.spin_host();
+        let agent = home.create_agent_for_host("intent-before-fuel", &cid);
+        let run = home.launch_from(&dir, &agent).await.unwrap().0;
+        tokio::time::timeout(std::time::Duration::from_secs(10), early.entered.notified())
+            .await
+            .expect("watcher before start");
+        let provider = home.runtime.arm_provider_stop_hold(&run.id);
+        let stopping = Arc::clone(&home);
+        let id = run.id.clone();
+        let stop = tokio::spawn(async move { stop_route(&stopping, &id, None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), provider.entered())
+            .await
+            .expect("intent is recorded before the worker runs");
+        drop(early);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            outcome.entered.notified(),
+        )
+        .await
+        .expect("the engine exhausts its fuel after the intent");
+        assert_eq!(home.runtime.component_status_for_test(&run.id).await, None);
+        assert!(home.runtime.requested_stop_for_test(&run.id).is_none());
+        let commit = home.runtime.arm_pre_commit_stop_gate(&run.id);
+        provider.release_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), commit.entered())
+            .await
+            .expect("provider success before commit");
+        drop(outcome);
+        home.runtime.wait_for_stop_ticket_for_test(&run.id).await;
+        commit.release();
+        let (status, body) = stop.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let end = home.wait_ended(&run.id).await;
+        assert_eq!(end.status, "stopped", "{end:?}");
+        assert_eq!(end.cause.as_deref(), Some("stopped: user"));
+        assert!(matches!(
+            stops_of(&home, &run.id).as_slice(),
+            [elastos_runtime::primitives::audit::StopReason::Requested]
+        ));
+    }
+
+    /// Stop raises the engine flag, the worker exits, and only then the stop
+    /// commits its reason. The watcher joins the ticket across that window.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bodyless_stop_exit_before_commit_keeps_the_user_reason() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&["a"]).await);
+        let early = home.runtime.arm_watch_pause_for_test("sees-stop");
+        let outcome = home.runtime.arm_watch_pause_for_test("outcome-ready");
+        let (dir, cid) = home.spin_host();
+        let agent = home.create_agent_for_host("stop-before-exit", &cid);
+        let run = home.launch_from(&dir, &agent).await.unwrap().0;
+        tokio::time::timeout(std::time::Duration::from_secs(10), early.entered.notified())
+            .await
+            .expect("watcher before start");
+        home.runtime.prepare_stop_target_for_test(&run.id).await;
+        drop(early);
+        home.wait_running(&run.id).await;
+        let commit = home.runtime.arm_pre_commit_stop_gate(&run.id);
+        let stopping = Arc::clone(&home);
+        let id = run.id.clone();
+        let stop = tokio::spawn(async move { stop_route(&stopping, &id, None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), commit.entered())
+            .await
+            .expect("provider stop precedes commit");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            outcome.entered.notified(),
+        )
+        .await
+        .expect("the worker exits while the reason is uncommitted");
+        assert!(home.runtime.requested_stop_for_test(&run.id).is_none());
+        assert_eq!(home.runtime.component_status_for_test(&run.id).await, None);
+        drop(outcome);
+        home.runtime.wait_for_stop_ticket_for_test(&run.id).await;
         commit.release();
         let (status, body) = stop.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");

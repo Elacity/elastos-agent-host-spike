@@ -1061,7 +1061,6 @@ struct StopCalls {
     cause: Option<String>,
     open: HashSet<u64>,
     committed: u64,
-    next: u64,
 }
 
 /// One activation's stop. The cause and the flag are written on commit.
@@ -1069,6 +1068,7 @@ struct StopCalls {
 struct ActivationStop {
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
+    order: Arc<elastos_compute::providers::ActivationOrder>,
     settled: tokio::sync::Notify,
     /// The Home this activation ran on, so its stop wakes only that Home's
     /// parked plan waits. `None` for a stop that cannot name its Home.
@@ -1083,8 +1083,8 @@ impl ActivationStop {
                 cause: None,
                 open: HashSet::new(),
                 committed: 0,
-                next: 0,
             }),
+            order: Arc::default(),
             settled: tokio::sync::Notify::new(),
             data_dir,
         }
@@ -1092,8 +1092,12 @@ impl ActivationStop {
 
     fn open_id(&self) -> u64 {
         let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
-        let id = fresh_id(calls.next, |id| calls.open.contains(&id));
-        calls.next = id.wrapping_add(1);
+        let id = loop {
+            let candidate = self.order.stop_intent();
+            if !calls.open.contains(&candidate) {
+                break candidate;
+            }
+        };
         calls.open.insert(id);
         id
     }
@@ -1105,15 +1109,17 @@ impl ActivationStop {
             if !calls.open.remove(&id) {
                 return;
             }
-            calls
-                .cause
-                .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
+            if self.order.precedes_exit(id) {
+                calls
+                    .cause
+                    .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
+            }
             calls.committed = calls.committed.saturating_add(1);
             self.flag.requested.store(true, Ordering::Release);
             calls.open.is_empty()
         };
         crate::resource_bridge::notify_plan_waiters(self.data_dir.as_deref());
-        if quiet {
+        if quiet || self.cause().is_some() {
             self.settled.notify_one();
         }
     }
@@ -1799,11 +1805,11 @@ impl ActivationContextHeld {
         self.stop.cause()
     }
 
-    // A stop-related exit joins every open caller: successful calls commit
-    // their cause, and failed or dropped calls withdraw their ticket. A
-    // scheduler delay cannot turn the stop's exit into a guest failure.
+    // Join an open stop until its first cause commits, all tickets withdraw,
+    // or the bounded cleanup window expires.
     async fn wait_for_open_stops(&self, stop_related: bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let bound = std::time::Duration::from_secs(if stop_related { 40 } else { 2 });
+        let deadline = tokio::time::Instant::now() + bound;
         #[cfg(test)]
         let started = std::time::Instant::now();
         #[cfg(test)]
@@ -1811,15 +1817,15 @@ impl ActivationContextHeld {
         loop {
             let notified = self.stop.settled.notified();
             let open = self.stop.any_open();
-            if !open {
+            if !open || self.stop.cause().is_some() {
                 #[cfg(test)]
                 if parked {
                     note_stop_ticket_wait_done(&self.id.0, started.elapsed());
                 }
                 return;
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if !stop_related && left.is_zero() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
                 #[cfg(test)]
                 note_stop_ticket_wait_done(&self.id.0, started.elapsed());
                 return;
@@ -1829,9 +1835,7 @@ impl ActivationContextHeld {
                 parked = true;
                 note_stop_ticket_wait(&self.id.0);
             }
-            if stop_related {
-                notified.await;
-            } else if tokio::time::timeout(left, notified).await.is_err() {
+            if tokio::time::timeout(left, notified).await.is_err() {
                 #[cfg(test)]
                 note_stop_ticket_wait_done(&self.id.0, started.elapsed());
                 return;
@@ -3648,6 +3652,28 @@ impl Runtime {
         arm_watch_pause(&self.plant_key(), point)
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) async fn prepare_stop_target_for_test(&self, id: &str) {
+        assert!(
+            self.component_provider
+                .as_ref()
+                .unwrap()
+                .prepare_stop_target_for_test(&elastos_common::CapsuleId(id.into()), false)
+                .await
+        );
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wait_for_stop_ticket_for_test(&self, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !stop_ticket_wait_noted(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher joins the uncommitted stop ticket");
+    }
+
     /// Pauses this session's provider stop after the reason is staged.
     #[cfg(all(test, unix))]
     pub(crate) fn arm_provider_stop_hold(&self, session_id: &str) -> ProviderStopPause {
@@ -5288,6 +5314,9 @@ impl Runtime {
                     }
                 }
             }
+            component
+                .set_activation_order(&handle.id, Arc::clone(&held.stop.order))
+                .await;
             let outcome = match component.start_resident(&handle).await {
                 Ok(mut activation) => {
                     // Only the compute worker's `started` moves the entry from
@@ -5301,12 +5330,10 @@ impl Runtime {
                 }
                 Err(err) => Err(err),
             };
+            held.stop.order.observe_exit();
             #[cfg(all(test, unix))]
             pause_watch(&held.plant_key, "outcome-ready").await;
-            let limit_ending = match &outcome {
-                Ok(outcome) => outcome.is_runtime_limit(),
-                Err(error) => ActivationOutcome::Trapped(error.to_string()).is_runtime_limit(),
-            };
+            let limit_ending = held.stop.order.ended_by_runtime_limit();
             let stop_related = limit_ending
                 || matches!(&outcome, Ok(ActivationOutcome::Stopped))
                 || outcome.as_ref().is_err_and(start_ended_by_stop);
@@ -5319,12 +5346,14 @@ impl Runtime {
                 // A Runtime limit can win the worker's race with its stop
                 // flag. An accepted stop owns that ending as well as a
                 // bridge cancellation; a guest error keeps its own cause.
-                Ok(ActivationOutcome::Trapped(message)) => match held.requested_stop() {
-                    Some(cause) if held.stop_cancelled_guest() || limit_ending => {
-                        (CAPSULE_STOPPED, cause)
+                Ok(ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message)) => {
+                    match held.requested_stop() {
+                        Some(cause) if held.stop_cancelled_guest() || limit_ending => {
+                            (CAPSULE_STOPPED, cause)
+                        }
+                        _ => (CAPSULE_FAILED, message),
                     }
-                    _ => (CAPSULE_FAILED, message),
-                },
+                }
                 Ok(ActivationOutcome::Stopped) => (
                     CAPSULE_STOPPED,
                     held.requested_stop()
@@ -6136,7 +6165,6 @@ pub(crate) mod tests {
         let stop = ActivationStop::new(Some(std::path::PathBuf::from("/plan-wait-unit-test")));
         {
             let mut calls = stop.calls.lock().unwrap_or_else(|err| err.into_inner());
-            calls.next = 0;
             calls.open.insert(0);
             calls.open.insert(1);
         }
@@ -7016,6 +7044,69 @@ pub(crate) mod tests {
             assert!(runtime.get_capsule(&id).await.unwrap().ended_at.is_none());
             held.end_instance(CAPSULE_STOPPED, "test cleanup").await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routes_stop_ticket_wait_is_bounded_and_first_commit_releases_it() {
+        for commit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (runtime, component) = retention_runtime(&dir).await;
+            let (held, _) = retained_activation(&runtime, component, "bounded-stop").await;
+            let first = OpenStop::stage(&held.stop, "user");
+            let second = OpenStop::stage(&held.stop, "other");
+            let waiting = held.wait_for_open_stops(true);
+            tokio::pin!(waiting);
+            use std::future::Future;
+            use std::task::Poll;
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            if commit {
+                first.commit();
+            } else {
+                tokio::time::advance(std::time::Duration::from_secs(41)).await;
+                drop(first);
+            }
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                    .await
+                    .is_ready(),
+                "first commit or the 40 s cleanup bound releases an open second ticket"
+            );
+            drop(second);
+        }
+    }
+
+    #[test]
+    fn routes_stop_intent_and_exit_share_one_order() {
+        for exit_first in [false, true] {
+            let stop = Arc::new(ActivationStop::new(None));
+            if exit_first {
+                stop.order.observe_exit();
+            }
+            let ticket = OpenStop::stage(&stop, "user");
+            stop.order.observe_exit();
+            ticket.commit();
+            assert_eq!(
+                stop.cause().as_deref(),
+                (!exit_first).then_some("stopped: user")
+            );
+        }
+    }
+
+    #[test]
+    fn routes_withdrawn_stop_cannot_authorize_a_late_stop() {
+        let stop = Arc::new(ActivationStop::new(None));
+        let withdrawn = OpenStop::stage(&stop, "withdrawn");
+        stop.order.observe_exit();
+        drop(withdrawn);
+        OpenStop::stage(&stop, "late").commit();
+        assert!(
+            stop.cause().is_none(),
+            "only an accepted pre-exit intent can own the end"
+        );
     }
 
     /// The instant the end recorded, read from the registry map itself: a
