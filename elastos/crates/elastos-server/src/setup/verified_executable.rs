@@ -279,8 +279,12 @@ mod tests {
     /// Reaping is best-effort and concurrent: every `hold` and every test
     /// sweep walks the shared temp directory, so another reaper may hold the
     /// copy's lock and sit between acquiring it and removing the directory
-    /// when this test's own sweep finds the lock contended. Wait bounded for
-    /// that removal to land instead of assuming this process did the reaping.
+    /// when this test's own sweep finds the lock contended. A sibling test's
+    /// forked child can also inherit that lock until it execs, so a sweep may
+    /// skip a copy whose lock is already free in this process. Wait bounded
+    /// for the removal to land instead of assuming this process did the
+    /// reaping, re-running the sweep each poll so the copy is reaped once the
+    /// inherited lock is gone.
     fn wait_until_reaped(path: &Path, message: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while path.exists() {
@@ -289,7 +293,8 @@ mod tests {
                 "{message}: {} still present after 10s",
                 path.display()
             );
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            reap_dead_exec_copies();
         }
     }
 
