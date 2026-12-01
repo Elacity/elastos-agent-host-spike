@@ -1669,6 +1669,13 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertEqual(refused.returncode, 19)
                     self.assertEqual(refused.stdout, "")
 
+    def test_lab_standin_runs_componentize_unit_tests_and_formatting(self):
+        step, = [step for step in steps("lab-standin")
+                 if step.startswith("name: componentize unit tests and formatting\n")]
+        self.assertIn("cargo test --locked --manifest-path elastos/tools/componentize/Cargo.toml\n", step)
+        self.assertIn("cargo fmt --manifest-path elastos/tools/componentize/Cargo.toml -- --check", step)
+        self.assertNotIn("working-directory:", step)
+
     def test_component_build_and_componentizer_share_the_job_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
