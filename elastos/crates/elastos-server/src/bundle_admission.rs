@@ -673,15 +673,15 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     // Whatever is neither is held to the program contract.
     let kind = if native_provider {
         let provides = manifest.provides.as_deref().unwrap_or_default();
-        if !provides.starts_with("elastos://") || (covers(provides, "a") && covers(provides, "b")) {
+        if !provides_names_a_scoped_resource(provides)
+            || (covers(provides, "a") && covers(provides, "b"))
+        {
             return Err(invalid(format!(
                 "provides {provides:?} must name a scoped elastos resource"
             )));
         }
         for ask in &manifest.asks {
-            if is_system_only_backend_resource(&ask.resource)
-                || is_runtime_system_service_resource(&ask.resource)
-            {
+            if ask_reaches_a_runtime_resource(&ask.resource) {
                 return Err(invalid(format!(
                     "provider ask {:?} belongs to the Runtime",
                     ask.resource
@@ -760,6 +760,75 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     })
 }
 
+/// The path rules of `ResourceId::normalize` (elastos-runtime
+/// `capability/token.rs`): after the scheme, drop empty and `.` segments, so
+/// the Runtime-resource checks read the name the bridge reads, not the
+/// spelling a manifest wrote. A `..` segment stays: the Runtime's own
+/// matcher keeps it too, and it covers no Runtime-owned name.
+fn normalize_resource_path(resource: &str) -> String {
+    match resource.find("://") {
+        Some(scheme_end) => {
+            let (scheme, rest) = resource.split_at(scheme_end + 3);
+            let segments: Vec<&str> = rest
+                .split('/')
+                .filter(|segment| !segment.is_empty() && *segment != ".")
+                .collect();
+            format!("{scheme}{}", segments.join("/"))
+        }
+        None => resource.to_string(),
+    }
+}
+
+/// Names the Runtime keeps for itself: the backend scheme roots behind
+/// `is_system_only_backend_resource` and the system-service root behind
+/// `is_runtime_system_service_resource`. A provider ask may reach none of
+/// them, by name or through a wildcard.
+const RUNTIME_OWNED_RESOURCES: [&str; 10] = [
+    "elastos://elacity",
+    "elastos://elacity-sdk",
+    "elastos://exit",
+    "elastos://net",
+    "elastos://gateway",
+    "elastos://ipfs",
+    "elastos://ipfs-cluster",
+    "elastos://ipfs-provider",
+    "elastos://kubo",
+    "localhost://ElastOS/SystemServices",
+];
+
+/// Whether a provider ask reaches a Runtime-owned resource. The normalized
+/// name is judged by the same predicates the Runtime applies to a
+/// capability, and a trailing `/*` is judged by the Runtime's own matcher
+/// against every owned name, so `localhost://ElastOS/*` is refused because
+/// it covers `localhost://ElastOS/SystemServices/x`.
+fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
+    let normalized = normalize_resource_path(resource);
+    if is_system_only_backend_resource(&normalized)
+        || is_runtime_system_service_resource(&normalized)
+    {
+        return true;
+    }
+    normalized.ends_with("/*")
+        && RUNTIME_OWNED_RESOURCES
+            .iter()
+            .any(|owned| ResourceId::new(*owned).matches(&ResourceId::new(&normalized)))
+}
+
+/// Whether a provider claim names one scoped `elastos://` resource: a first
+/// segment that names something, with no traversal, whitespace or control
+/// spelling anywhere in the claim.
+fn provides_names_a_scoped_resource(provides: &str) -> bool {
+    let Some(rest) = provides.strip_prefix("elastos://") else {
+        return false;
+    };
+    let first = rest.split('/').next().unwrap_or_default();
+    !first.is_empty()
+        && !matches!(first, "." | ".." | "*")
+        && rest.split('/').all(|segment| segment != "..")
+        && !rest
+            .chars()
+            .any(|char| char.is_whitespace() || char.is_control())
+}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

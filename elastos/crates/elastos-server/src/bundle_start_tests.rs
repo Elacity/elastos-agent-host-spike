@@ -5156,7 +5156,15 @@ async fn provider_admission_refuses_unsafe_surfaces() {
             key.to_string(),
         ));
     }
-    for provides in ["elastos://*", "localhost://foo/*"] {
+    for provides in [
+        "elastos://*",
+        "localhost://foo/*",
+        "elastos://",
+        "elastos:///",
+        "elastos://.",
+        "elastos://..",
+        "elastos://../*",
+    ] {
         let mut json = provider_manifest();
         json["provides"] = provides.into();
         rows.push((
@@ -5166,18 +5174,19 @@ async fn provider_admission_refuses_unsafe_surfaces() {
             "provides".into(),
         ));
     }
-    for resource in [
-        "elastos://*",
-        "elastos://net/*",
-        "localhost://ElastOS/SystemServices/Example/*",
+    for (resource, code) in [
+        ("elastos://*", "bundle_ask_too_wide"),
+        ("elastos://net/*", "bundle_manifest_invalid"),
+        ("elastos:///net/*", "bundle_manifest_invalid"),
+        ("elastos://./net/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS//SystemServices/Example/*",
+            "bundle_manifest_invalid",
+        ),
+        ("localhost://ElastOS/*", "bundle_manifest_invalid"),
     ] {
         let mut json = provider_manifest();
         json["asks"][0]["resource"] = resource.into();
-        let code = if resource == "elastos://*" {
-            "bundle_ask_too_wide"
-        } else {
-            "bundle_manifest_invalid"
-        };
         rows.push((resource.into(), json, code, resource.into()));
     }
     let mut wasm = provider_manifest();
@@ -5218,6 +5227,14 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         assert_eq!(refusal.code(), code, "{name}: {refusal}");
         assert!(refusal.to_string().contains(&detail), "{name}: {refusal}");
     }
+    // The guards refuse the spellings above and still admit a scoped
+    // provider: one legitimate provides and one legitimate ask.
+    let mut scoped = provider_manifest();
+    scoped["provides"] = "elastos://example/sub/*".into();
+    scoped["asks"][0]["resource"] = "localhost://Users/self/Documents/photos/*".into();
+    let folder = home.bundle("scoped", &scoped.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
     let mut invalid = provider_manifest();
     invalid["authority"]["reason"] = "".into();
     let folder = home.bundle("invalid-authority", &invalid.to_string(), b"native fixture");
