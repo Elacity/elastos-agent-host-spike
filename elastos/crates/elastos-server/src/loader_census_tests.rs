@@ -1454,8 +1454,8 @@ fn binds() -> Vec<Bind> {
     let mut binds = Vec::new();
     for row in rows() {
         if row.checks == "CID+DID+closure" && row.function != "run_signer" {
-            let install = [
-                "verify_agent_host",
+            let agent_host = ["verify_agent_host"];
+            let release_artifact = [
                 "ensure_home_target_package",
                 "ensure_capsule_component_for_home_launch",
                 "ensure_component_capsule_metadata",
@@ -1463,8 +1463,10 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if install.contains(&row.function) {
+            let needle = if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
+            } else if release_artifact.contains(&row.function) {
+                "verify_release_artifact_closure_async("
             } else {
                 ".admit_closure_member(data_dir, &pinned"
             };
@@ -1582,15 +1584,16 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let start_pin = ".admit_closure_member(data_dir, &pinned";
     let install_pin = "verify_bundle_closure(";
+    let release_pin = "verify_release_artifact_closure_async(";
+    let is_closure = |bind: &Bind| {
+        bind.needle == start_pin || bind.needle == install_pin || bind.needle == release_pin
+    };
     let binds = binds();
-    let closure = binds
-        .iter()
-        .filter(|bind| bind.needle == start_pin || bind.needle == install_pin)
-        .count();
+    let closure = binds.iter().filter(|bind| is_closure(bind)).count();
     assert_eq!(closure, 14, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
-        .filter(|bind| bind.needle == start_pin || bind.needle == install_pin)
+        .filter(|bind| is_closure(bind))
         .map(|bind| (bind.file, bind.function, bind.call.as_str()))
         .collect();
     assert_eq!(

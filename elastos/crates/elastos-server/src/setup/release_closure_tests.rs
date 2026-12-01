@@ -2491,3 +2491,114 @@ pub(super) mod transport {
         .await
     }
 }
+
+/// Real release kubo linux-amd64 archive size: 52,978,320 bytes, SHA-256
+/// 613ffd6ded6bf466e87cee4ccaea03ccb0eeac4502f626aaddbaf1d471c27ae6.
+/// The installed components manifest supplies this fixture's declared size.
+/// The payload exceeds 64 MiB, as does the failing source-home kubo binary.
+#[tokio::test]
+async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() {
+    const KUBO_ARCHIVE_BYTES: usize = 52_978_320;
+    let payload = vec![b'k'; 101_000_000];
+    let mut archive = pack_manifest(
+        &closure_manifest("large-tool", &[]),
+        &[("payload.bin", &payload)],
+    );
+    // Include padding after the gzip member in the signed checksum and
+    // declared size, without downloading a platform executable.
+    assert!(archive.len() < KUBO_ARCHIVE_BYTES);
+    archive.resize(KUBO_ARCHIVE_BYTES, 0);
+    let root = pack_manifest(
+        &closure_manifest("root", &["large-tool"]),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, served) = signed_closure_fixture(
+        &[
+            ("large-tool".into(), archive.clone()),
+            ("root".into(), root.clone()),
+        ],
+        &[],
+        &[],
+    );
+    let row = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("large-tool", false)
+        .unwrap();
+    assert_eq!(row.info().size, Some(KUBO_ARCHIVE_BYTES as u64));
+    let mut wrong_size = row.info().clone();
+    wrong_size.size = Some(KUBO_ARCHIVE_BYTES as u64 + 1);
+    assert!(verify_release_bytes("large-tool", &archive, &wrong_size).is_err());
+    let root_row = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let root_row = admission.row("root", root_row.info()).unwrap();
+    let fetch = fixture_fetch(served);
+    extract_release_tarball(
+        &home.data,
+        &home.data,
+        &root,
+        &home.data.join("capsules/root"),
+        &root_row,
+        Some(&fetch),
+    )
+    .await
+    .unwrap();
+    let dest = home.data.join("capsules/large-tool");
+    assert_eq!(
+        fs::metadata(dest.join("payload.bin")).unwrap().len(),
+        payload.len() as u64
+    );
+    verify_installed_release_capsule(&home.data, "large-tool", &dest).unwrap();
+    verify_installed_launch_closure(&home.data, "root")
+        .await
+        .unwrap();
+    // Receipt names permit regular metadata files, not hidden payload trees.
+    let marker = dest.join(".elastos-artifact-sha256");
+    if marker.exists() {
+        fs::remove_file(&marker).unwrap();
+    }
+    fs::create_dir(&marker).unwrap();
+    fs::write(marker.join("hidden"), b"unexpected payload").unwrap();
+    assert!(verify_installed_release_capsule(&home.data, "large-tool", &dest).is_err());
+    fs::remove_dir_all(marker).unwrap();
+    // Equal-length installed tampering is still detected by the archive check.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(dest.join("payload.bin"))
+        .unwrap();
+    file.write_all(b"x").unwrap();
+    assert!(verify_installed_release_capsule(&home.data, "large-tool", &dest).is_err());
+}
+
+#[tokio::test]
+async fn a_signed_archive_over_the_bundle_budget_uses_its_declared_size() {
+    let mut archive = pack_manifest(
+        &closure_manifest("large-archive", &[]),
+        &[("payload.bin", b"tool")],
+    );
+    archive.resize(
+        crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes as usize + 1,
+        0,
+    );
+    let (home, admission, _) =
+        signed_closure_fixture(&[("large-archive".into(), archive.clone())], &[], &[]);
+    let row = install_row(&home, &admission, "large-archive", &archive, false).await;
+    // An explicit bundle CID still walks the unpacked files. Padding in its
+    // signed archive belongs to archive admission, not the file-byte walk.
+    let opened = crate::release_closure::Session::new(&home.data, None)
+        .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+        .await
+        .unwrap();
+    assert!(opened.report.bytes < crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes);
+    verify_installed_release_capsule(
+        &home.data,
+        "large-archive",
+        &home.data.join("capsules/large-archive"),
+    )
+    .unwrap();
+}

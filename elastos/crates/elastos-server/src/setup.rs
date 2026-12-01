@@ -2045,7 +2045,7 @@ pub(crate) fn verify_installed_release_capsule(
         }
         futures_lite::future::block_on(
             crate::release_closure::Session::new(data_dir, None)
-                .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
+                .open_artifact(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
         )?;
         return Ok(());
     }
@@ -4577,13 +4577,13 @@ fn signed_archive_requirements(
         )
     })?;
     let mut bytes = Vec::new();
-    file.take(
-        crate::bundle_admission::BUNDLE_WALK_BUDGET
-            .max_total_bytes
-            .saturating_add(1),
-    )
-    .read_to_end(&mut bytes)
-    .with_context(|| format!("{} signed release archive is unreadable", row.name()))?;
+    let size = row
+        .info()
+        .size
+        .context("signed release archive has no declared size")?;
+    file.take(size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("{} signed release archive is unreadable", row.name()))?;
     verify_release_bytes(row.name(), &bytes, row.info())?;
     let (temp, folder) = crate::release_closure::unpack(&bytes, row)?;
     let manifest = fs::read(folder.join("capsule.json"))
@@ -6003,7 +6003,7 @@ fn installed_bytes_differ(
         };
         let mut session = crate::release_closure::Session::new(data, None);
         futures_lite::future::block_on(
-            session.open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
+            session.open_artifact(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
         )
         .is_err()
     }
@@ -6039,25 +6039,25 @@ async fn judge_installed_closure(
     trust: &elastos_runtime::signature::SignatureVerifier,
 ) -> anyhow::Result<()> {
     let mut session = crate::release_closure::Session::new(store, None);
-    let walked = session
-        .open(row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+    let manifest = session
+        .open_artifact(row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
         .await?;
-    let manifest = walked
-        .bundle
-        .entry(elastos_bundle_identity::MANIFEST_FILE)
-        .ok_or_else(|| {
-            anyhow::anyhow!("{name}: installed bytes differ from the signed release archive")
-        })?
-        .to_vec();
     session.publish()?;
     crate::bundle_admission::judge_release_closure(
-        &walked.bundle.cid().to_string(),
+        row.info()
+            .checksum
+            .as_deref()
+            .context("release archive has no checksum")?,
         name,
         &manifest,
         trust,
         crate::bundle_admission::budget_after(
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
-            &walked.report,
+            &elastos_bundle_identity::WalkReport {
+                entries: 1,
+                bytes: manifest.len() as u64,
+                ..elastos_bundle_identity::WalkReport::default()
+            },
         ),
         store,
         crate::bundle_admission::RequirementRelease::Pins(pins),
@@ -6116,20 +6116,23 @@ pub(crate) fn verify_acquired_capsule_closure(
     };
     let release =
         crate::bundle_admission::RequirementRelease::from_pins(pins.as_deref(), records_absent);
-    futures_lite::future::block_on(verify_release_folder(
-        data_dir,
-        data_dir,
+    crate::bundle_admission::verify_bundle_closure(
         folder,
-        crate::bundle_admission::BUNDLE_WALK_BUDGET,
         &trust,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        Some(data_dir),
         release,
-        None,
-    ))
+    )
+    .map(|_| ())
+    .map_err(|refusal| anyhow::anyhow!("{refusal}"))
 }
 
 /// The one closure check an install makes before it publishes a folder. The
 /// legacy registry unpack uses it too. `store` holds the pinned slots. With
-/// `fetch`, a missing slot is fetched and published for `data_dir`.
+/// `fetch`, a missing slot is fetched and published for `data_dir`. The
+/// artifact's own bytes are admitted by its signed record, so `budget` is not
+/// applied to the artifact's folder; the closure over its requirements runs
+/// under the budget the caller passes.
 #[cfg(unix)]
 async fn verify_release_folder(
     data_dir: &Path,
@@ -6140,20 +6143,16 @@ async fn verify_release_folder(
     release: crate::bundle_admission::RequirementRelease<'_>,
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
-    if fetch.is_some() {
-        crate::bundle_admission::verify_bundle_closure_async(
-            folder,
-            trust,
-            budget,
-            Some(store),
-            release,
-            fetch,
-            Some(data_dir),
-        )
-        .await
-    } else {
-        crate::bundle_admission::verify_bundle_closure(folder, trust, budget, Some(store), release)
-    }
+    crate::bundle_admission::verify_release_artifact_closure_async(
+        folder,
+        trust,
+        budget,
+        store,
+        release,
+        fetch,
+        Some(data_dir),
+    )
+    .await
     .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
     Ok(())
 }
@@ -6236,6 +6235,20 @@ async fn extract_release_tarball(
 ) -> anyhow::Result<()> {
     verify_release_bytes(row.name(), data, row.info())?;
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
+    // Only a pinned artifact with its own declared size uses archive
+    // admission. Legacy inputs keep the file-byte walk before publication.
+    if extracted.is_dir()
+        && extracted.join("capsule.json").try_exists()?
+        && (row.info().size.is_none()
+            || row.info().cid.as_deref().is_none_or(str::is_empty)
+            || row.info().checksum.is_none())
+    {
+        crate::bundle_admission::walk_folder(
+            &extracted,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        )
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+    }
     if extracted.is_dir() {
         if row.pins.is_none() && fetch.is_none() {
             publish_checked_dir(
@@ -13535,8 +13548,104 @@ pub(crate) mod tests {
         let error = publish_checked_dir(&home.data, &folder, &dest, budget).unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("bundle_walk_over_budget"), "{text}");
+        assert!(text.contains("pinned-dep"), "{text}");
         assert!(!dest.exists());
         assert_eq!(tree_snapshot(&home.data), before);
+    }
+
+    /// A legacy archive without a declared size keeps the bundle byte limit.
+    #[test]
+    fn an_artifact_without_a_declared_size_keeps_the_walk_budget() {
+        let data = tempfile::tempdir().unwrap();
+        let payload =
+            vec![0u8; crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes as usize + 1];
+        let bytes = pack_manifest(&home_manifest(), &[("payload.bin", &payload)]);
+        let row = extract_row(&bytes);
+        let dest = data.path().join("capsules/home");
+        let error = extract_from_tarball(data.path(), &bytes, &dest, &row).unwrap_err();
+        assert!(format!("{error:#}").contains("bundle_walk_over_budget"));
+        assert!(!dest.exists());
+    }
+
+    /// A dependency past the walk budget is refused by name through the
+    /// publish path: the record-admitted root leaves the whole budget to its
+    /// closure, and the closure still refuses the oversized member.
+    #[test]
+    fn a_dependency_past_the_walk_budget_is_refused_by_name_through_the_publish_path() {
+        let data = tempfile::tempdir().unwrap();
+        let dep = tempfile::tempdir().unwrap();
+        let folder = dep.path().join("pinned-dep");
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "pinned-dep",
+                "version": "0.1.0",
+                "role": "content",
+                "type": "data",
+                "projections": ["content"],
+                "entrypoint": "payload.bin"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Two files, each under the lab's one-file-root leaf limit, whose
+        // total is one byte past the admission budget. The lab names bytes
+        // with no admission budget, so the test names the dependency the way
+        // the lab does, through the server's own budgeted walk raised past
+        // the byte total; the admission walk below is the check that refuses
+        // the slot under the server's budget.
+        let half = crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes as usize / 2;
+        fs::write(folder.join("payload.bin"), vec![0u8; half]).unwrap();
+        fs::write(folder.join("payload2.bin"), vec![0u8; half + 1]).unwrap();
+        let budget = elastos_bundle_identity::Budget {
+            max_total_bytes: u64::MAX,
+            ..crate::bundle_admission::BUNDLE_WALK_BUDGET
+        };
+        let cid = crate::bundle_admission::walk_folder(&folder, budget)
+            .unwrap()
+            .bundle
+            .cid()
+            .to_string();
+        let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
+        copy_dir_recursive(
+            &folder,
+            &crate::bundle_admission::bundle_slot(data.path(), &parsed),
+        )
+        .unwrap();
+        fs::write(
+            crate::bundle_admission::bundle_signature_path(data.path(), &parsed),
+            crate::bundle_admission::tests::signed(&cid, &crate::bundle_admission::tests::key(71)),
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("pkg");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("payload.bin"), b"root").unwrap();
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "root",
+                "version": "0.1.0",
+                "role": "content",
+                "type": "data",
+                "projections": ["content"],
+                "entrypoint": "payload.bin",
+                "requires": [{"name": "pinned-dep", "kind": "capsule", "cid": cid}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bytes = pack_tree(&folder, "pkg");
+        let row = extract_row(&bytes);
+        let dest = data.path().join("capsules/home");
+        let error = extract_from_tarball(data.path(), &bytes, &dest, &row).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("bundle_walk_over_budget"), "{text}");
+        assert!(text.contains("pinned-dep"), "{text}");
+        assert!(!dest.exists());
     }
 
     #[test]

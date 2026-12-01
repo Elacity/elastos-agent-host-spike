@@ -74,7 +74,6 @@ const _: () = assert!(
     BUNDLE_WALK_BUDGET.max_total_bytes
         <= elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES
 );
-
 /// The most bundles one start by CID takes in: the one asked for and every
 /// bundle pinned below it, each counted once however many pins reach it.
 pub const CLOSURE_MAX_MEMBERS: usize = 16;
@@ -637,6 +636,62 @@ pub(crate) async fn verify_bundle_closure_async(
     Ok(walked)
 }
 
+/// Check a release artifact's manifest and dependency closure. The caller
+/// verifies the archive against its admitted checksum and declared size.
+/// Only CID bundles enter the file-byte walk; artifact payloads keep their
+/// release identity. The manifest read and dependency traversal stay bounded.
+#[cfg(unix)]
+pub(crate) async fn verify_release_artifact_closure_async(
+    folder: &Path,
+    trust: &SignatureVerifier,
+    budget: Budget,
+    store: &Path,
+    release: RequirementRelease<'_>,
+    fetch: Option<&crate::update::FetchFn>,
+    destination: Option<&Path>,
+) -> Result<(), BundleRefusal> {
+    use sha2::{Digest, Sha256};
+    let manifest_bytes = elastos_common::capsule_manifest_file::read(&folder.join(MANIFEST_FILE))
+        .map_err(|_| walk_refusal(Refusal::NoManifest))?;
+    if budget.max_entries == 0 || manifest_bytes.len() as u64 > budget.max_total_bytes {
+        return Err(walk_refusal(Refusal::OverBudget {
+            limit: "manifest bytes or entries",
+            path: MANIFEST_FILE.to_owned(),
+        }));
+    }
+    let budget = budget_after(
+        budget,
+        &WalkReport {
+            entries: 1,
+            bytes: manifest_bytes.len() as u64,
+            ..WalkReport::default()
+        },
+    );
+    let name = PinnedManifest::parse(&manifest_bytes)
+        .map_err(|error| {
+            walk_refusal(match error {
+                PinnedManifestError::Unparsed(why) => Refusal::ManifestUnparsed(why),
+                PinnedManifestError::Invalid(why) => Refusal::ManifestInvalid(why),
+                PinnedManifestError::Pin { code, requirement } => {
+                    Refusal::PinRefused { code, requirement }
+                }
+            })
+        })?
+        .name()
+        .to_owned();
+    let root_pin = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
+    close_release(
+        (&root_pin, &name, &manifest_bytes),
+        trust,
+        budget,
+        store,
+        release,
+        fetch,
+        destination.unwrap_or(store),
+    )
+    .await
+}
+
 /// Requirements of a root already walked. `budget` is what the root walk left.
 #[cfg(unix)]
 pub(crate) fn judge_release_closure(
@@ -700,6 +755,24 @@ async fn close_release(
             let mut state = state_ref.lock().await;
             let (budget, session) = &mut *state;
             let (walked, member_release) = if let Some(row) = closed.row {
+                // A release checksum names an archive, not a bundle of all
+                // its unpacked files. An explicit bundle CID still requires
+                // the bounded bundle walk and its separate identity check.
+                if closed.bundle_cid.is_none() {
+                    let manifest = session
+                        .open_artifact(&row, *budget)
+                        .await
+                        .map_err(|error| release_refusal(&name, &error))?;
+                    budget.max_entries = budget.max_entries.saturating_sub(1);
+                    budget.max_total_bytes =
+                        budget.max_total_bytes.saturating_sub(manifest.len() as u64);
+                    let parsed = PinnedManifest::parse(&manifest)
+                        .map_err(|error| release_refusal(&name, &anyhow::anyhow!("{error:?}")))?;
+                    if parsed.name() != name {
+                        return Err(BundleRefusal::RequirementMismatch(parsed.name().to_owned()));
+                    }
+                    return requirement_pins(&manifest, release);
+                }
                 let walked = session
                     .open(&row, *budget)
                     .await

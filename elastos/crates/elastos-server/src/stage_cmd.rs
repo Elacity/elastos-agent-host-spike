@@ -754,17 +754,15 @@ mod tests {
         // walks the by-CID slot it accepts.
         assert_eq!(walks, 8, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds every folder walk and both closure verifiers.
-        // Ten of those calls are the product: the verifier and its folder
-        // walk, the release close, the by-CID start, the slot it accepts,
-        // agent admission, the install's fetched and local verifiers, and
-        // the two walks that open a release archive. The legacy registry
-        // unpack reuses the install's local verifier and adds no walk.
+        // The same budget binds all eleven calls: the bundle verifiers,
+        // folder walks, artifact closure, legacy archive root and acquired
+        // capsule checks. Release payload parity streams file digests; an
+        // explicit bundle CID still enters the bounded identity walk.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 10, "the closure walks the server makes");
+        assert_eq!(closure_walks, 11, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,
@@ -775,6 +773,7 @@ mod tests {
             ["walk_", "folder("].concat(),
             ["verify_", "bundle_closure("].concat(),
             ["verify_", "bundle_closure_", "async("].concat(),
+            ["verify_", "release_", "artifact_", "closure_", "async("].concat(),
         ];
         let lines: Vec<&str> = text.lines().collect();
         let test_file = file
