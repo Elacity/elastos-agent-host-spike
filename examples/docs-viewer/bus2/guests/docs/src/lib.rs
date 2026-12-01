@@ -283,9 +283,8 @@ impl Room {
                     }
                 }
                 None => {
-                    // The span or text budget is full. The list still names
-                    // its own limit, and it is not drawn empty.
-                    self.remember("items", left);
+                    // `cut` already queued the span or text limit's note.
+                    // Keep that one notice; the item cap did not stop us.
                     break;
                 }
             }
