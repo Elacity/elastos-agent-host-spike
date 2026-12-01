@@ -1588,6 +1588,7 @@ version = "2.0.1"
 dependencies = [
  "async-trait",
  "elastos-common",
+ "elastos-frame-rules",
  "elastos-guest",
  "serde_json",
  "tokio",
@@ -1612,6 +1613,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "elastos-frame-rules"
+version = "2.0.1"
 
 [[package]]
 name = "elastos-guest"
