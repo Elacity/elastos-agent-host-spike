@@ -15306,11 +15306,14 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
             }
             "principal-mismatch" => {
                 // Person B is a stored Human record, so the issuer resolves
-                // B's root. B's grant carries admin A's passkey binding: only
-                // the route's principal check (proof owner == launch
-                // principal) refuses it. A wallet sign-in binding cannot be
-                // used here: the auth store refuses to store a wallet session,
-                // and refuses to load one whose binding names another account.
+                // B's root. B's grant carries admin A's passkey binding. The
+                // grant issuer refuses it (X34, #1923); a token minted for B's
+                // context with A's binding by the lower-level issuer stands in
+                // for one that got past it, and only the route's principal
+                // check (proof owner == launch principal) refuses that. A
+                // wallet sign-in binding cannot be used here: the auth store
+                // refuses to store a wallet session, and refuses to load one
+                // whose binding names another account.
                 let other = passkey_authority_with_name_role(
                     dir.path(),
                     Some("other"),
@@ -15326,7 +15329,29 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
                 grant.session_id = format!("auth:{}", uuid_like_token());
                 grant.grant_id = format!("grant:{}", uuid_like_token());
                 crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
-                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                let refused =
+                    issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                        .unwrap_err();
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("auth session grant proof binding belongs to another principal"),
+                    "{refused:#}"
+                );
+                let root = crate::auth::ResolvedPrincipalRoot::resolve(
+                    dir.path(),
+                    &crate::api::gateway::gateway_home_token::home_launch_auth_data_dir(dir.path()),
+                    &other.principal_id,
+                )
+                .unwrap();
+                let context = HomeLaunchTokenContext::resolved(
+                    root,
+                    grant.session_id.clone(),
+                    Some(grant.proof_binding_id.clone()),
+                    grant.grant_id.clone(),
+                );
+                assert_eq!(context.principal_id(), other.principal_id);
+                issue_home_launch_token_with_context(dir.path(), SYSTEM_CAPSULE_ID, &context)
                     .unwrap()
             }
             "wrong-app" => authority.home_token,

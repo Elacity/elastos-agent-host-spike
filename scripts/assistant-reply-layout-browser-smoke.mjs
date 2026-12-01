@@ -626,11 +626,15 @@ try {
     });
     await page.mouse.move(x, startY);
     await page.mouse.down();
+    let inDragWait;
     try {
       await page.mouse.move(x, endY, { steps: 14 });
-      // A real upward scroll proves the native thumb took the drag. Keep
-      // the final position and per-frame pull checks even after this event.
-      await frame.waitForFunction(() => window.__nativeDrag.moved, null, { timeout: 5000 });
+      // A real upward scroll during the drag shows the native thumb took it.
+      // The compositor can also apply it only after release, so a miss here
+      // is recorded, not fatal: the post-release wait and the final position
+      // check below decide.
+      inDragWait = await frame.waitForFunction(() => window.__nativeDrag.moved, null, { timeout: 5000 })
+        .then(() => true).catch(error => String(error).slice(0, 60));
     } finally {
       await page.mouse.up();
     }
@@ -645,7 +649,7 @@ try {
     seen.scrollbarDragFromEnd = dragged.fromEnd;
     const dragTrace = await frame.evaluate(() => window.__scrollTrace.slice(-12));
     assert.ok(dragged.fromEnd > 300,
-      `a native zero-gutter scrollbar drag moves the reader: ${JSON.stringify({ ...dragged, dragWait, dragTrace })}`);
+      `a native zero-gutter scrollbar drag moves the reader: ${JSON.stringify({ ...dragged, inDragWait, dragWait, dragTrace })}`);
     for (let i = 0; i < 2; i += 1) await pushChunk();
   }, async () => {
     const gutter = await frame.evaluate(() => {
