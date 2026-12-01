@@ -3272,12 +3272,18 @@ class CliFixtureTests(unittest.TestCase):
         rows = []
         for index, path in enumerate(owned_roots):
             pid = 32000 + index * 2
-            rows.extend(({"pid": pid, "parent": 1, "group": pid, "command": path},
-                         {"pid": pid + 1, "parent": pid, "group": pid, "command": "/usr/bin/owned-child"}))
+            rows.extend(({"pid": pid, "parent": 1, "group": pid, "command": path, "start": f"fixture:{pid}"},
+                         {"pid": pid + 1, "parent": pid, "group": pid, "command": "/usr/bin/owned-child",
+                          "start": f"fixture:{pid + 1}"}))
         expected_pids = {row["pid"] for row in rows}
+        def identity(pid):
+            # The fake census owns birth identities, including removal on exit.
+            return next((dict(row) for row in rows if row["pid"] == pid), None)
         def stop(pid, sig):
             rows[:] = [row for row in rows if row["pid"] != pid]
         with patch.object(observer, "cli_census", side_effect=lambda: list(rows)), \
+             patch.object(observer, "cli_process_identity", side_effect=identity), \
+             patch.object(observer.os, "killpg"), \
              patch.object(observer.os, "kill", side_effect=stop) as pids, patch.object(observer.time, "sleep"):
             cleanup = manager.cleanup()
         self.assertEqual({call.args[0] for call in pids.call_args_list}, expected_pids)
