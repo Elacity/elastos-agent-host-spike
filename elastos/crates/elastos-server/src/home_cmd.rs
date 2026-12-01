@@ -3853,6 +3853,9 @@ pub(crate) mod tests {
                     Err(err) => return Err(err),
                 }
             };
+            // macOS inherits the listener's nonblocking mode. Wait for HTTP
+            // bytes even when accept wins the race with the client's first write.
+            socket.set_nonblocking(false)?;
             let mut request = [0u8; 1024];
             let mut read = 0;
             while !request[..read]
