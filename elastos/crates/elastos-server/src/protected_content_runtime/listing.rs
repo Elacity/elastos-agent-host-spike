@@ -1681,12 +1681,7 @@ pub(super) async fn rebuild_runtime_portable_content(
     };
     if draft_node_bindings_for(item, holds) == DraftNodeBindings::PoolBound {
         return rebuild_non_holder_portable_content(
-            data_dir,
-            registry,
-            package,
-            decoded,
-            now,
-            mode,
+            data_dir, registry, package, decoded, now, mode,
         )
         .await;
     }

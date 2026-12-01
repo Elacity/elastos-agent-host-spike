@@ -1185,7 +1185,10 @@ pub(crate) async fn clear_public_kubo(data_dir: &Path, signal: &KuboSignal) -> R
 /// another platform's state is present; that is refused, evidence kept.
 #[cfg(windows)]
 pub(crate) async fn clear_public_kubo(data_dir: &Path, _signal: &KuboSignal) -> Result<(), String> {
-    match (read_public_coord(data_dir)?, public_repo_lock_holder(data_dir)) {
+    match (
+        read_public_coord(data_dir)?,
+        public_repo_lock_holder(data_dir),
+    ) {
         (None, Ok(None)) => Ok(()),
         _ => Err(WINDOWS_PUBLIC_STORE_REFUSAL.to_string()),
     }

@@ -934,8 +934,13 @@ mod tests {
             provider.requests.lock().await.clone(),
             vec![serde_json::json!({"op": "get_ticket", "shared": true})]
         );
-        let (_, result) =
-            proxy_as_shell("peer", "get_ticket", HeaderMap::new(), r#"{"shared":"yes"}"#).await;
+        let (_, result) = proxy_as_shell(
+            "peer",
+            "get_ticket",
+            HeaderMap::new(),
+            r#"{"shared":"yes"}"#,
+        )
+        .await;
         assert_eq!(
             result.expect_err("only shared: true is accepted").1,
             "private Carrier request is not accepted"

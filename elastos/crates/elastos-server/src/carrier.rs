@@ -14135,10 +14135,15 @@ pub(crate) mod tests {
             network: None,
         };
         for target in ["custody", "custody-pool"] {
-            let response =
-                carrier_provider_invoke_registry(&registry, &invoke(target), &transport, peer, None)
-                    .await
-                    .unwrap();
+            let response = carrier_provider_invoke_registry(
+                &registry,
+                &invoke(target),
+                &transport,
+                peer,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(response["ok"], false, "{target}");
             assert_eq!(response["code"], "unauthorized_provider_target", "{target}");
         }

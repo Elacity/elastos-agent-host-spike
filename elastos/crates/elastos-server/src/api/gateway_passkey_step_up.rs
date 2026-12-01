@@ -834,8 +834,10 @@ fn passkey_for_launch_selected(
                     })
             })
             .ok_or_else(|| anyhow::anyhow!("this account's passkey is unavailable"))?;
-        let chosen =
-            crate::auth::load_principal_for_proof_binding(&auth_data_dir, &chosen.proof_binding_id)?;
+        let chosen = crate::auth::load_principal_for_proof_binding(
+            &auth_data_dir,
+            &chosen.proof_binding_id,
+        )?;
         crate::auth::ensure_proof_binding_not_revoked(&chosen)?;
         anyhow::ensure!(
             chosen.principal_id == launch.context.principal_id()

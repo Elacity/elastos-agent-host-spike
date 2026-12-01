@@ -2139,9 +2139,7 @@ pub(crate) async fn open_runtime_custody_viewer(
         let recipient = prepared.recipient_identity();
         let rights = match runtime_release_wallet_request(
             || runtime_release_v1_rights_request(&buy, recipient, &wallet_invocation, now),
-            |request: &RightsRequestAnyV1| {
-                matches!(request, RightsRequestAnyV1::V1(request) if request.recipient() == recipient)
-            },
+            |request: &RightsRequestAnyV1| matches!(request, RightsRequestAnyV1::V1(request) if request.recipient() == recipient),
             &wallet_invocation,
             Some(bytes),
             now,

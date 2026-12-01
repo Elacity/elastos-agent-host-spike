@@ -322,7 +322,9 @@ async fn run_native_chat_with_runtime(
         for ticket in tickets {
             connect_chat_bootstrap(&client, api, &shell_token, ticket)
                 .await
-                .map_err(|err| anyhow::anyhow!("Chat could not connect through Carrier: {}", err))?;
+                .map_err(|err| {
+                    anyhow::anyhow!("Chat could not connect through Carrier: {}", err)
+                })?;
         }
     }
 

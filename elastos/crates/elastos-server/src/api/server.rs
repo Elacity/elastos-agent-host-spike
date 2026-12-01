@@ -948,18 +948,8 @@ pub(crate) mod tests {
             ("GET", pending_route, "client", StatusCode::FORBIDDEN),
             ("GET", pending_route, "shell", StatusCode::OK),
             ("GET", "/api/capsules", "shell", StatusCode::OK),
-            (
-                "POST",
-                create_session,
-                "nobody",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                "POST",
-                create_session,
-                "shell",
-                StatusCode::NOT_FOUND,
-            ),
+            ("POST", create_session, "nobody", StatusCode::UNAUTHORIZED),
+            ("POST", create_session, "shell", StatusCode::NOT_FOUND),
         ] {
             let mut request = Request::builder().method(method).uri(uri);
             let token = [("shell", &shell.token), ("client", &client.token)];

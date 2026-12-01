@@ -1473,9 +1473,10 @@ fn handle_library_request_in_context(
         ObjectProviderRequest::Roots { principal_id: _ } => {
             Ok(json!({ "roots": library_roots_in_context(data_dir, context)? }))
         }
-        ObjectProviderRequest::PublishProgress { principal_id: _, uri } => {
-            library_publish_progress(data_dir, context.principal_id(), &uri)
-        }
+        ObjectProviderRequest::PublishProgress {
+            principal_id: _,
+            uri,
+        } => library_publish_progress(data_dir, context.principal_id(), &uri),
         ObjectProviderRequest::List {
             principal_id: _,
             uri,

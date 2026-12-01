@@ -2607,7 +2607,9 @@ fn remove_stale_download_progress(directory: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn remove_stale_download_progress(_directory: &Path) -> Result<()> {
-    Err(unsupported_windows("update controller download progress cleanup"))
+    Err(unsupported_windows(
+        "update controller download progress cleanup",
+    ))
 }
 
 #[cfg(unix)]

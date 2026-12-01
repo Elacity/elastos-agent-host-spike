@@ -444,7 +444,7 @@ fn rendezvous_order(seed: [u8; 16], nodes: &[u8]) -> Vec<NodePublicKey> {
             (weight, key)
         })
         .collect::<Vec<_>>();
-    ranked.sort_by(|left, right| right.0.cmp(&left.0));
+    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     ranked.into_iter().map(|(_, key)| key).collect()
 }
 

@@ -25,7 +25,9 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use elastos_runtime::provider::ProviderRegistry;
 #[cfg(unix)]
-use elastos_runtime::provider::{ProviderInvocation, ProviderInvocationTransport, ProviderTransfer};
+use elastos_runtime::provider::{
+    ProviderInvocation, ProviderInvocationTransport, ProviderTransfer,
+};
 
 #[cfg(unix)]
 use crate::server_infra;

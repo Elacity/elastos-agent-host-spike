@@ -597,7 +597,9 @@ async fn load_serve_microvm(
     manifest: elastos_common::CapsuleManifest,
 ) -> anyhow::Result<elastos_compute::CapsuleHandle> {
     check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
-    runtime.check_capsule_signature(&manifest, capsule_dir).await?;
+    runtime
+        .check_capsule_signature(&manifest, capsule_dir)
+        .await?;
     provider
         .load(capsule_dir, manifest)
         .await

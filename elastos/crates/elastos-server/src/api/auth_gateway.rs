@@ -10454,9 +10454,7 @@ mod tests {
                 std::fs::write(&path, b"owner decoy").unwrap();
             }
         }
-        let kit =
-            create_recovery_kit_for_principal(principal_id, &root, 1_800_000_000)
-                .unwrap();
+        let kit = create_recovery_kit_for_principal(principal_id, &root, 1_800_000_000).unwrap();
         let before = sec_kit_snapshot(data_dir);
         let scans = crate::auth::principal_root_scan_probes(data_dir);
         let reads = crate::auth::principal_object_io::reads(data_dir);
@@ -13447,7 +13445,10 @@ mod tests {
             principal_root_recovery_status_for_context(&state, &context).unwrap_err(),
             require_active_principal_for_context(&state, &context).unwrap_err(),
         ] {
-            assert!(err.to_string().contains("requires a human principal"), "{err}");
+            assert!(
+                err.to_string().contains("requires a human principal"),
+                "{err}"
+            );
         }
         assert_eq!(crate::auth::principal_root_scan_probes(temp.path()), scans);
     }

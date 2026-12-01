@@ -2200,11 +2200,9 @@ pub(crate) mod tests {
         let gate = source.find("fn agents_owner(").unwrap();
         let body = &source[gate..gate + source[gate..].find("\n}\n").unwrap()];
         assert!(body.contains("require_passkey_person(proof_binding_id, &principal)?;"));
-        let passkey = crate::auth::load_principal_for_proof_binding(
-            f.data.path(),
-            &f.actor.proof_binding_id,
-        )
-        .unwrap();
+        let passkey =
+            crate::auth::load_principal_for_proof_binding(f.data.path(), &f.actor.proof_binding_id)
+                .unwrap();
         super::require_passkey_person(&f.actor.proof_binding_id, &passkey).unwrap();
     }
 

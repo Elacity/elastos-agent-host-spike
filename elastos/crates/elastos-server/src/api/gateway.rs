@@ -246,10 +246,10 @@ pub(super) use gateway_home_token::issue_home_launch_token_with_context;
 #[cfg(unix)]
 #[cfg(test)]
 pub(super) use gateway_home_token::launch_principal_root;
-#[cfg(all(test, unix))]
-pub(super) use gateway_home_token::sign_direct_launch_for_test;
 #[cfg(test)]
 pub(crate) use gateway_home_token::set_test_home_launch_auth_data_dir;
+#[cfg(all(test, unix))]
+pub(super) use gateway_home_token::sign_direct_launch_for_test;
 pub(super) use gateway_home_token::HomeLaunchTokenContext;
 pub(crate) use gateway_home_token::RuntimeWalletAuthority;
 pub(crate) use gateway_home_token::VerifiedLaunchGrant;
