@@ -4601,11 +4601,15 @@ mod tests {
     /// A stored Human principal, as a real launch stores one, with the context
     /// built from its resolved root.
     fn stored_context(data_dir: &Path) -> HomeLaunchTokenContext {
+        // The grant issuer resolves the principal's stored binding, so the
+        // fixture uses the record's own id instead of a synthetic one.
+        let record =
+            crate::auth::store_test_human_principal(data_dir, "person:reservation-fixture");
         stored_context_for(
             data_dir,
             "person:reservation-fixture",
             "session-1",
-            Some("proof-1"),
+            Some(&record.proof_binding_id),
             "grant-1",
         )
     }

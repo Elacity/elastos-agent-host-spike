@@ -16,7 +16,7 @@ use elastos_storage::providers::LocalFSProvider;
 use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed};
 use crate::bundle_admission::{
     bundle_signature_path, bundle_slot, BundleRefusal, BUNDLE_MANIFEST_KEYS,
-    BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET,
+    BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET, PROVIDER_BUNDLE_MANIFEST_KEYS,
 };
 use crate::runtime::tests::{
     component_manifest_json, component_with_extra_import, quiet_component, BusConformanceProvider,
@@ -1284,9 +1284,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
         "agent",
         "capabilities",
         "permissions",
-        "provides",
         "providers",
-        "authority",
         "interfaces",
         "microvm",
         "viewer",
@@ -1311,6 +1309,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
     fields.sort();
     let mut placed: Vec<String> = BUNDLE_MANIFEST_KEYS
         .iter()
+        .chain(PROVIDER_BUNDLE_MANIFEST_KEYS.iter())
         .chain(refused.iter())
         .map(ToString::to_string)
         .collect();
@@ -5131,4 +5130,388 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
     let seen = home.bridge.provider.requests.lock().await.clone();
     assert_eq!(seen.len(), 1, "the provider sees one read: {seen:?}");
     assert_eq!(seen[0]["op"], "read");
+}
+
+/// A native fixture; its bytes are never a component or a running process.
+fn provider_manifest() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "elastos.capsule/v1", "name": "example-provider", "version": "0.1.0",
+        "role": "provider", "type": "native-provider", "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1", "entrypoint": ENTRYPOINT,
+        "provides": "elastos://example/*",
+        "asks": [{"resource": PROBE, "actions": ["read"]}],
+        "authority": {"reason": "Serve the example fixture", "capabilities": [
+            {"resource": "elastos://example/*", "actions": ["read"], "operations": ["get"]}
+        ], "audit_events": ["example.read"]}
+    })
+}
+
+/// R-provider-shape/projection/inert: admission retains authority, never native bytes.
+#[tokio::test]
+async fn provider_admission_projects_authority_and_root_stays_inert() {
+    use crate::bundle_admission::{admit_bundle_manifest, BundleAuthoritySurface, BundleKind};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let publisher = key(120);
+    let home = Home::trusting(&[&publisher]).await;
+    let json = provider_manifest();
+    let folder = home.bundle("example", &json.to_string(), b"native fixture");
+    let cid = home.stage(&folder, &publisher).await;
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, BundleKind::Provider);
+    assert!(admitted.component.is_empty());
+    assert!(admitted.files.is_empty());
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        admitted.surface,
+        BundleAuthoritySurface {
+            needs: manifest.asks,
+            provides: manifest.provides,
+            authority: manifest.authority,
+        }
+    );
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a provider is not started by its own CID"
+    );
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+
+    let folder = home.bundle(
+        "program-surface",
+        &self::manifest("program-surface"),
+        &quiet_component(),
+    );
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(
+        admitted.surface,
+        BundleAuthoritySurface {
+            needs: Vec::new(),
+            provides: None,
+            authority: None,
+        }
+    );
+}
+
+/// R-provider-trust: even a refused provider field is judged after CID and trust.
+#[tokio::test]
+async fn provider_trust_precedes_manifest_admission() {
+    let publisher = key(121);
+    let stranger = key(122);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut json = provider_manifest();
+    // The empty list survives the typed walk and reaches the key gate.
+    json["capabilities"] = serde_json::json!([]);
+    json["asks"] = serde_json::json!([]);
+    let folder = home.bundle("trust", &json.to_string(), b"native fixture");
+    let cid = home.stage(&folder, &publisher).await;
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::ManifestFieldRefused("capabilities".into())
+    );
+    home.trust(&[&stranger]).await;
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    fs::remove_file(bundle_signature_path(&home.data(), &cid.parse().unwrap())).unwrap();
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::Unsigned
+    );
+    home.overwrite(&cid, ENTRYPOINT, b"changed native fixture");
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().code(),
+        "bundle_cid_mismatch"
+    );
+    assert!(home.calls().is_empty());
+}
+
+/// R-provider-keys/shape: each row names the guard it exercises.
+#[tokio::test]
+async fn provider_admission_refuses_unsafe_surfaces() {
+    use crate::bundle_admission::admit_bundle_manifest;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let home = Home::trusting(&[]).await;
+    let mut rows = Vec::new();
+    for key in [
+        "agent",
+        "capabilities",
+        "permissions",
+        "providers",
+        "interfaces",
+        "microvm",
+        "viewer",
+        "model_content",
+        "signature",
+    ] {
+        let mut json = provider_manifest();
+        // A null optional key survives the typed reader; the key gate owns it.
+        if key == "permissions" {
+            json[key] = serde_json::json!({});
+        } else if key == "capabilities" || key == "interfaces" {
+            json[key] = serde_json::json!([]);
+        } else {
+            json[key] = serde_json::Value::Null;
+        }
+        rows.push((
+            key.to_string(),
+            json,
+            "bundle_manifest_field_refused",
+            key.to_string(),
+        ));
+    }
+    for provides in [
+        "elastos://*",
+        "localhost://foo/*",
+        "elastos://",
+        "elastos:///",
+        "elastos://.",
+        "elastos://..",
+        "elastos://../*",
+        "elastos://?/*",
+        "elastos://#/*",
+        "elastos://net?x/*",
+        "elastos://example/../*",
+        "elastos://example /x",
+        "elastos://example\nx",
+        "elastos://Example/*",
+        "elastos://example.com/*",
+        "elastos://example/sub/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "elastos://%2f/*",
+        "elastos://0a/*",
+        "elastos://-a/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/*",
+    ] {
+        let mut json = provider_manifest();
+        json["provides"] = provides.into();
+        rows.push((
+            provides.into(),
+            json,
+            "bundle_manifest_invalid",
+            "provides".into(),
+        ));
+    }
+    for (resource, code) in [
+        ("elastos://*", "bundle_ask_too_wide"),
+        ("elastos://net/*", "bundle_manifest_invalid"),
+        ("elastos:///net/*", "bundle_manifest_invalid"),
+        ("elastos://./net/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS//SystemServices/Example/*",
+            "bundle_manifest_invalid",
+        ),
+        ("localhost://ElastOS/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS/systemservices/*",
+            "bundle_manifest_invalid",
+        ),
+        ("elastos://NET/*", "bundle_manifest_invalid"),
+    ] {
+        let mut json = provider_manifest();
+        json["asks"][0]["resource"] = resource.into();
+        rows.push((resource.into(), json, code, resource.into()));
+    }
+    for resource in [
+        "elastos://foo/../net/*",
+        "localhost://Public/../ElastOS/*",
+        "localhost://Users/../ElastOS/SystemServices/*",
+        "localhost://ElastOS/%53ystemServices/*",
+        "localhost://ElastOS/SystemServices/*",
+        "localhost://Users/self/Documents/photos/*",
+        "localhost://ElastOS./*",
+        "elastos://%6eet/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "localhost:// ElastOS/*",
+        "localhost:// /ElastOS/SystemServices/Publisher",
+        "localhost://ElastOS ",
+        "localhost:// ElastOS/SystemServices/*",
+        "elastos://net?x",
+        "elastos://net#x",
+        "elastos://net",
+        "elastos://net/http",
+        "localhost://ElastOS",
+        "localhost://ElastOS/SystemServices/Publisher",
+        "localhost://elastos",
+        "localhost://elastos/systemservices/publisher",
+        "localhost://elastos/*",
+        "localhost://elastos/systemservices/*",
+        "elastos://network?x",
+        "elastos://network#x",
+        "elastos://network%2fhttp",
+        "elastos://network:80/*",
+        "elastos://user@network/*",
+        "elastos://[::1]/*",
+        "elastos://network x",
+        "elastos://network\nx",
+        "elastos://network\tx",
+        "elastos://Network/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://network/a*b",
+        "elastos://network/*/x",
+        "elastos://network/**",
+        "elastos://network/*/*",
+        "elastos://network/",
+        "elastos://network/.",
+        "localhost://users/",
+        "localhost:///users",
+    ] {
+        let mut json = provider_manifest();
+        json["asks"][0]["resource"] = resource.into();
+        rows.push((
+            resource.into(),
+            json,
+            "bundle_manifest_invalid",
+            if resource.chars().any(char::is_control) {
+                format!("{resource:?}")
+            } else {
+                resource.into()
+            },
+        ));
+    }
+    let mut wasm = provider_manifest();
+    wasm["type"] = "wasm".into();
+    wasm.as_object_mut().unwrap().remove("execution");
+    wasm.as_object_mut().unwrap().remove("runtime_abi");
+    rows.push((
+        "wasm".into(),
+        wasm,
+        "bundle_not_a_component",
+        "native-provider".into(),
+    ));
+    let mut missing = provider_manifest();
+    missing["entrypoint"] = "missing".into();
+    rows.push((
+        "missing".into(),
+        missing,
+        "bundle_manifest_invalid",
+        "entrypoint".into(),
+    ));
+    let mut external = provider_manifest();
+    external["requires"] = serde_json::json!([{"name": "needed", "kind": "external"}]);
+    rows.push((
+        "external".into(),
+        external,
+        "bundle_requirement_unpinned",
+        "needed".into(),
+    ));
+    for (index, (name, json, code, detail)) in rows.into_iter().enumerate() {
+        let folder = home.bundle(
+            &format!("row-{index}"),
+            &json.to_string(),
+            b"native fixture",
+        );
+        let bundle =
+            walk(&folder, BUNDLE_WALK_BUDGET).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let refusal = admit_bundle_manifest(&bundle).unwrap_err();
+        assert_eq!(refusal.code(), code, "{name}: {refusal}");
+        assert!(refusal.to_string().contains(&detail), "{name}: {refusal}");
+    }
+    // The guards refuse the spellings above and still admit a scoped
+    // provider: one legitimate wildcard provides, one legitimate bare-name
+    // provides, and one legitimate ask.
+    let mut scoped = provider_manifest();
+    scoped["provides"] = "elastos://example-sub/*".into();
+    scoped["asks"][0]["resource"] = "elastos://network/photos/*".into();
+    let folder = home.bundle("scoped", &scoped.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
+    let mut bare = provider_manifest();
+    bare["provides"] = "elastos://example".into();
+    bare["asks"][0]["resource"] = "elastos://network/http".into();
+    let folder = home.bundle("bare", &bare.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
+    let mut invalid = provider_manifest();
+    invalid["authority"]["reason"] = "".into();
+    let folder = home.bundle("invalid-authority", &invalid.to_string(), b"native fixture");
+    assert!(walk(&folder, BUNDLE_WALK_BUDGET)
+        .unwrap_err()
+        .to_string()
+        .contains("authority"));
+}
+
+/// R-provider-inert: every pin position refuses an admitted provider by kind.
+#[tokio::test]
+async fn provider_pins_stay_inert_under_program_content_and_page() {
+    let publisher = key(123);
+    let home = Home::trusting(&[&publisher]).await;
+    let cid = home
+        .staged(
+            "provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let pin = [("example-provider", cid.as_str())];
+    let program = home
+        .staged(
+            "program",
+            &manifest_pinning("program", &pin),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&program, None).await.unwrap_err(),
+        under(
+            "example-provider",
+            crate::bundle_admission::misplaced(
+                crate::bundle_admission::BundleKind::Provider,
+                Some(crate::bundle_admission::BundleKind::Program)
+            )
+        )
+    );
+    let content = home
+        .staged(
+            "content",
+            &content_manifest("content", &pin).to_string(),
+            b"content",
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&content, None).await.unwrap_err(),
+        under(
+            "example-provider",
+            crate::bundle_admission::misplaced(
+                crate::bundle_admission::BundleKind::Provider,
+                Some(crate::bundle_admission::BundleKind::Page)
+            )
+        )
+    );
+    let page = home
+        .staged(
+            "page",
+            &page_manifest("page", &pin).to_string(),
+            b"page",
+            &publisher,
+        )
+        .await;
+    let content = home
+        .staged(
+            "page-content",
+            &content_manifest("page-content", &[("page", &page)]).to_string(),
+            b"content",
+            &publisher,
+        )
+        .await;
+    assert!(
+        matches!(home.run(&content, None).await.unwrap_err(), BundleRefusal::Requirement { refusal, .. }
+        if matches!(*refusal, BundleRefusal::ViewerCoreInvalid(ref why) if why.contains("a provider")))
+    );
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
 }
