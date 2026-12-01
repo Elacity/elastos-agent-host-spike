@@ -379,7 +379,7 @@ mod tests {
     use crate::auth::RuntimePrincipalRole;
     use elastos_runtime::auth::{PasskeyWebAuthnBinding, ProofBinding};
 
-    const RP_ID: &str = "elastos.elacitylabs.com";
+    const RP_ID: &str = "localhost";
     const DEMOTED_OWNER: &str = "person:local:demoted-owner";
 
     fn passkey_binding(credential: &str, now: u64) -> ProofBinding {
