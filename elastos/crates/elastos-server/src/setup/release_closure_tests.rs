@@ -2505,10 +2505,7 @@ pub(super) mod transport {
         maximum: usize,
     ) -> anyhow::Result<Vec<u8>> {
         if FILES.try_with(|_| ()).is_ok() {
-            return bytes(
-                cid.ok_or_else(|| anyhow::anyhow!("fixture requires a CID"))?,
-                maximum,
-            );
+            return bytes(cid.unwrap_or(path), maximum);
         }
         crate::carrier::fetch_file_from_trusted_source_bound(
             source, cid, path, timeout, bind, maximum,
@@ -2749,4 +2746,116 @@ async fn artifact_trees_share_the_entry_budget_with_the_whole_closure() {
     );
     assert!(!home.data.join("capsules/first").exists());
     assert!(!home.data.join("capsules/second").exists());
+}
+
+// Reproduce local-carrier-setup-smoke.sh: a source Home admits its local
+// manifest, then fetches Kubo by release path without a CID or release pins.
+async fn source_home_kubo_row(declared: bool) {
+    const ARTIFACT_BYTES: usize = 101_000_000;
+    let payload = vec![b'k'; ARTIFACT_BYTES];
+    let mut manifest = closure_manifest("kubo", &[]);
+    manifest["entrypoint"] = "ipfs".into();
+    let mut archive = pack_manifest(&manifest, &[("ipfs", &payload)]);
+    archive.resize(ARTIFACT_BYTES, 0);
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path();
+    let info: PlatformInfo = serde_json::from_value(serde_json::json!({
+        "release_path":"kubo-linux-amd64.tar.gz", "extract_path":"pkg",
+        "install_path":"capsules/kubo", "binary_path":"ipfs",
+        "size":declared.then_some(ARTIFACT_BYTES),
+        "checksum":format!("sha256:{:x}", sha2::Sha256::digest(&archive))
+    }))
+    .unwrap();
+    let components: ComponentsManifest = serde_json::from_value(serde_json::json!({
+        "external":{"kubo":{"platforms":{(detect_platform()):info}}},
+        "capsules":{}, "profiles":{}
+    }))
+    .unwrap();
+    let admission = crate::capsule_record::Admission::unsigned_home(data, &components).unwrap();
+    let row = admission.row("kubo", &info).unwrap();
+    assert!(row.info().cid.is_none() && row.pins.is_none());
+    let mut sources = crate::sources::TrustedSourcesConfig::empty();
+    sources.upsert_source(serde_json::from_value(serde_json::json!({"name":"fixture"})).unwrap());
+    crate::sources::save_trusted_sources(data, &sources).unwrap();
+    let dest = data.join("capsules/kubo");
+    let result = transport::FILES
+        .scope(
+            HashMap::from([("kubo-linux-amd64.tar.gz".into(), archive.clone())]),
+            download_component(data, &row, &dest, FirstPartyCarrierContext::Setup),
+        )
+        .await;
+    if declared {
+        result.unwrap();
+        assert_eq!(
+            fs::metadata(dest.join("ipfs")).unwrap().len(),
+            ARTIFACT_BYTES as u64
+        );
+        assert_eq!(fs::read(data.join("bin/kubo")).unwrap(), payload);
+        let mut wrong_size = info.clone();
+        wrong_size.size = Some(ARTIFACT_BYTES as u64 + 1);
+        let mut wrong_digest = info.clone();
+        wrong_digest.checksum = Some(format!("sha256:{}", "0".repeat(64)));
+        for (bad, expected) in [
+            (wrong_size, "Size mismatch"),
+            (wrong_digest, "Checksum mismatch"),
+        ] {
+            let bad_dest = data.join("refused");
+            let error = extract_release_tarball(
+                data,
+                data,
+                &archive,
+                &bad_dest,
+                &crate::capsule_record::AdmittedRow::for_test("kubo", &bad),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert!(!bad_dest.exists());
+        }
+    } else {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("bundle_walk_over_budget") && error.contains("ipfs"),
+            "{error}"
+        );
+        assert!(!dest.exists());
+    }
+}
+
+#[tokio::test]
+async fn source_home_carrier_kubo_101_mb_declared_artifact_passes() {
+    source_home_kubo_row(true).await;
+}
+
+#[tokio::test]
+async fn source_home_carrier_kubo_oversized_hostile_bundle_is_refused() {
+    source_home_kubo_row(false).await;
+}
+
+#[tokio::test]
+async fn source_home_carrier_artifact_keeps_a_hard_archive_bound() {
+    let home = tempfile::tempdir().unwrap();
+    let info: PlatformInfo = serde_json::from_value(serde_json::json!({
+        "release_path":"kubo-linux-amd64.tar.gz", "extract_path":"pkg",
+        "size":elastos_common::MAX_WHOLE_CONTENT_BYTES as u64 + 1,
+        "checksum":format!("sha256:{:x}", sha2::Sha256::digest(b"hostile"))
+    }))
+    .unwrap();
+    let dest = home.path().join("capsules/kubo");
+    let error = extract_release_tarball(
+        home.path(),
+        home.path(),
+        b"hostile",
+        &dest,
+        &crate::capsule_record::AdmittedRow::for_test("kubo", &info),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("bundle_walk_over_budget"),
+        "{error:#}"
+    );
+    assert!(!dest.exists());
 }

@@ -6216,13 +6216,22 @@ async fn extract_release_tarball(
     row: &crate::capsule_record::AdmittedRow,
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
+    // Source Homes fetch admitted artifacts by release path; a CID selects
+    // transport identity, not the byte budget for a size-and-digest checked
+    // archive. Keep the same hard cap as the Carrier whole-content fetch.
+    anyhow::ensure!(
+        data.len() <= elastos_common::MAX_WHOLE_CONTENT_BYTES
+            && row
+                .info()
+                .size
+                .is_none_or(|size| size <= elastos_common::MAX_WHOLE_CONTENT_BYTES as u64),
+        "bundle_walk_over_budget: release artifact passes the archive bytes limit"
+    );
     verify_release_bytes(row.name(), data, row.info())?;
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
-    // Only a pinned artifact with its own declared size uses archive
-    // admission. Legacy inputs keep the file-byte walk before publication.
-    let legacy = row.info().size.is_none()
-        || row.info().cid.as_deref().is_none_or(str::is_empty)
-        || row.info().checksum.is_none();
+    // Inputs without a declared size and checksum keep the file-byte walk.
+    let legacy =
+        row.info().size.is_none() || row.info().checksum.as_deref().is_none_or(str::is_empty);
     if extracted.is_dir() {
         if legacy && extracted.join("capsule.json").try_exists()? {
             let legacy_pins = if row.pins.is_none() && fetch.is_none() {
