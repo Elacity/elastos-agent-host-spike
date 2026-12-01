@@ -15219,9 +15219,6 @@ async fn test_system_ai_provider_wallet_signin_admin_status_and_management() {
     assert!(!has_provider(&payload, "openrouter"));
 }
 
-// Unix only: the proofless local System token is signed by the unix test
-// signer, as in the other System refusal rows.
-#[cfg(unix)]
 #[tokio::test]
 async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_every_route() {
     for kind in [
@@ -15240,7 +15237,11 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
         let token = match kind {
             // The host's proofless local token, as upstream's row means it.
             // The fork's `issue_home_launch_token` binds a test proof for any
-            // app but Home, which is not this host token.
+            // app but Home, which is not this host token. Its signer is
+            // unix-only, so only this arm is skipped elsewhere.
+            #[cfg(not(unix))]
+            "local" => continue,
+            #[cfg(unix)]
             "local" => {
                 let local_context = local_home_launch_token_context(dir.path()).unwrap();
                 sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context)
@@ -15304,16 +15305,29 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
                     .unwrap()
             }
             "principal-mismatch" => {
-                let mut grant = ai_provider_wallet_grant(dir.path(), &authority);
-                grant.principal_id = "principal:other".to_string();
-                // The fork resolves the grant's stored root before it signs,
-                // so this grant never becomes a token to present on a route.
-                let refused =
-                    issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
-                        .unwrap_err();
-                assert_eq!(refused.to_string(), "Home launch principal root unresolved");
-                assert!(!ai_provider_config_path(dir.path()).exists(), "{kind}");
-                continue;
+                // Person B is a stored Human record, so the issuer resolves
+                // B's root. B's grant carries admin A's passkey binding: only
+                // the route's principal check (proof owner == launch
+                // principal) refuses it. A wallet sign-in binding cannot be
+                // used here: the auth store refuses to store a wallet session,
+                // and refuses to load one whose binding names another account.
+                let other = passkey_authority_with_name_role(
+                    dir.path(),
+                    Some("other"),
+                    crate::auth::RuntimePrincipalRole::Guest,
+                );
+                assert_ne!(other.principal_id, authority.principal_id);
+                let now = crate::auth::now_ts();
+                let mut grant =
+                    crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now)
+                        .unwrap();
+                assert_eq!(grant.proof_binding_id, authority.proof_binding_id);
+                grant.principal_id = other.principal_id.clone();
+                grant.session_id = format!("auth:{}", uuid_like_token());
+                grant.grant_id = format!("grant:{}", uuid_like_token());
+                crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
             }
             "wrong-app" => authority.home_token,
             _ => unreachable!(),
@@ -15361,7 +15375,9 @@ async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_e
                 StatusCode::FORBIDDEN,
                 "{kind} {method} {route}: {body}"
             );
-            if matches!(kind, "guest" | "wallet-guest") {
+            // The mismatch reaches the route and is refused by its principal
+            // check, not by the token verifier.
+            if matches!(kind, "guest" | "wallet-guest" | "principal-mismatch") {
                 assert_eq!(body, "admin passkey required", "{kind} {method} {route}");
             }
             assert_ai_provider_http_omits_secrets(&body);

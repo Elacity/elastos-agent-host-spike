@@ -2245,6 +2245,18 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string();
         assert_eq!(refused, "admin passkey required");
+        // A record that is not a person is refused even with a live passkey
+        // binding left intact: the kind check alone refuses it.
+        let mut agent_with_passkey = passkey.clone();
+        agent_with_passkey.kind = crate::auth::PrincipalKind::Agent;
+        assert!(agent_with_passkey.proof_binding.passkey.is_some());
+        let refused = super::require_passkey_person(
+            &agent_with_passkey.proof_binding_id,
+            &agent_with_passkey,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(refused, "admin passkey required");
         let mut agent = passkey.clone();
         agent.kind = crate::auth::PrincipalKind::Agent;
         agent.proof_binding = elastos_runtime::auth::ProofBinding::agent_admission(
