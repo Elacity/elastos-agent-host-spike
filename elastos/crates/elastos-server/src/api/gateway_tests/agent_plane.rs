@@ -3438,6 +3438,20 @@ async fn an_unauthenticated_or_guest_caller_cannot_turn_agents_off() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(up, "guest is up before the refused Off");
+    // A detached launch returns before the guest's first capability request.
+    // Park the guest before agents go Off: a slow guest that asked after the
+    // Off would be refused as inactive and exit, which would look like a
+    // refused Off stopping it.
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let (store, _, _) = runtime.instance_authority_plane().expect("authority plane");
+    let parked = tokio::time::Instant::now() + Duration::from_secs(30);
+    while store.list_session_pending(&session).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < parked,
+            "the guest did not park a pending capability request within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let plan = super::super::gateway_inspect_actions::submit_pending_agent_plan(
         &home.data,
         &home.owner,

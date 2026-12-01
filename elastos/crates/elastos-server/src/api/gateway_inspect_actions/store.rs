@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use super::binding::inspect_action_request_binding;
 use crate::esp_binding::EspRequestBinding;
@@ -10,7 +11,12 @@ pub(super) const INSPECT_ACTION_KIND: &str = "inspect_action";
 /// Kind of a pending agent plan: a record of an exact plan with no effect.
 pub(super) const AGENT_PLAN_KIND: &str = "agent_plan";
 const INSPECT_ACTIONS_DIR: &str = "inspect-actions";
-static INSPECT_ACTION_STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// One writer per Home. The lock is keyed by the Home's canonical data
+/// directory, so two Homes never wait behind each other's fsyncs while one
+/// Home's writes still serialize. Entries hold `Weak` refs and are pruned,
+/// so a Home that is gone leaves no lock behind.
+static INSPECT_ACTION_STORE_LOCKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn default_record_kind() -> String {
     INSPECT_ACTION_KIND.to_string()
@@ -114,7 +120,10 @@ pub(super) fn read_inspect_action_record(
     data_dir: &Path,
     request_id: &str,
 ) -> anyhow::Result<InspectActionRequestRecord> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     read_inspect_action_record_unlocked(data_dir, request_id)
 }
 
@@ -125,7 +134,10 @@ pub(super) fn claim_pending_inspect_action_record(
     claim_status: &str,
     updated_at: u64,
 ) -> anyhow::Result<InspectActionRequestRecord> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let mut record = read_inspect_action_record_unlocked(data_dir, request_id)?;
     if record.kind != INSPECT_ACTION_KIND {
         anyhow::bail!("Inspector action request has a different kind");
@@ -157,7 +169,10 @@ pub(super) fn claim_pending_agent_plan_for_owner(
     updated_at: u64,
     commit: impl FnOnce(&InspectActionRequestRecord, bool) -> anyhow::Result<()>,
 ) -> anyhow::Result<InspectActionRequestRecord> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let mut record = read_inspect_action_record_unlocked(data_dir, request_id)?;
     if record.kind != AGENT_PLAN_KIND {
         anyhow::bail!("agent plan has a different kind");
@@ -187,7 +202,7 @@ pub(super) fn claim_pending_agent_plan_for_owner(
         record.updated_at = updated_at;
         write_inspect_action_record_unlocked(data_dir, &record)?;
         crate::resource_bridge::forget_one_agent_plan_authority(&record.request_id);
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(Some(data_dir));
         anyhow::bail!(message);
     }
     // The passkey is spent in `commit` before the approval row. A failed
@@ -243,7 +258,10 @@ pub(super) fn claim_approved_agent_plan_for_dispatch(
     owner_id: &str,
     updated_at: u64,
 ) -> anyhow::Result<InspectActionRequestRecord> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let mut record = read_inspect_action_record_unlocked(data_dir, request_id)?;
     if record.kind != AGENT_PLAN_KIND || record.principal_id != owner_id {
         anyhow::bail!("agent plan belongs to a different owner or kind");
@@ -270,7 +288,7 @@ pub(super) fn claim_approved_agent_plan_for_dispatch(
         record.updated_at = updated_at;
         write_inspect_action_record_unlocked(data_dir, &record)?;
         crate::resource_bridge::forget_one_agent_plan_authority(&record.request_id);
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(Some(data_dir));
         return Err(AgentPlanClaimStale.into());
     }
     record.status = "dispatching".to_string();
@@ -293,7 +311,10 @@ pub(super) fn write_inspect_action_record(
     data_dir: &Path,
     record: &InspectActionRequestRecord,
 ) -> anyhow::Result<()> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     write_inspect_action_record_unlocked(data_dir, record)
 }
 
@@ -316,11 +337,20 @@ fn write_inspect_action_record_unlocked(
     Ok(())
 }
 
-fn inspect_action_store_lock() -> anyhow::Result<std::sync::MutexGuard<'static, ()>> {
-    INSPECT_ACTION_STORE_LOCK
-        .get_or_init(|| Mutex::new(()))
+/// This Home's store lock. The caller holds the returned `Arc` for as long
+/// as it holds the guard, so the lock outlives every writer on the Home.
+fn inspect_action_store_mutex(data_dir: &Path) -> anyhow::Result<Arc<Mutex<()>>> {
+    let key = crate::auth_state_files::home_key(data_dir);
+    let mut map = INSPECT_ACTION_STORE_LOCKS
         .lock()
-        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock table is poisoned"))?;
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(lock) = map.get(&key).and_then(|weak| weak.upgrade()) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
 }
 
 fn inspect_actions_root(data_dir: &Path) -> PathBuf {
@@ -385,7 +415,10 @@ fn load_inspect_action_records_skipping_unreadable(
 pub(super) fn load_agent_plan_records(
     data_dir: &Path,
 ) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let records = load_inspect_action_records(data_dir)?;
     Ok(records
         .into_iter()
@@ -401,7 +434,10 @@ pub(super) fn close_pending_agent_plans(
     open: bool,
     keep: impl Fn(&InspectActionRequestRecord) -> bool,
 ) -> anyhow::Result<Vec<InspectActionRequestRecord>> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let records = load_inspect_action_records(data_dir)?;
     let mut closed = Vec::new();
     for mut record in records {
@@ -428,7 +464,10 @@ pub(super) fn close_pending_agent_plans(
 }
 
 pub(super) fn mark_plan_audit_recorded(data_dir: &Path, request_id: &str) -> anyhow::Result<()> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let mut record = read_inspect_action_record_unlocked(data_dir, request_id)?;
     if record.audit_recorded {
         return Ok(());
@@ -443,7 +482,10 @@ pub(super) fn set_agent_plan_status(
     status: &str,
     now: u64,
 ) -> anyhow::Result<InspectActionRequestRecord> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let mut record = read_inspect_action_record_unlocked(data_dir, request_id)?;
     if record.kind != AGENT_PLAN_KIND {
         anyhow::bail!("agent plan has a different kind");
@@ -485,7 +527,10 @@ pub(super) fn settle_agent_plans_lost_before_start(
     data_dir: &Path,
     updated_at: u64,
 ) -> anyhow::Result<()> {
-    let _guard = inspect_action_store_lock()?;
+    let store_lock = inspect_action_store_mutex(data_dir)?;
+    let _guard = store_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inspector action store lock is poisoned"))?;
     let records = load_inspect_action_records_skipping_unreadable(data_dir)?;
     settle_records_in_place(data_dir, records, updated_at);
     Ok(())
@@ -545,7 +590,7 @@ fn settle_records_in_place(
             }
             record.audit_recorded = true;
             let _ = write_inspect_action_at_path(&path, &record);
-            crate::resource_bridge::notify_plan_waiters();
+            crate::resource_bridge::notify_plan_waiters(Some(data_dir));
             continue;
         }
         if record.kind != AGENT_PLAN_KIND || (!lost && !owed && !owed_terminal) {
@@ -1584,5 +1629,80 @@ mod tests {
             }
         }
         assert!(misses.is_empty(), "{misses:?}");
+    }
+    /// Another Home's records move while this Home's store lock is held, and
+    /// a second writer on this Home still waits for the first. One shared
+    /// lock would park the other Home behind this one's fsyncs.
+    #[test]
+    fn another_homes_records_do_not_wait_behind_this_homes_store_lock() {
+        let home_a = tempfile::tempdir().unwrap();
+        let home_b = tempfile::tempdir().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let held_dir = home_a.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let lock = inspect_action_store_mutex(&held_dir).unwrap();
+            let _guard = lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("holder took the store lock");
+
+        // A second writer on Home A waits for the held lock. It proves it
+        // reached the contended lock with a failed try on the same mutex
+        // the holder owns, then signals, so the wait below is contention,
+        // not a timing guess.
+        let (a_written_tx, a_written_rx) = std::sync::mpsc::channel();
+        let (contending_tx, contending_rx) = std::sync::mpsc::channel();
+        let second_dir = home_a.path().to_path_buf();
+        let second_writer = std::thread::spawn(move || {
+            let lock = inspect_action_store_mutex(&second_dir).unwrap();
+            assert!(
+                lock.try_lock().is_err(),
+                "the held store lock must refuse a second try"
+            );
+            contending_tx.send(()).unwrap();
+            drop(lock);
+            write_inspect_action_record(&second_dir, &pending_record("inspect-second")).unwrap();
+            a_written_tx.send(()).unwrap();
+        });
+        contending_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second Home A writer reached the store lock");
+        assert!(
+            a_written_rx.try_recv().is_err(),
+            "a second Home A writer must wait for the held lock"
+        );
+
+        // Home B reads and writes while Home A's lock is still held. The
+        // release below happens only after this work is done.
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+        let other_dir = home_b.path().to_path_buf();
+        let other_writer = std::thread::spawn(move || {
+            write_inspect_action_record(&other_dir, &pending_record("inspect-other")).unwrap();
+            read_inspect_action_record(&other_dir, "inspect-other").unwrap();
+            b_done_tx.send(()).unwrap();
+        });
+        let b_done = b_done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        // Home B's real store work gave the second Home A writer time to
+        // finish if the lock were per-record; it must still be waiting.
+        assert!(
+            a_written_rx.try_recv().is_err(),
+            "a second Home A writer must wait for the held lock"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        second_writer.join().unwrap();
+        other_writer.join().unwrap();
+        assert!(
+            b_done.is_ok(),
+            "home B store work must not wait behind home A's lock"
+        );
+        a_written_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the second Home A writer finished after the release");
     }
 }
