@@ -2489,9 +2489,10 @@ pub(crate) fn set_owner_demoted_hook(hook: fn(&Path, &str)) {
         .unwrap_or_else(|err| err.into_inner()) = Some(hook);
 }
 
-/// Demote one admin passkey, then stop that owner's agents when this call
-/// is not the HTTP route. The route holds `OwnerDemotedHold` and stops them
-/// itself, so this notification stays quiet there.
+/// Demote one admin passkey with no approval step, then stop that owner's
+/// agents. Tests only: in the built server the one demote is the HTTP route,
+/// through `demote_passkey_and_stop_owner_approved` below.
+#[cfg(test)]
 pub(crate) fn demote_passkey_and_stop_owner(
     data_dir: &Path,
     proof_binding_id: &str,

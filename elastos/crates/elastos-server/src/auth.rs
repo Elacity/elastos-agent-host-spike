@@ -8156,6 +8156,9 @@ pub(crate) fn promote_passkey_to_admin_approved(
     })
 }
 
+/// Tests only: the built server demotes through
+/// `demote_passkey_to_guest_approved`, reached only from the agent stop.
+#[cfg(test)]
 pub(crate) fn demote_passkey_to_guest(
     data_dir: &Path,
     proof_binding_id: &str,

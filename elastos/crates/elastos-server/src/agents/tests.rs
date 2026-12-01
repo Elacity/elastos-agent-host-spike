@@ -3558,11 +3558,17 @@ fn demote_passkey_to_guest_is_only_reached_through_the_stop() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
+    // Both forms of the auth demote: the approved one the route uses and
+    // the plain one tests use.
+    let needles = [
+        ["demote_passkey_to_guest", "("].concat(),
+        ["demote_passkey_to_guest", "_approved("].concat(),
+    ];
     let mut callers: Vec<String> = files
         .iter()
         .filter(|path| {
-            let needle = ["demote_passkey_to_guest", "("].concat();
-            std::fs::read_to_string(path).unwrap().contains(&needle)
+            let text = std::fs::read_to_string(path).unwrap();
+            needles.iter().any(|needle| text.contains(needle.as_str()))
         })
         .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
         .collect();
