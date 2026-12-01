@@ -31,6 +31,11 @@
       "name": "elastos-protected-content-runtime",
       "manifest": "elastos/crates/elastos-protected-content-runtime/Cargo.toml",
       "slice": 3
+    },
+    {
+      "name": "protected-content-protect-provider",
+      "manifest": "capsules/protected-content-protect-provider/Cargo.toml",
+      "slice": 4
     }
   ],
   "dependencies": [
@@ -70,6 +75,14 @@
       "from": "elastos-protected-content-custody",
       "to": "elastos-protected-content-contracts",
       "alias": "elastos_protected_content_contracts",
+      "kind": "dev",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "elastos-protected-content-custody",
+      "to": "elastos-protected-content-contracts",
+      "alias": "elastos_protected_content_contracts",
       "kind": "normal",
       "target": "all",
       "slice": 3
@@ -86,7 +99,23 @@
       "from": "elastos-protected-content-provider-contracts",
       "to": "elastos-protected-content-contracts",
       "alias": "elastos_protected_content_contracts",
+      "kind": "dev",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "elastos-protected-content-provider-contracts",
+      "to": "elastos-protected-content-contracts",
+      "alias": "elastos_protected_content_contracts",
       "kind": "normal",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "elastos-protected-content-rights",
+      "to": "elastos-protected-content-contracts",
+      "alias": "elastos_protected_content_contracts",
+      "kind": "dev",
       "target": "all",
       "slice": 3
     },
@@ -103,6 +132,14 @@
       "to": "elastos-protected-content-provider-contracts",
       "alias": "elastos_protected_content_provider_contracts",
       "kind": "normal",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "elastos-protected-content-runtime",
+      "to": "elastos-protected-content-contracts",
+      "alias": "elastos_protected_content_contracts",
+      "kind": "dev",
       "target": "all",
       "slice": 3
     },
@@ -134,6 +171,14 @@
       "from": "elastos-server",
       "to": "elastos-protected-content-contracts",
       "alias": "elastos_protected_content_contracts",
+      "kind": "dev",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "elastos-server",
+      "to": "elastos-protected-content-contracts",
+      "alias": "elastos_protected_content_contracts",
       "kind": "normal",
       "target": "all",
       "slice": 3
@@ -142,7 +187,7 @@
       "from": "elastos-server",
       "to": "elastos-protected-content-custody",
       "alias": "elastos_protected_content_custody",
-      "kind": "dev",
+      "kind": "normal",
       "target": "all",
       "slice": 3
     },
@@ -166,6 +211,38 @@
       "from": "elastos-server",
       "to": "elastos-protected-content-runtime",
       "alias": "elastos_protected_content_runtime",
+      "kind": "normal",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "elastos-server",
+      "to": "protected-content-protect-provider",
+      "alias": "protected_content_protect_provider",
+      "kind": "dev",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "protected-content-protect-provider",
+      "to": "elastos-protected-content-contracts",
+      "alias": "elastos_protected_content_contracts",
+      "kind": "normal",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "protected-content-protect-provider",
+      "to": "elastos-protected-content-custody",
+      "alias": "elastos_protected_content_custody",
+      "kind": "normal",
+      "target": "all",
+      "slice": 3
+    },
+    {
+      "from": "protected-content-protect-provider",
+      "to": "elastos-protected-content-provider-contracts",
+      "alias": "elastos_protected_content_provider_contracts",
       "kind": "normal",
       "target": "all",
       "slice": 3

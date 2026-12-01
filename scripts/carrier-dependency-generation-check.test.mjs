@@ -18,7 +18,6 @@ function compatibleGraph() {
     ["n0-dns-resolver", "0.1.0"],
     ["ed25519-dalek", "2.2.0"],
     ["ed25519-dalek", "3.0.0-rc.0"],
-    ["crossbeam-epoch", "0.9.20"],
     ["quinn", "0.11.9"],
     ["quinn-proto", "0.11.19"],
     ["quick-xml", "0.41.0"],

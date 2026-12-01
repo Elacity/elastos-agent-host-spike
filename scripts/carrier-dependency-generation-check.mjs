@@ -125,7 +125,9 @@ export function inspectMetadata(metadata, graphName) {
     ["hickory-resolver", []],
     ["n0-dns-resolver", ["0.1.0"]],
     ["ed25519-dalek", ["2.2.0", "3.0.0-rc.0"]],
-    ["crossbeam-epoch", ["0.9.20"]],
+    // Absent since v2.0.2: hickory-resolver (and the moka it pulled) left,
+    // and the pinned wasmtime 48 has no rayon, so RUSTSEC-2026-0204 has no target.
+    ["crossbeam-epoch", []],
     ["quinn", ["0.11.9"]],
     ["quinn-proto", ["0.11.19"]],
     ["quick-xml", ["0.41.0"]],
@@ -235,7 +237,7 @@ function main() {
       closed: closedAdvisories,
       accepted: [],
       point_updates: {
-        "RUSTSEC-2026-0204": "crossbeam-epoch 0.9.20",
+        "RUSTSEC-2026-0204": "crossbeam-epoch absent from both graphs",
         "RUSTSEC-2026-0185": "quinn-proto 0.11.15",
       },
     },
