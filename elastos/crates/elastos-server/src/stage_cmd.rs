@@ -754,7 +754,7 @@ mod tests {
         // walks the by-CID slot it accepts.
         assert_eq!(walks, 8, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all eleven calls: the bundle verifiers,
+        // The same budget binds all seventeen calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -762,7 +762,7 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 11, "the closure walks the server makes");
+        assert_eq!(closure_walks, 17, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,
@@ -774,6 +774,8 @@ mod tests {
             ["verify_", "bundle_closure("].concat(),
             ["verify_", "bundle_closure_", "async("].concat(),
             ["verify_", "release_", "artifact_", "closure_", "async("].concat(),
+            ["artifact_", "files("].concat(),
+            ["open_", "artifact("].concat(),
         ];
         let lines: Vec<&str> = text.lines().collect();
         let test_file = file

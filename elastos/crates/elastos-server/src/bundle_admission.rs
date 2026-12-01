@@ -651,8 +651,10 @@ pub(crate) async fn verify_release_artifact_closure_async(
     destination: Option<&Path>,
 ) -> Result<(), BundleRefusal> {
     use sha2::{Digest, Sha256};
+    let (_, entries) = crate::release_closure::artifact_files(folder, budget)
+        .map_err(|error| release_refusal("artifact", &error))?;
     let manifest_bytes = elastos_common::capsule_manifest_file::read(&folder.join(MANIFEST_FILE))
-        .map_err(|_| walk_refusal(Refusal::NoManifest))?;
+        .map_err(|error| release_refusal("artifact manifest", &error.into()))?;
     if budget.max_entries == 0 || manifest_bytes.len() as u64 > budget.max_total_bytes {
         return Err(walk_refusal(Refusal::OverBudget {
             limit: "manifest bytes or entries",
@@ -662,7 +664,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
     let budget = budget_after(
         budget,
         &WalkReport {
-            entries: 1,
+            entries,
             bytes: manifest_bytes.len() as u64,
             ..WalkReport::default()
         },
@@ -759,11 +761,11 @@ async fn close_release(
                 // its unpacked files. An explicit bundle CID still requires
                 // the bounded bundle walk and its separate identity check.
                 if closed.bundle_cid.is_none() {
-                    let manifest = session
+                    let (manifest, entries) = session
                         .open_artifact(&row, *budget)
                         .await
                         .map_err(|error| release_refusal(&name, &error))?;
-                    budget.max_entries = budget.max_entries.saturating_sub(1);
+                    budget.max_entries = budget.max_entries.saturating_sub(entries);
                     budget.max_total_bytes =
                         budget.max_total_bytes.saturating_sub(manifest.len() as u64);
                     let parsed = PinnedManifest::parse(&manifest)

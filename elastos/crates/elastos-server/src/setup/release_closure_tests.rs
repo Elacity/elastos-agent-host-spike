@@ -609,40 +609,65 @@ async fn installed_without_archives() -> (
     (home, admission, served)
 }
 
-/// An archive never kept is not cached, not untrusted. The installed capsule
-/// launches on its signed records offline: no fetch, and no writer while an
-/// update holds the installation lock.
-#[tokio::test]
-async fn an_installed_capsule_with_no_kept_archive_launches_offline() {
-    let (home, _, _) = installed_without_archives().await;
-    let _held = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
-    for name in ["root", "dep"] {
-        let ensured = transport::FILES
-            .scope(
-                HashMap::new(),
-                ensure_capsule_component_for_home_launch(&home.data, name),
-            )
-            .await
+/// Both a pre-archive upgrade and the old crash window leave installed
+/// receipts without a root archive. Each state refuses launch by name.
+async fn installed_archive_absence_refuses_launch(crash: bool) {
+    let (home, admission, _) = installed_root_and_dep().await;
+    if crash {
+        let row = admission
+            .pins
+            .as_ref()
+            .unwrap()
+            .resolve("root", false)
             .unwrap();
-        assert_eq!(ensured.status, "installed");
+        // Simulate the old two-write crash: folder and receipts survived,
+        // dependency archive survived, root archive never reached disk.
+        fs::remove_file(crate::release_closure::archive_path(&home.data, &row).unwrap()).unwrap();
+        fs::write(home.data.join("capsules/dep/payload.bin"), b"tampered").unwrap();
+    } else {
+        fs::remove_dir_all(home.data.join("capsules/.archives")).unwrap();
+        fs::remove_dir_all(home.data.join("capsules/dep")).unwrap();
     }
-    assert!(!home.data.join("capsules/.archives").exists());
+    let _held = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    let error = transport::FILES
+        .scope(
+            HashMap::new(),
+            ensure_capsule_component_for_home_launch(&home.data, "root"),
+        )
+        .await
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("capsule 'root' closure cannot be verified"),
+        "{text}"
+    );
+    assert!(text.contains("repair"), "{text}");
 }
 
-/// The release check admits that capsule on the same signed records, and
-/// still refuses a folder those records refuse.
 #[tokio::test]
-async fn the_release_check_admits_an_installed_capsule_with_no_kept_archive() {
+async fn an_installed_capsule_with_no_kept_archive_refuses_launch_by_name() {
+    installed_archive_absence_refuses_launch(false).await;
+}
+
+#[tokio::test]
+async fn a_crash_between_folder_and_archive_writes_refuses_launch_by_name() {
+    installed_archive_absence_refuses_launch(true).await;
+}
+
+#[tokio::test]
+async fn the_release_check_refuses_an_installed_capsule_with_no_kept_archive() {
     let (home, _, _) = installed_without_archives().await;
     for name in ["root", "dep"] {
-        verify_installed_release_capsule(&home.data, name, &home.data.join("capsules").join(name))
-            .unwrap();
+        let error = verify_installed_release_capsule(
+            &home.data,
+            name,
+            &home.data.join("capsules").join(name),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("capsule '{name}' closure cannot be verified"))
+        );
     }
-    let dep = home.data.join("capsules/dep");
-    fs::write(dep.join(CACHED_CID_FILE), "bafy-not-the-signed-cid").unwrap();
-    let error = verify_installed_release_capsule(&home.data, "dep", &dep).unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("differs from the signed release"), "{text}");
 }
 
 /// A kept archive whose digest is not the signed one is refused by the launch
@@ -2530,6 +2555,18 @@ async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() 
     let mut wrong_size = row.info().clone();
     wrong_size.size = Some(KUBO_ARCHIVE_BYTES as u64 + 1);
     assert!(verify_release_bytes("large-tool", &archive, &wrong_size).is_err());
+    // Exercise the large artifact as the root install as well as a dependency.
+    let direct = admission.row("large-tool", row.info()).unwrap();
+    extract_release_tarball(
+        &home.data,
+        &home.data,
+        &archive,
+        &home.data.join("capsules/large-tool"),
+        &direct,
+        None,
+    )
+    .await
+    .unwrap();
     let root_row = admission
         .pins
         .as_ref()
@@ -2601,4 +2638,115 @@ async fn a_signed_archive_over_the_bundle_budget_uses_its_declared_size() {
         &home.data.join("capsules/large-archive"),
     )
     .unwrap();
+}
+
+/// Signed size admits large payload bytes, while tree shape is checked before
+/// the root reaches its installed destination.
+async fn root_artifact_install_refuses(symlink: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let pkg = temp.path().join("pkg");
+    fs::create_dir(&pkg).unwrap();
+    fs::write(
+        pkg.join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("root", &[])).unwrap(),
+    )
+    .unwrap();
+    fs::write(pkg.join("payload.bin"), b"root").unwrap();
+    if symlink {
+        std::os::unix::fs::symlink("payload.bin", pkg.join("link")).unwrap();
+    } else {
+        for i in 0..crate::bundle_admission::BUNDLE_WALK_BUDGET.max_entries {
+            fs::write(pkg.join(format!("entry-{i}")), b"").unwrap();
+        }
+    }
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(encoder);
+    tar.follow_symlinks(false);
+    tar.append_dir_all("pkg", &pkg).unwrap();
+    let archive = tar.into_inner().unwrap().finish().unwrap();
+    let (home, admission, _) =
+        signed_closure_fixture(&[("root".into(), archive.clone())], &[], &[]);
+    let pinned = admission
+        .pins
+        .as_ref()
+        .unwrap()
+        .resolve("root", false)
+        .unwrap();
+    let row = admission.row("root", pinned.info()).unwrap();
+    let dest = home.data.join("capsules/root");
+    let error = extract_release_tarball(&home.data, &home.data, &archive, &dest, &row, None)
+        .await
+        .unwrap_err();
+    let text = format!("{error:#}");
+    let expected = if symlink {
+        "artifact entry is not a regular file"
+    } else {
+        "bundle_walk_over_budget"
+    };
+    assert!(text.contains(expected), "{text}");
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn a_root_artifact_refuses_symlinks_at_install() {
+    root_artifact_install_refuses(true).await;
+}
+
+#[tokio::test]
+async fn a_root_artifact_refuses_over_budget_trees_at_install() {
+    root_artifact_install_refuses(false).await;
+}
+
+#[tokio::test]
+async fn artifact_trees_share_the_entry_budget_with_the_whole_closure() {
+    let archives: Vec<_> = ["root", "first", "second"]
+        .into_iter()
+        .map(|name| {
+            let requires: &[&str] = if name == "root" {
+                &["first", "second"]
+            } else {
+                &[]
+            };
+            (
+                name.to_owned(),
+                pack_manifest(
+                    &closure_manifest(name, requires),
+                    &[("payload.bin", b"payload")],
+                ),
+            )
+        })
+        .collect();
+    let (home, admission, served) = signed_closure_fixture(&archives, &[], &[]);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("root", &["first", "second"])).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("payload.bin"), b"payload").unwrap();
+    let budget = elastos_bundle_identity::Budget {
+        max_entries: 5,
+        ..crate::bundle_admission::BUNDLE_WALK_BUDGET
+    };
+    let pins = admission.pins.as_deref().unwrap();
+    let fetch = fixture_fetch(served);
+    let error = crate::bundle_admission::verify_release_artifact_closure_async(
+        &root,
+        &pins.trust().unwrap(),
+        budget,
+        &home.data,
+        crate::bundle_admission::RequirementRelease::Pins(pins),
+        Some(&fetch),
+        Some(&home.data),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("bundle_walk_over_budget"),
+        "{error}"
+    );
+    assert!(!home.data.join("capsules/first").exists());
+    assert!(!home.data.join("capsules/second").exists());
 }

@@ -76,7 +76,7 @@ impl<'a> Session<'a> {
         &mut self,
         row: &AdmittedRow,
         budget: Budget,
-    ) -> anyhow::Result<Vec<u8>> {
+    ) -> anyhow::Result<(Vec<u8>, usize)> {
         anyhow::ensure!(
             budget.max_entries > 0,
             "bundle_walk_over_budget: {} passes the entry limit",
@@ -98,17 +98,17 @@ impl<'a> Session<'a> {
             "bundle_walk_over_budget: {} manifest passes the total bytes limit",
             row.name()
         );
-        let expected = artifact_files(&folder, budget)?;
+        let (expected, entries) = artifact_files(&folder, budget)?;
         if self.fetch.is_none() {
             let installed = self.data.join(row.info().install_path.as_ref().unwrap());
             anyhow::ensure!(
-                expected == artifact_files(&installed, budget)?,
+                expected == artifact_files(&installed, budget)?.0,
                 "installed bytes differ from the signed release archive"
             );
         } else {
             self.pending.push((row.clone(), bytes, temp, folder));
         }
-        Ok(manifest)
+        Ok((manifest, entries))
     }
 
     async fn read_archive(&self, row: &AdmittedRow) -> anyhow::Result<Vec<u8>> {
@@ -143,12 +143,12 @@ impl<'a> Session<'a> {
         #[cfg(unix)]
         for (row, bytes, _temp, folder) in self.pending.into_iter().rev() {
             let dest = self.data.join(row.info().install_path.as_ref().unwrap());
+            crate::setup::atomic_write_file(&archive_path(self.data, &row)?, &bytes)?;
             crate::setup::atomic_copy_dir(&folder, &dest)?;
             crate::setup::write_platform_cache_metadata(row.info(), &dest)?;
             if crate::setup::installed_release_source(self.data)?.is_some() {
                 crate::setup::record_installed_capsule_folder(self.data, &dest);
             }
-            crate::setup::atomic_write_file(&archive_path(self.data, &row)?, &bytes)?;
         }
         #[cfg(not(unix))]
         anyhow::ensure!(
@@ -197,20 +197,22 @@ pub(crate) fn unpack(
 
 /// Keep only paths, lengths and digests. Each file uses one fixed-size buffer;
 /// entry, path and depth limits bound the retained metadata and recursion.
-fn artifact_files(
+type ArtifactFiles = std::collections::BTreeMap<String, (u64, [u8; 32])>;
+
+pub(crate) fn artifact_files(
     root: &Path,
     budget: Budget,
-) -> anyhow::Result<std::collections::BTreeMap<String, (u64, [u8; 32])>> {
+) -> anyhow::Result<(ArtifactFiles, usize)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     type Files = std::collections::BTreeMap<String, (u64, [u8; 32])>;
     fn visit(
         root: &Path,
         path: &Path,
-        depth: usize,
         budget: Budget,
         count: &mut usize,
         files: &mut Files,
+        buffer: &mut [u8; 65536],
     ) -> anyhow::Result<()> {
         let relative = path
             .strip_prefix(root)?
@@ -230,13 +232,13 @@ fn artifact_files(
         *count += 1;
         anyhow::ensure!(
             *count <= budget.max_entries
-                && depth <= budget.max_depth
+                && Path::new(relative).components().count() <= budget.max_depth
                 && relative.len() <= budget.max_path_bytes,
             "bundle_walk_over_budget: {relative} passes the artifact metadata limits"
         );
         if metadata.is_dir() {
             for entry in std::fs::read_dir(path)? {
-                visit(root, &entry?.path(), depth + 1, budget, count, files)?;
+                visit(root, &entry?.path(), budget, count, files, buffer)?;
             }
         } else {
             anyhow::ensure!(
@@ -257,10 +259,9 @@ fn artifact_files(
             );
             let before = file.metadata()?;
             let mut digest = Sha256::new();
-            let mut buffer = [0u8; 65536];
             let mut length = 0u64;
             loop {
-                let read = file.read(&mut buffer)?;
+                let read = file.read(buffer)?;
                 if read == 0 {
                     break;
                 }
@@ -288,8 +289,16 @@ fn artifact_files(
     );
     let mut files = Files::new();
     let mut count = 0;
+    let mut buffer = [0u8; 65536];
     for entry in std::fs::read_dir(root)? {
-        visit(root, &entry?.path(), 1, budget, &mut count, &mut files)?;
+        visit(
+            root,
+            &entry?.path(),
+            budget,
+            &mut count,
+            &mut files,
+            &mut buffer,
+        )?;
     }
-    Ok(files)
+    Ok((files, count))
 }

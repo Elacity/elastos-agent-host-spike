@@ -1762,11 +1762,8 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         .ok_or_else(|| anyhow::anyhow!("capsule component '{name}' is missing install_path"))?;
     validate_capsule_component_install_path(name, install_path)?;
 
-    // An installed folder needs no writer. A launch while an update holds the
-    // installation lock can open it. A kept archive judges its closure. An
-    // archive never kept is not cached, not untrusted: the install state
-    // judges the folder, as before archives were kept, and repair keeps the
-    // archive when it can fetch.
+    // Launch reads the complete signed closure, including on upgraded Homes.
+    // Repair first restores absent archives through checked release admission.
     let install_state =
         component_install_state_for_name(&manifest, data_dir, name, component, Some(platform_info));
     let archive = match install_state {
@@ -1774,9 +1771,7 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         _ => KeptArchive::Write,
     };
     if archive != KeptArchive::Write {
-        if archive == KeptArchive::Judge {
-            verify_installed_launch_closure(data_dir, name).await?;
-        }
+        verify_installed_launch_closure(data_dir, name).await?;
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -2027,26 +2022,10 @@ pub(crate) fn verify_installed_release_capsule(
             anyhow::anyhow!("capsule is outside its signed destination: {error}")
         })?;
         anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
-        // An archive never kept is not cached, not untrusted: the signed
-        // records judge the folder, as before archives were kept.
-        if release_archive_absent(data_dir, &row) {
-            let release = admit_installed_components(data_dir, FirstPartyCarrierContext::Setup)?
-                .ok_or_else(missing_trusted_source_error)?;
-            let component = release.manifest.external.get(name).ok_or_else(|| {
-                anyhow::anyhow!("'{name}' is not a capsule of the installed signed release")
-            })?;
-            return installed_as_signed(
-                &release.manifest,
-                data_dir,
-                name,
-                component,
-                Some(row.info()),
-            );
-        }
-        futures_lite::future::block_on(
-            crate::release_closure::Session::new(data_dir, None)
-                .open_artifact(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
-        )?;
+        let trust = release_trust(data_dir)?;
+        futures_lite::future::block_on(judge_installed_closure(
+            data_dir, name, &row, &pins, &trust,
+        ))?;
         return Ok(());
     }
     let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
@@ -4526,7 +4505,8 @@ fn repair_kept_closures<'a>(
                     .is_file();
                 let stale = installed
                     && !intact.contains(dep)
-                    && installed_bytes_differ(&records.next, data_dir, dep);
+                    && (release_archive_missing(&records.next, data_dir, dep)
+                        || installed_bytes_differ(&records.next, data_dir, dep));
                 if installed && !stale {
                     intact.insert(dep.to_owned());
                     continue;
@@ -5802,8 +5782,7 @@ fn component_space_fits(
 enum KeptArchive {
     /// The archive is a file, or no release row names one: judge the closure.
     Judge,
-    /// Nothing was ever kept, as on a Home from before archives: the signed
-    /// records admit the folder.
+    /// An upgraded Home or interrupted install needs checked archive repair.
     Absent,
     /// Something else is at its path: the writer installs the capsule.
     Write,
@@ -6039,9 +6018,14 @@ async fn judge_installed_closure(
     trust: &elastos_runtime::signature::SignatureVerifier,
 ) -> anyhow::Result<()> {
     let mut session = crate::release_closure::Session::new(store, None);
-    let manifest = session
+    let (manifest, entries) = session
         .open_artifact(row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "capsule '{name}' closure cannot be verified; open Home to repair signed archives"
+            )
+        })?;
     session.publish()?;
     crate::bundle_admission::judge_release_closure(
         row.info()
@@ -6054,7 +6038,7 @@ async fn judge_installed_closure(
         crate::bundle_admission::budget_after(
             crate::bundle_admission::BUNDLE_WALK_BUDGET,
             &elastos_bundle_identity::WalkReport {
-                entries: 1,
+                entries,
                 bytes: manifest.len() as u64,
                 ..elastos_bundle_identity::WalkReport::default()
             },
@@ -6130,9 +6114,8 @@ pub(crate) fn verify_acquired_capsule_closure(
 /// The one closure check an install makes before it publishes a folder. The
 /// legacy registry unpack uses it too. `store` holds the pinned slots. With
 /// `fetch`, a missing slot is fetched and published for `data_dir`. The
-/// artifact's own bytes are admitted by its signed record, so `budget` is not
-/// applied to the artifact's folder; the closure over its requirements runs
-/// under the budget the caller passes.
+/// artifact's own payload bytes are admitted by its signed record. Its tree
+/// metadata, manifest and dependencies share the caller's remaining budget.
 #[cfg(unix)]
 async fn verify_release_folder(
     data_dir: &Path,
@@ -6237,20 +6220,39 @@ async fn extract_release_tarball(
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
     // Only a pinned artifact with its own declared size uses archive
     // admission. Legacy inputs keep the file-byte walk before publication.
-    if extracted.is_dir()
-        && extracted.join("capsule.json").try_exists()?
-        && (row.info().size.is_none()
-            || row.info().cid.as_deref().is_none_or(str::is_empty)
-            || row.info().checksum.is_none())
-    {
-        crate::bundle_admission::walk_folder(
-            &extracted,
-            crate::bundle_admission::BUNDLE_WALK_BUDGET,
-        )
-        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    }
+    let legacy = row.info().size.is_none()
+        || row.info().cid.as_deref().is_none_or(str::is_empty)
+        || row.info().checksum.is_none();
     if extracted.is_dir() {
-        if row.pins.is_none() && fetch.is_none() {
+        if legacy && extracted.join("capsule.json").try_exists()? {
+            let legacy_pins = if row.pins.is_none() && fetch.is_none() {
+                installed_release_pins(data_dir)?
+            } else {
+                row.pins.clone()
+            };
+            let records_absent = legacy_pins.is_none() && !crate::capsule_record::REQUIRED;
+            let pins = legacy_pins
+                .as_deref()
+                .filter(|pins| pins.member(data_dir, dest));
+            let trust = match pins {
+                Some(pins) => pins.trust()?,
+                None => release_trust(store)?,
+            };
+            // The root walk's report reduces the same budget used by every
+            // dependency. Publication follows only the complete closure check.
+            crate::bundle_admission::verify_bundle_closure_async(
+                &extracted,
+                &trust,
+                crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                Some(store),
+                crate::bundle_admission::RequirementRelease::from_pins(pins, records_absent),
+                fetch,
+                Some(data_dir),
+            )
+            .await
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+            atomic_copy_dir(&extracted, dest)?;
+        } else if row.pins.is_none() && fetch.is_none() {
             publish_checked_dir(
                 data_dir,
                 &extracted,
@@ -6269,6 +6271,8 @@ async fn extract_release_tarball(
             )
             .await?;
         }
+        // A crash before archive custody completes leaves launch closed;
+        // repair re-admits the archive and the whole closure.
         if row
             .pins
             .as_ref()
@@ -13551,6 +13555,30 @@ pub(crate) mod tests {
         assert!(text.contains("pinned-dep"), "{text}");
         assert!(!dest.exists());
         assert_eq!(tree_snapshot(&home.data), before);
+    }
+
+    #[test]
+    fn a_legacy_root_and_dependency_share_one_walk_budget() {
+        let home = crate::installed_release::tests::Fixture::new();
+        let cid = stage_dependency(&home.data, &vec![b'd'; 10 * 1024 * 1024], 71);
+        let manifest = serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":"root", "version":"0.1.0",
+            "role":"content", "type":"data", "projections":["content"],
+            "entrypoint":"payload.bin",
+            "requires":[{"name":"pinned-dep", "kind":"capsule", "cid":cid}]
+        });
+        let payload = vec![b'r'; 30 * 1024 * 1024];
+        let bytes = pack_manifest(
+            &manifest,
+            &[("payload.bin", &payload), ("second.bin", &payload)],
+        );
+        let row = extract_row(&bytes);
+        let dest = home.data.join("capsules/root");
+        let error = extract_from_tarball(&home.data, &bytes, &dest, &row).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("bundle_walk_over_budget"), "{text}");
+        assert!(text.contains("pinned-dep"), "{text}");
+        assert!(!dest.exists());
     }
 
     /// A legacy archive without a declared size keeps the bundle byte limit.
