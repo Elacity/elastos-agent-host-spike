@@ -831,6 +831,16 @@ pub async fn stop_approved_provider_bundle(
     let exit_watch = bridge.clone_exit_watch().await;
     let result = bridge.shutdown().await;
     let _status = watch_exit_status(exit_watch).await;
+    let watcher = {
+        let mut running = runtime.running_bundle_providers.lock().await;
+        match running.get_mut(&scheme) {
+            Some(entry) if entry.launch_id == launch_id => entry.watcher.take(),
+            _ => None,
+        }
+    };
+    if let Some(watcher) = watcher {
+        let _ = watcher.await;
+    }
     withdraw(
         &runtime.running_bundle_providers,
         registry,
@@ -843,18 +853,19 @@ pub async fn stop_approved_provider_bundle(
 }
 
 /// Stop every approved bundle provider this Runtime started, then let the
-/// caller drop the registry. Watchers finish before this returns.
+/// caller drop the registry. Each provider uses the same stop claim as
+/// `stop_approved_provider_bundle`, so a concurrent stop shuts the bridge
+/// down once. Watchers finish before this returns.
 pub async fn shutdown_approved_providers(runtime: &Runtime, registry: &ProviderRegistry) {
-    let taken = {
-        let mut running = runtime.running_bundle_providers.lock().await;
-        std::mem::take(&mut *running)
+    let cids = {
+        let running = runtime.running_bundle_providers.lock().await;
+        running
+            .values()
+            .map(|entry| entry.cid.clone())
+            .collect::<Vec<_>>()
     };
-    for (scheme, mut entry) in taken {
-        let _ = entry.bridge.shutdown().await;
-        let _ = provider_claims::unregister(registry, &entry.owner, &scheme).await;
-        if let Some(watcher) = entry.watcher.take() {
-            let _ = watcher.await;
-        }
+    for cid in cids {
+        let _ = stop_approved_provider_bundle(runtime, registry, &cid).await;
     }
 }
 
@@ -1186,6 +1197,26 @@ mod startup_wiring_tests {
         let share = source_fn(include_str!("share_cmd.rs"), "async fn open_capsule_dir");
         host_lock_covers(run, "elastos run");
         host_lock_covers(share, "elastos share open");
+    }
+
+    #[test]
+    fn shutdown_uses_the_same_stop_claim() {
+        let body = source_fn(
+            include_str!("provider_install.rs"),
+            "pub async fn shutdown_approved_providers",
+        );
+        assert!(
+            body.contains("stop_approved_provider_bundle("),
+            "shutdown shuts the bridge down without the stop claim"
+        );
+        assert!(
+            !body.contains(".bridge.shutdown"),
+            "shutdown calls ProviderBridge::shutdown beside the stop claim"
+        );
+        assert!(
+            !body.contains("mem::take"),
+            "shutdown removes providers before the stop claim"
+        );
     }
 
     #[test]
