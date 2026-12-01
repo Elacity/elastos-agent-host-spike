@@ -969,16 +969,31 @@ fn startup_data_dir() -> PathBuf {
     default_data_dir()
 }
 
+// The setup future is boxed at each entry so its state machine is not laid
+// out inline inside every caller's future (the gateway's start future nests
+// it; on Linux the combined layout went past rustc's query depth limit).
 pub(crate) async fn setup_server_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User).await
+    Box::pin(setup_server_infrastructure_impl(
+        true,
+        elastos_server::ipfs::IpfsHostRole::User,
+    ))
+    .await
 }
 
 pub(crate) async fn setup_control_plane_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::User).await
+    Box::pin(setup_server_infrastructure_impl(
+        false,
+        elastos_server::ipfs::IpfsHostRole::User,
+    ))
+    .await
 }
 
 pub(crate) async fn setup_gateway_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::Gateway).await
+    Box::pin(setup_server_infrastructure_impl(
+        false,
+        elastos_server::ipfs::IpfsHostRole::Gateway,
+    ))
+    .await
 }
 
 // ---------------------------------------------------------------------------
