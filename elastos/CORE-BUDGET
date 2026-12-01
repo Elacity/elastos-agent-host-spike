@@ -87,5 +87,6 @@
 # +8: P2-10 slice 4 round 5 copies an approved bundle executable into its
 # private slot even when that file is executable. Every other provider keeps
 # the verified inode.
+# +1: an empty scheme is refused as "empty scheme claim", not as a full interner.
 # Measured 2 Dec 2026.
-13850
+13851

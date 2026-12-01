@@ -635,7 +635,7 @@ fn claim_scheme_before_spawn(scheme: &str) -> anyhow::Result<()> {
     }
     elastos_runtime::provider::reserve_provider_scheme(scheme)
         .map(|_| ())
-        .map_err(|_| anyhow::anyhow!("provider_scheme_interner_full"))
+        .map_err(anyhow::Error::msg)
 }
 
 /// The watcher holds only weak pointers, so dropping the registry after
@@ -1334,6 +1334,14 @@ mod startup_wiring_tests {
             !native.contains("require_private_copy"),
             "a native provider took the bundle private copy"
         );
+    }
+
+    #[test]
+    fn empty_scheme_is_not_a_full_interner() {
+        let error = super::claim_scheme_before_spawn("").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("empty scheme claim"), "{text}");
+        assert!(!text.contains("provider_scheme_interner_full"), "{text}");
     }
 
     fn source_fn<'a>(text: &'a str, signature: &str) -> &'a str {

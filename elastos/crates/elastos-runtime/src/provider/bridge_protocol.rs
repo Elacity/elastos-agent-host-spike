@@ -153,11 +153,12 @@ static SCHEMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&
     std::sync::OnceLock::new();
 
 pub(super) const PROVIDER_SCHEME_INTERNER_FULL: &str = "provider_scheme_interner_full";
+pub(super) const EMPTY_SCHEME_CLAIM: &str = "empty scheme claim";
 
 /// Each scheme has one process-lifetime allocation; exhausted capacity refuses a claim.
 pub(super) fn intern_scheme(scheme: String) -> Result<&'static str, &'static str> {
     if scheme.is_empty() {
-        return Err(PROVIDER_SCHEME_INTERNER_FULL);
+        return Err(EMPTY_SCHEME_CLAIM);
     }
     let mut schemes = SCHEMES
         .get_or_init(Default::default)
@@ -208,10 +209,8 @@ mod scheme_tests {
             assert!(status.success());
             return;
         }
-        assert_eq!(
-            intern_scheme(String::new()),
-            Err(PROVIDER_SCHEME_INTERNER_FULL)
-        );
+        assert_eq!(intern_scheme(String::new()), Err(EMPTY_SCHEME_CLAIM));
+        assert_ne!(EMPTY_SCHEME_CLAIM, PROVIDER_SCHEME_INTERNER_FULL);
         let first = intern_scheme("example".into()).expect("example");
         assert!(std::ptr::eq(
             first,
