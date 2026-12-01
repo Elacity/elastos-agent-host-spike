@@ -1,0 +1,16 @@
+[package]
+name = "elastos-provider-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Provider host supervision behind Runtime-owned authority"
+
+[target.'cfg(unix)'.dependencies]
+tokio = { version = "1.0", features = ["sync"] }
+serde_json = "1.0"
+tracing = "0.1"
+
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { version = "1.0", features = ["macros", "rt", "time"] }
+tempfile = "3.10"
+serde = { version = "1.0", features = ["derive"] }

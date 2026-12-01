@@ -1,105 +1,92 @@
-//! Chain reads `/etc/resolv.conf` once, inside the fence, at start.
-//!
-//! Before each chain dispatch the Runtime stats that path again. The identity
-//! is the file's device and inode, or absent when the path is missing. A
-//! symlink is followed, which is what macOS's `/etc/resolv.conf` is. When the
-//! identity changed, the running helper is killed and `spawn_path_allow` starts
-//! another with the same component key, authority, binary, and data directory.
-//! The new helper starts from the first Init the live helper accepted and
-//! replays the later ones it kept (`InitLog`). The new helper is kept
-//! beside the bridge the caller already holds. The fence is that same start.
-//! One observed identity restarts at most once. The dispatch that saw the
-//! change before sending uses the replacement. An in-flight call ends with
-//! `chain_resolver_changed`. Only `accept_following_init` retries an Init once.
-//! Other dispatches return that name. A failed start leaves the
-//! helper down, and later dispatches return `chain is off`.
-
+//! Runtime-owned chain starts, replay transport, and test fixtures.
 use super::bridge::{BridgeError, ProviderBridge, ProviderConfig};
 use super::CheckedExecutable;
 use elastos_common::ProviderAuthority;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
 
-pub(super) const CHAIN_RESOLVER_CHANGED: &str = "chain_resolver_changed";
-pub(super) const CHAIN_IS_OFF: &str = "chain is off";
+use elastos_provider_host::chain_restart::{Host, Shutdown, Started};
+pub(super) use elastos_provider_host::chain_restart::{CHAIN_IS_OFF, CHAIN_RESOLVER_CHANGED};
+pub(super) type ChainResolver = elastos_provider_host::chain_restart::ChainResolver<ProviderBridge>;
 
-/// Raw follow-up Inits a restart replays after the saved config, in order.
-/// One more than this and the next restart fails closed: chain is off.
-const MAX_REPLAYED_INITS: usize = 8;
-
-/// The saved config with the refresh `raw` folded in, when one Init gives a
-/// fresh helper exactly what the live helper holds after the saved Init and
-/// then `raw`. Only a refresh whose `extra` names nothing but the Runtime
-/// issuer and a protected-content network folds: chain-provider's Init sets
-/// a protected network beside the networks it keeps, and replaces the issuer,
-/// clearing it when the Init names none. `None` for everything else (a flat
-/// Init, `networks`, `operator_settings`, any other key) and for a result a
-/// fresh helper refuses (full `networks` beside a protected network, or a
-/// protected network without an issuer); the caller replays `raw` instead.
-fn refreshed_extra(
-    stored: &serde_json::Value,
-    raw: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    const ISSUER: &str = "protected_content_runtime_issuer";
-    const PROTECTED: &str = "protected_content_network";
-    let named = raw.get("extra")?.as_object()?;
-    if raw.get("networks").is_some() || named.keys().any(|key| key != ISSUER && key != PROTECTED) {
-        return None;
-    }
-    let mut held = match stored {
-        serde_json::Value::Object(held) => held.clone(),
-        _ => serde_json::Map::new(),
-    };
-    if let Some(network) = named.get(PROTECTED) {
-        held.insert(PROTECTED.to_string(), network.clone());
-    }
-    match named.get(ISSUER) {
-        Some(issuer) => {
-            held.insert(ISSUER.to_string(), issuer.clone());
-        }
-        None => {
-            held.remove(ISSUER);
-        }
-    }
-    let present = |key: &str| held.get(key).is_some_and(|value| !value.is_null());
-    if present(PROTECTED) && (present("networks") || !present(ISSUER)) {
-        return None;
-    }
-    Some(serde_json::Value::Object(held))
+pub struct Inputs {
+    component_key: String,
+    authority: ProviderAuthority,
+    binary: CheckedExecutable,
+    data_dir: PathBuf,
 }
 
-/// Every Init the live helper accepted, in order: the spawn Init first, then
-/// each later Init (typed or raw) that does not fold into it. A restart
-/// starts the helper with `first` and replays `rest`.
-struct InitLog {
-    first: ProviderConfig,
-    rest: Vec<serde_json::Value>,
-    /// More than `MAX_REPLAYED_INITS` kept: the next restart fails closed.
-    overflowed: bool,
+pub(super) fn prepare(
+    component_key: &str,
+    authority: &ProviderAuthority,
+    binary: &CheckedExecutable,
+    data_dir: &Path,
+    config: &ProviderConfig,
+    opened: Option<Option<(u64, u64)>>,
+) -> Arc<ChainResolver> {
+    ChainResolver::prepare(
+        Inputs {
+            component_key: component_key.to_string(),
+            authority: authority.clone(),
+            binary: binary.duplicate(),
+            data_dir: data_dir.to_path_buf(),
+        },
+        config.clone(),
+        resolv_conf_path(),
+        opened,
+    )
 }
 
-impl InitLog {
-    /// One accepted Init joins the log. It folds into `first` only while
-    /// nothing is kept after it and `refreshed_extra` proves one Init holds
-    /// the result; otherwise it is kept, in order, up to the bound.
-    fn push(&mut self, raw: &serde_json::Value) {
-        if self.rest.is_empty() {
-            if let Some(extra) = refreshed_extra(&self.first.extra, raw) {
-                self.first.extra = extra;
-                return;
-            }
-        }
-        if self.rest.len() >= MAX_REPLAYED_INITS {
-            self.overflowed = true;
-            tracing::warn!("chain Init not kept for replay: the next restart leaves chain off");
-        } else {
-            self.rest.push(raw.clone());
-        }
+impl Host for ProviderBridge {
+    type Inputs = Inputs;
+    type Config = ProviderConfig;
+    type Handle = Arc<ProviderBridge>;
+    type Error = BridgeError;
+
+    async fn fenced_start(
+        inputs: &Inputs,
+        config: ProviderConfig,
+    ) -> Result<Started<Self::Handle>, BridgeError> {
+        let attach_resolver = false;
+        let confined = ProviderBridge::spawn_path_allow_with(
+            &inputs.component_key,
+            &inputs.authority,
+            &inputs.binary,
+            &inputs.data_dir,
+            config,
+            attach_resolver,
+        )
+        .await?;
+        Ok(Started {
+            opened: confined.bridge().resolv_opened.get().copied(),
+            handle: Arc::clone(confined.bridge()),
+        })
+    }
+    async fn abandon(&self, replacement: Option<&Self::Handle>) {
+        replacement
+            .map(Arc::as_ref)
+            .unwrap_or(self)
+            .abandon_child_for_restart()
+            .await;
+    }
+    fn shutdown(handle: &Self::Handle) -> Shutdown<'_, BridgeError> {
+        Box::pin(async move { Box::pin(handle.shutdown()).await })
+    }
+    async fn replay(handle: &Self::Handle, inits: &[serde_json::Value]) -> Result<(), BridgeError> {
+        replay_inits(handle, inits).await
+    }
+    fn refused(name: &'static str) -> BridgeError {
+        BridgeError::Refused(name.to_string())
+    }
+    fn extra(config: &ProviderConfig) -> &serde_json::Value {
+        &config.extra
+    }
+    fn extra_mut(config: &mut ProviderConfig) -> &mut serde_json::Value {
+        &mut config.extra
     }
 }
-
 /// Sends each kept Init to a restarted helper, in order, each bounded like
 /// the start Init. A refused, failed or late one ends the restart: the caller
 /// shuts the helper down.
@@ -120,10 +107,25 @@ async fn replay_inits(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResolverIdentity {
-    Absent,
-    File { dev: u64, ino: u64 },
+/// An inert bridge fixture uses production supervision without process authority.
+#[cfg(test)]
+pub(super) fn inert_resolver(path: PathBuf) -> Arc<ChainResolver> {
+    ChainResolver::prepare(
+        Inputs {
+            component_key: "chain-provider".to_string(),
+            authority: ProviderAuthority {
+                reason: "inert fixture".to_string(),
+                capabilities: Vec::new(),
+                audit_events: Vec::new(),
+                rights: Vec::new(),
+            },
+            binary: CheckedExecutable::refused(&path, "inert fixture".to_string()),
+            data_dir: path.parent().unwrap().to_path_buf(),
+        },
+        ProviderConfig::default(),
+        path,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -233,284 +235,6 @@ pub(super) fn swap_resolv_after_open(path: &Path) {
     }
 }
 
-fn identity_from(opened: Option<Option<(u64, u64)>>, path: &Path) -> ResolverIdentity {
-    match opened {
-        Some(Some((dev, ino))) => ResolverIdentity::File { dev, ino },
-        Some(None) => ResolverIdentity::Absent,
-        None => read_identity(path).unwrap_or(ResolverIdentity::Absent),
-    }
-}
-
-/// `metadata` follows a symlink. Absence is `NotFound`. Any other error is
-/// not an identity: the caller keeps the helper it already started.
-fn read_identity(path: &Path) -> Result<ResolverIdentity, ()> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(path) {
-        Ok(meta) => Ok(ResolverIdentity::File {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ResolverIdentity::Absent),
-        Err(_) => Err(()),
-    }
-}
-
-struct Inputs {
-    component_key: String,
-    authority: ProviderAuthority,
-    binary: CheckedExecutable,
-    data_dir: PathBuf,
-    /// Every Init the live helper accepted (`InitLog`). A restart sends its
-    /// first entry and replays the rest.
-    config: std::sync::Mutex<InitLog>,
-    resolv: PathBuf,
-}
-
-pub(super) struct ChainResolver {
-    inputs: Inputs,
-    held: std::sync::Mutex<ResolverIdentity>,
-    replacement: std::sync::Mutex<Option<Arc<ProviderBridge>>>,
-    restart: AsyncMutex<()>,
-    /// Held by the bridge from an Init's dispatch to its record, so Inits
-    /// are recorded in the order the helper took them.
-    init_order: AsyncMutex<()>,
-    off: AtomicBool,
-    generation: AtomicU64,
-    restarts: AtomicU64,
-}
-
-impl ChainResolver {
-    pub(super) fn prepare(
-        component_key: &str,
-        authority: &ProviderAuthority,
-        binary: &CheckedExecutable,
-        data_dir: &Path,
-        config: &ProviderConfig,
-        opened: Option<Option<(u64, u64)>>,
-    ) -> Arc<Self> {
-        let resolv = resolv_conf_path();
-        let held = identity_from(opened, &resolv);
-        Arc::new(Self {
-            inputs: Inputs {
-                component_key: component_key.to_string(),
-                authority: authority.clone(),
-                binary: binary.duplicate(),
-                data_dir: data_dir.to_path_buf(),
-                config: std::sync::Mutex::new(InitLog {
-                    first: config.clone(),
-                    rest: Vec::new(),
-                    overflowed: false,
-                }),
-                resolv,
-            },
-            held: std::sync::Mutex::new(held),
-            replacement: std::sync::Mutex::new(None),
-            restart: AsyncMutex::new(()),
-            init_order: AsyncMutex::new(()),
-            off: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            restarts: AtomicU64::new(0),
-        })
-    }
-
-    fn log(&self) -> std::sync::MutexGuard<'_, InitLog> {
-        let guard = self.inputs.config.lock();
-        guard.unwrap_or_else(|err| err.into_inner())
-    }
-
-    pub(super) fn init_order(&self) -> &AsyncMutex<()> {
-        &self.init_order
-    }
-
-    /// The one record of an Init the helper accepted, typed or raw, with its
-    /// `config` as sent. A refused Init is never recorded. It is taken under
-    /// the restart lock: when a restart ran after the dispatch sampled
-    /// `observed`, the helper that accepted this Init is gone and the
-    /// replacement does not hold it, so the caller is told
-    /// `chain_resolver_changed` rather than ok. The base config's
-    /// `operator_settings` is derived again from this process's environment
-    /// at every start, restarts included, as before.
-    pub(super) async fn record_accepted(
-        &self,
-        observed: u64,
-        raw: &serde_json::Value,
-    ) -> Result<(), BridgeError> {
-        let _lock = self.restart.lock().await;
-        if self.off.load(Ordering::Acquire) {
-            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
-        }
-        if self.generation() != observed {
-            return Err(BridgeError::Refused(CHAIN_RESOLVER_CHANGED.to_string()));
-        }
-        self.log().push(raw);
-        Ok(())
-    }
-
-    /// The first Init's `extra`, the kept Inits, and whether the log
-    /// overflowed: what the next restart sends.
-    #[cfg(all(
-        test,
-        not(elastos_unsupported_os_check),
-        any(
-            target_os = "macos",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )
-    ))]
-    pub(super) fn restart_plan(&self) -> (serde_json::Value, Vec<serde_json::Value>, bool) {
-        let log = self.log();
-        (log.first.extra.clone(), log.rest.clone(), log.overflowed)
-    }
-
-    pub(super) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(super) fn restarts(&self) -> u64 {
-        self.restarts.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn bump_generation_for_test(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-
-    /// `None` means the call uses the bridge it already has. `Some` is the
-    /// helper started after a previous change. An error is the whole dispatch.
-    pub(super) async fn before(
-        &self,
-        host: &ProviderBridge,
-    ) -> Result<(Option<Arc<ProviderBridge>>, u64), BridgeError> {
-        let _lock = self.restart.lock().await;
-        if self.off.load(Ordering::Acquire) {
-            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
-        }
-        let now = match read_identity(&self.inputs.resolv) {
-            Ok(identity) => identity,
-            Err(()) => return Ok(self.sampled()),
-        };
-        let held = *self.held.lock().unwrap_or_else(|err| err.into_inner());
-        if now != held {
-            self.restart_once(host).await?;
-        }
-        Ok(self.sampled())
-    }
-
-    fn sampled(&self) -> (Option<Arc<ProviderBridge>>, u64) {
-        (self.live(), self.generation())
-    }
-
-    fn live(&self) -> Option<Arc<ProviderBridge>> {
-        self.replacement
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone()
-    }
-
-    async fn restart_once(&self, host: &ProviderBridge) -> Result<(), BridgeError> {
-        // Bump before the await so a call already on the old helper sees the
-        // change without a second flag.
-        self.generation.fetch_add(1, Ordering::Release);
-        if let Some(current) = self.live() {
-            current.abandon_child_for_restart().await;
-        } else {
-            host.abandon_child_for_restart().await;
-        }
-        // One snapshot of the log, taken under the restart lock that every
-        // record also takes. An overflowed log cannot be replayed: fail closed.
-        let (config, replay) = {
-            let log = self.log();
-            (
-                log.first.clone(),
-                (!log.overflowed).then(|| log.rest.clone()),
-            )
-        };
-        // A replacement does not attach another resolver. The host bridge is
-        // the one the caller holds, and this start is the same fence.
-        let attach_resolver = false;
-        let spawned = match &replay {
-            Some(_) => {
-                ProviderBridge::spawn_path_allow_with(
-                    &self.inputs.component_key,
-                    &self.inputs.authority,
-                    &self.inputs.binary,
-                    &self.inputs.data_dir,
-                    config,
-                    attach_resolver,
-                )
-                .await
-            }
-            None => Err(BridgeError::Refused(CHAIN_IS_OFF.to_string())),
-        };
-        // The follow-ups go to the new helper in the order the live helper
-        // took them. A refused one stops this helper: chain is off rather than
-        // running on authority the live helper had dropped.
-        let spawned = match (spawned, replay) {
-            (Ok(confined), Some(inits)) if !inits.is_empty() => {
-                match replay_inits(confined.bridge(), &inits).await {
-                    Ok(()) => Ok(confined),
-                    Err(error) => {
-                        let _ = Box::pin(confined.bridge().shutdown()).await;
-                        Err(error)
-                    }
-                }
-            }
-            (spawned, _) => spawned,
-        };
-        self.restarts.fetch_add(1, Ordering::Release);
-        let off = spawned.is_err();
-        #[rustfmt::skip]
-        let now = identity_from(spawned.as_ref().ok().and_then(|c| c.bridge().resolv_opened.get().copied()), &self.inputs.resolv);
-        let replacement = spawned.ok().map(|confined| Arc::clone(confined.bridge()));
-        *self
-            .replacement
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = replacement;
-        *self.held.lock().unwrap_or_else(|err| err.into_inner()) = now;
-        // A call that sampled the generation during the spawn has to see a
-        // second change, or it treats this helper as the one it already held.
-        self.generation.fetch_add(1, Ordering::Release);
-        if off {
-            self.off.store(true, Ordering::Release);
-            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
-        }
-        Ok(())
-    }
-
-    /// A call that overlapped a change does not keep its answer. Only
-    /// `accept_following_init` retries an Init once. After a failed restart
-    /// every answer is `chain is off`.
-    pub(super) fn map_transport<T>(
-        &self,
-        observed: u64,
-        result: Result<T, BridgeError>,
-    ) -> Result<T, BridgeError> {
-        if self.off.load(Ordering::Acquire) {
-            return Err(BridgeError::Refused(CHAIN_IS_OFF.to_string()));
-        }
-        if self.generation.load(Ordering::Acquire) != observed {
-            return Err(BridgeError::Refused(CHAIN_RESOLVER_CHANGED.to_string()));
-        }
-        result
-    }
-
-    pub(super) async fn shutdown_replacement(&self) {
-        let _lock = self.restart.lock().await;
-        self.off.store(true, Ordering::Release);
-        let live = self
-            .replacement
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take();
-        if let Some(live) = live {
-            let _ = Box::pin(live.shutdown()).await;
-        }
-    }
-}
-
 #[cfg(test)]
 fn set_resolv_override(path: Option<PathBuf>) {
     *RESOLV_OVERRIDE
@@ -520,12 +244,32 @@ fn set_resolv_override(path: Option<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_identity, ResolverIdentity};
 
     #[test]
     fn chain_restart_uses_spawn_path_allow() {
         let src = include_str!("chain_resolver.rs");
         let production = src.split("mod tests").next().unwrap();
+        let adapter = include_str!("../../../elastos-provider-host/src/chain_restart.rs");
+        assert!(adapter.contains("H::fenced_start(&self.inputs, config)"));
+        assert!(production.contains("config,\n            attach_resolver,"));
+        assert!(
+            adapter.contains("log.first.clone()"),
+            "restart uses accepted Init"
+        );
+        assert!(adapter.contains("H::replay(&started.handle, &inits)"));
+        assert!(adapter.contains("host.abandon(self.live().as_ref()).await"));
+        for input in [
+            "&inputs.component_key",
+            "&inputs.authority",
+            "&inputs.binary",
+            "&inputs.data_dir",
+        ] {
+            assert!(
+                production.contains(input),
+                "Runtime keeps each admitted input: {input}"
+            );
+        }
+
         assert!(
             production.contains("ProviderBridge::spawn_path_allow_with("),
             "deleting the restart's spawn_path_allow turns this red"
@@ -535,11 +279,11 @@ mod tests {
             "the restart must pass attach_resolver false"
         );
         assert!(
-            production.contains("fn record_accepted"),
+            adapter.contains("fn record_accepted"),
             "deleting the accepted-Init record turns this red"
         );
         assert!(
-            production.contains("self.inputs.config"),
+            adapter.contains("self.config"),
             "the restart must clone the accepted config"
         );
         let bridge = include_str!("bridge.rs");
@@ -561,149 +305,6 @@ mod tests {
             !production.contains("ProviderBridge::spawn("),
             "a plain spawn is a wider fence"
         );
-    }
-
-    #[test]
-    fn resolver_identity_is_absent_or_the_file_and_rename_changes_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("resolv.conf");
-        assert_eq!(read_identity(&path), Ok(ResolverIdentity::Absent));
-        std::fs::write(&path, b"nameserver 127.0.0.1\n").unwrap();
-        let ResolverIdentity::File { ino: first, .. } = read_identity(&path).unwrap() else {
-            panic!("a present file has a device and inode");
-        };
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert_eq!(read_identity(&link), read_identity(&path));
-        let next = dir.path().join("resolv.next");
-        std::fs::write(&next, b"nameserver 127.0.0.2\n").unwrap();
-        std::fs::rename(&next, &path).unwrap();
-        let ResolverIdentity::File { ino: second, .. } = read_identity(&path).unwrap() else {
-            panic!("the renamed file is present");
-        };
-        assert_ne!(first, second, "rename replaces the inode");
-        assert_eq!(read_identity(&link), read_identity(&path));
-    }
-
-    /// A refresh folds into the saved config only when one Init gives a fresh
-    /// helper what the live helper holds; anything else is replayed.
-    #[test]
-    fn a_chain_refresh_folds_only_when_one_init_can_hold_it() {
-        use super::refreshed_extra;
-        use serde_json::json;
-        let network = json!({"id": "net"});
-        let protected = json!({
-            "protected_content_runtime_issuer": "0xaa",
-            "protected_content_network": network,
-            "kept": 1,
-        });
-        // Issuer only: the network stays, the issuer is the new one.
-        let issuer_only = json!({"extra": {"protected_content_runtime_issuer": "0xbb"}});
-        assert_eq!(
-            refreshed_extra(&protected, &issuer_only),
-            Some(json!({
-                "protected_content_runtime_issuer": "0xbb",
-                "protected_content_network": network,
-                "kept": 1,
-            }))
-        );
-        // Without a protected network, an Init naming no issuer folds as a
-        // cleared issuer.
-        assert_eq!(
-            refreshed_extra(
-                &json!({"protected_content_runtime_issuer": "0xaa"}),
-                &json!({"extra": {}})
-            ),
-            Some(json!({}))
-        );
-        // A cleared issuer beside a protected network: no single fresh Init
-        // holds that, so it is replayed.
-        assert_eq!(refreshed_extra(&protected, &json!({"extra": {}})), None);
-        // A flat Init, `networks`, `operator_settings` or another key are
-        // replayed as sent.
-        assert_eq!(
-            refreshed_extra(&protected, &json!({"base_path": "/x"})),
-            None
-        );
-        for named in [
-            json!({"networks": [network]}),
-            json!({"operator_settings": {"a": 1}}),
-            json!({"node_supervisor": null}),
-        ] {
-            assert_eq!(refreshed_extra(&json!({}), &json!({"extra": named})), None);
-        }
-        // Saved full networks beside a refreshed protected network are
-        // ambiguous to a fresh helper.
-        let adds_protected = json!({"extra": {
-            "protected_content_runtime_issuer": "0xaa",
-            "protected_content_network": network,
-        }});
-        assert_eq!(
-            refreshed_extra(&json!({"networks": [network]}), &adds_protected),
-            None
-        );
-        // chain-provider also reads a top-level `networks` beside `extra`.
-        assert_eq!(
-            refreshed_extra(&json!({}), &json!({"extra": {}, "networks": [network]})),
-            None
-        );
-    }
-
-    /// One log keeps every Init that does not fold, in the order the helper
-    /// took it, whichever kind comes first; past the bound it is marked
-    /// overflowed and keeps no more.
-    #[test]
-    fn the_init_log_keeps_order_and_its_bound() {
-        use super::{InitLog, ProviderConfig, MAX_REPLAYED_INITS};
-        use serde_json::json;
-        let log = |extra| InitLog {
-            first: ProviderConfig {
-                extra,
-                ..ProviderConfig::default()
-            },
-            rest: Vec::new(),
-            overflowed: false,
-        };
-        let raw_kept = json!({"extra": {"operator_settings": {}}});
-        let typed_issuer = serde_json::to_value(ProviderConfig {
-            extra: json!({"protected_content_runtime_issuer": "0xbb"}),
-            ..ProviderConfig::default()
-        })
-        .unwrap();
-        // A raw Init that is kept, then a typed Init that alone would fold:
-        // the typed one is kept after it.
-        let mut first = log(json!({}));
-        first.push(&raw_kept);
-        first.push(&typed_issuer);
-        assert_eq!(first.rest, vec![raw_kept.clone(), typed_issuer.clone()]);
-        assert_eq!(first.first.extra, json!({}));
-        // The reverse: the typed issuer folds, the raw one is kept.
-        let mut second = log(json!({}));
-        second.push(&typed_issuer);
-        second.push(&raw_kept);
-        assert_eq!(
-            second.first.extra,
-            json!({"protected_content_runtime_issuer": "0xbb"})
-        );
-        assert_eq!(second.rest, vec![raw_kept.clone()]);
-        // A typed Init that cannot fold is kept before a raw one.
-        let typed_kept = serde_json::to_value(ProviderConfig {
-            extra: json!({"operator_settings": {}}),
-            ..ProviderConfig::default()
-        })
-        .unwrap();
-        let raw_issuer = json!({"extra": {"protected_content_runtime_issuer": "0xcc"}});
-        let mut third = log(json!({}));
-        third.push(&typed_kept);
-        third.push(&raw_issuer);
-        assert_eq!(third.rest, vec![typed_kept, raw_issuer]);
-        // The bound.
-        let mut full = log(json!({}));
-        for _ in 0..=MAX_REPLAYED_INITS {
-            full.push(&raw_kept);
-        }
-        assert_eq!(full.rest.len(), MAX_REPLAYED_INITS);
-        assert!(full.overflowed);
     }
 
     #[cfg(all(
@@ -1413,12 +1014,15 @@ mod tests {
                 .unwrap();
             assert_eq!(first["status"], "ok", "{first}");
             let clear = raw_init(serde_json::json!({}));
-            for _ in 0..=super::super::MAX_REPLAYED_INITS {
+            for _ in 0..=elastos_provider_host::chain_restart::MAX_REPLAYED_INITS {
                 let answer = started.bridge.send_raw(&clear).await.unwrap();
                 assert_eq!(answer["status"], "ok", "{answer}");
             }
             let (_, follow, overflowed) = started.bridge.chain_restart_plan().unwrap();
-            assert_eq!(follow.len(), super::super::MAX_REPLAYED_INITS);
+            assert_eq!(
+                follow.len(),
+                elastos_provider_host::chain_restart::MAX_REPLAYED_INITS
+            );
             assert!(overflowed);
             replace_by_rename(&started.resolv, b"nameserver 127.0.0.6\n");
             let off = networks(&started.bridge).await.unwrap_err();
@@ -1604,31 +1208,6 @@ mod tests {
             assert_eq!(again["status"], "ok", "{again}");
             assert_eq!(bridge.chain_resolver_restarts(), 1);
             bridge.shutdown().await.unwrap();
-        }
-
-        /// `chain_resolver_changed` is the generation moving under a call that
-        /// already sampled it. A call that has not sent yet does not use it.
-        #[tokio::test]
-        async fn chain_resolver_changed_is_only_an_in_flight_call() {
-            let _lock = tests_lock().lock().await;
-            let home = tempfile::tempdir().unwrap();
-            let data = home.path().join("data");
-            std::fs::create_dir(&data).unwrap();
-            let resolver = super::super::ChainResolver::prepare(
-                "chain-provider",
-                &authority(),
-                &pinned(&chain_binary(), &data),
-                &data,
-                &ProviderConfig::default(),
-                None,
-            );
-            let observed = resolver.generation();
-            resolver.bump_generation_for_test();
-            let err = resolver.map_transport(observed, Ok(())).unwrap_err();
-            assert_eq!(err.to_string(), CHAIN_RESOLVER_CHANGED);
-            assert!(resolver
-                .map_transport(resolver.generation(), Ok(()))
-                .is_ok());
         }
     }
 }

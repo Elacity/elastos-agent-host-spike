@@ -1826,6 +1826,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-provider-host"
+version = "2.0.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "elastos-runtime"
 version = "2.0.2"
 dependencies = [
@@ -1838,6 +1849,7 @@ dependencies = [
  "elastos-compute",
  "elastos-model-contract",
  "elastos-namespace",
+ "elastos-provider-host",
  "flate2",
  "hex",
  "libc",

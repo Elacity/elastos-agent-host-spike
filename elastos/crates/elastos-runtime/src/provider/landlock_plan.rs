@@ -662,8 +662,14 @@ fn hold_regular_nofollow(path: &Path) -> Option<OwnedFd> {
 
 /// Follow the final symlink once and hold that regular file. Chain's
 /// resolver names are often symlinks; the rule is the held target.
+#[derive(Debug)]
+struct FollowedFile {
+    held: Option<OwnedFd>,
+    resolv_opened: Option<Option<(u64, u64)>>,
+}
+
 #[rustfmt::skip]
-fn hold_regular_follow(path: &Path) -> Option<OwnedFd> {
+fn hold_regular_follow(path: &Path) -> FollowedFile {
     #[cfg(target_os = "linux")]
     let flags = libc::O_PATH | libc::O_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -673,9 +679,9 @@ fn hold_regular_follow(path: &Path) -> Option<OwnedFd> {
     let read = open_stat(&opened, flags).ok();
     if resolv {
         after_open_resolv(&opened);
-        elastos_common::resolv::note_opened_resolv(read.as_ref().map(|(i, _)| loader_identity(i)));
     }
-    read.filter(|(i, _)| i.st_mode & libc::S_IFMT == libc::S_IFREG).map(|(_, fd)| fd)
+    let receipt = resolv.then(|| read.as_ref().map(|(i, _)| loader_identity(i)));
+    FollowedFile { held: read.filter(|(i, _)| i.st_mode & libc::S_IFMT == libc::S_IFREG).map(|(_, fd)| fd), resolv_opened: receipt }
 }
 
 #[cfg(test)]
@@ -780,6 +786,8 @@ pub(super) struct Plan {
     /// Optional libraries that existed and were left out because they were
     /// not a trusted regular file. A missing optional library is not here.
     pub omitted_libraries: Vec<String>,
+    /// The resolver identity opened for this plan, including observed absence.
+    pub resolv_opened: Option<Option<(u64, u64)>>,
     /// The descriptor opened at the check, one per rule. The child adds the
     /// Landlock rule from this descriptor and does not open the path again.
     pub held: Vec<Option<OwnedFd>>,
@@ -796,6 +804,7 @@ impl PartialEq for Plan {
             && self.root_ino == other.root_ino
             && self.file_pins == other.file_pins
             && self.omitted_libraries == other.omitted_libraries
+            && self.resolv_opened == other.resolv_opened
     }
 }
 
@@ -967,6 +976,7 @@ fn build_for_arch(
         root_ino: Vec::new(),
         file_pins,
         omitted_libraries: planned.omitted,
+        resolv_opened: None,
         held,
     };
     remember_omitted(&plan.omitted_libraries);
@@ -1041,12 +1051,20 @@ pub(super) fn build_path_allow_plan(
         }
         omitted_libraries = planned.omitted;
     }
+    let mut resolv_opened = None;
     if matches!(provider, RuntimeProviderId::Chain) {
         for path in CHAIN_RESOLVER_FILES {
             // Open once, follow a final symlink, and hold that file. The
             // child adds the rule from the descriptor and does not open the
             // name again.
-            if let Some(fd) = hold_regular_follow(Path::new(path)) {
+            let FollowedFile {
+                held: fd,
+                resolv_opened: receipt,
+            } = hold_regular_follow(Path::new(path));
+            if receipt.is_some() {
+                resolv_opened = receipt;
+            }
+            if let Some(fd) = fd {
                 rules.push(PathRule("READ_ONLY_FILE", (*path).into(), READ_FILE));
                 file_pins.push(None);
                 held.push(Some(fd));
@@ -1065,6 +1083,7 @@ pub(super) fn build_path_allow_plan(
         root_ino,
         file_pins,
         omitted_libraries,
+        resolv_opened,
         held,
     };
     remember_omitted(&plan.omitted_libraries);

@@ -1,7 +1,7 @@
 //! Census of capsule starts.
 //!
 //! One test finds every production call of a capsule load, a capsule spawn or
-//! `register_capsule` in `elastos-server` and `elastos-runtime`, and fails
+//! `register_capsule` in the server, Runtime, and provider host adapter, and fails
 //! unless each call sits in a place this file lists with the gate named in one
 //! short phrase.
 //!
@@ -188,7 +188,7 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-runtime/src/provider/chain_resolver.rs",
-            "restart_once",
+            "fenced_start",
             spawn.clone(),
             1,
             "chain path allow-list; same checked binary and inputs",
@@ -822,6 +822,7 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
+        crates.join("elastos-provider-host/src/lib.rs"),
     ];
     let mut sources = BTreeMap::new();
     while let Some(path) = queue.pop() {
@@ -1114,4 +1115,25 @@ fn production() { component.start_resident(&handle); }
 fn census_source_cannot_supply_its_own_spawn_site() {
     let own = include_str!("start_census_tests.rs");
     assert!(sites("start_census_tests.rs", own).is_empty());
+}
+
+#[test]
+fn host_adapter_sources_are_in_the_start_census() {
+    let sources = production_sources();
+    let file = "elastos-provider-host/src/chain_restart.rs";
+    assert!(
+        sources.contains_key(file),
+        "host adapter is scanned across cfgs"
+    );
+    let planted = [
+        "fn unlisted() { std::process::Command::new(\"helper\").",
+        "spawn(); }",
+    ]
+    .concat();
+    let found = sites(file, &planted);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].function, "unlisted");
+    assert!(!places()
+        .iter()
+        .any(|row| row.file == file && row.function == "unlisted"));
 }

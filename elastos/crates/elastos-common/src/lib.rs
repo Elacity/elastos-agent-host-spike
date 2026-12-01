@@ -32,7 +32,6 @@ pub mod process_identity;
 pub mod process_lifetime;
 #[cfg(unix)]
 #[rustfmt::skip]
-pub mod resolv;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;
 pub mod timestamp;

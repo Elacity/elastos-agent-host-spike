@@ -50,6 +50,8 @@ pub(super) struct Launched {
     /// Optional libraries the plan left out. The bridge names them when the
     /// helper exits before it answers.
     pub omitted_libraries: Vec<String>,
+    /// Receipt from the fence plan, independent of the thread that starts it.
+    pub resolv_opened: Option<Option<(u64, u64)>>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -163,6 +165,7 @@ fn start_path_allow_os(
                 )
             })?;
         let omitted_libraries = plan.omitted_libraries.clone();
+        let resolv_opened = plan.resolv_opened;
         let _ = super::landlock_plan::take_omitted_libraries();
         let prepared = preexec_installer::prepare_path_allow(provider, admitted, plan)?;
         let data = data_dir
@@ -191,6 +194,7 @@ fn start_path_allow_os(
             to_child: stdio.to_child,
             from_child: stdio.from_child,
             omitted_libraries,
+            resolv_opened,
         })
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -313,7 +317,13 @@ fn launch_macos_path_allow(
     // this launch does not re-stat the directory: a same-user swap of it is
     // the root gap above, not a second grant.
     command.current_dir(data_dir);
-    macos_launch(command, stdio, prepared, omitted_libraries)
+    macos_launch(
+        command,
+        stdio,
+        prepared,
+        omitted_libraries,
+        plan.resolv_opened,
+    )
 }
 
 fn require_grant(admitted: &AdmittedRights) -> Result<(), String> {
@@ -360,6 +370,7 @@ fn dispatch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+        resolv_opened: None,
     })
 }
 
@@ -444,7 +455,7 @@ fn macos_start(
         parent,
         &storage,
     )?;
-    macos_launch(command, stdio, prepared, Vec::new())
+    macos_launch(command, stdio, prepared, Vec::new(), None)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -453,6 +464,7 @@ fn macos_launch(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
     omitted_libraries: Vec<String>,
+    resolv_opened: Option<Option<(u64, u64)>>,
 ) -> Result<Launched, String> {
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
@@ -512,6 +524,7 @@ fn macos_launch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries,
+        resolv_opened,
         prepared,
     })
 }

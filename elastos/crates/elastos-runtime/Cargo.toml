@@ -44,6 +44,7 @@ flate2 = "1.0"
 tar = "0.4"
 
 [target.'cfg(unix)'.dependencies]
+elastos-provider-host = { path = "../elastos-provider-host" }
 libc = "0.2"
 
 [features]

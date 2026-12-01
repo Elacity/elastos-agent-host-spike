@@ -85,4 +85,5 @@
 # into the claim guard's owner-checked register, which already refuses a held scheme
 # atomically and replaces only its own owner's claim. Measured 14,048 on the join-2
 # tree 1 Dec 2026.
-14048
+# -126: X50 moves the chain resolver supervisor to elastos-provider-host; measured 13922
+13922

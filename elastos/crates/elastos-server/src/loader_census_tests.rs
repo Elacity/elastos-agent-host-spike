@@ -84,7 +84,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-runtime/src/provider/chain_resolver.rs",
-            "restart_once",
+            "fenced_start",
             "ProviderBridge::spawn",
             "native provider",
             "admitted rights+checked directory+bound executable",

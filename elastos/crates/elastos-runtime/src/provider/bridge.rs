@@ -1852,7 +1852,7 @@ impl ProviderBridge {
             helper_owner: Mutex::new(None),
             tail: BridgeTail::new(SHUTDOWN_TIMEOUT, launched.omitted_libraries),
         };
-        if let Some(opened) = elastos_common::resolv::take_opened_resolv() {
+        if let Some(opened) = launched.resolv_opened {
             bridge.resolv_opened.set(opened).ok();
         }
         #[cfg(target_os = "macos")]
@@ -2068,7 +2068,7 @@ impl ProviderBridge {
         drop(stdout_write);
         let bridge = Self::bridge_from_launch(launched)?;
         if attach_resolver && component_key == "chain-provider" {
-            bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
+            bridge.install_chain_resolver(super::chain_resolver::prepare(
                 component_key,
                 authority,
                 binary_path,
@@ -3012,24 +3012,31 @@ impl ProviderBridge {
             None => None,
         };
         let hop = self.prepare_chain_dispatch().await?;
-        let observed = hop.observed;
-        let result = match hop.target.clone() {
-            Some(bridge) => tokio::time::timeout(REQUEST_TIMEOUT, bridge.request_raw(req)).await,
-            None => tokio::time::timeout(REQUEST_TIMEOUT, self.request_raw(req)).await,
-        };
-        let result = match result {
-            Ok(response) => response,
-            Err(_) => Err(BridgeError::Timeout),
-        };
-        let result = self.finish_chain_dispatch(hop, result);
-        if matches!(result, Ok(ProviderResponse::Ok { .. })) {
-            if let (Some(config), Some(resolver)) = (accepted, &recorder) {
-                let raw = serde_json::to_value(&config).map_err(BridgeError::Serde)?;
-                self.race_restart_before_record().await?;
-                resolver.record_accepted(observed, &raw).await?;
-            }
-        }
-        result
+        let candidate = accepted
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(BridgeError::Serde)?;
+        let target = hop.target.clone();
+        self.finish_chain_dispatch(
+            hop,
+            || async {
+                let result = match target {
+                    Some(bridge) => {
+                        tokio::time::timeout(REQUEST_TIMEOUT, bridge.request_raw(req)).await
+                    }
+                    None => tokio::time::timeout(REQUEST_TIMEOUT, self.request_raw(req)).await,
+                }
+                .map_err(|_| BridgeError::Timeout)?;
+                if candidate.is_some() && matches!(result, Ok(ProviderResponse::Ok { .. })) {
+                    self.race_restart_before_record().await?;
+                }
+                result
+            },
+            candidate.as_ref(),
+            |response| matches!(response, ProviderResponse::Ok { .. }),
+        )
+        .await
     }
 
     /// Send a request and receive a response (no timeout).
@@ -3085,19 +3092,37 @@ impl ProviderBridge {
                 return Err(error);
             }
         };
-        let line = match hop.target.clone() {
-            Some(bridge) => {
-                bridge
-                    .send_json_line(request.clone(), dispatch_run, super::dispatch::current())
-                    .await
-            }
-            None => {
-                self.send_json_line(request.clone(), dispatch_run, super::dispatch::current())
-                    .await
-            }
-        };
         let observed = hop.observed;
-        let line = match self.finish_chain_dispatch(hop, line) {
+        let target = hop.target.clone();
+        let line = match self
+            .finish_chain_dispatch(
+                hop,
+                || async {
+                    match target {
+                        Some(bridge) => {
+                            bridge
+                                .send_json_line(
+                                    request.clone(),
+                                    dispatch_run,
+                                    super::dispatch::current(),
+                                )
+                                .await
+                        }
+                        None => {
+                            self.send_json_line(
+                                request.clone(),
+                                dispatch_run,
+                                super::dispatch::current(),
+                            )
+                            .await
+                        }
+                    }
+                },
+                None,
+                |_| false,
+            )
+            .await
+        {
             Ok(line) => line,
             Err(error) => {
                 #[cfg(target_os = "macos")]
@@ -3202,14 +3227,25 @@ impl ProviderBridge {
         Ok(())
     }
 
-    fn finish_chain_dispatch<T>(
+    async fn finish_chain_dispatch<T, F, Fut, A>(
         &self,
         hop: ChainHop,
-        result: Result<T, BridgeError>,
-    ) -> Result<T, BridgeError> {
+        operation: F,
+        candidate: Option<&serde_json::Value>,
+        accepted: A,
+    ) -> Result<T, BridgeError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, BridgeError>>,
+        A: FnOnce(&T) -> bool,
+    {
         match hop.resolver {
-            Some(resolver) => resolver.map_transport(hop.observed, result),
-            None => result,
+            Some(resolver) => {
+                resolver
+                    .dispatch(hop.observed, operation, candidate, accepted)
+                    .await
+            }
+            None => operation().await,
         }
     }
 
@@ -4219,6 +4255,161 @@ mod tests {
         let json = r#"{"status":"error","code":"read_failed","message":"No such file"}"#;
         let resp: ProviderResponse = serde_json::from_str(json).unwrap();
         assert!(matches!(resp, ProviderResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn chain_adapter_preserves_revoked_dispatch_fence_for_typed_and_raw_calls() {
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (client_read, _server_write) = tokio::io::duplex(4096);
+            let (mut server_read, client_write) = tokio::io::duplex(4096);
+            let bridge =
+                ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+            let resolver =
+                super::super::chain_resolver::inert_resolver(dir.path().join("resolv.conf"));
+            bridge.install_chain_resolver(resolver.clone());
+            let fence = super::super::dispatch::DispatchFence::new(|| Ok(()));
+            fence.revoke().await;
+            let error = if typed {
+                fence
+                    .scope(bridge.request(ProviderRequest::Init {
+                        config: ProviderConfig::default(),
+                    }))
+                    .await
+                    .unwrap_err()
+            } else {
+                fence
+                    .scope(bridge.send_raw(&serde_json::json!({"op": "init", "config": {}})))
+                    .await
+                    .unwrap_err()
+            };
+            assert!(matches!(error, BridgeError::DispatchRefused(_)), "{error}");
+            assert_eq!(resolver.restarts(), 0);
+            assert!(
+                resolver.restart_plan().1.is_empty(),
+                "refused call cannot record an Init"
+            );
+            use tokio::io::AsyncReadExt;
+            let mut bytes = [0; 1];
+            let read = server_read.read(&mut bytes);
+            tokio::pin!(read);
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(
+                    read.as_mut(),
+                    cx
+                )))
+                .await
+                .is_pending(),
+                "revoked call wrote provider bytes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_adapter_records_only_successful_typed_and_raw_inits() {
+        for typed in [false, true] {
+            for response in [
+                b"{\"status\":\"ok\"}\n".as_slice(),
+                b"{\"status\":\"error\",\"code\":\"refused\",\"message\":\"refused\"}\n",
+                b"invalid json\n",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let (client_read, mut server_write) = tokio::io::duplex(4096);
+                let (server_read, client_write) = tokio::io::duplex(4096);
+                let bridge =
+                    ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+                let resolver =
+                    super::super::chain_resolver::inert_resolver(dir.path().join("resolv.conf"));
+                bridge.install_chain_resolver(resolver.clone());
+                let answer = tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(server_read);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
+                        "init"
+                    );
+                    server_write.write_all(response).await.unwrap();
+                });
+                let config = ProviderConfig {
+                    extra: serde_json::json!({"operator_settings": {}}),
+                    ..Default::default()
+                };
+                let result = if typed {
+                    bridge
+                        .request(ProviderRequest::Init {
+                            config: config.clone(),
+                        })
+                        .await
+                        .map(|_| ())
+                } else {
+                    bridge
+                        .send_raw(&serde_json::json!({"op": "init", "config": config}))
+                        .await
+                        .map(|_| ())
+                };
+                answer.await.unwrap();
+                assert_eq!(result.is_err(), response == b"invalid json\n");
+                let (_, inits, overflowed) = resolver.restart_plan();
+                assert!(!overflowed);
+                if response == b"{\"status\":\"ok\"}\n" {
+                    assert_eq!(inits, vec![serde_json::to_value(config).unwrap()]);
+                } else {
+                    assert!(
+                        inits.is_empty(),
+                        "refused and malformed Init responses leave the replay log intact"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chain_adapter_keeps_typed_timeout_and_raw_unbounded_wait() {
+        for typed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (client_read, mut server_write) = tokio::io::duplex(4096);
+            let (server_read, client_write) = tokio::io::duplex(4096);
+            let bridge =
+                ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+            let resolver =
+                super::super::chain_resolver::inert_resolver(dir.path().join("resolv.conf"));
+            bridge.install_chain_resolver(resolver.clone());
+            let call = tokio::spawn(async move {
+                if typed {
+                    bridge
+                        .request(ProviderRequest::Init {
+                            config: ProviderConfig::default(),
+                        })
+                        .await
+                        .map(|_| ())
+                } else {
+                    bridge
+                        .send_raw(&serde_json::json!({"op": "init", "config": {}}))
+                        .await
+                        .map(|_| ())
+                }
+            });
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            tokio::time::advance(REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            if typed {
+                assert!(matches!(call.await.unwrap(), Err(BridgeError::Timeout)));
+                assert!(resolver.restart_plan().1.is_empty());
+            } else {
+                assert!(
+                    !call.is_finished(),
+                    "raw transport has no typed request timeout"
+                );
+                server_write
+                    .write_all(b"{\"status\":\"ok\"}\n")
+                    .await
+                    .unwrap();
+                call.await.unwrap().unwrap();
+            }
+        }
     }
 
     #[tokio::test]

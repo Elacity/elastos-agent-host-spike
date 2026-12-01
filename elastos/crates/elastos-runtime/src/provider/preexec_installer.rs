@@ -1150,6 +1150,7 @@ mod tests {
                 .map(|file| file.pinned.then_some((file.dev, file.ino)))
                 .collect(),
             omitted_libraries: got.omitted,
+            resolv_opened: None,
             held: got.files.into_iter().map(|file| file.held).collect(),
         };
         let prepared = prepare_path_allow(RuntimeProviderId::Localhost, &admitted, plan).unwrap();

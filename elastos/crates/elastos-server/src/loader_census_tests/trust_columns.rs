@@ -760,7 +760,7 @@ fn columns() -> Vec<TrustColumn> {
         // checks the pinned digest before the new process starts.
         TrustColumn {
             file: "elastos-runtime/src/provider/chain_resolver.rs",
-            function: "restart_once",
+            function: "fenced_start",
             call: "ProviderBridge::spawn",
             class: "n/a",
             trust_root: "release-signature",
@@ -1807,7 +1807,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         })
         .count();
     // Counts are the columns() list on this merged tree.
-    // The fence rows stay: spawn_allow_listed_provider and restart_once are
+    // The fence rows stay: spawn_allow_listed_provider and fenced_start are
     // class n/a, trust root release-signature, verified at-every-start, and
     // register_chain_provider_plane stays on that same pair.
     // Localhost's direct spawn left apply. The child starts through
