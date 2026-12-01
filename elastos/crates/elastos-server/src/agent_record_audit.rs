@@ -285,7 +285,10 @@ fn confirm_nonce() -> u64 {
     NONCE.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Another admin with a live passkey. `owner_id` is not a candidate.
+/// Another admin who passes the live-person gate the agent start and stop
+/// routes apply in `agents_owner`: the stored record behind the proof binding
+/// loads without a quarantine refusal, and its passkey is present and not
+/// revoked. `owner_id` is not a candidate.
 pub(crate) fn another_live_admin(
     data_dir: &Path,
     owner_id: &str,
@@ -296,12 +299,17 @@ pub(crate) fn another_live_admin(
         .find(|principal| {
             principal.principal_id != owner_id
                 && crate::auth::is_admin(principal)
-                && principal
-                    .proof_binding
-                    .passkey
-                    .as_ref()
-                    .is_some_and(|passkey| passkey.revoked_at.is_none())
+                && gate_live_person(data_dir, principal)
         })
+}
+
+/// The agent start and stop gate's live-person test (`agents_owner` in
+/// `api/gateway_agents.rs`): the principal behind this proof binding is not
+/// quarantined and holds a live passkey.
+fn gate_live_person(data_dir: &Path, principal: &crate::auth::PrincipalRecord) -> bool {
+    crate::auth::load_principal_for_proof_binding(data_dir, &principal.proof_binding_id)
+        .map(|stored| crate::auth::active_passkey(&stored))
+        .unwrap_or(false)
 }
 
 /// One agent whose latest `agent.stopped` row is `failed`, with the principal
@@ -363,4 +371,110 @@ pub(crate) fn latest_failed_agent_stops(data_dir: &Path) -> Vec<FailedAgentStop>
         });
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::RuntimePrincipalRole;
+    use elastos_runtime::auth::{PasskeyWebAuthnBinding, ProofBinding};
+
+    const RP_ID: &str = "localhost";
+    const DEMOTED_OWNER: &str = "person:local:demoted-owner";
+
+    fn passkey_binding(credential: &str, now: u64) -> ProofBinding {
+        ProofBinding::passkey_webauthn(PasskeyWebAuthnBinding {
+            credential_id: credential.to_string(),
+            public_key: "audit-test-public-key".to_string(),
+            sign_count: 0,
+            user_verified: true,
+            origin: format!("https://{RP_ID}"),
+            rp_id: RP_ID.to_string(),
+            created_at: now,
+            last_used_at: now,
+            revoked_at: None,
+        })
+    }
+
+    fn plant_passkey_principal(
+        data_dir: &Path,
+        credential: &str,
+        role: RuntimePrincipalRole,
+    ) -> crate::auth::PrincipalRecord {
+        let now = crate::auth::now_ts();
+        let binding = passkey_binding(credential, now);
+        let principal_id = crate::auth::passkey_credential_principal_id(RP_ID, credential).unwrap();
+        crate::auth::upsert_principal_for_binding_as_role_named(
+            data_dir,
+            binding,
+            principal_id,
+            role,
+            None,
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_valid_non_quarantined_admin_with_a_live_passkey_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = plant_passkey_principal(dir.path(), "audit-owner", RuntimePrincipalRole::Admin);
+        let other =
+            plant_passkey_principal(dir.path(), "audit-other-admin", RuntimePrincipalRole::Admin);
+        let found = another_live_admin(dir.path(), &owner.principal_id).unwrap();
+        assert_eq!(found.principal_id, other.principal_id);
+    }
+
+    #[test]
+    fn an_admin_with_a_non_passkey_binding_is_not_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::auth::now_ts();
+        crate::auth::upsert_principal_for_binding_as_role_named(
+            dir.path(),
+            ProofBinding::evm_account(20, &format!("0x{}", "2".repeat(40)), now),
+            "person:local:wallet-admin".to_string(),
+            RuntimePrincipalRole::Admin,
+            None,
+            now,
+        )
+        .unwrap();
+        assert!(another_live_admin(dir.path(), DEMOTED_OWNER).is_none());
+    }
+
+    #[test]
+    fn an_admin_whose_passkey_is_revoked_is_not_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = plant_passkey_principal(
+            dir.path(),
+            "audit-revoked-admin",
+            RuntimePrincipalRole::Admin,
+        );
+        crate::auth::revoke_passkey_binding(dir.path(), &admin.proof_binding_id, 1).unwrap();
+        assert!(another_live_admin(dir.path(), DEMOTED_OWNER).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quarantined_admin_with_a_live_passkey_is_not_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = plant_passkey_principal(
+            dir.path(),
+            "audit-quarantined-admin",
+            RuntimePrincipalRole::Admin,
+        );
+        let path = crate::auth::auth_state_path(dir.path()).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let record = value["principals"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["principal_id"] == admin.principal_id.as_str())
+            .unwrap();
+        record["kind"] = serde_json::json!("agent");
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
+        crate::auth::invalidate_verified_auth_state_cache_for_test(dir.path());
+        assert!(another_live_admin(dir.path(), DEMOTED_OWNER).is_none());
+    }
 }

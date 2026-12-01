@@ -117,3 +117,16 @@ pub(crate) fn set_plan_park_ms(data_dir: &Path, ms: u64) {
 pub(crate) fn plan_park_ms(data_dir: &Path) -> Option<u64> {
     guard(&PARK_MS).get(data_dir).copied().filter(|ms| *ms > 0)
 }
+static CHAT_SEND_CLOCK: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Freezes this Home's Chat send clock at one wall-clock second, so a loaded
+/// test machine cannot slide the send-rate window while a send test runs.
+/// The send path reads the real clock unless this Home's clock is armed.
+pub(crate) fn arm_chat_send_clock(data_dir: &Path, now: u64) {
+    guard(&CHAT_SEND_CLOCK).insert(data_dir.to_path_buf(), now);
+}
+
+pub(crate) fn chat_send_clock(data_dir: &Path) -> Option<u64> {
+    guard(&CHAT_SEND_CLOCK).get(data_dir).copied()
+}
