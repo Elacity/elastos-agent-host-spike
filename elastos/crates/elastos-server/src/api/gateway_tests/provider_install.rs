@@ -46,6 +46,19 @@ impl Home {
         install::plant_pending_install_for_test(self.dir.path(), request.clone());
         serde_json::to_value(request).unwrap()
     }
+    fn stage(&self) -> Value {
+        let surface = crate::bundle_admission::BundleAuthoritySurface {
+            provides: Some("elastos://example/*".into()),
+            needs: serde_json::from_value(json!([{"resource":"elastos://network/photos/*", "actions":["read"]}])).unwrap(),
+            authority: Some(serde_json::from_value(json!({
+                "reason":"Serve photos", "capabilities":[{"resource":"elastos://example/*", "actions":["read"], "operations":["get"]}],
+                "rights":[{"id":"storage", "rules":["Store photos"]}], "audit_events":["example.read"]
+            })).unwrap()),
+        };
+        install::record_staged_provider(self.dir.path(), TEST_CIDV1, "did:key:publisher", &surface)
+            .unwrap();
+        serde_json::to_value(install::pending(self.dir.path()).unwrap().pop().unwrap()).unwrap()
+    }
     fn step(&self, request: &Value) -> String {
         step_up_token_for_app_context(
             self.dir.path(),
@@ -111,7 +124,7 @@ impl Home {
 #[tokio::test]
 async fn provider_install_approve_saves_bound_grant_and_spends_step_up() {
     let home = Home::new();
-    let request = home.plant();
+    let request = home.stage();
     let (status, summary) = home.call(&home.token, None).await;
     assert_eq!(status, StatusCode::OK, "{summary}");
     let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
