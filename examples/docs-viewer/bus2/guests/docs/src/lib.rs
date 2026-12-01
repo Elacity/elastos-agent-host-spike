@@ -224,6 +224,8 @@ impl Room {
                 self.text_exhausted |= self.t + len > self.tc;
                 if let Some(note) = self.mark(left, "spans") {
                     out.push(note);
+                } else {
+                    self.remember("spans", left);
                 }
                 break;
             }
@@ -484,8 +486,13 @@ fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
             out.push(more(left));
             break;
         }
-        let pending_limit = if left > 1 { MAX_NODES - 1 } else { MAX_NODES };
-        match room.block(block, extra) {
+        let node = room.block(block, extra);
+        let pending_limit = if left > 1 && !room.text_exhausted {
+            MAX_NODES - 1
+        } else {
+            MAX_NODES
+        };
+        match node {
             Some(node) => {
                 out.push(node);
                 push_pending(&mut out, &mut room, pending_limit);
@@ -723,6 +730,83 @@ mod tests {
                     1,
                     "{shape}, tail {tail}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_partly_kept_multi_span_block_names_its_cut_once() {
+        // Exercise an inline note and pending notes with zero or four bytes
+        // left in the content budget, including the frame's last two slots.
+        for gap in [0, 4, 54] {
+            for last_slots in [false, true] {
+                for shape in ["paragraph", "heading", "quote", "list"] {
+                    let mut blocks = vec![
+                        (
+                            Paragraph(vec![UiSpan::Plain("x".repeat(MAX_TEXT_BYTES))]),
+                            0
+                        );
+                        MAX_DOCUMENT_BYTES / MAX_TEXT_BYTES
+                    ];
+                    if last_slots {
+                        blocks.resize_with(MAX_NODES - 2, || (Rule, 0));
+                    }
+                    let prefix = blocks.len();
+                    let first = MAX_DOCUMENT_BYTES % MAX_TEXT_BYTES - TEXT_RESERVE - gap;
+                    let spans = vec![
+                        UiSpan::Plain("y".repeat(first)),
+                        UiSpan::Strong("cut".repeat(MAX_TEXT_BYTES / 3)),
+                        UiSpan::Emphasis("also cut".to_string()),
+                    ];
+                    let block = match shape {
+                        "heading" => UiBlock::Heading((1, spans)),
+                        "quote" => UiBlock::Quote(vec![spans]),
+                        "list" => UiBlock::List((false, vec![Item::Spans(spans)])),
+                        _ => Paragraph(spans),
+                    };
+                    blocks.push((block, 0));
+                    blocks.push((paragraph("later block"), 0));
+
+                    let frame = fit(blocks);
+                    let context = format!("{shape}, gap {gap}, last slots {last_slots}");
+                    assert!(frame.len() <= MAX_NODES, "{context}");
+                    assert!(frame.iter().map(block_spans).sum::<usize>() <= MAX_SPANS);
+                    assert!(frame.iter().map(block_items).sum::<usize>() <= MAX_ITEMS);
+                    assert!(frame.iter().map(block_bytes).sum::<usize>() <= MAX_DOCUMENT_BYTES);
+                    assert_eq!(
+                        frame.len(),
+                        prefix + if gap == 54 { 1 } else { 2 },
+                        "{context}"
+                    );
+                    let mut text = String::new();
+                    for block in &frame {
+                        let spans: Vec<_> = match block {
+                            Paragraph(spans) | UiBlock::Heading((_, spans)) => {
+                                spans.iter().collect()
+                            }
+                            UiBlock::Quote(parts) => parts.iter().flatten().collect(),
+                            UiBlock::List((_, items)) => items
+                                .iter()
+                                .flat_map(|item| match item {
+                                    Item::Spans(spans) => spans.iter(),
+                                    _ => panic!("expected spans"),
+                                })
+                                .collect(),
+                            Rule => Vec::new(),
+                            _ => panic!("expected text or rule"),
+                        };
+                        for span in spans {
+                            match span {
+                                UiSpan::Plain(part) => text.push_str(part),
+                                _ => panic!("a cut span was kept: {context}"),
+                            }
+                        }
+                    }
+                    assert_eq!(text.matches("more").count(), 1, "{context}");
+                    assert!(text.ends_with("… 2 more spans are not shown"), "{context}");
+                    assert_eq!(text.matches('y').count(), first, "{context}");
+                    assert!(!text.contains("later block"), "{context}");
+                }
             }
         }
     }
