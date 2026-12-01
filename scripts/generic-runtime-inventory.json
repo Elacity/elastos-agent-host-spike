@@ -838,6 +838,16 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/provider_claims.rs",
+      "name": "literal:protected-content-decrypt",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/provider_claims.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-server/src/provider_host.rs",
       "name": "custody-provider",
       "slice": 3
