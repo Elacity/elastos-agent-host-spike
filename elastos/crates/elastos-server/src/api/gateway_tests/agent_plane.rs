@@ -46,6 +46,34 @@ const MEMORY_BODY: &str = r#"(func $body
     (drop (memory.grow (i32.const 1)))
     (br $again)))"#;
 
+/// Gives the Home owner's record a live passkey binding. The agent routes
+/// admit only a passkey-rooted person, so every owner session these tests
+/// use (`system_token`, and the device session it rebinds) has one. The
+/// record keeps its proof binding id; only the binding itself changes.
+fn give_owner_a_passkey(data: &Path, owner: &str) {
+    let now = crate::auth::now_ts();
+    let mut state = crate::auth::load_auth_state(data).unwrap();
+    let record = state
+        .principals
+        .iter_mut()
+        .find(|principal| principal.principal_id == owner)
+        .expect("the owner is stored");
+    record.proof_binding = elastos_runtime::auth::ProofBinding::passkey_webauthn(
+        elastos_runtime::auth::PasskeyWebAuthnBinding {
+            credential_id: "agent-plane-home-owner".to_string(),
+            public_key: "agent-plane-home-owner-key".to_string(),
+            sign_count: 1,
+            user_verified: true,
+            origin: "https://elastos.elacitylabs.com".to_string(),
+            rp_id: "elastos.elacitylabs.com".to_string(),
+            created_at: now,
+            last_used_at: now,
+            revoked_at: None,
+        },
+    );
+    crate::auth::save_auth_state(data, &state, None).unwrap();
+}
+
 struct Home {
     _temp: tempfile::TempDir,
     _lock: crate::host_lock::FileLock,
@@ -76,6 +104,7 @@ impl Home {
         let owner = context.principal_id().to_string();
         crate::auth::store_test_principal_root_protection(&data, &owner);
         crate::api::routes::tests::make_admin(&data, &owner);
+        give_owner_a_passkey(&data, &owner);
         let record = crate::auth::stored_principal_record(&data, &owner)
             .unwrap()
             .unwrap();

@@ -389,12 +389,14 @@ impl AgentsOwner {
 pub(in crate::api) const WALLET_SESSION_AGENT_REFUSAL: &str =
     "admin passkey required: a wallet sign-in cannot manage agents";
 
-/// Agent routes act only for a person's own sign-in. `agents_owner` runs this
-/// before every route stops, starts or launches anything, so a wallet session
-/// (a synthetic admin with no passkey, proof binding `proof:signin-wallet:`)
-/// is refused on all of them, and so is any record that is not a person. A
-/// person's ordinary session passes on to the admin check.
-fn require_person_not_wallet(
+/// Agent routes act only for a passkey-rooted person. This is an allowlist:
+/// a session is admitted only when its record is a person whose binding is a
+/// passkey, so a sign-in path added later stays refused until admitted here.
+/// `agents_owner` runs this before every route stops, starts or launches
+/// anything. A wallet session (a synthetic admin with no passkey) gets the
+/// wallet refusal; any other record without a passkey, and any record that
+/// is not a person, gets the plain one.
+fn require_passkey_person(
     proof_binding_id: &str,
     principal: &crate::auth::PrincipalRecord,
 ) -> anyhow::Result<()> {
@@ -402,12 +404,13 @@ fn require_person_not_wallet(
     if proof_binding_id.starts_with(WALLET) || principal.proof_binding_id.starts_with(WALLET) {
         anyhow::bail!(WALLET_SESSION_AGENT_REFUSAL);
     }
-    if principal.kind != crate::auth::PrincipalKind::Human
-        || principal.proof_binding.kind == elastos_runtime::auth::ProofBindingKind::AgentAdmission
+    if principal.kind == crate::auth::PrincipalKind::Human
+        && principal.proof_binding.kind == elastos_runtime::auth::ProofBindingKind::PasskeyWebAuthn
+        && principal.proof_binding.passkey.is_some()
     {
-        anyhow::bail!("admin passkey required");
+        return Ok(());
     }
-    Ok(())
+    anyhow::bail!("admin passkey required")
 }
 
 fn agents_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<AgentsOwner> {
@@ -421,7 +424,7 @@ fn agents_owner(state: &GatewayState, headers: &HeaderMap) -> anyhow::Result<Age
     let principal =
         crate::auth::load_principal_for_proof_binding(&state.data_dir, proof_binding_id)?;
     crate::auth::ensure_proof_binding_not_revoked(&principal)?;
-    require_person_not_wallet(proof_binding_id, &principal)?;
+    require_passkey_person(proof_binding_id, &principal)?;
     if !crate::auth::is_admin(&principal) {
         anyhow::bail!("admin passkey required");
     }
@@ -2195,13 +2198,13 @@ pub(crate) mod tests {
         // The wallet principal is a synthetic admin, so the admin check alone
         // would let it disable, enable, deactivate and launch agents.
         assert!(crate::auth::is_admin(&wallet));
-        let refused = super::require_person_not_wallet(&session.proof_binding_id, &wallet)
+        let refused = super::require_passkey_person(&session.proof_binding_id, &wallet)
             .unwrap_err()
             .to_string();
         assert_eq!(refused, super::WALLET_SESSION_AGENT_REFUSAL);
         // The wallet record itself is refused too, whatever binding the
         // session names.
-        let refused = super::require_person_not_wallet("proof:device-test:other", &wallet)
+        let refused = super::require_passkey_person("proof:device-test:other", &wallet)
             .unwrap_err()
             .to_string();
         assert_eq!(refused, super::WALLET_SESSION_AGENT_REFUSAL);
@@ -2210,14 +2213,25 @@ pub(crate) mod tests {
         let source = include_str!("gateway_agents.rs");
         let gate = source.find("fn agents_owner(").unwrap();
         let body = &source[gate..gate + source[gate..].find("\n}\n").unwrap()];
-        assert!(body.contains("require_person_not_wallet(proof_binding_id, &principal)?;"));
+        assert!(body.contains("require_passkey_person(proof_binding_id, &principal)?;"));
         // A passkey person's ordinary session is admitted.
         let passkey =
             crate::auth::load_principal_for_proof_binding(f.data.path(), &f.actor.proof_binding_id)
                 .unwrap();
-        super::require_person_not_wallet(&f.actor.proof_binding_id, &passkey).unwrap();
-        // So is a person whose session is not a wallet sign-in, with a
-        // binding that is not a passkey (the device session shape).
+        super::require_passkey_person(&f.actor.proof_binding_id, &passkey).unwrap();
+    }
+
+    /// The gate is an allowlist: a person whose session is not a wallet
+    /// sign-in but whose binding is not a passkey (the old device-session
+    /// shape) is refused, and so is an agent record.
+    #[test]
+    fn a_person_without_a_passkey_and_an_agent_are_refused_at_the_agent_owner_gate() {
+        use crate::auth::wallet_signin::tests as wallet_fixture;
+        let f = wallet_fixture::fixture();
+        let passkey =
+            crate::auth::load_principal_for_proof_binding(f.data.path(), &f.actor.proof_binding_id)
+                .unwrap();
+        super::require_passkey_person(&f.actor.proof_binding_id, &passkey).unwrap();
         let mut device_person = passkey.clone();
         device_person.proof_binding_id = "proof:device-test:person".to_string();
         device_person.proof_binding = elastos_runtime::auth::ProofBinding::evm_account(
@@ -2225,15 +2239,19 @@ pub(crate) mod tests {
             &format!("0x{}", "0".repeat(40)),
             1,
         );
-        super::require_person_not_wallet(&device_person.proof_binding_id, &device_person).unwrap();
-        // A record that is not a person is refused as before the wallet rule.
+        assert!(crate::auth::is_admin(&device_person));
+        let refused =
+            super::require_passkey_person(&device_person.proof_binding_id, &device_person)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(refused, "admin passkey required");
         let mut agent = passkey.clone();
         agent.kind = crate::auth::PrincipalKind::Agent;
         agent.proof_binding = elastos_runtime::auth::ProofBinding::agent_admission(
             "agent:v2:0123456789abcdef0123456789abcdef",
             1,
         );
-        let refused = super::require_person_not_wallet(&agent.proof_binding_id, &agent)
+        let refused = super::require_passkey_person(&agent.proof_binding_id, &agent)
             .unwrap_err()
             .to_string();
         assert_eq!(refused, "admin passkey required");
