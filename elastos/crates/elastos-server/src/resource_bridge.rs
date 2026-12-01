@@ -559,8 +559,10 @@ struct HomePlanWait {
 }
 
 /// Live plan waits per Home. Entries hold `Weak` refs, so a Home with no
-/// parked wait leaves no entry behind. The map lock is never held while a
-/// `HomePlanWait` state lock is taken.
+/// parked wait leaves no entry behind. A notify that outlives the last
+/// permit can still leave a dead entry; every acquire prunes dead entries,
+/// so a long Runtime that served many Homes keeps none. The map lock is
+/// never held while a `HomePlanWait` state lock is taken.
 static PLAN_WAITS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<HomePlanWait>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -661,6 +663,11 @@ fn try_acquire_plan_wait(home: &Path) -> Option<PlanWaitPermit> {
     let key = crate::auth_state_files::home_key(home);
     let wait = {
         let mut map = plan_waits();
+        // A notify that outlives the last permit defers that entry's
+        // removal, so the table can hold dead entries. Prune them here,
+        // under the table lock, or a long Runtime that served many Homes
+        // keeps one dead entry per Home until that same Home re-acquires.
+        map.retain(|_, weak| weak.strong_count() > 0);
         match map.get(&key).and_then(|weak| weak.upgrade()) {
             Some(wait) => wait,
             None => {
@@ -855,20 +862,24 @@ fn two_plan_waits_refuse_a_third_start() {
     assert!(!plan_waits_block_another_start(home));
 }
 
-/// The notify generation this Home's parked waits sit behind.
+/// The notify generation this Home's parked waits sit behind. The helper
+/// takes what it needs from the table and releases the map lock before it
+/// touches the wait state, or it would deadlock against a permit drop that
+/// holds the state lock and reaches for the map next.
 #[cfg(test)]
 fn plan_wait_generation_for_test(home: &Path) -> u64 {
     let key = crate::auth_state_files::home_key(home);
-    let map = plan_waits();
-    map.get(&key)
-        .and_then(|weak| weak.upgrade())
-        .map(|wait| {
-            wait.state
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .generation
-        })
-        .unwrap_or(0)
+    let wait = {
+        let map = plan_waits();
+        map.get(&key).and_then(|weak| weak.upgrade())
+    };
+    wait.map(|wait| {
+        wait.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation
+    })
+    .unwrap_or(0)
 }
 
 /// Whether the plan-wait table still holds an entry for this Home, live or
@@ -880,6 +891,117 @@ fn plan_wait_generation_for_test(home: &Path) -> u64 {
 fn plan_wait_entry_present_for_test(home: &Path) -> bool {
     let key = crate::auth_state_files::home_key(home);
     plan_waits().contains_key(&key)
+}
+
+/// Homes that acquired and dropped their waits leave no dead entries in the
+/// table. A Home-less notify holds a strong reference while the last permit
+/// drops, which defers that entry's removal; the next acquire prunes the
+/// dead entry instead of keeping it until the same Home re-acquires. A
+/// parallel acquire may prune earlier, so only the state after this test's
+/// own acquire is asserted.
+#[cfg(test)]
+#[test]
+fn dropped_plan_waits_leave_no_dead_entries() {
+    const HOMES: [&str; 3] = [
+        "/plan-wait-dead-entry-prune-a",
+        "/plan-wait-dead-entry-prune-b",
+        "/plan-wait-dead-entry-prune-c",
+    ];
+    for home in HOMES {
+        let home = std::path::Path::new(home);
+        let permit = hold_plan_wait_for_test(home).expect("wait acquired");
+        // Hold the strong reference a Home-less notify would hold across
+        // the last permit's drop.
+        let transient = {
+            let map = plan_waits();
+            map.get(&crate::auth_state_files::home_key(home))
+                .and_then(|weak| weak.upgrade())
+                .expect("live entry")
+        };
+        drop(permit);
+        drop(transient);
+    }
+    // These Homes never re-acquire; any later acquire prunes their dead
+    // entries.
+    let trigger = std::path::Path::new("/plan-wait-dead-entry-prune-trigger");
+    let _trigger = hold_plan_wait_for_test(trigger).expect("trigger acquire");
+    for home in HOMES {
+        assert!(
+            !plan_wait_entry_present_for_test(std::path::Path::new(home)),
+            "a dead entry stayed in the table for {home}"
+        );
+    }
+}
+
+/// The generation helper releases the table lock before it waits for the
+/// wait state. A permit drop holds the state lock and reaches for the table
+/// next, so a helper that held the table lock across the state lock would
+/// deadlock against it.
+#[cfg(test)]
+#[test]
+fn plan_wait_generation_helper_releases_the_map_lock() {
+    const MAP_PROBE_WINDOW: Duration = Duration::from_secs(2);
+    const MAP_STUCK_LIMIT: Duration = Duration::from_millis(500);
+    const CHANNEL_LIMIT: Duration = Duration::from_secs(30);
+    let home = std::path::Path::new("/plan-wait-generation-lock-order");
+    let _permit = hold_plan_wait_for_test(home).expect("permit holds the entry");
+    let key = crate::auth_state_files::home_key(home);
+    let (state_held_tx, state_held_rx) = std::sync::mpsc::channel();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let (generation_tx, generation_rx) = std::sync::mpsc::channel();
+    // Mirror the permit drop: hold the wait state lock, then reach for the
+    // table lock the same drop needs while it is held.
+    let holder = std::thread::spawn(move || {
+        let wait = {
+            let map = plan_waits();
+            map.get(&key)
+                .and_then(|weak| weak.upgrade())
+                .expect("live entry")
+        };
+        let _state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        state_held_tx.send(()).expect("state held");
+        let mut stuck_since: Option<Instant> = None;
+        let deadline = Instant::now() + MAP_PROBE_WINDOW;
+        let held = loop {
+            match PLAN_WAITS.try_lock() {
+                Ok(_) => stuck_since = None,
+                Err(_) => {
+                    let since = stuck_since.get_or_insert(Instant::now());
+                    if since.elapsed() >= MAP_STUCK_LIMIT {
+                        break true;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        probe_tx.send(held).expect("probe result");
+    });
+    state_held_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the state lock was held");
+    let reader = std::thread::spawn(move || {
+        generation_tx
+            .send(plan_wait_generation_for_test(home))
+            .expect("generation read");
+    });
+    let held = probe_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the table probe decided");
+    // The helper can only finish once the state lock is free again, which
+    // also proves it really waited for the state lock.
+    generation_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the helper read the generation");
+    reader.join().expect("the helper thread");
+    holder.join().expect("the state holder thread");
+    assert!(
+        !held,
+        "the helper held the table lock while it waited for the wait state"
+    );
+    drop(_permit);
 }
 
 /// A control Home that detects the wake-everyone bursts of foreign tests.
