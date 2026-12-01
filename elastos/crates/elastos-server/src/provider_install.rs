@@ -561,45 +561,42 @@ pub(crate) struct RunningBundleProvider {
     owner: ClaimOwner,
     bridge: Arc<ProviderBridge>,
     watcher: Option<tokio::task::JoinHandle<()>>,
-    /// One stop owns shutdown and the later withdraw. A second stop waits.
+    /// One stop holds this gate through shutdown and withdraw. A later stop
+    /// waits. Dropping a cancelled stop releases the gate.
     stop: Arc<BundleStop>,
 }
 
-/// The first stop claims this gate. Later stops wait until that stop finishes.
+/// The stop in progress holds this gate. Dropping it, including cancellation,
+/// lets the next caller finish stopping the provider.
 struct BundleStop {
-    claimed: std::sync::atomic::AtomicBool,
-    done: tokio::sync::watch::Sender<bool>,
+    gate: Mutex<()>,
+    #[cfg(test)]
+    entered: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    release: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BundleStop {
     fn new() -> Arc<Self> {
-        let (done, _) = tokio::sync::watch::channel(false);
         Arc::new(Self {
-            claimed: std::sync::atomic::AtomicBool::new(false),
-            done,
+            gate: Mutex::new(()),
+            #[cfg(test)]
+            entered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            release: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 
-    fn claim(&self) -> bool {
-        self.claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    fn finish(&self) {
-        let _ = self.done.send(true);
-    }
-
-    async fn finished(&self) {
-        let mut done = self.done.subscribe();
-        if *done.borrow_and_update() {
-            return;
-        }
-        while done.changed().await.is_ok() {
-            if *done.borrow() {
-                return;
-            }
-        }
+    #[cfg(test)]
+    fn park_until(
+        entered: Arc<std::sync::atomic::AtomicU64>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            gate: Mutex::new(()),
+            entered,
+            release,
+        })
     }
 }
 #[rustfmt::skip]
@@ -816,7 +813,6 @@ pub async fn stop_approved_provider_bundle(
         running.iter().find_map(|(scheme, entry)| {
             (entry.cid == cid).then(|| {
                 (
-                    entry.stop.claim(),
                     Arc::clone(&entry.stop),
                     scheme.clone(),
                     entry.launch_id,
@@ -825,12 +821,27 @@ pub async fn stop_approved_provider_bundle(
             })
         })
     };
-    let Some((is_owner, stop, scheme, launch_id, bridge)) = claimed else {
+    let Some((stop, scheme, launch_id, bridge)) = claimed else {
         return Ok(());
     };
-    if !is_owner {
-        stop.finished().await;
+    // The guard is the whole stop. Cancelling this call drops it, and the
+    // next caller takes the gate and finishes the provider.
+    let _guard = stop.gate.lock().await;
+    let current = {
+        let running = runtime.running_bundle_providers.lock().await;
+        running
+            .get(&scheme)
+            .is_some_and(|entry| entry.launch_id == launch_id)
+    };
+    if !current {
         return Ok(());
+    }
+    #[cfg(test)]
+    {
+        stop.entered.fetch_add(1, Ordering::SeqCst);
+        while !stop.release.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
     }
     let exit_watch = bridge.clone_exit_watch().await;
     let result = bridge.shutdown().await;
@@ -852,7 +863,6 @@ pub async fn stop_approved_provider_bundle(
         launch_id,
     )
     .await;
-    stop.finish();
     result.map_err(Into::into)
 }
 
@@ -1086,6 +1096,69 @@ mod lifecycle_tests {
         assert!(weak.upgrade().is_none());
         sender.send(Some(0)).unwrap();
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stop_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_owner_stop_lets_the_next_caller_finish() {
+        let (runtime, _home) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(ProviderRegistry::new());
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cid = "cancel-stop".to_string();
+        runtime.running_bundle_providers.lock().await.insert(
+            "example".into(),
+            RunningBundleProvider {
+                cid: cid.clone(),
+                launch_id: 7,
+                owner: ClaimOwner::Capsule {
+                    name: cid.clone(),
+                    instance: "7".into(),
+                },
+                bridge: Arc::new(ProviderBridge::from_io(
+                    tokio::io::empty(),
+                    tokio::io::sink(),
+                )),
+                watcher: None,
+                stop: BundleStop::park_until(Arc::clone(&entered), Arc::clone(&release)),
+            },
+        );
+        let owner_runtime = Arc::clone(&runtime);
+        let owner_registry = Arc::clone(&registry);
+        let owner_cid = cid.clone();
+        let owner = tokio::spawn(async move {
+            super::stop_approved_provider_bundle(&owner_runtime, &owner_registry, &owner_cid).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the owner did not reach the stop");
+        let waiter_runtime = Arc::clone(&runtime);
+        let waiter_registry = Arc::clone(&registry);
+        let waiter = tokio::spawn(async move {
+            super::shutdown_approved_providers(&waiter_runtime, &waiter_registry).await;
+        });
+        tokio::task::yield_now().await;
+        owner.abort();
+        assert!(
+            owner.await.unwrap_err().is_cancelled(),
+            "the owner stop was not cancelled"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("a cancelled owner left the next stop waiting")
+            .unwrap();
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(runtime.running_bundle_providers.lock().await.is_empty());
     }
 }
 
