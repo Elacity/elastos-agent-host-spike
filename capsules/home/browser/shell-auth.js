@@ -1,10 +1,19 @@
 import {
   clearHomeAuthorityToken,
+  homeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 
 export { setHomeAuthorityToken };
+import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js";
+const publisherTrustPrompt = createPublisherTrustPrompt({
+  document,
+  post: publisherTrustPost(fetchJson),
+  stepUp: (operation, request) => requestPasskeyStepUp(homeAuthorityToken, operation, request),
+  schedule: (callback, delay) => window.setInterval(callback, delay),
+  unschedule: (timer) => window.clearInterval(timer),
+});
 import { ownerRecoveryCommand } from "./owner-recovery-command.js?v=home-update-20261003a";
 
 const unlockPanel = document.querySelector("#home-unlock");
@@ -502,12 +511,14 @@ function noteOtherWaitingRequests(bound, pending) {
 }
 
 export function stopHomeCliMintWatch() {
+  publisherTrustPrompt.stop();
   window.clearInterval(cliMintTimer);
   cliMintTimer = 0;
   hideHomeCliMintPrompt();
 }
 
 export function startHomeCliMintWatch() {
+  publisherTrustPrompt.start();
   if (cliMintTimer) return;
   refreshHomeCliMintPrompt().catch(() => {});
   cliMintTimer = window.setInterval(() => {

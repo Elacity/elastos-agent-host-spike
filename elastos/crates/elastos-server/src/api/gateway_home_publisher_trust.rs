@@ -1,0 +1,290 @@
+//! Home owns per-key publisher approval. Requester secrets deliver a decision, never a grant.
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const OPERATION: &str = "home.publisher-trust.approve";
+const TTL: u64 = 300;
+const CAPACITY: usize = 8;
+type Tables = HashMap<PathBuf, HashMap<String, PublisherRequest>>;
+static TABLES: OnceLock<Mutex<Tables>> = OnceLock::new();
+// The installed writer also serializes with updates. This lock covers fresh Homes
+// where acquire_installed_writer deliberately returns None.
+static CONFIG_WRITER: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Serialize)]
+struct PublisherRequest {
+    request_id: String,
+    did: String,
+    fingerprint: String,
+    app_name: String,
+    expires_at: u64,
+    state: String,
+    #[serde(skip)]
+    secret_hash: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RequestBody {
+    requester_secret: String,
+    did: String,
+    app_name: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClaimBody {
+    request_id: String,
+    requester_secret: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DecisionBody {
+    request_id: String,
+    #[serde(default)]
+    step_up_token: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevokeBody {
+    did: String,
+}
+
+fn table() -> anyhow::Result<std::sync::MutexGuard<'static, Tables>> {
+    TABLES
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))
+}
+fn fingerprint(did: &str) -> anyhow::Result<String> {
+    let key = crate::crypto::decode_did_key(did)?;
+    let text = hex::encode(&Sha256::digest(key.as_bytes())[..8]);
+    Ok(text
+        .as_bytes()
+        .chunks(4)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("-"))
+}
+fn secret_hash(secret: &str) -> anyhow::Result<[u8; 32]> {
+    anyhow::ensure!(
+        (43..=128).contains(&secret.len())
+            && secret
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid publisher requester secret"
+    );
+    Ok(Sha256::digest(secret.as_bytes()).into())
+}
+fn reply(result: anyhow::Result<serde_json::Value>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+fn request_origin(headers: &HeaderMap) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        gateway_frontdoor::cli_mint_request_origin_allowed(headers),
+        "publisher request origin refused"
+    );
+    Ok(())
+}
+pub(super) async fn request(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<RequestBody>,
+) -> Response {
+    reply((|| {
+        request_origin(&headers)?;
+        let hash = secret_hash(&input.requester_secret)?;
+        let fingerprint = fingerprint(&input.did)?;
+        anyhow::ensure!(
+            !input.app_name.trim().is_empty()
+                && input.app_name.len() <= 128
+                && !input.app_name.chars().any(char::is_control),
+            "invalid publisher app name"
+        );
+        let mut tables = table()?;
+        let records = tables.entry(state.data_dir).or_default();
+        records.retain(|_, record| record.expires_at > now_ts());
+        anyhow::ensure!(records.len() < CAPACITY, "publisher request capacity");
+        let record = PublisherRequest {
+            request_id: gateway_home_token::uuid_like_token(),
+            did: input.did,
+            fingerprint,
+            app_name: input.app_name,
+            expires_at: now_ts().saturating_add(TTL),
+            state: "waiting".into(),
+            secret_hash: hash,
+        };
+        let response = serde_json::to_value(&record)?;
+        records.insert(record.request_id.clone(), record);
+        Ok(response)
+    })())
+}
+pub(super) async fn waiting(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    reply((|| {
+        gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+        let tables = table()?;
+        let requests: Vec<_> = tables
+            .get(&state.data_dir)
+            .into_iter()
+            .flat_map(|records| records.values())
+            .filter(|record| record.expires_at > now_ts() && record.state == "waiting")
+            .collect();
+        let config = read_config(&state.data_dir)?;
+        Ok(
+            json!({"requests": requests, "trusted_publishers": config.get("trusted_publishers").cloned().unwrap_or_else(|| toml::Value::Array(vec![]))}),
+        )
+    })())
+}
+pub(super) async fn claim(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<ClaimBody>,
+) -> Response {
+    reply((|| {
+        request_origin(&headers)?;
+        let hash = secret_hash(&input.requester_secret)?;
+        let tables = table()?;
+        let record = tables
+            .get(&state.data_dir)
+            .and_then(|records| records.get(&input.request_id))
+            .ok_or_else(|| anyhow::anyhow!("publisher request unavailable"))?;
+        anyhow::ensure!(
+            record.secret_hash == hash && record.expires_at > now_ts(),
+            "publisher request unavailable"
+        );
+        Ok(
+            json!({"approved": record.state == "approved", "did": record.did, "state": record.state}),
+        )
+    })())
+}
+pub(super) async fn approve(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<DecisionBody>,
+) -> Response {
+    reply(approve_request(&state.data_dir, &headers, input))
+}
+fn approve_request(
+    data_dir: &Path,
+    headers: &HeaderMap,
+    input: DecisionBody,
+) -> anyhow::Result<serde_json::Value> {
+    let context = gateway_home_cli_mint::home_admin_context(data_dir, headers)?;
+    let launch = gateway_home_token::require_home_launch_grant(data_dir, headers, HOME_CAPSULE_ID)?;
+    require_hosted_step_up_launch(&context, &launch)?;
+    let mut tables = table()?;
+    let record = tables
+        .get_mut(data_dir)
+        .and_then(|records| records.get_mut(&input.request_id))
+        .ok_or_else(|| anyhow::anyhow!("publisher request unavailable"))?;
+    anyhow::ensure!(
+        record.expires_at > now_ts() && record.state == "waiting",
+        "publisher request is not waiting"
+    );
+    consume_passkey_step_up_token(
+        data_dir,
+        &input.step_up_token,
+        &launch,
+        60,
+        OPERATION,
+        &approval_intent(record),
+    )?;
+    write_trust(data_dir, &record.did, true)?;
+    record.state = "approved".into();
+    Ok(json!({"approved": true, "did": record.did}))
+}
+fn approval_intent(record: &PublisherRequest) -> serde_json::Value {
+    json!({"request_id": record.request_id, "did": record.did, "fingerprint": record.fingerprint})
+}
+pub(super) async fn cancel(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<DecisionBody>,
+) -> Response {
+    reply((|| {
+        gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+        let mut tables = table()?;
+        let record = tables
+            .get_mut(&state.data_dir)
+            .and_then(|records| records.get_mut(&input.request_id))
+            .ok_or_else(|| anyhow::anyhow!("publisher request unavailable"))?;
+        anyhow::ensure!(
+            record.expires_at > now_ts() && record.state == "waiting",
+            "publisher request is not waiting"
+        );
+        record.state = "cancelled".into();
+        Ok(json!({"state": "cancelled"}))
+    })())
+}
+pub(super) async fn revoke(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<RevokeBody>,
+) -> Response {
+    reply((|| {
+        gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+        let mut tables = table()?;
+        write_trust(&state.data_dir, &input.did, false)?;
+        if let Some(records) = tables.get_mut(&state.data_dir) {
+            for record in records
+                .values_mut()
+                .filter(|record| record.did == input.did)
+            {
+                record.state = "cancelled".into();
+            }
+        }
+        Ok(json!({"revoked": input.did}))
+    })())
+}
+fn read_config(data_dir: &Path) -> anyhow::Result<toml::Table> {
+    match std::fs::read_to_string(data_dir.join("config.toml")) {
+        Ok(text) => Ok(text.parse()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+fn write_trust(data_dir: &Path, did: &str, approve: bool) -> anyhow::Result<()> {
+    let fingerprint = fingerprint(did)?;
+    let _local = CONFIG_WRITER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publisher config lock unavailable"))?;
+    let _writer = crate::install_transaction::acquire_installed_writer(data_dir)?;
+    let mut config = read_config(data_dir)?;
+    let rows = config
+        .entry("trusted_publishers")
+        .or_insert_with(|| toml::Value::Array(vec![]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("trusted_publishers must be an array"))?;
+    // One row per DID. Keep the first approval time when an already trusted key is approved again.
+    let existing = rows
+        .iter()
+        .find(|row| row.get("did").and_then(toml::Value::as_str) == Some(did))
+        .cloned();
+    rows.retain(|row| row.get("did").and_then(toml::Value::as_str) != Some(did));
+    if approve {
+        let mut row = toml::Table::new();
+        row.insert("did".into(), did.into());
+        row.insert("fingerprint".into(), fingerprint.into());
+        row.insert(
+            "approved_at".into(),
+            existing
+                .and_then(|row| row.get("approved_at").cloned())
+                .unwrap_or_else(|| toml::Value::Integer(now_ts() as i64)),
+        );
+        rows.push(toml::Value::Table(row));
+    }
+    crate::auth::atomic_write(
+        &data_dir.join("config.toml"),
+        toml::to_string(&config)?.as_bytes(),
+    )
+}

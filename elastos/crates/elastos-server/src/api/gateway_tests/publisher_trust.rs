@@ -1,0 +1,306 @@
+//! Route-level tests use the real Home and signed step-up validators, without a socket.
+#![cfg(unix)]
+use super::*;
+
+const BASE: &str = "/api/home/publisher-trust";
+const OPERATION: &str = "home.publisher-trust.approve";
+const SECRET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg";
+
+async fn post(app: &Router, action: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+    post_from(app, action, token, body, "http://localhost:61180").await
+}
+async fn post_from(
+    app: &Router,
+    action: &str,
+    token: Option<&str>,
+    body: Value,
+    origin: &'static str,
+) -> (StatusCode, Value) {
+    let mut request = test_browser_request("localhost:61180", origin)
+        .method("POST")
+        .uri(format!("{BASE}/{action}"));
+    if let Some(token) = token {
+        request = request.header("x-elastos-home-token", token);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            request
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    // The gateway admission fence returns plain text; accepted routes return JSON.
+    let body = if status == StatusCode::FORBIDDEN {
+        json!({"error": String::from_utf8(bytes.to_vec()).unwrap()})
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+async fn register(app: &Router) -> Value {
+    let did = crate::crypto::encode_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[37; 32]).verifying_key(),
+    )
+    .unwrap();
+    let (status, record) = post(
+        app,
+        "request",
+        None,
+        json!({"requester_secret": SECRET, "did": did, "app_name": "My first capsule"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert!(record.get("secret_hash").is_none());
+    record
+}
+fn intent(record: &Value) -> Value {
+    json!({"request_id": record["request_id"], "did": record["did"], "fingerprint": record["fingerprint"]})
+}
+fn proof(dir: &std::path::Path, token: &str, record: &Value) -> String {
+    super::super::gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        dir,
+        token,
+        HOME_CAPSULE_ID,
+        OPERATION,
+        &intent(record),
+    )
+    .unwrap()
+}
+fn config(dir: &std::path::Path) -> toml::Table {
+    std::fs::read_to_string(dir.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+#[tokio::test]
+async fn an_app_token_cannot_approve_a_publisher() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    for (app_token, actor) in [
+        (&owner.people_token, PEOPLE_CAPSULE_ID),
+        (&owner.system_token, SYSTEM_CAPSULE_ID),
+    ] {
+        let token = super::super::gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+            dir.path(),
+            app_token,
+            actor,
+            OPERATION,
+            &intent(&record),
+        )
+        .unwrap();
+        let (status, _) = post_from(
+            &app,
+            "approve",
+            Some(app_token),
+            json!({"request_id": record["request_id"], "step_up_token": token}),
+            "null",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    // A guest with a valid Home session and fresh proof still lacks admin authority.
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let token = proof(dir.path(), &guest.home_token, &record);
+    let (status, _) = post(
+        &app,
+        "approve",
+        Some(&guest.home_token),
+        json!({"request_id": record["request_id"], "step_up_token": token}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!dir.path().join("config.toml").exists());
+}
+#[tokio::test]
+async fn approval_requires_a_fresh_passkey_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    let old = super::super::gateway_passkey_step_up::issue_passkey_step_up_token_at_for_test(
+        dir.path(),
+        &owner.home_token,
+        HOME_CAPSULE_ID,
+        OPERATION,
+        &intent(&record),
+        now_ts() - 61,
+    )
+    .unwrap();
+    let other = register(&app).await;
+    let wrong_intent = proof(dir.path(), &owner.home_token, &other);
+    for token in ["".to_string(), old, wrong_intent] {
+        let (status, _) = post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"], "step_up_token": token}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!dir.path().join("config.toml").exists());
+    }
+    let fresh = proof(dir.path(), &owner.home_token, &record);
+    let (status, result) = post(
+        &app,
+        "approve",
+        Some(&owner.home_token),
+        json!({"request_id": record["request_id"], "step_up_token": fresh}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}
+#[tokio::test]
+async fn approving_writes_exactly_one_trust_row_and_undo_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "trusted_keys = ['existing-key']\ndeveloper_mode = false\n",
+    )
+    .unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    let token = proof(dir.path(), &owner.home_token, &record);
+    let body = json!({"request_id": record["request_id"], "step_up_token": token});
+    assert_eq!(
+        post(&app, "approve", Some(&owner.home_token), body.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&app, "approve", Some(&owner.home_token), body).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // Another request for the same key remains one saved trust row.
+    let duplicate = register(&app).await;
+    let duplicate_proof = proof(dir.path(), &owner.home_token, &duplicate);
+    assert_eq!(
+        post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({
+                "request_id": duplicate["request_id"], "step_up_token": duplicate_proof
+            })
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let settings = config(dir.path());
+    let rows = settings["trusted_publishers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["did"].as_str().unwrap(),
+        record["did"].as_str().unwrap()
+    );
+    assert_eq!(
+        rows[0]["fingerprint"].as_str().unwrap(),
+        record["fingerprint"].as_str().unwrap()
+    );
+    assert!(rows[0]["approved_at"].as_integer().unwrap() > 0);
+    assert_eq!(
+        settings["trusted_keys"].as_array().unwrap()[0].as_str(),
+        Some("existing-key")
+    );
+    assert_eq!(settings["developer_mode"].as_bool(), Some(false));
+    let claim = json!({"request_id": record["request_id"], "requester_secret": SECRET});
+    let (status, result) = post(&app, "claim", None, claim.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["approved"], true);
+    assert!(result.get("grant").is_none());
+    assert_eq!(post(&app, "claim", None, json!({"request_id": record["request_id"], "requester_secret": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRS"})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(
+            &app,
+            "revoke",
+            Some(&owner.people_token),
+            json!({"did": record["did"]})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            &app,
+            "revoke",
+            Some(&owner.home_token),
+            json!({"did": record["did"]})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(config(dir.path())["trusted_publishers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(post(&app, "claim", None, claim).await.1["approved"], false);
+}
+#[tokio::test]
+async fn publisher_trust_request_capacity_cancel_and_admin_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let first = register(&app).await;
+    assert_eq!(
+        post(&app, "waiting", Some(&owner.people_token), json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, waiting) = post(&app, "waiting", Some(&owner.home_token), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(waiting["requests"][0]["request_id"], first["request_id"]);
+    for _ in 1..8 {
+        register(&app).await;
+    }
+    assert_eq!(
+        post(
+            &app,
+            "request",
+            None,
+            json!({"did": first["did"], "app_name": "overflow", "requester_secret": SECRET})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            &app,
+            "cancel",
+            Some(&owner.home_token),
+            json!({"request_id": first["request_id"]})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(
+            &app,
+            "claim",
+            None,
+            json!({"request_id": first["request_id"], "requester_secret": SECRET})
+        )
+        .await
+        .1["state"],
+        "cancelled"
+    );
+}

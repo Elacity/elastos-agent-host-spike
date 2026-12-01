@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js";
+
+const row = { request_id: "request-1", did: "did:key:full-key", fingerprint: "0123-4567-89ab-cdef", app_name: "<img src=x>" };
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+function harness() {
+  const document = { activeElement: null };
+  function node() {
+    return {
+      hidden: true, disabled: false, textContent: "", children: [], listeners: {}, isConnected: true,
+      setAttribute() {},
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      appendChild(child) { this.children.push(child); },
+      replaceChildren() { this.children = []; },
+      querySelectorAll(selector) { return this.children.flatMap((child) => [...(child.tag === selector ? [child] : []), ...child.querySelectorAll(selector)]); },
+      contains(target) { return this === target || this.children.some((child) => child.contains(target)); },
+      querySelector(selector) { return this.querySelectorAll(selector)[0]; },
+      focus() { document.activeElement = this; },
+      click() { this.listeners.click?.(); },
+    };
+  }
+  const nodes = Object.fromEntries(["prompt", "rows", "status", "dismiss"].map((key) => [key, node()]));
+  nodes.prompt.children = [nodes.rows, nodes.status, nodes.dismiss];
+  nodes.dismiss.tag = "button";
+  document.querySelector = (selector) => nodes[selector.split("-").at(-1)];
+  document.createElement = (tag) => Object.assign(node(), { tag });
+  let data = { requests: [row], trusted_publishers: [] };
+  let getProof = async () => "fresh-proof";
+  let postError = null;
+  const calls = [], proofs = [], schedules = [], cleared = [];
+  const prompt = createPublisherTrustPrompt({
+    document,
+    post: async (action, body) => {
+      calls.push([action, body]);
+      if (action === "waiting") return data;
+      if (postError) throw new Error(postError);
+      if (action === "approve") data = { requests: [], trusted_publishers: [row] };
+      if (action === "cancel" || action === "revoke") data = { requests: [], trusted_publishers: [] };
+      return {};
+    },
+    stepUp: async (...args) => { proofs.push(args); return getProof(); },
+    schedule: (callback) => { schedules.push(callback); return schedules.length; },
+    unschedule: (id) => cleared.push(id),
+  });
+  return { nodes, document, prompt, calls, proofs, schedules, cleared,
+    proof: (fn) => { getProof = fn; }, error: (value) => { postError = value; },
+    buttons: () => nodes.rows.querySelectorAll("button"),
+  };
+}
+test("Home shows literal app name, fingerprint and full DID; approval waits for the exact passkey intent and offers undo", async () => {
+  const h = harness();
+  h.prompt.start(); await settle();
+  assert.equal(h.nodes.prompt.hidden, false);
+  const [name, fingerprint, did] = h.nodes.rows.children[0].children;
+  assert.equal(name.textContent, row.app_name);
+  assert.equal(fingerprint.textContent, `Fingerprint: ${row.fingerprint}`);
+  assert.equal(did.textContent, row.did);
+  let resolve;
+  h.proof(() => new Promise((done) => { resolve = done; }));
+  h.buttons()[0].click(); h.buttons()[0].click(); await settle();
+  assert.deepEqual(h.proofs, [["home.publisher-trust.approve", { request_id: row.request_id, did: row.did, fingerprint: row.fingerprint }]]);
+  assert.equal(h.calls.some(([action]) => action === "approve"), false);
+  resolve("fresh-proof"); await settle();
+  assert.deepEqual(h.calls.find(([action]) => action === "approve"), ["approve", { request_id: row.request_id, step_up_token: "fresh-proof" }]);
+  assert.equal(h.buttons()[0].textContent, "Undo approval");
+  h.buttons()[0].click(); await settle();
+  assert.deepEqual(h.calls.find(([action]) => action === "revoke"), ["revoke", { did: row.did }]);
+  assert.match(h.nodes.status.textContent, /removed/);
+  h.prompt.stop(); assert.deepEqual(h.cleared, [1]);
+});
+test("a cancelled passkey keeps the request visible for retry or cancel", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  h.proof(async () => { throw new Error("Passkey cancelled."); });
+  h.buttons()[0].click(); await settle();
+  assert.equal(h.calls.some(([action]) => action === "approve"), false);
+  assert.match(h.nodes.status.textContent, /Try again or cancel/);
+  assert.equal(h.buttons()[0].disabled, false);
+  h.buttons()[1].click(); await settle();
+  assert.deepEqual(h.calls.find(([action]) => action === "cancel"), ["cancel", { request_id: row.request_id }]);
+  h.prompt.stop();
+});
+test("sign-out cancels a pending proof and stops polling; repeated start owns one timer", async () => {
+  const h = harness(); h.prompt.start(); h.prompt.start(); await settle();
+  assert.equal(h.schedules.length, 1);
+  let resolve; h.proof(() => new Promise((done) => { resolve = done; }));
+  h.buttons()[0].click(); await settle(); h.prompt.stop(); resolve("proof"); await settle();
+  assert.equal(h.calls.some(([action]) => action === "approve"), false);
+  assert.equal(h.nodes.prompt.hidden, true);
+});
+test("Home sends JSON to the publisher route", async () => {
+  const calls = [];
+  await publisherTrustPost(async (...args) => calls.push(args))("approve", { request_id: "r" });
+  assert.deepEqual(calls, [["/api/home/publisher-trust/approve", { method: "POST", body: '{"request_id":"r"}' }]]);
+});
+
+test("an expired request gives the person a terminal recovery step", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  h.error("publisher request is not waiting");
+  h.buttons()[0].click(); await settle();
+  assert.equal(h.nodes.status.textContent, "This publisher request ended. Start it again in your terminal.");
+  h.prompt.stop();
+});
