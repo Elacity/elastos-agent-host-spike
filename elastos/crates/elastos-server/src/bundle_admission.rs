@@ -24,7 +24,7 @@ use elastos_bundle_identity::{
 };
 use elastos_common::{
     CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, PinnedManifest,
-    PinnedManifestError, ELASTOS_BUS_V1_CONTRACT,
+    PinnedManifestError, ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
 };
 use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
@@ -1136,13 +1136,16 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     if let Some(wide) = asked.find(|ask| covers(ask, "a") && covers(ask, "b")) {
         return Err(BundleRefusal::AskTooWide(wide.clone()));
     }
+    // The v2 Bus is taken by name only: `manifest.validate()` above is the
+    // one rule for its WIT hash, and has already refused a wrong, missing or
+    // upper-case one. Whether a v2 component may start is the start's call.
     let component_of_the_contract = manifest.role == CapsuleRole::App
         && manifest.capsule_type == CapsuleType::Wasm
         && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ElastosComponentV1)
         && matches!(manifest.execution, None | Some(CapsuleExecution::Component))
         && matches!(
             manifest.bus_contract.as_deref(),
-            None | Some(ELASTOS_BUS_V1_CONTRACT)
+            None | Some(ELASTOS_BUS_V1_CONTRACT) | Some(ELASTOS_BUS_V2_CONTRACT)
         );
     // What this bundle is, by its manifest. Content is passive by the one
     // list of that condition, with one field excused: its requirement, which

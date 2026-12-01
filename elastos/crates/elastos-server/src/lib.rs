@@ -113,3 +113,8 @@ pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
+
+pub mod provider_claims;
+
+#[cfg(test)]
+pub mod provider_claims_tests;
