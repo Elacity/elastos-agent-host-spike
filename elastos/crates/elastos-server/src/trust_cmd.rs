@@ -55,6 +55,20 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn run_sign_bundle(folder: PathBuf, out: Option<PathBuf>) -> anyhow::Result<()> {
+    let signed = elastos_server::publisher_key::sign_bundle(
+        &elastos_server::sources::default_data_dir(),
+        &folder,
+        out.as_deref(),
+    )?;
+    println!(
+        "{}",
+        elastos_server::publisher_key::sign_bundle_json(&signed)?
+    );
+    eprintln!("{}", elastos_server::publisher_key::SIGN_BUNDLE_LINE);
+    Ok(())
+}
+
 pub fn run_sign(path: PathBuf, key: PathBuf) -> anyhow::Result<()> {
     let key_hex = std::fs::read_to_string(&key)?;
     let key_bytes =

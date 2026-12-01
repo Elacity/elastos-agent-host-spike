@@ -469,6 +469,16 @@ enum Commands {
         key: Option<std::path::PathBuf>,
     },
 
+    /// Sign a bundle's CID with this Home's publisher key
+    #[command(name = "sign-bundle", hide = true)]
+    SignBundle {
+        /// The bundle's folder
+        folder: PathBuf,
+        /// Signature file to write. It must sit outside the folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
     /// Put a signed bundle into this Home's store of bundles named by CID
     #[command(name = "stage-bundle", hide = true)]
     StageBundle {
@@ -1578,6 +1588,10 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::SignPayload { domain, key } => {
             trust_cmd::run_sign_payload(domain, key)?;
+        }
+
+        Commands::SignBundle { folder, out } => {
+            trust_cmd::run_sign_bundle(folder, out)?;
         }
 
         Commands::StageBundle {

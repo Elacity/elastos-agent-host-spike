@@ -1,21 +1,29 @@
-//! The person's publisher key.
+//! The person's publisher key, and the signature it makes over a bundle's name.
 //!
 //! `elastos keys publisher` opens `<data dir>/publisher/signing.key`. That
 //! file is the Ed25519 secret the person signs bundles with. It stays in
 //! their ElastOS data folder: the folder is mode 0700, the file is mode
 //! 0600, and the command prints the path, the DID, and a fingerprint. It
 //! does not print the secret and it does not take a path of its own.
+//!
+//! `elastos sign-bundle` signs that key over the bundle's CID text and writes
+//! the four-field signature file the existing check already accepts.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
-use crate::crypto::encode_signing_key_did;
+use crate::bundle_admission::{BundleRefusal, BUNDLE_SIGNATURE_DOMAIN, BUNDLE_SIGNATURE_SCHEMA};
+use crate::crypto::{domain_separated_sign, encode_signing_key_did};
 use crate::shares::load_or_create_share_key_at;
+use crate::stage_cmd::bundle_cid;
 
 /// What `elastos keys publisher` tells the person.
 pub const PUBLISHER_KEY_LINE: &str = "Your publisher key stays in your ElastOS folder.";
+
+/// What `elastos sign-bundle` tells the person.
+pub const SIGN_BUNDLE_LINE: &str = "Sign the bundle's name, not its files.";
 
 /// First bytes of the public-key digest that the fingerprint shows.
 const FINGERPRINT_BYTES: usize = 8;
@@ -144,6 +152,203 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     Ok(())
+}
+
+/// A signature written for one bundle.
+#[derive(Debug)]
+pub struct SignedBundle {
+    pub cid: String,
+    pub signer_did: String,
+    pub fingerprint: String,
+    pub signature_file: PathBuf,
+}
+
+/// Why `sign_bundle` wrote nothing.
+#[derive(Debug)]
+pub enum SignBundleError {
+    /// `--out` is inside the bundle, so the file would change the CID.
+    SignatureInsideBundle,
+    /// The walk of the bundle folder refused it.
+    Walk(BundleRefusal),
+    /// The publisher key could not be opened.
+    Key(anyhow::Error),
+    /// The signature file could not be written.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for SignBundleError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SignatureInsideBundle => {
+                write!(
+                    formatter,
+                    "the signature file would sit inside the bundle and change its name"
+                )
+            }
+            Self::Walk(error) => write!(formatter, "{error}"),
+            Self::Key(error) => write!(formatter, "{error}"),
+            Self::Io(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for SignBundleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Walk(error) => Some(error),
+            Self::Key(error) => Some(error.as_ref()),
+            Self::Io(error) => Some(error),
+            Self::SignatureInsideBundle => None,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SignatureFile {
+    schema: &'static str,
+    cid: String,
+    signer_did: String,
+    signature: String,
+}
+
+#[derive(serde::Serialize)]
+struct SignReport<'a> {
+    cid: &'a str,
+    signer_did: &'a str,
+    fingerprint: &'a str,
+    signature_file: &'a str,
+}
+
+/// Sign the CID of `folder` with the publisher key in `data_dir`.
+///
+/// The signed bytes are the CID text. The file is the schema
+/// [`check_bundle_signature`](crate::bundle_admission::check_bundle_signature)
+/// already reads. `out` inside `folder` is refused before the walk, because
+/// that file would become part of the CID.
+pub fn sign_bundle(
+    data_dir: &Path,
+    folder: &Path,
+    out: Option<&Path>,
+) -> Result<SignedBundle, SignBundleError> {
+    let signature_file = match out {
+        Some(path) => path.to_path_buf(),
+        None => default_signature_path(folder)?,
+    };
+    if signature_inside_bundle(folder, &signature_file) {
+        return Err(SignBundleError::SignatureInsideBundle);
+    }
+    let cid = bundle_cid(folder).map_err(SignBundleError::Walk)?;
+    let key = open_publisher_key(data_dir).map_err(SignBundleError::Key)?;
+    let (signature, signer_did) =
+        domain_separated_sign(key.signing_key(), BUNDLE_SIGNATURE_DOMAIN, cid.as_bytes());
+    let bytes = serde_json::to_vec(&SignatureFile {
+        schema: BUNDLE_SIGNATURE_SCHEMA,
+        cid: cid.clone(),
+        signer_did: signer_did.clone(),
+        signature,
+    })
+    .map_err(|error| {
+        SignBundleError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    })?;
+    if let Some(parent) = signature_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(SignBundleError::Io)?;
+        }
+    }
+    std::fs::write(&signature_file, bytes).map_err(SignBundleError::Io)?;
+    set_mode(&signature_file, 0o644).map_err(SignBundleError::Io)?;
+    Ok(SignedBundle {
+        cid,
+        signer_did,
+        fingerprint: key.fingerprint().to_string(),
+        signature_file,
+    })
+}
+
+/// The JSON object `elastos sign-bundle` prints.
+pub fn sign_bundle_json(signed: &SignedBundle) -> anyhow::Result<String> {
+    let signature_file = signed.signature_file.display().to_string();
+    Ok(serde_json::to_string(&SignReport {
+        cid: &signed.cid,
+        signer_did: &signed.signer_did,
+        fingerprint: &signed.fingerprint,
+        signature_file: &signature_file,
+    })?)
+}
+
+fn default_signature_path(folder: &Path) -> Result<PathBuf, SignBundleError> {
+    let folder = normalized(folder)?;
+    let name = folder.file_name().ok_or_else(|| {
+        SignBundleError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the bundle folder has no name, so pass --out",
+        ))
+    })?;
+    let parent = folder
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            SignBundleError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the bundle folder has no parent, so pass --out",
+            ))
+        })?;
+    let mut file_name = name.to_os_string();
+    file_name.push(".sig.json");
+    Ok(parent.join(file_name))
+}
+
+fn signature_inside_bundle(folder: &Path, signature: &Path) -> bool {
+    if link_target_inside(folder, signature) {
+        return true;
+    }
+    lexical_inside(folder, signature)
+}
+
+fn link_target_inside(folder: &Path, signature: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(signature) else {
+        return false;
+    };
+    if !metadata.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = std::fs::read_link(signature) else {
+        return true;
+    };
+    let target = if target.is_absolute() {
+        target
+    } else {
+        signature.parent().unwrap_or(Path::new(".")).join(target)
+    };
+    lexical_inside(folder, &target)
+}
+
+fn lexical_inside(folder: &Path, signature: &Path) -> bool {
+    match (normalized(folder), normalized(signature)) {
+        (Ok(folder), Ok(signature)) => signature.starts_with(&folder),
+        _ => true,
+    }
+}
+
+fn normalized(path: &Path) -> Result<PathBuf, SignBundleError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(SignBundleError::Io)?
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(all(test, unix))]
@@ -310,5 +515,155 @@ mod tests {
         let refused = open_publisher_key(file_data.path()).unwrap_err();
         assert!(refused.to_string().contains("ElastOS folder"), "{refused}");
         assert!(!stolen.exists());
+    }
+
+    fn web_app() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../lab/capsule-identity/fixtures/web-app")
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &dest);
+            } else {
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    fn trust_publisher(data: &Path) -> elastos_runtime::signature::SignatureVerifier {
+        let key = open_publisher_key(data).unwrap();
+        let mut verifier = elastos_runtime::signature::SignatureVerifier::new();
+        verifier
+            .add_trusted_key(key.signing_key().verifying_key())
+            .unwrap();
+        verifier
+    }
+
+    #[test]
+    fn sign_bundle_output_passes_the_existing_check() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("web-app");
+        copy_tree(&web_app(), &folder);
+        let out = work.path().join("explicit.sig.json");
+        let signed = sign_bundle(data.path(), &folder, Some(&out)).unwrap();
+        assert_eq!(signed.signature_file, out);
+        assert!(!out.starts_with(&folder));
+        assert_eq!(mode_of(&out), 0o644);
+
+        let raw = std::fs::read(&out).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            value["schema"],
+            crate::bundle_admission::BUNDLE_SIGNATURE_SCHEMA
+        );
+        assert_eq!(value["cid"], signed.cid);
+        assert_eq!(value["signer_did"], signed.signer_did);
+        let signature = value["signature"].as_str().unwrap();
+        assert_eq!(signature.len(), 128);
+        assert!(signature
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        let secret = hex::encode(
+            open_publisher_key(data.path())
+                .unwrap()
+                .signing_key()
+                .to_bytes(),
+        );
+        assert!(!String::from_utf8(raw).unwrap().contains(&secret));
+
+        let cid: elastos_bundle_identity::LabCid = signed.cid.parse().unwrap();
+        let accepted = crate::bundle_admission::check_bundle_signature(
+            &out,
+            &cid,
+            &trust_publisher(data.path()),
+        )
+        .expect("the existing signature check accepts a signature over the bundle's name");
+        assert_eq!(accepted.signer_did, signed.signer_did);
+
+        let json = sign_bundle_json(&signed).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(report["cid"], signed.cid);
+        assert_eq!(report["signer_did"], signed.signer_did);
+        assert_eq!(report["fingerprint"], signed.fingerprint);
+        assert_eq!(report["signature_file"], out.display().to_string());
+        assert!(!json.contains(&secret));
+        assert_eq!(SIGN_BUNDLE_LINE, "Sign the bundle's name, not its files.");
+        let command = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/trust_cmd.rs"),
+        )
+        .unwrap();
+        assert!(command.contains("SIGN_BUNDLE_LINE"));
+    }
+
+    #[test]
+    fn sign_bundle_writes_beside_the_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("web-app");
+        copy_tree(&web_app(), &folder);
+        let signed = sign_bundle(data.path(), &folder, None).unwrap();
+        let expected = work.path().join("web-app.sig.json");
+        assert_eq!(signed.signature_file, expected);
+        assert!(!expected.starts_with(&folder));
+        let cid: elastos_bundle_identity::LabCid = signed.cid.parse().unwrap();
+        crate::bundle_admission::check_bundle_signature(
+            &expected,
+            &cid,
+            &trust_publisher(data.path()),
+        )
+        .expect("the signature beside the folder passes the existing check");
+    }
+
+    #[test]
+    fn sign_bundle_refuses_a_signature_inside_the_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let inside = folder.path().join("sig.json");
+        let error = sign_bundle(data.path(), folder.path(), Some(&inside)).unwrap_err();
+        assert!(
+            matches!(&error, SignBundleError::SignatureInsideBundle),
+            "{error}"
+        );
+        assert!(!inside.exists());
+        assert!(!data.path().join("publisher").exists());
+
+        let relative = sign_bundle(
+            data.path(),
+            Path::new("web-app"),
+            Some(Path::new("web-app/sig.json")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&relative, SignBundleError::SignatureInsideBundle),
+            "{relative}"
+        );
+
+        let beside = folder.path().join("../beside.sig.json");
+        let walked = sign_bundle(data.path(), folder.path(), Some(&beside)).unwrap_err();
+        assert!(
+            !matches!(&walked, SignBundleError::SignatureInsideBundle),
+            "{walked}"
+        );
+        let beside_file = folder.path().parent().unwrap().join("beside.sig.json");
+        assert!(!beside_file.exists());
+
+        let work = tempfile::tempdir().unwrap();
+        let bundle = work.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let link = work.path().join("outside.sig.json");
+        std::os::unix::fs::symlink(bundle.join("inside.sig.json"), &link).unwrap();
+        let linked = sign_bundle(data.path(), &bundle, Some(&link)).unwrap_err();
+        assert!(
+            matches!(&linked, SignBundleError::SignatureInsideBundle),
+            "{linked}"
+        );
+        assert!(!bundle.join("inside.sig.json").exists());
     }
 }
