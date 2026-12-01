@@ -6429,6 +6429,360 @@ int main(void) {
         let registry = Arc::new(ProviderRegistry::new());
         refused(&home, &registry, &cid, "provider_scheme_interner_full").await;
     }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn compile_probe(dir: &std::path::Path, name: &str, code: &str) -> Vec<u8> {
+        let source = dir.join(format!("{name}.c"));
+        let target = dir.join(name);
+        fs::write(&source, code).unwrap();
+        let mut command = std::process::Command::new(if cfg!(target_os = "macos") {
+            "/usr/bin/clang"
+        } else {
+            "cc"
+        });
+        command.args(["-O2", "-Wall", "-Wextra", "-Werror"]);
+        if cfg!(target_os = "linux") {
+            command.args([
+                "-static",
+                "-nostdlib",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fno-pie",
+                "-no-pie",
+                "-Wl,-e,_start",
+            ]);
+        }
+        let output = command
+            .arg(&source)
+            .arg("-o")
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read(target).unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn bundled_probe(label: &str, code: &str, publisher_byte: u8) -> (Home, String) {
+        let publisher = key(publisher_byte);
+        let home = Home::trusting(&[&publisher]).await;
+        let mut manifest = provider_manifest();
+        manifest["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable",
+            "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let binary = compile_probe(home.dir.path(), label, code);
+        let source = home.bundle(label, &manifest.to_string(), &binary);
+        let cid = home.stage(&source, &publisher).await;
+        (home, cid)
+    }
+
+    #[cfg(target_os = "linux")]
+    const EXIT_AFTER_INIT: &str = r#"
+#if defined(__x86_64__)
+#define READ 0
+#define WRITE 1
+static long call3(long n, long a, long b, long c) {
+    long out;
+    __asm__ volatile("syscall" : "=a"(out) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return out;
+}
+__attribute__((naked,noreturn)) void _start(void) {
+    __asm__ volatile("xor %ebp,%ebp\n andq $-16,%rsp\n call main\n mov %eax,%edi\n mov $231,%eax\n syscall");
+}
+#elif defined(__aarch64__)
+#define READ 63
+#define WRITE 64
+static long call3(long n, long a, long b, long c) {
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return x0;
+}
+__attribute__((naked,noreturn)) void _start(void) {
+    __asm__ volatile("bl main\n mov x8,#94\n svc #0");
+}
+#else
+#error unsupported probe architecture
+#endif
+static char line[4096];
+static int contains(const char *text, const char *needle) {
+    for (; *text; ++text) {
+        const char *a = text, *b = needle;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+static void reply(const char *text) {
+    long len = 0;
+    while (text[len]) ++len;
+    while (len > 0) {
+        long written = call3(WRITE, 1, (long)text, len);
+        if (written <= 0) return;
+        text += written; len -= written;
+    }
+}
+int main(void) {
+    for (;;) {
+        long size = 0;
+        while (size < (long)sizeof(line) - 1) {
+            long got = call3(READ, 0, (long)(line + size), 1);
+            if (got <= 0) return 0;
+            if (line[size++] == '\n') break;
+        }
+        line[size] = 0;
+        if (contains(line, "\"op\":\"init\"")) { reply("{\"status\":\"ok\"}\n"); return 17; }
+    }
+}
+"#;
+
+    #[cfg(target_os = "macos")]
+    const EXIT_AFTER_INIT: &str = r#"
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    char line[8192];
+    setvbuf(stdout, NULL, _IONBF, 0);
+    while (fgets(line, sizeof(line), stdin)) {
+        if (strstr(line, "\"op\":\"init\"")) { puts("{\"status\":\"ok\"}"); return 17; }
+    }
+    return 0;
+}
+"#;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_run_observes_exit_and_releases_the_host_lock() {
+        let (home, cid) = bundled_probe("exit-after-init", EXIT_AFTER_INIT, 171).await;
+        approve(&home, &cid).await;
+        let started = tokio::time::timeout(
+            Duration::from_secs(15),
+            install::begin_stored_bundle(&home.data(), &cid, &home.runtime),
+        )
+        .await
+        .expect("provider start returns after init")
+        .unwrap();
+        let install::StoredBundleStart::Provider(session) = started else {
+            panic!("stored provider");
+        };
+        let exit_watch = session.exit_watch();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            install::provider_run_ended(exit_watch),
+        )
+        .await
+        .expect("provider exit is observed before the run hangs")
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("provider_exited: exit 17"),
+            "{error}"
+        );
+        session.shutdown(&home.runtime).await;
+        crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "after-exit")
+            .expect("the host lock is released when the provider exits");
+    }
+
+    #[cfg(target_os = "linux")]
+    const SECOND_STOP_STAYS_ALIVE: &str = r#"
+#if defined(__x86_64__)
+#define READ 0
+#define WRITE 1
+#define PPOLL 271
+#define READLINKAT 267
+static long call4(long n, long a, long b, long c, long d) {
+    long out;
+    register long r10 __asm__("r10") = d;
+    __asm__ volatile("syscall" : "=a"(out) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+    return out;
+}
+__attribute__((naked,noreturn)) void _start(void) {
+    __asm__ volatile("xor %ebp,%ebp\n andq $-16,%rsp\n call main\n mov %eax,%edi\n mov $231,%eax\n syscall");
+}
+#elif defined(__aarch64__)
+#define READ 63
+#define WRITE 64
+#define PPOLL 73
+#define READLINKAT 78
+static long call4(long n, long a, long b, long c, long d) {
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return x0;
+}
+__attribute__((naked,noreturn)) void _start(void) {
+    __asm__ volatile("bl main\n mov x8,#94\n svc #0");
+}
+#else
+#error unsupported probe architecture
+#endif
+#define call(n,a,b,c) call4(n,a,b,c,0)
+static char line[4096];
+static int contains(const char *text, const char *needle) {
+    for (; *text; ++text) {
+        const char *a = text, *b = needle;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+static void reply(const char *text) {
+    long len = 0;
+    while (text[len]) ++len;
+    while (len > 0) {
+        long written = call(WRITE, 1, (long)text, len);
+        if (written <= 0) return;
+        text += written; len -= written;
+    }
+}
+static long read_line(void) {
+    long size = 0;
+    while (size < (long)sizeof(line) - 1) {
+        long got = call(READ, 0, (long)(line + size), 1);
+        if (got <= 0) return -1;
+        if (line[size++] == '\n') break;
+    }
+    line[size] = 0;
+    return size;
+}
+static long wait_ms(long ms, int watch_stdin) {
+    struct { long sec; long nsec; } ts;
+    struct { int fd; short events; short revents; } pfd;
+    ts.sec = ms / 1000;
+    ts.nsec = (ms % 1000) * 1000000L;
+    pfd.fd = 0;
+    pfd.events = 1;
+    pfd.revents = 0;
+    if (watch_stdin) return call4(PPOLL, (long)&pfd, 1, (long)&ts, 0);
+    return call4(PPOLL, 0, 0, (long)&ts, 0);
+}
+static void number(unsigned long value) {
+    char bytes[24]; int len = 0;
+    do { bytes[len++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (len > 0) call(WRITE, 1, (long)(bytes + --len), 1);
+}
+static unsigned long own_pid(void) {
+    char text[32]; unsigned long pid = 0;
+    long len = call4(READLINKAT, -100, (long)"/proc/self", (long)text, sizeof(text));
+    for (long i = 0; i < len; ++i) {
+        if (text[i] < '0' || text[i] > '9') return 0;
+        pid = pid * 10 + (unsigned long)(text[i] - '0');
+    }
+    return pid;
+}
+int main(void) {
+    int shutdowns = 0;
+    for (;;) {
+        if (read_line() < 0) return 0;
+        if (contains(line, "\"op\":\"init\"")) { reply("{\"status\":\"ok\"}\n"); continue; }
+        if (contains(line, "\"op\":\"shutdown\"")) {
+            reply("{\"status\":\"ok\"}\n");
+            shutdowns++;
+            if (shutdowns >= 2) { wait_ms(2000, 0); return 0; }
+            if (wait_ms(1000, 1) <= 0) return 0;
+            continue;
+        }
+        reply("{\"status\":\"ok\",\"data\":{\"content\":[0,0");
+        unsigned long pid = own_pid();
+        for (int i = 0; i < 4; ++i) { reply(","); number((pid >> (8 * i)) & 255); }
+        reply("]}}\n");
+    }
+}
+"#;
+
+    #[cfg(target_os = "macos")]
+    const SECOND_STOP_STAYS_ALIVE: &str = r#"
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+static void hold_ms(unsigned ms) {
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < (uint64_t)ms * 1000000ULL) {}
+}
+int main(void) {
+    char line[8192];
+    int shutdowns = 0;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    while (fgets(line, sizeof(line), stdin)) {
+        if (strstr(line, "\"op\":\"init\"")) { puts("{\"status\":\"ok\"}"); continue; }
+        if (strstr(line, "\"op\":\"shutdown\"")) {
+            puts("{\"status\":\"ok\"}");
+            shutdowns++;
+            if (shutdowns >= 2) { hold_ms(1500); return 0; }
+            struct pollfd pfd;
+            pfd.fd = 0;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 1000) <= 0) return 0;
+            continue;
+        }
+        unsigned int pid = (unsigned int)getpid();
+        printf("{\"status\":\"ok\",\"data\":{\"content\":[0,0,%u,%u,%u,%u]}}\n",
+            pid & 255, (pid >> 8) & 255, (pid >> 16) & 255, (pid >> 24) & 255);
+    }
+    return 0;
+}
+"#;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn concurrent_stop_withdraws_only_after_the_child_exits() {
+        let (home, cid) = bundled_probe("second-stop", SECOND_STOP_STAYS_ALIVE, 172).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &cid)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        let withdrawn_while_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&withdrawn_while_alive);
+        let watched = Arc::clone(&registry);
+        let observer = tokio::spawn(async move {
+            loop {
+                let running = watched.has_provider("example").await;
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                if !running && alive {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if !running && !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let first = stop(&home.runtime, &registry, &cid);
+        let second = stop(&home.runtime, &registry, &cid);
+        let (first, second) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("concurrent stop finishes");
+        first.expect("owner stop");
+        second.expect("waiting stop");
+        tokio::time::timeout(Duration::from_secs(5), observer)
+            .await
+            .expect("stop settles the provider")
+            .unwrap();
+        assert!(
+            !withdrawn_while_alive.load(std::sync::atomic::Ordering::SeqCst),
+            "stop withdrew the provider while its process was still alive"
+        );
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(!registry.has_provider("example").await);
+    }
 }
 
 #[cfg(unix)]

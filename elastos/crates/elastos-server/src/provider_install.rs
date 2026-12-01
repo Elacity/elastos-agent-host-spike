@@ -561,6 +561,46 @@ pub(crate) struct RunningBundleProvider {
     owner: ClaimOwner,
     bridge: Arc<ProviderBridge>,
     watcher: Option<tokio::task::JoinHandle<()>>,
+    /// One stop owns shutdown and the later withdraw. A second stop waits.
+    stop: Arc<BundleStop>,
+}
+
+/// The first stop claims this gate. Later stops wait until that stop finishes.
+struct BundleStop {
+    claimed: std::sync::atomic::AtomicBool,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+impl BundleStop {
+    fn new() -> Arc<Self> {
+        let (done, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            claimed: std::sync::atomic::AtomicBool::new(false),
+            done,
+        })
+    }
+
+    fn claim(&self) -> bool {
+        self.claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish(&self) {
+        let _ = self.done.send(true);
+    }
+
+    async fn finished(&self) {
+        let mut done = self.done.subscribe();
+        if *done.borrow_and_update() {
+            return;
+        }
+        while done.changed().await.is_ok() {
+            if *done.borrow() {
+                return;
+            }
+        }
+    }
 }
 #[rustfmt::skip]
 fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()> {
@@ -635,13 +675,25 @@ impl std::fmt::Display for ProviderBundleKindMismatch {
 }
 impl std::error::Error for ProviderBundleKindMismatch {}
 
+/// The exit watch taken while the confined provider is still the running child.
+#[derive(Debug)]
+pub struct ApprovedProviderStart {
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
+}
+
+impl ApprovedProviderStart {
+    pub fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.exit_watch.clone()
+    }
+}
+
 /// Start only the exact signed provider the Home owner approved.
 pub async fn start_approved_provider_bundle(
     runtime: &Runtime,
     registry: &Arc<ProviderRegistry>,
     data_dir: &Path,
     cid: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ApprovedProviderStart> {
     use crate::bundle_admission::{self, BundleKind, BUNDLE_WALK_BUDGET};
     use elastos_bundle_identity::{checked_bundle_within, LabCid};
     use sha2::{Digest, Sha256};
@@ -724,6 +776,7 @@ pub async fn start_approved_provider_bundle(
     let registry_weak = Arc::downgrade(registry);
     let running_weak = Arc::downgrade(&runtime.running_bundle_providers);
     let watched_scheme = scheme.clone();
+    let retained_exit = exit_watch.clone();
     let watcher = exit_watch.map(|exit_watch| {
         tokio::spawn(watch_provider_exit(
             exit_watch,
@@ -741,9 +794,12 @@ pub async fn start_approved_provider_bundle(
             owner,
             bridge,
             watcher,
+            stop: BundleStop::new(),
         },
     );
-    Ok(())
+    Ok(ApprovedProviderStart {
+        exit_watch: retained_exit,
+    })
 }
 
 pub async fn stop_approved_provider_bundle(
@@ -751,24 +807,39 @@ pub async fn stop_approved_provider_bundle(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> anyhow::Result<()> {
-    let target = {
+    let claimed = {
         let running = runtime.running_bundle_providers.lock().await;
         running.iter().find_map(|(scheme, entry)| {
-            (entry.cid == cid).then(|| (scheme.clone(), entry.launch_id, entry.bridge.clone()))
+            (entry.cid == cid).then(|| {
+                (
+                    entry.stop.claim(),
+                    Arc::clone(&entry.stop),
+                    scheme.clone(),
+                    entry.launch_id,
+                    Arc::clone(&entry.bridge),
+                )
+            })
         })
     };
-    if let Some((scheme, launch_id, bridge)) = target {
-        let result = bridge.shutdown().await;
-        withdraw(
-            &runtime.running_bundle_providers,
-            registry,
-            &scheme,
-            launch_id,
-        )
-        .await;
-        result?;
+    let Some((is_owner, stop, scheme, launch_id, bridge)) = claimed else {
+        return Ok(());
+    };
+    if !is_owner {
+        stop.finished().await;
+        return Ok(());
     }
-    Ok(())
+    let exit_watch = bridge.clone_exit_watch().await;
+    let result = bridge.shutdown().await;
+    let _status = watch_exit_status(exit_watch).await;
+    withdraw(
+        &runtime.running_bundle_providers,
+        registry,
+        &scheme,
+        launch_id,
+    )
+    .await;
+    stop.finish();
+    result.map_err(Into::into)
 }
 
 /// Stop every approved bundle provider this Runtime started, then let the
@@ -787,26 +858,10 @@ pub async fn shutdown_approved_providers(runtime: &Runtime, registry: &ProviderR
     }
 }
 
-/// The exit watch cloned while the provider is still the running entry.
-pub async fn approved_provider_exit_watch(
-    runtime: &Runtime,
-    cid: &str,
-) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
-    let running = runtime.running_bundle_providers.lock().await;
-    let bridge = running
-        .values()
-        .find(|entry| entry.cid == cid)
-        .map(|entry| entry.bridge.clone());
-    drop(running);
-    match bridge {
-        Some(bridge) => bridge.clone_exit_watch().await,
-        None => None,
-    }
-}
-
 /// A provider `elastos run --bundle` is holding, under the host lock.
 pub struct ProviderSession {
     registry: Arc<ProviderRegistry>,
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
     _lock: crate::host_lock::FileLock,
 }
 
@@ -818,8 +873,51 @@ pub enum StoredBundleStart {
 }
 
 impl ProviderSession {
+    pub fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.exit_watch.clone()
+    }
+
     pub async fn shutdown(self, runtime: &Runtime) {
         shutdown_approved_providers(runtime, &self.registry).await;
+    }
+}
+
+/// The latest exit status the bridge published, or nothing when the watch is gone.
+async fn watch_exit_status(
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
+) -> Option<i32> {
+    let mut exit_watch = exit_watch?;
+    loop {
+        if let Some(status) = *exit_watch.borrow() {
+            return Some(status);
+        }
+        if exit_watch.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+fn exit_status_text(status: i32) -> String {
+    #[cfg(unix)]
+    {
+        if libc::WIFEXITED(status) {
+            return format!("exit {}", libc::WEXITSTATUS(status));
+        }
+        if libc::WIFSIGNALED(status) {
+            return format!("signal {}", libc::WTERMSIG(status));
+        }
+    }
+    format!("status {status}")
+}
+
+/// `elastos run --bundle` observes the provider exit and returns a named error.
+/// A missing watch is that same exit: the caller drops the host lock with the session.
+pub async fn provider_run_ended(
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
+) -> anyhow::Result<()> {
+    match watch_exit_status(exit_watch).await {
+        Some(status) => anyhow::bail!("provider_exited: {}", exit_status_text(status)),
+        None => anyhow::bail!("provider_exited"),
     }
 }
 
@@ -863,9 +961,10 @@ pub async fn begin_stored_bundle(
     }
     let registry = Arc::new(ProviderRegistry::new());
     let lock = crate::host_lock::acquire_host_process_lock(data_dir, "run", "bundle")?;
-    start_approved_provider_bundle(runtime, &registry, data_dir, cid).await?;
+    let started = start_approved_provider_bundle(runtime, &registry, data_dir, cid).await?;
     Ok(StoredBundleStart::Provider(ProviderSession {
         registry,
+        exit_watch: started.exit_watch(),
         _lock: lock,
     }))
 }
@@ -924,6 +1023,7 @@ mod lifecycle_tests {
                     tokio::io::sink(),
                 )),
                 watcher: None,
+                stop: BundleStop::new(),
             },
         );
         withdraw(&running, &registry, "example", 1).await;
@@ -1041,6 +1141,74 @@ mod startup_wiring_tests {
         after_guard(gateway, "run_gateway_direct_with_ready");
         after_guard(gateway, "run_gateway_public");
         after_guard(serve, "run_serve");
+    }
+
+    #[test]
+    fn run_bundle_observes_provider_exit() {
+        let text = include_str!("run_cmd.rs");
+        let start = text.find("pub async fn run_bundle").expect("run_bundle");
+        let body = &text[start..];
+        let call = body
+            .find("provider_run_ended")
+            .expect("run_bundle observes the provider exit");
+        assert!(
+            !body.contains("std::future::pending"),
+            "run --bundle waits forever when the provider exit watch is gone"
+        );
+        let shutdown = body[call..]
+            .find("session.shutdown")
+            .expect("shutdown follows the observed exit");
+        assert!(shutdown > 0);
+    }
+
+    fn source_fn<'a>(text: &'a str, signature: &str) -> &'a str {
+        let start = text
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let rest = &text[start..];
+        let next = ["\nfn ", "\nasync fn ", "\npub async fn ", "\npub fn "]
+            .into_iter()
+            .filter_map(|needle| {
+                rest[signature.len()..]
+                    .find(needle)
+                    .map(|index| signature.len() + index)
+            })
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..next]
+    }
+
+    #[test]
+    fn microvm_and_web_capsule_shut_approved_providers_down_on_exit() {
+        let serve = source_fn(include_str!("serve_cmd.rs"), "pub async fn run_serve");
+        let micro_at = serve.find("CapsuleType::MicroVM").expect("microvm branch");
+        let micro_end = serve[micro_at..]
+            .find("CapsuleType::Wasm")
+            .expect("wasm branch");
+        let micro = &serve[micro_at..micro_at + micro_end];
+        let setup = micro
+            .find("setup_server_infrastructure")
+            .expect("microvm starts providers");
+        let shutdown = micro
+            .rfind("shutdown_approved_providers")
+            .expect("microvm shuts providers down");
+        assert!(setup < shutdown);
+        assert!(
+            !micro[setup..shutdown].contains("return "),
+            "microvm serve returns before it shuts approved providers down"
+        );
+        let web = source_fn(include_str!("main.rs"), "async fn serve_web_capsule");
+        let setup = web
+            .find("setup_server_infrastructure")
+            .expect("web capsule starts providers");
+        let shutdown = web
+            .rfind("shutdown_approved_providers")
+            .expect("web capsule shuts providers down");
+        assert!(setup < shutdown);
+        assert!(
+            !web[setup..shutdown].contains("return "),
+            "web capsule serve returns before it shuts approved providers down"
+        );
     }
 }
 

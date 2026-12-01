@@ -79,4 +79,6 @@
 # +74: P2-10 slice 4 round 2 refuses a reserved or full scheme before spawn,
 # drops the provider registry after shutdown, and answers a bundle namespace
 # only through elastos://. Measured 1 Dec 2026.
-13787
+# +7: P2-10 slice 4 round 3 reports a bundle provider that is not a top-level
+# scheme as elastos-sub-provider from registrations(). Measured 1 Dec 2026.
+13794

@@ -796,11 +796,18 @@ mod readonly_linux_tests {
             .unwrap();
         assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
         let directory = prepared._private_dir.as_ref().unwrap().path().to_path_buf();
-        let exec_path = prepared.exec_path().to_path_buf();
         recover_verified_copies(home.path()).unwrap();
         assert!(
-            exec_path.exists(),
-            "recovery leaves the copy while its lock is held"
+            directory.exists(),
+            "recovery leaves the copy directory while its lock is held"
+        );
+        assert!(
+            directory.join("provider").exists(),
+            "recovery leaves the private executable while its lock is held"
+        );
+        assert!(
+            directory.join(COPY_LOCK).exists(),
+            "recovery leaves the copy lock while it is held"
         );
         let PreparedExecutable {
             file: _file,

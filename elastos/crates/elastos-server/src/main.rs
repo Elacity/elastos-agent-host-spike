@@ -1964,179 +1964,189 @@ async fn serve_web_capsule(
     };
 
     let infra = setup_server_infrastructure(&runtime).await?;
-    let mut collaboration_service = infra.collaboration_service;
-    let mut carrier_service = infra.carrier_service;
+    let shutdown_registry = infra.provider_registry.clone();
     let runtime = Arc::new(runtime);
-    let docs_dir = std::env::current_dir().ok().and_then(|d| {
-        let docs = d.join("..");
-        if docs.join("ROADMAP.md").exists() {
-            Some(docs)
-        } else {
-            None
-        }
-    });
-
-    // Resolve viewer: if manifest has a viewer field, serve viewer as web root
-    // and data capsule files at /capsule-data/
-    let (serve_dir, data_dir) = match manifest.as_ref().and_then(|m| m.viewer.as_ref()) {
-        Some(viewer_path) => {
-            // Try relative path first (e.g. "../gba-emulator"), then search standard locations
-            let relative_dir = capsule_dir.join(viewer_path);
-            let viewer_dir = if relative_dir.exists() {
-                relative_dir.canonicalize().unwrap_or(relative_dir)
+    let session_runtime = Arc::clone(&runtime);
+    let result = async move {
+        let mut collaboration_service = infra.collaboration_service;
+        let mut carrier_service = infra.carrier_service;
+        let runtime = session_runtime;
+        let docs_dir = std::env::current_dir().ok().and_then(|d| {
+            let docs = d.join("..");
+            if docs.join("ROADMAP.md").exists() {
+                Some(docs)
             } else {
-                elastos_server::ipfs::find_viewer_dir(viewer_path)?
-            };
-            tracing::info!("Viewer capsule: {}", viewer_dir.display());
-            tracing::info!("Data capsule: {}", capsule_dir.display());
-            (viewer_dir, Some(capsule_dir.clone()))
-        }
-        None => (capsule_dir.clone(), None),
-    };
-
-    // Create sessions
-    let shell_session = infra
-        .session_registry
-        .create_session(session::SessionType::Shell, None)
-        .await;
-    let app_session = infra
-        .session_registry
-        .create_session(session::SessionType::Capsule, None)
-        .await;
-
-    // Set a stable owner so storage paths persist across server restarts.
-    // Without this, session_user_id() hashes the random session ID, creating
-    // a new storage directory each time the server starts.
-    let stable_owner = manifest
-        .as_ref()
-        .map(|m| m.name.clone())
-        .unwrap_or_else(|| "local".to_string());
-    infra
-        .session_registry
-        .get_session_mut(&app_session.token, |s| {
-            s.owner = Some(stable_owner);
-        })
-        .await;
-
-    // Spawn shell capsule (decision engine for capability requests)
-    let _shell_child = if let Some(shell_path) = find_installed_provider_binary("shell") {
-        let prepared = elastos_server::setup::verify_installed_component_start(
-            &elastos_server::sources::default_data_dir(),
-            "shell",
-            &shell_path,
-        )?;
-        let api_url = format!("http://{}", addr);
-        let (mut command, shell_mode) = serve_cmd::shell_capsule_command(
-            prepared.exec_path(),
-            &api_url,
-            &shell_session.token,
-            std::env::var("ELASTOS_SHELL_MODE").ok(),
-        );
-        prepared.attach_tokio(&mut command, false)?;
-        match command.spawn() {
-            Ok(child) => {
-                tracing::info!(
-                    "Spawned shell capsule (PID {}, mode={})",
-                    child.id().unwrap_or(0),
-                    shell_mode
-                );
-                Some(child)
-            }
-            Err(e) => {
-                tracing::warn!("Failed to spawn shell capsule: {}", e);
                 None
             }
-        }
-    } else {
-        tracing::info!("Shell capsule not found, skipping spawn");
-        None
-    };
+        });
 
-    let capsule_name = manifest
-        .as_ref()
-        .map(|m| m.name.as_str())
-        .unwrap_or("web-capsule");
-    let local_url = format!("http://{}", addr);
-    let mut public_tunnel = None;
-    let public_url = match public_preview_timeout_secs {
-        Some(timeout_secs) => match start_public_preview_tunnel(&local_url, timeout_secs).await {
-            Ok((tunnel, public_url)) => {
-                public_tunnel = Some(tunnel);
-                Some(public_url)
+        // Resolve viewer: if manifest has a viewer field, serve viewer as web root
+        // and data capsule files at /capsule-data/
+        let (serve_dir, data_dir) = match manifest.as_ref().and_then(|m| m.viewer.as_ref()) {
+            Some(viewer_path) => {
+                // Try relative path first (e.g. "../gba-emulator"), then search standard locations
+                let relative_dir = capsule_dir.join(viewer_path);
+                let viewer_dir = if relative_dir.exists() {
+                    relative_dir.canonicalize().unwrap_or(relative_dir)
+                } else {
+                    elastos_server::ipfs::find_viewer_dir(viewer_path)?
+                };
+                tracing::info!("Viewer capsule: {}", viewer_dir.display());
+                tracing::info!("Data capsule: {}", capsule_dir.display());
+                (viewer_dir, Some(capsule_dir.clone()))
             }
-            Err(err) => {
-                eprintln!(
+            None => (capsule_dir.clone(), None),
+        };
+
+        // Create sessions
+        let shell_session = infra
+            .session_registry
+            .create_session(session::SessionType::Shell, None)
+            .await;
+        let app_session = infra
+            .session_registry
+            .create_session(session::SessionType::Capsule, None)
+            .await;
+
+        // Set a stable owner so storage paths persist across server restarts.
+        // Without this, session_user_id() hashes the random session ID, creating
+        // a new storage directory each time the server starts.
+        let stable_owner = manifest
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "local".to_string());
+        infra
+            .session_registry
+            .get_session_mut(&app_session.token, |s| {
+                s.owner = Some(stable_owner);
+            })
+            .await;
+
+        // Spawn shell capsule (decision engine for capability requests)
+        let _shell_child = if let Some(shell_path) = find_installed_provider_binary("shell") {
+            let prepared = elastos_server::setup::verify_installed_component_start(
+                &elastos_server::sources::default_data_dir(),
+                "shell",
+                &shell_path,
+            )?;
+            let api_url = format!("http://{}", addr);
+            let (mut command, shell_mode) = serve_cmd::shell_capsule_command(
+                prepared.exec_path(),
+                &api_url,
+                &shell_session.token,
+                std::env::var("ELASTOS_SHELL_MODE").ok(),
+            );
+            prepared.attach_tokio(&mut command, false)?;
+            match command.spawn() {
+                Ok(child) => {
+                    tracing::info!(
+                        "Spawned shell capsule (PID {}, mode={})",
+                        child.id().unwrap_or(0),
+                        shell_mode
+                    );
+                    Some(child)
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to spawn shell capsule: {}", e);
+                    None
+                }
+            }
+        } else {
+            tracing::info!("Shell capsule not found, skipping spawn");
+            None
+        };
+
+        let capsule_name = manifest
+            .as_ref()
+            .map(|m| m.name.as_str())
+            .unwrap_or("web-capsule");
+        let local_url = format!("http://{}", addr);
+        let mut public_tunnel = None;
+        let public_url = match public_preview_timeout_secs {
+            Some(timeout_secs) => match start_public_preview_tunnel(&local_url, timeout_secs).await
+            {
+                Ok((tunnel, public_url)) => {
+                    public_tunnel = Some(tunnel);
+                    Some(public_url)
+                }
+                Err(err) => {
+                    eprintln!(
                     "Note: public preview unavailable ({}). Continuing with local preview only.",
                     err
                 );
-                None
+                    None
+                }
+            },
+            None => None,
+        };
+
+        println!();
+        println!("Serving: {}", capsule_name);
+        println!("  Local preview: {}", local_url);
+        if let Some(public_url) = public_url.as_ref() {
+            println!("  Public preview: {}", public_url);
+        }
+        if public_url.is_some()
+            && (std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok())
+        {
+            println!("  (remote session — public preview avoids port forwarding)");
+        } else if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
+            println!("  (remote session — use port forwarding or open on the device itself)");
+        }
+        // Bind first; apply() prints the health or refusal line when the file check finishes.
+        println!();
+
+        if auto_open_browser {
+            open_browser(public_url.as_deref().unwrap_or(&local_url));
+        }
+
+        let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
+            runtime,
+            session_registry: infra.session_registry,
+            capability_manager: infra.capability_manager,
+            capability_store: infra.capability_store,
+            pending_store: infra.pending_store,
+            namespace_store: Some(infra.namespace_store),
+            provider_registry: Some(infra.provider_registry),
+            audit_log: Some(infra.audit_log),
+            identity_state: infra.identity_state,
+            docs_dir,
+            addr: addr.to_string(),
+            capsule_dir: Some(serve_dir),
+            data_dir,
+            local_apps_dir: Some(elastos_server::sources::default_data_dir()),
+            tls_config: None,
+            supervisor: None,
+            ready_tx: None,
+            attach_secret: None,
+            host_helpers: infra.host_helpers,
+            agents_only: false,
+            listener: None,
+        })
+        .await;
+
+        if let Some(tunnel) = public_tunnel {
+            let _ = tunnel.shutdown().await;
+        }
+        let collaboration_shutdown = async {
+            if let Some(service) = collaboration_service.as_mut() {
+                service.shutdown().await?;
             }
-        },
-        None => None,
-    };
-
-    println!();
-    println!("Serving: {}", capsule_name);
-    println!("  Local preview: {}", local_url);
-    if let Some(public_url) = public_url.as_ref() {
-        println!("  Public preview: {}", public_url);
-    }
-    if public_url.is_some()
-        && (std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok())
-    {
-        println!("  (remote session — public preview avoids port forwarding)");
-    } else if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
-        println!("  (remote session — use port forwarding or open on the device itself)");
-    }
-    // Bind first; apply() prints the health or refusal line when the file check finishes.
-    println!();
-
-    if auto_open_browser {
-        open_browser(public_url.as_deref().unwrap_or(&local_url));
-    }
-
-    let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
-        runtime,
-        session_registry: infra.session_registry,
-        capability_manager: infra.capability_manager,
-        capability_store: infra.capability_store,
-        pending_store: infra.pending_store,
-        namespace_store: Some(infra.namespace_store),
-        provider_registry: Some(infra.provider_registry),
-        audit_log: Some(infra.audit_log),
-        identity_state: infra.identity_state,
-        docs_dir,
-        addr: addr.to_string(),
-        capsule_dir: Some(serve_dir),
-        data_dir,
-        local_apps_dir: Some(elastos_server::sources::default_data_dir()),
-        tls_config: None,
-        supervisor: None,
-        ready_tx: None,
-        attach_secret: None,
-        host_helpers: infra.host_helpers,
-        agents_only: false,
-        listener: None,
-    })
-    .await;
-
-    if let Some(tunnel) = public_tunnel {
-        let _ = tunnel.shutdown().await;
-    }
-    let collaboration_shutdown = async {
-        if let Some(service) = collaboration_service.as_mut() {
-            service.shutdown().await?;
+            if let Some(service) = carrier_service.as_mut() {
+                service.shutdown().await?;
+            }
+            Ok::<(), anyhow::Error>(())
         }
-        if let Some(service) = carrier_service.as_mut() {
-            service.shutdown().await?;
-        }
-        Ok::<(), anyhow::Error>(())
+        .await;
+        server_result?;
+        collaboration_shutdown?;
+
+        Ok(())
     }
     .await;
-    server_result?;
-    collaboration_shutdown?;
-
-    Ok(())
+    elastos_server::provider_install::shutdown_approved_providers(&runtime, &shutdown_registry)
+        .await;
+    result
 }
 
 fn parse_tunnel_status_response(resp: serde_json::Value, op: &str) -> anyhow::Result<TunnelStatus> {

@@ -174,32 +174,20 @@ pub async fn run_bundle(cid: &str) -> anyhow::Result<()> {
         }
         elastos_server::provider_install::StoredBundleStart::Provider(session) => {
             println!("{}", serde_json::json!({"cid": cid, "started": "provider"}));
-            let exit_watch =
-                elastos_server::provider_install::approved_provider_exit_watch(&runtime, cid).await;
+            let exit_watch = session.exit_watch();
             tokio::select! {
                 signal = tokio::signal::ctrl_c() => {
                     signal?;
+                    session.shutdown(&runtime).await;
                 }
-                _ = provider_exit(exit_watch) => {}
+                exit = elastos_server::provider_install::provider_run_ended(exit_watch) => {
+                    session.shutdown(&runtime).await;
+                    return exit;
+                }
             }
-            session.shutdown(&runtime).await;
         }
     }
     Ok(())
-}
-
-async fn provider_exit(exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>) {
-    if let Some(mut exit_watch) = exit_watch {
-        loop {
-            if exit_watch.borrow().is_some() {
-                return;
-            }
-            if exit_watch.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-    std::future::pending::<()>().await;
 }
 
 /// Decide whether this `elastos run` invocation hosts a native provider.

@@ -129,178 +129,194 @@ pub async fn run_serve(
                     .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
 
                 let infra = crate::setup_server_infrastructure(&runtime).await?;
-                let mut collaboration_service = infra.collaboration_service;
-                let mut carrier_service = infra.carrier_service;
-                let audit_log = infra.audit_log.clone();
-                let session_registry = infra.session_registry.clone();
-                let capability_manager = infra.capability_manager.clone();
-                let pending_store = infra.pending_store.clone();
-                let tls_config = infra.tls_config;
+                let shutdown_registry = infra.provider_registry.clone();
+                let runtime = Arc::new(runtime);
+                let session_runtime = Arc::clone(&runtime);
+                let result = async move {
+                    let mut collaboration_service = infra.collaboration_service;
+                    let mut carrier_service = infra.carrier_service;
+                    let audit_log = infra.audit_log.clone();
+                    let session_registry = infra.session_registry.clone();
+                    let capability_manager = infra.capability_manager.clone();
+                    let pending_store = infra.pending_store.clone();
+                    let tls_config = infra.tls_config;
 
-                let handle =
-                    load_microvm_capsule(&vm_provider, &capsule_dir, manifest.clone()).await?;
+                    let handle =
+                        load_microvm_capsule(&vm_provider, &capsule_dir, manifest.clone()).await?;
 
-                if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
-                    let vm_session = create_initial_vm_session(&session_registry, &vm_id).await;
+                    if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
+                        let vm_session = create_initial_vm_session(&session_registry, &vm_id).await;
 
-                    let needs_tap = manifest.permissions.guest_network;
-                    if needs_tap {
-                        let network = elastos_crosvm::NetworkConfig::new(&vm_id);
-                        vm_provider
-                            .set_network_for_vm(&handle.id, network.clone())
-                            .await
-                            .map_err(|e| {
-                                anyhow::anyhow!("Failed to configure guest network: {}", e)
-                            })?;
+                        let needs_tap = manifest.permissions.guest_network;
+                        if needs_tap {
+                            let network = elastos_crosvm::NetworkConfig::new(&vm_id);
+                            vm_provider
+                                .set_network_for_vm(&handle.id, network.clone())
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("Failed to configure guest network: {}", e)
+                                })?;
+                        }
+
+                        if needs_tap {
+                            let api_port = addr
+                                .rsplit(':')
+                                .next()
+                                .and_then(|p| p.parse::<u16>().ok())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("Invalid serve address: {}", addr)
+                                })?;
+                            let net = vm_provider
+                                .get_network_for_vm(&handle.id)
+                                .await
+                                .ok_or_else(|| anyhow::anyhow!("network not configured"))?;
+                            let api_addr = format!("http://{}:{}", net.host_ip, api_port);
+                            vm_provider
+                                .set_session_for_vm(&handle.id, &vm_session.token, &api_addr)
+                                .await
+                                .map_err(|e| anyhow::anyhow!("Failed to set session: {}", e))?;
+                        } else {
+                            vm_provider
+                                .append_boot_args_for_vm(
+                                    &handle.id,
+                                    &format!("elastos.token={}", vm_session.token),
+                                )
+                                .await
+                                .map_err(|e| anyhow::anyhow!("Failed to set token: {}", e))?;
+                        }
+
+                        tracing::info!("Created session for VM {}: tap={}", vm_id, needs_tap,);
                     }
 
-                    if needs_tap {
-                        let api_port = addr
-                            .rsplit(':')
-                            .next()
-                            .and_then(|p| p.parse::<u16>().ok())
-                            .ok_or_else(|| anyhow::anyhow!("Invalid serve address: {}", addr))?;
-                        let net = vm_provider
-                            .get_network_for_vm(&handle.id)
-                            .await
-                            .ok_or_else(|| anyhow::anyhow!("network not configured"))?;
-                        let api_addr = format!("http://{}:{}", net.host_ip, api_port);
-                        vm_provider
-                            .set_session_for_vm(&handle.id, &vm_session.token, &api_addr)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Failed to set session: {}", e))?;
+                    vm_provider
+                        .start(&handle)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))?;
+
+                    let vm_port = handle
+                        .manifest
+                        .microvm
+                        .as_ref()
+                        .and_then(|m| m.http_port)
+                        .unwrap_or(4100);
+
+                    let runtime_arc = session_runtime;
+                    let capsule_info = elastos_server::runtime::RunningCapsuleInfo {
+                        id: handle.id.0.clone(),
+                        name: handle.manifest.name.clone(),
+                        status: "running".to_string(),
+                        capsule_type: handle.manifest.capsule_type.clone(),
+                        handle: Some(handle.clone()),
+                        session_id: handle.id.0.clone(),
+                        principal: None,
+                        cause: None,
+                        ended_at: None,
+                    };
+                    runtime_arc.register_capsule(capsule_info).await;
+
+                    if tls_config.is_some() {
+                        tracing::warn!(
+                            "TLS proxy not available on the current VM path. Using plain HTTP."
+                        );
+                    }
+
+                    let scheme = if tls_config.is_some() {
+                        "https"
                     } else {
-                        vm_provider
-                            .append_boot_args_for_vm(
-                                &handle.id,
-                                &format!("elastos.token={}", vm_session.token),
+                        "http"
+                    };
+                    println!("MicroVM capsule '{}' started", handle.manifest.name);
+                    println!("  API server: {}://{}", scheme, addr);
+                    println!("  VM service: {}://localhost:{}", scheme, vm_port);
+                    println!("  Session: configured (capsule mode)");
+                    println!("Press Ctrl+C to stop...");
+
+                    let api_bind_addr = if addr.starts_with("127.0.0.1:") {
+                        addr.replacen("127.0.0.1", "0.0.0.0", 1)
+                    } else if addr.starts_with("localhost:") {
+                        addr.replacen("localhost", "0.0.0.0", 1)
+                    } else {
+                        addr.clone()
+                    };
+                    tracing::info!("API server will bind to {}", api_bind_addr);
+
+                    let provider_registry = infra.provider_registry;
+                    let namespace_store = infra.namespace_store;
+                    let identity_state = infra.identity_state;
+                    let capability_store = infra.capability_store;
+                    let host_helpers = infra.host_helpers;
+
+                    let local_apps_dir = data_dir.clone();
+                    let api_handle = tokio::spawn({
+                        let runtime = runtime_arc.clone();
+                        let session_registry = session_registry.clone();
+                        let capability_manager = capability_manager.clone();
+                        let pending_store = pending_store.clone();
+                        async move {
+                            if let Err(e) = elastos_server::api::server::start_server_with_sessions(
+                                elastos_server::api::server::ServerConfig {
+                                    runtime,
+                                    session_registry,
+                                    capability_manager,
+                                    capability_store,
+                                    pending_store,
+                                    namespace_store: Some(namespace_store),
+                                    provider_registry: Some(provider_registry),
+                                    audit_log: Some(audit_log),
+                                    identity_state,
+                                    docs_dir: std::env::current_dir().ok().and_then(|d| {
+                                        let docs = d.join("..");
+                                        if docs.join("ROADMAP.md").exists() {
+                                            Some(docs)
+                                        } else {
+                                            None
+                                        }
+                                    }),
+                                    addr: api_bind_addr,
+                                    capsule_dir: None,
+                                    data_dir: None,
+                                    local_apps_dir: Some(local_apps_dir),
+                                    tls_config,
+                                    supervisor: None,
+                                    ready_tx: None,
+                                    attach_secret: None,
+                                    host_helpers,
+                                    agents_only: false,
+                                    listener: None,
+                                },
                             )
                             .await
-                            .map_err(|e| anyhow::anyhow!("Failed to set token: {}", e))?;
-                    }
-
-                    tracing::info!("Created session for VM {}: tap={}", vm_id, needs_tap,);
-                }
-
-                vm_provider
-                    .start(&handle)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to start VM: {}", e))?;
-
-                let vm_port = handle
-                    .manifest
-                    .microvm
-                    .as_ref()
-                    .and_then(|m| m.http_port)
-                    .unwrap_or(4100);
-
-                let runtime_arc = Arc::new(runtime);
-                let capsule_info = elastos_server::runtime::RunningCapsuleInfo {
-                    id: handle.id.0.clone(),
-                    name: handle.manifest.name.clone(),
-                    status: "running".to_string(),
-                    capsule_type: handle.manifest.capsule_type.clone(),
-                    handle: Some(handle.clone()),
-                    session_id: handle.id.0.clone(),
-                    principal: None,
-                    cause: None,
-                    ended_at: None,
-                };
-                runtime_arc.register_capsule(capsule_info).await;
-
-                if tls_config.is_some() {
-                    tracing::warn!(
-                        "TLS proxy not available on the current VM path. Using plain HTTP."
-                    );
-                }
-
-                let scheme = if tls_config.is_some() {
-                    "https"
-                } else {
-                    "http"
-                };
-                println!("MicroVM capsule '{}' started", handle.manifest.name);
-                println!("  API server: {}://{}", scheme, addr);
-                println!("  VM service: {}://localhost:{}", scheme, vm_port);
-                println!("  Session: configured (capsule mode)");
-                println!("Press Ctrl+C to stop...");
-
-                let api_bind_addr = if addr.starts_with("127.0.0.1:") {
-                    addr.replacen("127.0.0.1", "0.0.0.0", 1)
-                } else if addr.starts_with("localhost:") {
-                    addr.replacen("localhost", "0.0.0.0", 1)
-                } else {
-                    addr.clone()
-                };
-                tracing::info!("API server will bind to {}", api_bind_addr);
-
-                let provider_registry = infra.provider_registry;
-                let namespace_store = infra.namespace_store;
-                let identity_state = infra.identity_state;
-                let capability_store = infra.capability_store;
-                let host_helpers = infra.host_helpers;
-
-                let local_apps_dir = data_dir.clone();
-                let api_handle = tokio::spawn({
-                    let runtime = runtime_arc.clone();
-                    let session_registry = session_registry.clone();
-                    let capability_manager = capability_manager.clone();
-                    let pending_store = pending_store.clone();
-                    async move {
-                        if let Err(e) = elastos_server::api::server::start_server_with_sessions(
-                            elastos_server::api::server::ServerConfig {
-                                runtime,
-                                session_registry,
-                                capability_manager,
-                                capability_store,
-                                pending_store,
-                                namespace_store: Some(namespace_store),
-                                provider_registry: Some(provider_registry),
-                                audit_log: Some(audit_log),
-                                identity_state,
-                                docs_dir: std::env::current_dir().ok().and_then(|d| {
-                                    let docs = d.join("..");
-                                    if docs.join("ROADMAP.md").exists() {
-                                        Some(docs)
-                                    } else {
-                                        None
-                                    }
-                                }),
-                                addr: api_bind_addr,
-                                capsule_dir: None,
-                                data_dir: None,
-                                local_apps_dir: Some(local_apps_dir),
-                                tls_config,
-                                supervisor: None,
-                                ready_tx: None,
-                                attach_secret: None,
-                                host_helpers,
-                                agents_only: false,
-                                listener: None,
-                            },
-                        )
-                        .await
-                        {
-                            tracing::error!("API server error: {}", e);
+                            {
+                                tracing::error!("API server error: {}", e);
+                            }
                         }
-                    }
-                });
+                    });
 
-                tokio::signal::ctrl_c().await?;
-                println!("\nStopping...");
-                api_handle.abort();
-                runtime_arc.unregister_capsule(&handle.id.0).await;
-                if let Err(e) = vm_provider.stop(&handle).await {
-                    tracing::warn!("Error stopping VM: {}", e);
+                    tokio::signal::ctrl_c().await?;
+                    println!("\nStopping...");
+                    api_handle.abort();
+                    runtime_arc.unregister_capsule(&handle.id.0).await;
+                    if let Err(e) = vm_provider.stop(&handle).await {
+                        tracing::warn!("Error stopping VM: {}", e);
+                    }
+                    if let Some(service) = collaboration_service.as_mut() {
+                        service.shutdown().await?;
+                    }
+                    if let Some(service) = carrier_service.as_mut() {
+                        service.shutdown().await?;
+                    }
+                    Ok(())
                 }
-                if let Some(service) = collaboration_service.as_mut() {
-                    service.shutdown().await?;
+                .await;
+                elastos_server::provider_install::shutdown_approved_providers(
+                    &runtime,
+                    &shutdown_registry,
+                )
+                .await;
+                if result.is_ok() {
+                    println!("MicroVM stopped.");
                 }
-                if let Some(service) = carrier_service.as_mut() {
-                    service.shutdown().await?;
-                }
-                println!("MicroVM stopped.");
-                return Ok(());
+                return result;
             }
 
             if manifest.capsule_type == elastos_common::CapsuleType::Wasm {

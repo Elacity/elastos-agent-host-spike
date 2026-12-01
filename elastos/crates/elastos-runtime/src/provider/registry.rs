@@ -1369,10 +1369,17 @@ impl ProviderRegistry {
         let sub_providers = self.sub_providers.read().await;
         let mut registrations = providers
             .iter()
-            .map(|(route, (_, provider))| ProviderRegistration {
-                route_kind: "scheme".to_string(),
-                route: route.clone(),
-                provider: provider.name().to_string(),
+            .map(|(route, (_, provider))| {
+                let route_kind = if provider.top_level_scheme() {
+                    "scheme"
+                } else {
+                    "elastos-sub-provider"
+                };
+                ProviderRegistration {
+                    route_kind: route_kind.to_string(),
+                    route: route.clone(),
+                    provider: provider.name().to_string(),
+                }
             })
             .chain(sub_providers.iter().filter_map(|(route, provider)| {
                 provider
@@ -3965,6 +3972,46 @@ mod tests {
         assert_eq!(webspace.route_kind, "localhost-webspace");
         assert_eq!(webspace.route, "webspace");
         assert_eq!(registry.registrations().await.len(), 3);
+    }
+
+    struct BundleNamespace;
+
+    #[async_trait::async_trait]
+    impl Provider for BundleNamespace {
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["example"]
+        }
+
+        fn name(&self) -> &'static str {
+            "bundle-namespace"
+        }
+
+        fn top_level_scheme(&self) -> bool {
+            false
+        }
+
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("bundle namespace fixture".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn registrations_report_a_bundle_namespace_as_elastos_sub_provider() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("bundle", Arc::new(BundleNamespace), true)
+            .await
+            .unwrap();
+        registry
+            .register("raw-owner", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
+        let rows = registry.registrations().await;
+        let namespace = rows.iter().find(|row| row.route == "example").unwrap();
+        assert_eq!(namespace.route_kind, "elastos-sub-provider");
+        assert_eq!(namespace.provider, "bundle-namespace");
+        let raw = rows.iter().find(|row| row.route == "raw").unwrap();
+        assert_eq!(raw.route_kind, "scheme");
     }
 
     #[tokio::test]
