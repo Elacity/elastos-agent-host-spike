@@ -249,7 +249,9 @@ impl RealBridge {
         let pending = Arc::new(PendingRequestStore::new(audit_log.clone()));
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -645,6 +647,108 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
     assert_eq!(
         code(home.run(&cid, None).await),
         "bundle_signature_not_accepted"
+    );
+}
+
+/// KT3 c. The built Bus v2 fixture goes through both resident paths. As an
+/// unsigned dev-mode folder start it runs and stops cleanly; as a signed
+/// bundle it is admitted by its manifest and its CID start is then refused
+/// by the one named refusal of a resident.
+#[tokio::test]
+async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_install() {
+    let publisher = key(44);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v2");
+
+    // The resident path: dev mode admits the unsigned folder, the guest
+    // drains its event stream, and a user stop ends it cleanly.
+    home.admit(&[&publisher], true).await;
+    let handle = home
+        .runtime
+        .run_local(&folder, Vec::new())
+        .await
+        .expect("the built v2 fixture starts from its folder");
+    let running = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                if entry.status == crate::runtime::CAPSULE_RUNNING {
+                    return entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fixture resident stays up");
+    assert_eq!(running.session_id, handle.id.as_str());
+
+    // The guest's hostcall sweep exercises the authority path: its capability
+    // ask reaches the bridge while the resident runs unsealed under its asks.
+    // Wait for that record before stopping, so the ordering is deterministic,
+    // then hold every recorded call to the ceiling the manifest declares.
+    let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let calls = home.calls();
+            if !calls.is_empty() {
+                break calls;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the guest's capability ask reaches the bridge");
+    for (_, _, ceiling) in &recorded {
+        assert_eq!(
+            ceiling.clone(),
+            Some(vec![
+                "elastos://conformance/bus-v2-fixture [read]".to_string()
+            ])
+        );
+    }
+
+    let ended = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+
+    // The signed install path: a trusted signer stages the manifest and the
+    // component alone (the fixture folder also carries the guest sources, and
+    // the walk budget counts every file it holds), the walk admits its
+    // manifest as a program, and the CID start is refused by name because a
+    // resident starts from Home, not from a CID.
+    home.trust(&[&publisher]).await;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let install = tempfile::tempdir().unwrap();
+    fs::copy(
+        folder.join("capsule.json"),
+        install.path().join("capsule.json"),
+    )
+    .unwrap();
+    fs::copy(
+        folder.join("bus-v2-conformance.component.wasm"),
+        install.path().join("bus-v2-conformance.component.wasm"),
+    )
+    .unwrap();
+    let walked = walk(install.path(), BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
+    let cid = home.stage(install.path(), &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_start_failed");
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
+    assert_eq!(
+        home.calls().len(),
+        recorded.len(),
+        "the refusal starts no resident, so the bridge sees nothing new"
     );
 }
 

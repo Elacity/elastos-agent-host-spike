@@ -17,6 +17,7 @@
     "elastos/crates/elastos-frame-rules/src/lib.rs",
     "elastos/crates/elastos-server/src/component.rs",
     "elastos/crates/elastos-server/src/bundle_admission.rs",
+    "elastos/crates/elastos-server/src/provider_claims.rs",
     "elastos/crates/elastos-server/src/stage_cmd.rs",
     "elastos/crates/elastos-server/src/setup.rs",
     "elastos/crates/elastos-bundle-identity/src/lib.rs",

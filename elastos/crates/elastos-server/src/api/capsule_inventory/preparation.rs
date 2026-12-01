@@ -12155,14 +12155,18 @@ server.serve_forever()
                 ),
             ))
             .await;
-        registry
-            .register(Arc::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(
                 crate::carrier::CarrierAvailabilityProvider::with_provider_registry(
                     consumer.gossip_state.clone(),
                     Arc::downgrade(&registry),
                 ),
-            ))
-            .await;
+            ),
+        )
+        .await
+        .expect("test provider claim");
         let silent_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let silent = carrier_fixture::start_holder_runtime(
             91,
@@ -12345,14 +12349,18 @@ server.serve_forever()
                 ),
             ))
             .await;
-        registry
-            .register(Arc::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(
                 crate::carrier::CarrierAvailabilityProvider::with_provider_registry(
                     consumer.gossip_state.clone(),
                     Arc::downgrade(&registry),
                 ),
-            ))
-            .await;
+            ),
+        )
+        .await
+        .expect("test provider claim");
         let served = Arc::new(std::sync::Mutex::new(Vec::new()));
         let holder =
             carrier_fixture::start_content_holder_runtime(94, files.clone(), served.clone()).await;
@@ -12428,16 +12436,19 @@ server.serve_forever()
     }
 
     /// A holder reached through availability in process, so a test can pause
-    /// time: reads of the weights part at `fail_at` fail in transit (the code
-    /// Carrier reports for a late or lost answer) `failures` times, then it
+    /// time: reads of the weights parts in `fail_at` share `failures` transit
+    /// failures (the code Carrier reports for a late or lost answer), then it
     /// serves; the first read of the weights part at `refuse_at` is refused.
     /// Requests are recorded in the shape the Carrier holder sees.
     struct TransitHolder {
         files: std::collections::BTreeMap<String, Vec<u8>>,
         served: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        fail_at: u64,
+        fail_at: std::collections::BTreeSet<u64>,
         failures: std::sync::atomic::AtomicUsize,
         refuse_at: std::sync::Mutex<Option<u64>>,
+        delay: std::time::Duration,
+        serial: Option<tokio::sync::Mutex<()>>,
+        started: tokio::time::Instant,
     }
 
     #[async_trait::async_trait]
@@ -12462,9 +12473,18 @@ server.serve_forever()
             request: &serde_json::Value,
         ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
             use base64::Engine as _;
+            let _turn = match &self.serial {
+                Some(serial) => Some(serial.lock().await),
+                None => None,
+            };
             let mut seen = request.clone();
             seen["_runtime_invocation"] = serde_json::json!({"range": request["range"]});
+            seen["_fixture_served_at_ms"] =
+                serde_json::json!(self.started.elapsed().as_millis() as u64);
             self.served.lock().unwrap().push(seen);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             let file = &self.files[request["path"].as_str().unwrap()];
             let range = &request["range"];
             if request["path"] == "weights.gguf"
@@ -12477,7 +12497,9 @@ server.serve_forever()
                     "code":"carrier_fetch_failed", "message":"fixture holder refused"}));
             }
             if request["path"] == "weights.gguf"
-                && range["start"] == self.fail_at
+                && range["start"]
+                    .as_u64()
+                    .is_some_and(|start| self.fail_at.contains(&start))
                 && self
                     .failures
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
@@ -12551,15 +12573,19 @@ server.serve_forever()
             }
             // The only holder is announced up front; after it fails a read, wait
             // 1 s (not the product's 30 s) for another before reporting failure.
-            registry
-                .register(Arc::new(
+            crate::provider_claims::replace_builtin(
+                &registry,
+                "test",
+                Arc::new(
                     crate::carrier::CarrierAvailabilityProvider::with_provider_registry(
                         consumer.gossip_state.clone(),
                         Arc::downgrade(&registry),
                     )
                     .with_discovery_wait(std::time::Duration::from_secs(1)),
-                ))
-                .await;
+                ),
+            )
+            .await
+            .expect("test provider claim");
             let mut served_files = files.clone();
             serve(&mut served_files);
             let served = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -12638,17 +12664,35 @@ server.serve_forever()
         /// As `in_process`; the holder refuses the first read of weight part
         /// `refused`.
         async fn in_process_refusing(part: u64, failures: usize, refused: Option<u64>) -> Self {
+            Self::in_process_holder(&[part], failures, refused, std::time::Duration::ZERO, false)
+                .await
+        }
+
+        async fn in_process_holder(
+            parts: &[u64],
+            failures: usize,
+            refused: Option<u64>,
+            delay: std::time::Duration,
+            serialized: bool,
+        ) -> Self {
             let (root, cid, files, registry) = Self::consumer(None).await;
             let served = Arc::new(std::sync::Mutex::new(Vec::new()));
-            registry
-                .register(Arc::new(TransitHolder {
+            crate::provider_claims::replace_builtin(
+                &registry,
+                "test",
+                Arc::new(TransitHolder {
                     files: files.clone(),
                     served: served.clone(),
-                    fail_at: part * 65536,
+                    fail_at: parts.iter().map(|part| part * 65536).collect(),
                     failures: failures.into(),
                     refuse_at: refused.map(|part| part * 65536).into(),
-                }))
-                .await;
+                    delay,
+                    serial: serialized.then(|| tokio::sync::Mutex::new(())),
+                    started: tokio::time::Instant::now(),
+                }),
+            )
+            .await
+            .expect("test provider claim");
             Self {
                 root,
                 registry,
@@ -12726,17 +12770,16 @@ server.serve_forever()
         }
     }
 
-    /// Admit the package from a holder answering each read after ~one
-    /// public-seed round trip (~0.24 s measured on Linux); returns the
-    /// transfer speedup over reading one part at a time.
-    async fn slow_holder_transfer_speedup(seed: u8, serialized: bool) -> f64 {
+    /// Compare the pipeline with one-part-at-a-time transfer, charging each
+    /// holder read one simulated round trip on Tokio's paused clock.
+    async fn slow_holder_transfer_speedup(serialized: bool) -> f64 {
         let delay = std::time::Duration::from_millis(250);
-        let behavior = crate::carrier::tests::HolderBehavior {
-            delay,
-            serialized,
-            ..Default::default()
-        };
-        let fixture = SlowHolderPreparation::start(seed, behavior, |_| {}).await;
+        // Carrier's 5 s answer deadline can legitimately repeat a read when
+        // a loaded executor delivers its answer late. Keep transport recovery
+        // in the transit tests; here the in-process holder measures only the
+        // pipeline's work and time, while retaining the exact read count.
+        let fixture =
+            SlowHolderPreparation::in_process_holder(&[], 0, None, delay, serialized).await;
         let (record, elapsed) = fixture.prepare("slow-holder").await;
         assert_eq!(record.state, PreparationState::Admitted, "{record:?}");
         assert_eq!(record.completed_bytes, record.total_bytes);
@@ -12769,6 +12812,15 @@ server.serve_forever()
             served.iter().max().unwrap() - served.iter().min().unwrap(),
         ) + delay;
         let serial = delay * expected_parts as u32;
+        if serialized {
+            // Tokio rounds timers to milliseconds. Allow at most one timer
+            // tick per part, rather than charging executor scheduling time.
+            let timer_ticks = std::time::Duration::from_millis(expected_parts as u64);
+            assert!(
+                span <= serial + timer_ticks,
+                "in-flight parts add no holder delay: {span:?} exceeds {serial:?} + {timer_ticks:?}"
+            );
+        }
         let speedup = serial.as_secs_f64() / span.as_secs_f64();
         eprintln!(
             "preparation (serialized holder: {serialized}): {expected_parts} parts at {delay:?} each; serial transfer floor {serial:?}, measured transfer {span:?} ({speedup:.1}x), whole preparation {elapsed:?}"
@@ -12777,23 +12829,18 @@ server.serve_forever()
         speedup
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_preparation_keeps_parts_in_flight_against_a_slow_holder() {
-        let speedup = slow_holder_transfer_speedup(95, false).await;
-        // ~6.4x alone; the full suite's CPU load slows the per-part checks.
+        let speedup = slow_holder_transfer_speedup(false).await;
         assert!(
             speedup > 3.0,
             "{MODEL_PARTS_IN_FLIGHT} parts in flight cut transfer time: {speedup:.1}x"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn model_preparation_parts_in_flight_cost_nothing_against_a_serializing_holder() {
-        let speedup = slow_holder_transfer_speedup(101, true).await;
-        assert!(
-            speedup > 0.8,
-            "a holder that answers one read at a time is not slowed: {speedup:.1}x"
-        );
+        slow_holder_transfer_speedup(true).await;
     }
 
     #[tokio::test]
@@ -12870,6 +12917,31 @@ server.serve_forever()
         let prepared = fixture.root.path().join("model-preparation");
         assert!(!prepared.join("stage").exists());
         assert!(!prepared.join(format!("admitted-{id}")).exists());
+        fixture.shutdown().await;
+    }
+
+    /// Six late answers add six legitimate holder reads, even though the
+    /// pipeline admits each part once. Exercise the same typed transit error
+    /// Carrier returns after its answer deadline, under a controlled clock.
+    #[tokio::test(start_paused = true)]
+    async fn model_preparation_repeats_six_late_part_answers() {
+        // These six parts fit in a weight-only window: all first reads fail
+        // before the paused clock advances through their retry backoff.
+        let late = [10, 11, 12, 13, 14, 15];
+        let fixture = SlowHolderPreparation::in_process_holder(
+            &late,
+            late.len(),
+            None,
+            std::time::Duration::ZERO,
+            false,
+        )
+        .await;
+        let (record, _) = fixture.prepare("six-late-answers").await;
+        fixture.assert_admitted(&record);
+        assert_eq!(fixture.part_reads(), fixture.all_parts() + late.len());
+        for part in late {
+            assert_eq!(fixture.reads_at(part * 65536), 2, "late part {part}");
+        }
         fixture.shutdown().await;
     }
 

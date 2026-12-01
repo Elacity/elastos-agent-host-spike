@@ -1,0 +1,24 @@
+{
+  "schema": "elastos.capsule/v1",
+  "version": "0.1.0",
+  "name": "bus-v2-conformance",
+  "description": "Test-only Component fixture for the ElastOS Bus v2 authority path.",
+  "author": "ElastOS",
+  "role": "app",
+  "type": "wasm",
+  "runtime_abi": "elastos.component/v1",
+  "bus_contract": "elastos:bus@2.0.0",
+  "wit_world_sha256": "280ad9c8342682cd753504a9f0f54cca8b5e2529228dcff66c2047aabfd8e639",
+  "execution": "component",
+  "entrypoint": "bus-v2-conformance.component.wasm",
+  "asks": [
+    {
+      "resource": "elastos://conformance/bus-v2-fixture",
+      "actions": ["read"]
+    }
+  ],
+  "resources": {
+    "memory_mb": 16,
+    "cpu_shares": 10
+  }
+}
