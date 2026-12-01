@@ -1843,7 +1843,7 @@ impl ProviderBridge {
     /// refusal returns `Err` and starts nothing; there is no fallback to the
     /// plain `spawn`.
     pub async fn exited(&self) -> Option<i32> {
-        let mut status = self.fork.lock().await.as_ref()?.exit_status.clone();
+        let mut status = self.clone_exit_watch().await?;
         loop {
             if let Some(code) = *status.borrow_and_update() {
                 return Some(code);
@@ -1852,6 +1852,16 @@ impl ProviderBridge {
                 return None;
             }
         }
+    }
+
+    /// Clone the exit watch while the fork is still owned by this bridge.
+    /// Stop can take the fork later; this receiver still sees the real exit.
+    pub async fn clone_exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.fork
+            .lock()
+            .await
+            .as_ref()
+            .map(|fork| fork.exit_status.clone())
     }
 
     pub async fn spawn_confined(
@@ -3397,6 +3407,8 @@ pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
     /// Interned once per distinct scheme, with a process-wide bound.
     scheme_static: &'static str,
+    /// Bundle namespaces are reached only through `elastos://<scheme>/...`.
+    top_level: bool,
 }
 
 impl CapsuleProvider {
@@ -3408,10 +3420,24 @@ impl CapsuleProvider {
 
     /// Create a new CapsuleProvider with a custom scheme name.
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, true)
+    }
+
+    /// A bundle claim. `<scheme>://` does not route here.
+    pub fn with_elastos_namespace(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, false)
+    }
+
+    fn with_scheme_routing(
+        bridge: Arc<ProviderBridge>,
+        scheme: impl Into<String>,
+        top_level: bool,
+    ) -> Self {
         let scheme_static = super::bridge_protocol::intern_scheme(scheme.into());
         Self {
             bridge,
             scheme_static,
+            top_level,
         }
     }
 
@@ -3589,6 +3615,10 @@ impl Provider for CapsuleProvider {
 
     fn name(&self) -> &'static str {
         "capsule-provider"
+    }
+
+    fn top_level_scheme(&self) -> bool {
+        self.top_level
     }
 
     async fn send_raw(

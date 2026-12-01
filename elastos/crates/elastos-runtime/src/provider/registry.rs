@@ -676,6 +676,12 @@ pub trait Provider: Send + Sync {
     async fn shutdown(&self) -> Result<(), ProviderError> {
         Ok(())
     }
+
+    /// Ordinary scheme claims answer `<scheme>://`. A bundle namespace answers
+    /// only `elastos://<scheme>/...`.
+    fn top_level_scheme(&self) -> bool {
+        true
+    }
 }
 
 /// Reserved sub-provider names for `elastos://` hierarchical dispatch.
@@ -718,23 +724,33 @@ pub const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "collaboration.shared",
 ];
 
+/// Schemes a capsule or bundle claim cannot take. One list for admission,
+/// claim registration, and `elastos://` routing.
+pub const RESERVED_SCHEMES: &[&str] = &[
+    "launch",
+    "operator-drive-adapter",
+    "localhost",
+    "elastos",
+    "webspace",
+    "content",
+    "documents",
+    "inspect",
+    "collaboration",
+    "collaboration-direct",
+    "collaboration-profile",
+];
+
+/// A reserved scheme, sub-provider name, or Runtime-only target.
+pub fn scheme_is_reserved(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
+    RESERVED_SCHEMES.contains(&name)
+        || RESERVED_SUB_NAMES.contains(&name)
+        || RESERVED_RUNTIME_PROVIDER_TARGETS.contains(&name)
+}
+
 fn bundle_namespace(name: &str) -> bool {
-    !RESERVED_SUB_NAMES.contains(&name)
-        && !RESERVED_RUNTIME_PROVIDER_TARGETS.contains(&name)
-        && ![
-            "launch",
-            "operator-drive-adapter",
-            "localhost",
-            "elastos",
-            "webspace",
-            "content",
-            "documents",
-            "inspect",
-            "collaboration",
-            "collaboration-direct",
-            "collaboration-profile",
-        ]
-        .contains(&name)
+    !scheme_is_reserved(name)
 }
 
 type SchemeClaim = (String, Arc<dyn Provider>);
@@ -1265,6 +1281,9 @@ impl ProviderRegistry {
             .get(&scheme)
             .await
             .ok_or_else(|| ProviderError::NoProvider(scheme.clone()))?;
+        if !provider.top_level_scheme() {
+            return Err(ProviderError::NoProvider(scheme));
+        }
 
         let request = ResourceRequest {
             uri: uri.to_string(),
@@ -1396,6 +1415,9 @@ impl ProviderRegistry {
             });
         }
         let provider = self.get(&scheme).await?;
+        if !provider.top_level_scheme() {
+            return None;
+        }
         Some(ProviderRegistration {
             route_kind: "scheme".to_string(),
             route: scheme,
@@ -5661,7 +5683,15 @@ mod claim_guard_tests {
             .await
             .is_ok());
         assert!(registry
+            .route("example://read", "fixture", ResourceAction::Read, None)
+            .await
+            .is_ok());
+        assert!(registry
             .registration_for_uri("elastos://example/read")
+            .await
+            .is_some());
+        assert!(registry
+            .registration_for_uri("example://read")
             .await
             .is_some());
         for reserved in RESERVED_SUB_NAMES

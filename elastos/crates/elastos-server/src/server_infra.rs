@@ -44,6 +44,9 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) collaboration_context: api::gateway::GatewayCollaborationContext,
     pub(crate) collaboration_service:
         Option<elastos_server::collaboration_startup::CollaborationRuntimeService>,
+    /// The Runtime Home created so approved providers can be shut down.
+    /// `elastos serve` keeps its own Runtime and leaves this empty.
+    pub(crate) approved_provider_runtime: Option<Arc<elastos_server::runtime::Runtime>>,
 }
 
 const CONTENT_REPAIR_SCHEDULER_ENV: &str = "ELASTOS_CONTENT_REPAIR_SCHEDULER";
@@ -2392,26 +2395,34 @@ async fn setup_server_infrastructure_impl(
         })
     });
 
-    if let Some(runtime) = runtime {
+    let approved_provider_runtime = if let Some(runtime) = runtime {
         elastos_server::provider_install::start_all_approved_providers(
             runtime,
             &provider_registry,
             &data_dir,
         )
         .await;
+        None
     } else if elastos_server::provider_install::approved_providers_present(&data_dir) {
         match crate::create_runtime(data_dir.join("storage")).await {
             Ok(runtime) => {
+                let runtime = Arc::new(runtime);
                 elastos_server::provider_install::start_all_approved_providers(
                     &runtime,
                     &provider_registry,
                     &data_dir,
                 )
-                .await
+                .await;
+                Some(runtime)
             }
-            Err(error) => tracing::warn!(%error, "Approved provider Runtime setup refused"),
+            Err(error) => {
+                tracing::warn!(%error, "Approved provider Runtime setup refused");
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
     Ok(ServerInfrastructure {
         audit_log,
         session_registry,
@@ -2428,6 +2439,7 @@ async fn setup_server_infrastructure_impl(
         carrier_service,
         collaboration_context,
         collaboration_service,
+        approved_provider_runtime,
     })
 }
 

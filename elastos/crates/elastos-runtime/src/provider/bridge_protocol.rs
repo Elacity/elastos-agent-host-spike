@@ -149,10 +149,11 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
+static SCHEMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+    std::sync::OnceLock::new();
+
 /// Each scheme has one process-lifetime allocation; exhausted capacity refuses a claim.
 pub(super) fn intern_scheme(scheme: String) -> &'static str {
-    static SCHEMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
-        std::sync::OnceLock::new();
     let mut schemes = SCHEMES
         .get_or_init(Default::default)
         .lock()
@@ -166,6 +167,30 @@ pub(super) fn intern_scheme(scheme: String) -> &'static str {
     let scheme = Box::leak(scheme.into_boxed_str());
     schemes.insert(scheme);
     scheme
+}
+
+/// Reserve one interned scheme before a provider process is created.
+/// A full table refuses the claim and does not allocate another entry.
+pub fn reserve_provider_scheme(scheme: &str) -> Result<&'static str, &'static str> {
+    if scheme.is_empty() {
+        return Err("provider_scheme_interner_full");
+    }
+    let reserved = intern_scheme(scheme.to_string());
+    if reserved.is_empty() {
+        Err("provider_scheme_interner_full")
+    } else {
+        Ok(reserved)
+    }
+}
+
+/// Whether this process has already reserved `scheme`.
+pub fn provider_scheme_interned(scheme: &str) -> bool {
+    SCHEMES.get().is_some_and(|schemes| {
+        schemes
+            .lock()
+            .expect("scheme interner lock")
+            .contains(scheme)
+    })
 }
 
 #[cfg(test)]

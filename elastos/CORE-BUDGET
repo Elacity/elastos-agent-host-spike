@@ -76,4 +76,7 @@
 # against its baseline. Round 5 changes server policy and tests only.
 # +101: P2-10 slice 4 adds confined bundle-provider routing, explicit rights,
 # exit notification, Linux read-only executable copies, and bounded scheme interning.
-13713
+# +74: P2-10 slice 4 round 2 refuses a reserved or full scheme before spawn,
+# drops the provider registry after shutdown, and answers a bundle namespace
+# only through elastos://. Measured 1 Dec 2026.
+13787

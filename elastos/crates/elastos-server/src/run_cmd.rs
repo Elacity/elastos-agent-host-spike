@@ -160,39 +160,46 @@ pub async fn run_capsule(
 pub async fn run_bundle(cid: &str) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let runtime = crate::create_runtime(data_dir.join("storage")).await?;
-    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-    match elastos_server::provider_install::start_approved_provider_bundle(
-        &runtime, &registry, &data_dir, cid,
-    )
-    .await
-    {
-        Ok(()) => {
-            println!("{}", serde_json::json!({"cid": cid, "started": "provider"}));
-            let signal = tokio::signal::ctrl_c().await;
-            elastos_server::provider_install::stop_approved_provider_bundle(
-                &runtime, &registry, cid,
-            )
-            .await?;
-            signal?;
-            return Ok(());
+    match elastos_server::provider_install::begin_stored_bundle(&data_dir, cid, &runtime).await? {
+        elastos_server::provider_install::StoredBundleStart::Finished { name, signer_did } => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "cid": cid,
+                    "name": name,
+                    "signer_did": signer_did,
+                    "ended": "ok",
+                })
+            );
         }
-        Err(error)
-            if error.is::<elastos_server::provider_install::ProviderBundleKindMismatch>() => {}
-        Err(error) => return Err(error),
+        elastos_server::provider_install::StoredBundleStart::Provider(session) => {
+            println!("{}", serde_json::json!({"cid": cid, "started": "provider"}));
+            let exit_watch =
+                elastos_server::provider_install::approved_provider_exit_watch(&runtime, cid).await;
+            tokio::select! {
+                signal = tokio::signal::ctrl_c() => {
+                    signal?;
+                }
+                _ = provider_exit(exit_watch) => {}
+            }
+            session.shutdown(&runtime).await;
+        }
     }
-    let (handle, accepted) = runtime
-        .run_by_bundle(&data_dir, cid, Vec::new(), None)
-        .await?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "cid": cid,
-            "name": handle.manifest.name,
-            "signer_did": accepted.signer_did,
-            "ended": "ok",
-        })
-    );
     Ok(())
+}
+
+async fn provider_exit(exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>) {
+    if let Some(mut exit_watch) = exit_watch {
+        loop {
+            if exit_watch.borrow().is_some() {
+                return;
+            }
+            if exit_watch.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Decide whether this `elastos run` invocation hosts a native provider.

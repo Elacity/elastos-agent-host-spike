@@ -468,10 +468,11 @@ impl CheckedExecutable {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod macos_recovery_tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn provider_exec_closes_copy_lock_descriptor() {
         let home = tempfile::tempdir().unwrap();
@@ -515,6 +516,7 @@ int main(void) {
         assert!(status.success(), "provider received a regular descriptor");
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn owner_keeps_copy_lock_until_provider_is_reaped() {
         let home = tempfile::tempdir().unwrap();
@@ -776,5 +778,43 @@ mod readonly_linux_tests {
         assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o444);
         drop(prepared);
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn locked_private_copy_survives_recovery_until_the_lock_drops() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(&slot, bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .verify_at_spawn()
+            .unwrap();
+        assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
+        let directory = prepared._private_dir.as_ref().unwrap().path().to_path_buf();
+        let exec_path = prepared.exec_path().to_path_buf();
+        recover_verified_copies(home.path()).unwrap();
+        assert!(
+            exec_path.exists(),
+            "recovery leaves the copy while its lock is held"
+        );
+        let PreparedExecutable {
+            file: _file,
+            script: _script,
+            _private_dir,
+            _liveness_lock,
+            exec_path: _,
+        } = prepared;
+        std::mem::forget(_private_dir);
+        drop(_liveness_lock);
+        recover_verified_copies(home.path()).unwrap();
+        assert!(
+            !directory.exists(),
+            "recovery removes the copy after the lock and directory owner are gone"
+        );
     }
 }

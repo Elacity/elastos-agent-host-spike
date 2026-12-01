@@ -462,8 +462,8 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/run_cmd.rs",
-            "run_bundle",
+            "elastos-server/src/provider_install.rs",
+            "begin_stored_bundle",
             "bundle start",
             "WASM bundle",
             "CID+DID+closure",

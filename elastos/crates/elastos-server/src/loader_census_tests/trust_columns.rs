@@ -496,13 +496,13 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
-            file: "elastos-server/src/run_cmd.rs",
-            function: "run_bundle",
+            file: "elastos-server/src/provider_install.rs",
+            function: "begin_stored_bundle",
             call: "bundle start",
             class: "n/a",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
-            evidence: [".run_b", "y_bundle(&data_dir"].concat(),
+            evidence: [".run_b", "y_bundle(data_dir, cid"].concat(),
             os_path: "",
         },
         TrustColumn {

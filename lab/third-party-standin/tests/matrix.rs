@@ -428,11 +428,14 @@ fn hook5_provider_operation_actions_are_the_known_set_today() {
 fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
     let stage = "elastos/crates/elastos-server/src/stage_cmd.rs";
     let run = "elastos/crates/elastos-server/src/run_cmd.rs";
+    let install = "elastos/crates/elastos-server/src/provider_install.rs";
     let write_slot = join(&["write_", "slot"]);
     let run_by = join(&["run_by_", "bundle"]);
+    let begin = join(&["begin_stored_", "bundle"]);
     let mut calls = call_inventory(stage, &write_slot);
     calls.extend(call_inventory(stage, &run_by));
-    calls.extend(call_inventory(run, &run_by));
+    calls.extend(call_inventory(install, &run_by));
+    calls.extend(call_inventory(run, &begin));
     calls.sort();
     assert!(
         calls.iter().any(|site| {
@@ -451,7 +454,15 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
     );
     assert!(
         calls.iter().any(|site| {
-            site.function == join(&["run_", "bundle"]) && site.label == run_by && site.count == 1
+            site.function == join(&["begin_stored_", "bundle"])
+                && site.label == run_by
+                && site.count == 1
+        }),
+        "a stored bundle still starts by its fingerprint, on one walk"
+    );
+    assert!(
+        calls.iter().any(|site| {
+            site.function == join(&["run_", "bundle"]) && site.label == begin && site.count == 1
         }),
         "run starts a stored bundle by its fingerprint"
     );
@@ -490,14 +501,18 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
         run,
         &["run_bundle"],
         &[
-            &join(&["start_approved_", "provider_bundle"]),
+            &begin,
             &join(&["create_", "runtime"]),
-            &run_by,
             &registration_or_answer[0],
             &registration_or_answer[1],
             &registration_or_answer[2],
             &registration_or_answer[3],
         ],
+    ));
+    launch_calls.extend(calls_in_functions(
+        install,
+        &["begin_stored_bundle"],
+        &[&run_by],
     ));
     launch_calls.extend(calls_in_functions(
         "elastos/crates/elastos-server/src/main.rs",

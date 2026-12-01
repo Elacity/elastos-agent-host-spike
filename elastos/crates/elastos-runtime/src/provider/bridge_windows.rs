@@ -87,6 +87,10 @@ impl ProviderBridge {
         None
     }
 
+    pub async fn clone_exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        None
+    }
+
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         Ok(())
     }
@@ -96,6 +100,7 @@ impl ProviderBridge {
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
     scheme: &'static str,
+    top_level: bool,
 }
 
 impl CapsuleProvider {
@@ -104,9 +109,22 @@ impl CapsuleProvider {
     }
 
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, true)
+    }
+
+    pub fn with_elastos_namespace(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, false)
+    }
+
+    fn with_scheme_routing(
+        bridge: Arc<ProviderBridge>,
+        scheme: impl Into<String>,
+        top_level: bool,
+    ) -> Self {
         Self {
             bridge,
             scheme: super::bridge_protocol::intern_scheme(scheme.into()),
+            top_level,
         }
     }
 
@@ -131,6 +149,10 @@ impl Provider for CapsuleProvider {
 
     fn name(&self) -> &'static str {
         "capsule-provider"
+    }
+
+    fn top_level_scheme(&self) -> bool {
+        self.top_level
     }
 
     async fn send_raw(

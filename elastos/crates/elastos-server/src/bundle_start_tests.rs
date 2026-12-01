@@ -5724,7 +5724,7 @@ mod approved_provider_start {
         self as install, start_approved_provider_bundle as start,
         stop_approved_provider_bundle as stop,
     };
-    use elastos_runtime::provider::{ResourceAction, ResourceResponse};
+    use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceResponse};
 
     // A freestanding Linux probe uses exactly the DID floor; libc startup
     // cannot add unapproved TLS, thread or rseq calls before the first Init.
@@ -6109,6 +6109,17 @@ int main(void) {
             .registration_for_uri("elastos://example/probe")
             .await
             .is_some());
+        let top_level = registry
+            .route("example://probe", "fixture", ResourceAction::Read, None)
+            .await;
+        assert!(
+            matches!(top_level, Err(ProviderError::NoProvider(_))),
+            "{top_level:?}"
+        );
+        assert!(registry
+            .registration_for_uri("example://probe")
+            .await
+            .is_none());
         let mut foreign = provider_manifest();
         foreign["description"] = "A distinct signed bundle with the same scheme".into();
         foreign["authority"]["rights"] = serde_json::json!([{
@@ -6127,7 +6138,33 @@ int main(void) {
             .contains("provider_scheme_already_running"));
         stop(&home.runtime, &registry, &other_cid).await.unwrap();
         assert!(registry.has_provider("example").await);
+        let pid = probe(&registry).await;
+        let withdrawn_while_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&withdrawn_while_alive);
+        let watched = Arc::clone(&registry);
+        let observer = tokio::spawn(async move {
+            loop {
+                let running = watched.has_provider("example").await;
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                if !running && alive {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if !running && !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
         stop(&home.runtime, &registry, &cid).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), observer)
+            .await
+            .expect("stop settles the provider")
+            .unwrap();
+        assert!(
+            !withdrawn_while_alive.load(std::sync::atomic::Ordering::SeqCst),
+            "stop withdrew the provider while its process was still alive"
+        );
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         assert!(!registry.has_provider("example").await);
         start(&home.runtime, &registry, &home.data(), &cid)
             .await
@@ -6139,5 +6176,155 @@ int main(void) {
             .await
             .unwrap();
         stop(&home.runtime, &registry, &cid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_provider_scheme_is_refused_before_the_slot_is_written() {
+        let publisher = key(160);
+        let home = Home::trusting(&[&publisher]).await;
+        let mut manifest = provider_manifest();
+        manifest["provides"] = "elastos://wallet/*".into();
+        let source = home.bundle("reserved", &manifest.to_string(), b"native fixture");
+        let cid = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("reserved.sig.json");
+        fs::write(&signature, signed(&cid, &publisher)).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider_scheme_reserved"),
+            "{error}"
+        );
+        assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    }
+
+    #[tokio::test]
+    async fn provider_start_refuses_untrusted_and_revoked_publishers() {
+        let (home, cid) = fixture(false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        approve(&home, &cid).await;
+        home.trust(&[]).await;
+        refused(&home, &registry, &cid, "bundle_trust_set_empty").await;
+        home.trust(&[&key(161)]).await;
+        refused(&home, &registry, &cid, "bundle_signature_not_accepted").await;
+    }
+
+    #[tokio::test]
+    async fn provider_start_refuses_a_bundle_without_bound_executable() {
+        let publisher = key(162);
+        let home = Home::trusting(&[&publisher]).await;
+        let source = home.bundle(
+            "no-rights",
+            &provider_manifest().to_string(),
+            b"invalid executable",
+        );
+        let cid = home.stage(&source, &publisher).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid, "bound-executable").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn start_all_approved_providers_follows_the_grant() {
+        let (home, cid) = fixture(true).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert!(!registry.has_provider("example").await);
+        approve(&home, &cid).await;
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        home.trust(&[]).await;
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert!(!registry.has_provider("example").await);
+    }
+
+    #[tokio::test]
+    async fn stored_bundle_keeps_refusal_codes_for_a_non_provider() {
+        let publisher = key(163);
+        let home = Home::trusting(&[&publisher]).await;
+        let error =
+            match install::begin_stored_bundle(&home.data(), "not-a-cid", &home.runtime).await {
+                Ok(_) => panic!("stored bundle started"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error.downcast_ref::<BundleRefusal>().unwrap().code(),
+            "bundle_cid_form_invalid"
+        );
+        let source = home.bundle("missing-app", &manifest("missing-app"), &quiet_component());
+        let missing = bundle_cid(&source).unwrap();
+        let error = match install::begin_stored_bundle(&home.data(), &missing, &home.runtime).await
+        {
+            Ok(_) => panic!("stored bundle started"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.downcast_ref::<BundleRefusal>().unwrap().code(),
+            "bundle_missing"
+        );
+        let cid = home.stage(&source, &publisher).await;
+        home.overwrite(&cid, ENTRYPOINT, b"tampered entry bytes");
+        let error = match install::begin_stored_bundle(&home.data(), &cid, &home.runtime).await {
+            Ok(_) => panic!("stored bundle started"),
+            Err(error) => error,
+        };
+        let refusal = error.downcast_ref::<BundleRefusal>().unwrap();
+        assert_eq!(refusal.code(), "bundle_cid_mismatch");
+    }
+
+    #[tokio::test]
+    async fn provider_run_takes_the_host_lock_before_spawn() {
+        let (home, cid) = fixture(false).await;
+        approve(&home, &cid).await;
+        let _held =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "held").unwrap();
+        let error = match install::begin_stored_bundle(&home.data(), &cid, &home.runtime).await {
+            Ok(_) => panic!("provider started without the host lock"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("another ElastOS host"),
+            "{error}"
+        );
+        assert!(!home.data().join(format!("provider-{cid}")).exists());
+    }
+
+    #[tokio::test]
+    async fn provider_start_refuses_a_full_interner_before_spawn() {
+        const MARKER: &str = "ELASTOS_PROVIDER_INTERNER_FULL_TEST";
+        if std::env::var_os(MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bundle_start_tests::approved_provider_start::provider_start_refuses_a_full_interner_before_spawn",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (home, cid) = fixture(false).await;
+        approve(&home, &cid).await;
+        let mut reserved = 0usize;
+        loop {
+            let scheme = format!("fill-{reserved}");
+            if elastos_runtime::provider::reserve_provider_scheme(&scheme).is_err() {
+                break;
+            }
+            reserved += 1;
+            assert!(reserved <= 256, "the interner grew past its bound");
+        }
+        assert!(elastos_runtime::provider::reserve_provider_scheme("zz-full").is_err());
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid, "provider_scheme_interner_full").await;
     }
 }

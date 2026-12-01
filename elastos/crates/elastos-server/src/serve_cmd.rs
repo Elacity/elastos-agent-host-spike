@@ -323,6 +323,11 @@ pub async fn run_serve(
                 );
 
                 let run_result = runtime.run_local(&capsule_dir, vec![]).await;
+                elastos_server::provider_install::shutdown_approved_providers(
+                    &runtime,
+                    &infra.provider_registry,
+                )
+                .await;
                 if let Some(service) = collaboration_service.as_mut() {
                     service.shutdown().await?;
                 }
@@ -355,6 +360,8 @@ pub async fn run_serve(
         .await;
 
     let runtime = Arc::new(runtime);
+    let provider_runtime = Arc::clone(&runtime);
+    let shutdown_registry = infra.provider_registry.clone();
     let docs_dir = std::env::current_dir().ok().and_then(|d| {
         let docs = d.join("..");
         if docs.join("ROADMAP.md").exists() {
@@ -537,6 +544,13 @@ pub async fn run_serve(
         },
     )
     .await;
+    elastos_server::provider_install::shutdown_approved_providers(
+        &provider_runtime,
+        &shutdown_registry,
+    )
+    .await;
+    drop(shutdown_registry);
+    drop(provider_runtime);
     let collaboration_shutdown = async {
         if let Some(service) = collaboration_service.as_mut() {
             service.shutdown().await?;
