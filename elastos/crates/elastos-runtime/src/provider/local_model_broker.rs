@@ -309,8 +309,30 @@ mod tests {
     use super::*;
     use std::process::Stdio;
 
+    // Abort even when an assertion or a deadline unwinds the test.
+    struct BrokerTask(JoinHandle<()>);
+
+    impl Drop for BrokerTask {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn bounded_test(test: impl std::future::Future<Output = ()>) {
+        tokio::time::timeout(Duration::from_secs(20), test)
+            .await
+            .expect("local model broker test exceeded its 20 s deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "local model broker test exceeded its 20 s deadline")]
+    async fn stalled_broker_test_has_a_deadline() {
+        bounded_test(std::future::pending()).await;
+    }
+
     #[tokio::test]
     async fn only_owned_engine_and_exact_route_are_forwarded() {
+        bounded_test(async {
         use tokio::io::AsyncBufReadExt as _;
 
         // Bounds a hang only; every wait below ends on an explicit event.
@@ -325,9 +347,9 @@ mod tests {
         let mut child = tokio::process::Command::new("/usr/bin/python3")
             .arg("-c")
             .arg(r"import socket,sys
-s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(2); print('ready', flush=True)
+s=socket.socket(socket.AF_UNIX); s.settimeout(10); s.bind(sys.argv[1]); s.listen(2); print('ready', flush=True)
 for _ in range(2):
- c,_=s.accept(); f=c.makefile('rb'); request=f.readline(); length=0
+ c,_=s.accept(); c.settimeout(10); f=c.makefile('rb'); request=f.readline(); length=0
  while True:
   line=f.readline()
   if line in (b'\r\n', b''): break
@@ -336,6 +358,7 @@ for _ in range(2):
  body=b'ok' if request.startswith(b'GET /v1/models ') else b'counted' if request.startswith(b'POST /v1/chat/completions/input_tokens ') else b'wrong'
  c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: '+str(len(body)).encode()+b'\r\nConnection: close\r\n\r\n'+body); f.close(); c.close()")
             .arg(&engine)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -350,13 +373,13 @@ for _ in range(2):
         .unwrap()
         .unwrap();
         assert_eq!(ready, "ready\n");
-        let task = start(
+        let task = BrokerTask(start(
             broker.to_str().unwrap(),
             engine,
             Arc::new(AtomicU32::new(std::process::id())),
             Arc::new(AtomicU64::new(process_birth(std::process::id()).unwrap())),
         )
-        .unwrap();
+        .unwrap());
         let mut denied = UnixStream::connect(&broker).await.unwrap();
         denied
             .write_all(b"POST /elsewhere HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -394,7 +417,8 @@ for _ in range(2):
             .unwrap();
         assert!(counted.ends_with(b"\r\n\r\ncounted"));
         assert!(child.wait().await.unwrap().success());
-        task.abort();
+        drop(task);
+        }).await;
     }
 
     #[test]
@@ -441,40 +465,45 @@ for _ in range(2):
 
     #[tokio::test]
     async fn excess_provider_connections_are_closed_without_new_tasks() {
-        // Bounds a hang only. The 1 s close bound below is also the "no new
-        // task" check: a forwarded excess connection stays open for at least
-        // HEADER_TIMEOUT before the broker closes it, while a rejected one is
-        // dropped at accept and closes immediately.
-        const HANG_GUARD: Duration = Duration::from_secs(30);
-        let dir = tempfile::tempdir().unwrap();
-        let broker = dir.path().join("broker.sock");
-        let task = start(
-            broker.to_str().unwrap(),
-            dir.path().join("engine.sock"),
-            Arc::new(AtomicU32::new(std::process::id())),
-            Arc::new(AtomicU64::new(process_birth(std::process::id()).unwrap())),
-        )
-        .unwrap();
-        let mut held = Vec::new();
-        for _ in 0..MAX_CONNECTIONS {
-            held.push(
-                tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
-                    .await
-                    .expect("held connection connect timed out")
-                    .unwrap(),
+        bounded_test(async {
+            // Bounds a hang only. The 1 s close bound below is also the "no new
+            // task" check: a forwarded excess connection stays open for at least
+            // HEADER_TIMEOUT before the broker closes it, while a rejected one is
+            // dropped at accept and closes immediately.
+            const HANG_GUARD: Duration = Duration::from_secs(30);
+            let dir = tempfile::tempdir().unwrap();
+            let broker = dir.path().join("broker.sock");
+            let task = BrokerTask(
+                start(
+                    broker.to_str().unwrap(),
+                    dir.path().join("engine.sock"),
+                    Arc::new(AtomicU32::new(std::process::id())),
+                    Arc::new(AtomicU64::new(process_birth(std::process::id()).unwrap())),
+                )
+                .unwrap(),
             );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut excess = tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
-            .await
-            .expect("excess connection connect timed out")
-            .unwrap();
-        let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), excess.read_to_end(&mut response))
-            .await
-            .expect("excess connection close timed out")
-            .unwrap();
-        assert!(response.is_empty());
-        task.abort();
+            let mut held = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                held.push(
+                    tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
+                        .await
+                        .expect("held connection connect timed out")
+                        .unwrap(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut excess = tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
+                .await
+                .expect("excess connection connect timed out")
+                .unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), excess.read_to_end(&mut response))
+                .await
+                .expect("excess connection close timed out")
+                .unwrap();
+            assert!(response.is_empty());
+            drop(task);
+        })
+        .await;
     }
 }
