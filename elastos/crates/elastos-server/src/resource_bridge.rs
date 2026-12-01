@@ -863,9 +863,9 @@ fn two_plan_waits_refuse_a_third_start() {
 }
 
 /// The notify generation this Home's parked waits sit behind. The helper
-/// takes what it needs from the table and releases the map lock before it
-/// touches the wait state, or it would deadlock against a permit drop that
-/// holds the state lock and reaches for the map next.
+/// follows the `PLAN_WAITS` invariant above: the map lock is never held
+/// while a `HomePlanWait` state lock is taken, so it releases the table
+/// lock before it touches the wait state.
 #[cfg(test)]
 fn plan_wait_generation_for_test(home: &Path) -> u64 {
     let key = crate::auth_state_files::home_key(home);
@@ -898,50 +898,73 @@ fn plan_wait_entry_present_for_test(home: &Path) -> bool {
 /// drops, which defers that entry's removal; the next acquire prunes the
 /// dead entry instead of keeping it until the same Home re-acquires. A
 /// parallel acquire may prune earlier, so only the state after this test's
-/// own acquire is asserted.
+/// own acquire is asserted. The test serializes against the notify tests
+/// with the plan-wait serial lock, and a foreign Home-less notify that
+/// lands in a trial is detected by the burst watch and retried; only a
+/// clean trial decides.
 #[cfg(test)]
 #[test]
 fn dropped_plan_waits_leave_no_dead_entries() {
+    let _serial = plan_wait_notify_all_test_lock();
     const HOMES: [&str; 3] = [
         "/plan-wait-dead-entry-prune-a",
         "/plan-wait-dead-entry-prune-b",
         "/plan-wait-dead-entry-prune-c",
     ];
-    for home in HOMES {
-        let home = std::path::Path::new(home);
-        let permit = hold_plan_wait_for_test(home).expect("wait acquired");
-        // Hold the strong reference a Home-less notify would hold across
-        // the last permit's drop.
-        let transient = {
-            let map = plan_waits();
-            map.get(&crate::auth_state_files::home_key(home))
-                .and_then(|weak| weak.upgrade())
-                .expect("live entry")
-        };
-        drop(permit);
-        drop(transient);
+    let watch_home = std::path::Path::new("/plan-wait-dead-entry-prune-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        for home in HOMES {
+            let home = std::path::Path::new(home);
+            let permit = hold_plan_wait_for_test(home).expect("wait acquired");
+            // Hold the strong reference a Home-less notify would hold across
+            // the last permit's drop.
+            let transient = {
+                let map = plan_waits();
+                map.get(&crate::auth_state_files::home_key(home))
+                    .and_then(|weak| weak.upgrade())
+                    .expect("live entry")
+            };
+            drop(permit);
+            drop(transient);
+        }
+        // These Homes never re-acquire; any later acquire prunes their dead
+        // entries.
+        let trigger = std::path::Path::new("/plan-wait-dead-entry-prune-trigger");
+        let _trigger = hold_plan_wait_for_test(trigger).expect("trigger acquire");
+        if watch.burst_fired() {
+            drop(watch);
+            continue; // a foreign burst may have deferred a prune
+        }
+        for home in HOMES {
+            assert!(
+                !plan_wait_entry_present_for_test(std::path::Path::new(home)),
+                "a dead entry stayed in the table for {home}"
+            );
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
     }
-    // These Homes never re-acquire; any later acquire prunes their dead
-    // entries.
-    let trigger = std::path::Path::new("/plan-wait-dead-entry-prune-trigger");
-    let _trigger = hold_plan_wait_for_test(trigger).expect("trigger acquire");
-    for home in HOMES {
-        assert!(
-            !plan_wait_entry_present_for_test(std::path::Path::new(home)),
-            "a dead entry stayed in the table for {home}"
-        );
-    }
+    assert!(clean_trial, "every dead-entry trial was burst-tainted");
 }
 
 /// The generation helper releases the table lock before it waits for the
-/// wait state. A permit drop holds the state lock and reaches for the table
-/// next, so a helper that held the table lock across the state lock would
-/// deadlock against it.
+/// wait state, per the `PLAN_WAITS` invariant that the map lock is never
+/// held while a `HomePlanWait` state lock is taken. This test holds the
+/// state lock and checks the table stays reachable while the helper waits
+/// on it.
 #[cfg(test)]
 #[test]
 fn plan_wait_generation_helper_releases_the_map_lock() {
+    // This test holds a live entry's wait state lock, so it serializes
+    // against the notify tests with the lock they take: a concurrent trial
+    // would block on this state lock for the whole probe window.
+    let _serial = plan_wait_notify_all_test_lock();
     const MAP_PROBE_WINDOW: Duration = Duration::from_secs(2);
     const MAP_STUCK_LIMIT: Duration = Duration::from_millis(500);
+    const READER_PROBE_WINDOW: Duration = Duration::from_millis(750);
     const CHANNEL_LIMIT: Duration = Duration::from_secs(30);
     let home = std::path::Path::new("/plan-wait-generation-lock-order");
     let _permit = hold_plan_wait_for_test(home).expect("permit holds the entry");
@@ -949,8 +972,10 @@ fn plan_wait_generation_helper_releases_the_map_lock() {
     let (state_held_tx, state_held_rx) = std::sync::mpsc::channel();
     let (probe_tx, probe_rx) = std::sync::mpsc::channel();
     let (generation_tx, generation_rx) = std::sync::mpsc::channel();
-    // Mirror the permit drop: hold the wait state lock, then reach for the
-    // table lock the same drop needs while it is held.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    // Hold the wait state lock while the reader waits on it: if the helper
+    // held the table lock across that wait, the table would stay locked
+    // for the whole wait.
     let holder = std::thread::spawn(move || {
         let wait = {
             let map = plan_waits();
@@ -961,7 +986,7 @@ fn plan_wait_generation_helper_releases_the_map_lock() {
         let _state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
         state_held_tx.send(()).expect("state held");
         let mut stuck_since: Option<Instant> = None;
-        let deadline = Instant::now() + MAP_PROBE_WINDOW;
+        let mut deadline = Instant::now() + MAP_PROBE_WINDOW;
         let held = loop {
             match PLAN_WAITS.try_lock() {
                 Ok(_) => stuck_since = None,
@@ -972,17 +997,27 @@ fn plan_wait_generation_helper_releases_the_map_lock() {
                     }
                 }
             }
+            // Once the reader is on its way into the helper the probe only
+            // needs the stuck limit to decide, so the state hold ends
+            // earlier and a foreign Home-less notify stalls for less.
+            if entered_rx.try_recv().is_ok() {
+                deadline = deadline.min(Instant::now() + READER_PROBE_WINDOW);
+            }
             if Instant::now() >= deadline {
                 break false;
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        // The probe decision is made, so release the state lock before
+        // reporting: the reader only needs the state lock free.
+        drop(_state);
         probe_tx.send(held).expect("probe result");
     });
     state_held_rx
         .recv_timeout(CHANNEL_LIMIT)
         .expect("the state lock was held");
     let reader = std::thread::spawn(move || {
+        entered_tx.send(()).expect("reader entered");
         generation_tx
             .send(plan_wait_generation_for_test(home))
             .expect("generation read");
