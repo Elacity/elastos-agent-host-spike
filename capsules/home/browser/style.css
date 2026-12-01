@@ -974,3 +974,5 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 #home-publisher-trust-rows button { min-width: 40px; min-height: 40px; margin: 4px; }
 .home-publisher-fingerprint { font-variant-numeric: tabular-nums; }
 .home-publisher-fingerprint, .home-publisher-did { overflow-wrap: anywhere; }
+
+.home-publisher-manage { position: fixed; right: 16px; bottom: 72px; z-index: 10000; }

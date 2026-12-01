@@ -117,3 +117,5 @@ pub mod provider_claims;
 
 #[cfg(test)]
 pub mod provider_claims_tests;
+
+pub mod config_file;

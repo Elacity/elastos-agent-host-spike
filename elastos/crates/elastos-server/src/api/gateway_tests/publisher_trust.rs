@@ -304,3 +304,405 @@ async fn publisher_trust_request_capacity_cancel_and_admin_waiting() {
         "cancelled"
     );
 }
+
+#[tokio::test]
+async fn publisher_trust_app_origin_cannot_request_or_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    for (action, body) in [
+        (
+            "request",
+            json!({"did": record["did"], "app_name": "app", "requester_secret": SECRET}),
+        ),
+        (
+            "claim",
+            json!({"request_id": record["request_id"], "requester_secret": SECRET}),
+        ),
+    ] {
+        assert_eq!(
+            post_from(&app, action, Some(&owner.people_token), body, "null")
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn publisher_trust_only_admin_can_wait_cancel_or_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    for token in [&guest.home_token, &owner.people_token] {
+        for (action, body) in [
+            ("waiting", json!({})),
+            ("cancel", json!({"request_id": record["request_id"]})),
+            ("revoke", json!({"did": record["did"]})),
+        ] {
+            assert_eq!(
+                post(&app, action, Some(token), body).await.0,
+                StatusCode::FORBIDDEN,
+                "{action}"
+            );
+        }
+    }
+    assert_eq!(
+        post(
+            &app,
+            "claim",
+            None,
+            json!({"request_id": record["request_id"], "requester_secret": SECRET})
+        )
+        .await
+        .1["state"],
+        "waiting"
+    );
+}
+
+#[tokio::test]
+async fn publisher_trust_expired_requests_are_unavailable_on_every_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    let token = proof(dir.path(), &owner.home_token, &record);
+    super::super::gateway_home_publisher_trust::expire_for_test(
+        dir.path(),
+        record["request_id"].as_str().unwrap(),
+    );
+    assert_eq!(
+        post(&app, "waiting", Some(&owner.home_token), json!({}))
+            .await
+            .1["requests"],
+        json!([])
+    );
+    for (action, body) in [
+        (
+            "claim",
+            json!({"request_id": record["request_id"], "requester_secret": SECRET}),
+        ),
+        (
+            "approve",
+            json!({"request_id": record["request_id"], "step_up_token": token}),
+        ),
+        ("cancel", json!({"request_id": record["request_id"]})),
+    ] {
+        assert_eq!(
+            post(&app, action, Some(&owner.home_token), body).await.0,
+            StatusCode::FORBIDDEN,
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn publisher_trust_cancelled_request_cannot_be_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    assert_eq!(
+        post(
+            &app,
+            "cancel",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"]})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(&app, "waiting", Some(&owner.home_token), json!({}))
+            .await
+            .1["requests"],
+        json!([])
+    );
+    let token = proof(dir.path(), &owner.home_token, &record);
+    assert_eq!(
+        post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"], "step_up_token": token})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!dir.path().join("config.toml").exists());
+    assert_eq!(
+        post(
+            &app,
+            "cancel",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"]})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn publisher_trust_consumed_proof_stays_spent_after_write_failure_and_across_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    let other = register(&app).await;
+    let token = proof(dir.path(), &owner.home_token, &record);
+    let body = json!({"request_id": record["request_id"], "step_up_token": token});
+    std::fs::write(dir.path().join("config.toml"), "broken = [").unwrap();
+    assert_eq!(
+        post(&app, "approve", Some(&owner.home_token), body.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+    assert_eq!(
+        post(&app, "approve", Some(&owner.home_token), body).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({"request_id": other["request_id"], "step_up_token": token})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!dir.path().join("config.toml").exists());
+}
+
+#[tokio::test]
+async fn publisher_trust_concurrent_approvals_preserve_both_keys_and_undo_is_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let first = register(&app).await;
+    let did = crate::crypto::encode_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[38; 32]).verifying_key(),
+    )
+    .unwrap();
+    let (status, second) = post(
+        &app,
+        "request",
+        None,
+        json!({"did": did, "app_name": "Second", "requester_secret": SECRET}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let a = json!({"request_id": first["request_id"], "step_up_token": proof(dir.path(), &owner.home_token, &first)});
+    let b = json!({"request_id": second["request_id"], "step_up_token": proof(dir.path(), &owner.home_token, &second)});
+    let (a, b) = tokio::join!(
+        post(&app, "approve", Some(&owner.home_token), a),
+        post(&app, "approve", Some(&owner.home_token), b)
+    );
+    assert_eq!(a.0, StatusCode::OK, "{a:?}");
+    assert_eq!(b.0, StatusCode::OK, "{b:?}");
+    assert_eq!(
+        config(dir.path())["trusted_publishers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        post(
+            &app,
+            "revoke",
+            Some(&owner.home_token),
+            json!({"did": first["did"]})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let saved = config(dir.path());
+    let rows = saved["trusted_publishers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["did"].as_str(), Some(did.as_str()));
+}
+
+#[tokio::test]
+async fn publisher_trust_config_writer_refuses_a_competing_process_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join(".config.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let token = proof(dir.path(), &owner.home_token, &record);
+    assert_eq!(
+        post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"], "step_up_token": token})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(crate::config_file::update(dir.path(), |config| {
+        config.insert("developer_mode".into(), true.into());
+        Ok(())
+    })
+    .is_err());
+    assert!(!dir.path().join("config.toml").exists());
+    lock.unlock().unwrap();
+    crate::config_file::update(dir.path(), |config| {
+        config.insert("developer_mode".into(), false.into());
+        Ok(())
+    })
+    .unwrap();
+    let token = proof(dir.path(), &owner.home_token, &record);
+    assert_eq!(
+        post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"], "step_up_token": token})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(config(dir.path())["developer_mode"].as_bool(), Some(false));
+}
+
+#[tokio::test]
+async fn publisher_trust_waiting_refuses_malformed_or_oversize_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for text in [
+        "trusted_publishers = 'bad'",
+        "trusted_publishers = [1]",
+        "[[trusted_publishers]]\ndid = 'bad'\nfingerprint = 'bad'\napproved_at = 1",
+        "[[trusted_publishers]]\ndid = 'bad'",
+        &" ".repeat(crate::config_file::MAX_CONFIG_BYTES as usize + 1),
+    ] {
+        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        assert_eq!(
+            post(&app, "waiting", Some(&owner.home_token), json!({}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
+#[tokio::test]
+async fn publisher_trust_config_writer_respects_installed_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let bin = std::fs::canonicalize(bin).unwrap();
+    std::fs::write(
+        dir.path().join("sources.json"),
+        serde_json::to_vec(&json!({
+            "schema": "elastos.trusted-sources/v1", "default_source": "fixture",
+            "sources": [{"name": "fixture", "install_path": bin.join("elastos")}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let record = register(&app).await;
+    let held = crate::install_transaction::InstallationGuard::acquire(&bin).unwrap();
+    let token = proof(dir.path(), &owner.home_token, &record);
+    assert_eq!(
+        post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"], "step_up_token": token})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!dir.path().join("config.toml").exists());
+    drop(held);
+    let token = proof(dir.path(), &owner.home_token, &record);
+    assert_eq!(
+        post(
+            &app,
+            "approve",
+            Some(&owner.home_token),
+            json!({"request_id": record["request_id"], "step_up_token": token})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn publisher_trust_expired_requests_release_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    for _ in 0..8 {
+        let row = register(&app).await;
+        super::super::gateway_home_publisher_trust::expire_for_test(
+            dir.path(),
+            row["request_id"].as_str().unwrap(),
+        );
+    }
+    register(&app).await;
+}
+
+#[tokio::test]
+async fn publisher_trust_saved_rows_require_matching_fingerprint_and_positive_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    let row = register(&app).await;
+    let valid = format!(
+        "[[trusted_publishers]]\ndid = '{}'\nfingerprint = '{}'\napproved_at = 1\n",
+        row["did"].as_str().unwrap(),
+        row["fingerprint"].as_str().unwrap()
+    );
+    for invalid in [
+        valid.replace("approved_at = 1", "approved_at = 0"),
+        valid.replace("approved_at = 1", "approved_at = 'yesterday'"),
+        valid.replace(row["fingerprint"].as_str().unwrap(), "wrong"),
+    ] {
+        std::fs::write(dir.path().join("config.toml"), invalid).unwrap();
+        assert_eq!(
+            post(&app, "waiting", Some(&owner.home_token), json!({}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    std::fs::write(dir.path().join("config.toml"), valid).unwrap();
+    assert_eq!(
+        post(&app, "waiting", Some(&owner.home_token), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}

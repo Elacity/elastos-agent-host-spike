@@ -11,10 +11,6 @@ const TTL: u64 = 300;
 const CAPACITY: usize = 8;
 type Tables = HashMap<PathBuf, HashMap<String, PublisherRequest>>;
 static TABLES: OnceLock<Mutex<Tables>> = OnceLock::new();
-// The installed writer also serializes with updates. This lock covers fresh Homes
-// where acquire_installed_writer deliberately returns None.
-static CONFIG_WRITER: Mutex<()> = Mutex::new(());
-
 #[derive(Clone, Serialize)]
 struct PublisherRequest {
     request_id: String,
@@ -101,7 +97,7 @@ pub(super) async fn request(
     headers: HeaderMap,
     Json(input): Json<RequestBody>,
 ) -> Response {
-    reply((|| {
+    blocking(move || {
         request_origin(&headers)?;
         let hash = secret_hash(&input.requester_secret)?;
         let fingerprint = fingerprint(&input.did)?;
@@ -127,10 +123,11 @@ pub(super) async fn request(
         let response = serde_json::to_value(&record)?;
         records.insert(record.request_id.clone(), record);
         Ok(response)
-    })())
+    })
+    .await
 }
 pub(super) async fn waiting(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
-    reply((|| {
+    blocking(move || {
         gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
         let tables = table()?;
         let requests: Vec<_> = tables
@@ -138,19 +135,21 @@ pub(super) async fn waiting(State(state): State<GatewayState>, headers: HeaderMa
             .into_iter()
             .flat_map(|records| records.values())
             .filter(|record| record.expires_at > now_ts() && record.state == "waiting")
+            .cloned()
             .collect();
+        drop(tables);
         let config = read_config(&state.data_dir)?;
         Ok(
             json!({"requests": requests, "trusted_publishers": config.get("trusted_publishers").cloned().unwrap_or_else(|| toml::Value::Array(vec![]))}),
         )
-    })())
+    }).await
 }
 pub(super) async fn claim(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Json(input): Json<ClaimBody>,
 ) -> Response {
-    reply((|| {
+    blocking(move || {
         request_origin(&headers)?;
         let hash = secret_hash(&input.requester_secret)?;
         let tables = table()?;
@@ -165,14 +164,14 @@ pub(super) async fn claim(
         Ok(
             json!({"approved": record.state == "approved", "did": record.did, "state": record.state}),
         )
-    })())
+    }).await
 }
 pub(super) async fn approve(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Json(input): Json<DecisionBody>,
 ) -> Response {
-    reply(approve_request(&state.data_dir, &headers, input))
+    blocking(move || approve_request(&state.data_dir, &headers, input)).await
 }
 fn approve_request(
     data_dir: &Path,
@@ -211,7 +210,7 @@ pub(super) async fn cancel(
     headers: HeaderMap,
     Json(input): Json<DecisionBody>,
 ) -> Response {
-    reply((|| {
+    blocking(move || {
         gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
         let mut tables = table()?;
         let record = tables
@@ -224,14 +223,15 @@ pub(super) async fn cancel(
         );
         record.state = "cancelled".into();
         Ok(json!({"state": "cancelled"}))
-    })())
+    })
+    .await
 }
 pub(super) async fn revoke(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Json(input): Json<RevokeBody>,
 ) -> Response {
-    reply((|| {
+    blocking(move || {
         gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
         let mut tables = table()?;
         write_trust(&state.data_dir, &input.did, false)?;
@@ -244,47 +244,80 @@ pub(super) async fn revoke(
             }
         }
         Ok(json!({"revoked": input.did}))
-    })())
+    })
+    .await
 }
 fn read_config(data_dir: &Path) -> anyhow::Result<toml::Table> {
-    match std::fs::read_to_string(data_dir.join("config.toml")) {
-        Ok(text) => Ok(text.parse()?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
-        Err(error) => Err(error.into()),
+    let config = crate::config_file::read(data_dir)?;
+    if let Some(value) = config.get("trusted_publishers") {
+        let rows = value
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("trusted_publishers must be an array"))?;
+        for row in rows {
+            let did = row
+                .get("did")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("publisher DID missing"))?;
+            anyhow::ensure!(
+                row.get("fingerprint").and_then(toml::Value::as_str)
+                    == Some(fingerprint(did)?.as_str()),
+                "publisher fingerprint mismatch"
+            );
+            anyhow::ensure!(
+                row.get("approved_at")
+                    .and_then(toml::Value::as_integer)
+                    .is_some_and(|time| time > 0),
+                "publisher approval time missing"
+            );
+        }
+    }
+    Ok(config)
+}
+async fn blocking(
+    work: impl FnOnce() -> anyhow::Result<serde_json::Value> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => reply(result),
+        Err(error) => reply(Err(error.into())),
     }
 }
 fn write_trust(data_dir: &Path, did: &str, approve: bool) -> anyhow::Result<()> {
     let fingerprint = fingerprint(did)?;
-    let _local = CONFIG_WRITER
-        .lock()
-        .map_err(|_| anyhow::anyhow!("publisher config lock unavailable"))?;
-    let _writer = crate::install_transaction::acquire_installed_writer(data_dir)?;
-    let mut config = read_config(data_dir)?;
-    let rows = config
-        .entry("trusted_publishers")
-        .or_insert_with(|| toml::Value::Array(vec![]))
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("trusted_publishers must be an array"))?;
-    // One row per DID. Keep the first approval time when an already trusted key is approved again.
-    let existing = rows
-        .iter()
-        .find(|row| row.get("did").and_then(toml::Value::as_str) == Some(did))
-        .cloned();
-    rows.retain(|row| row.get("did").and_then(toml::Value::as_str) != Some(did));
-    if approve {
-        let mut row = toml::Table::new();
-        row.insert("did".into(), did.into());
-        row.insert("fingerprint".into(), fingerprint.into());
-        row.insert(
-            "approved_at".into(),
-            existing
-                .and_then(|row| row.get("approved_at").cloned())
-                .unwrap_or_else(|| toml::Value::Integer(now_ts() as i64)),
-        );
-        rows.push(toml::Value::Table(row));
-    }
-    crate::auth::atomic_write(
-        &data_dir.join("config.toml"),
-        toml::to_string(&config)?.as_bytes(),
-    )
+    crate::config_file::update(data_dir, |config| {
+        let rows = config
+            .entry("trusted_publishers")
+            .or_insert_with(|| toml::Value::Array(vec![]))
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("trusted_publishers must be an array"))?;
+        // One row per DID. Keep the first approval time when an already trusted key is approved again.
+        let existing = rows
+            .iter()
+            .find(|row| row.get("did").and_then(toml::Value::as_str) == Some(did))
+            .cloned();
+        rows.retain(|row| row.get("did").and_then(toml::Value::as_str) != Some(did));
+        if approve {
+            let mut row = toml::Table::new();
+            row.insert("did".into(), did.into());
+            row.insert("fingerprint".into(), fingerprint.into());
+            row.insert(
+                "approved_at".into(),
+                existing
+                    .and_then(|row| row.get("approved_at").cloned())
+                    .unwrap_or_else(|| toml::Value::Integer(now_ts() as i64)),
+            );
+            rows.push(toml::Value::Table(row));
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn expire_for_test(data_dir: &Path, request_id: &str) {
+    table()
+        .unwrap()
+        .get_mut(data_dir)
+        .unwrap()
+        .get_mut(request_id)
+        .unwrap()
+        .expires_at = now_ts() - 1;
 }

@@ -9,6 +9,8 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
   const rows = document.querySelector("#home-publisher-trust-rows");
   const status = document.querySelector("#home-publisher-trust-status");
   const dismiss = document.querySelector("#home-publisher-trust-dismiss");
+  const manage = document.querySelector("#home-publisher-trust-manage");
+  const instructions = document.querySelector("#home-publisher-trust-instructions");
   let timer = null;
   let busy = false;
   let generation = 0;
@@ -68,8 +70,13 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     did.className = "home-publisher-did";
     did.textContent = row.did;
     parent.appendChild(did);
+    if (row.app_name) {
+      const label = document.createElement("p");
+      label.textContent = "App name supplied by the requester (unverified).";
+      parent.appendChild(label);
+    }
   }
-  async function refresh() {
+  async function refresh(open = false) {
     if (!panel || busy) return;
     const current = generation;
     try {
@@ -78,12 +85,15 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       const requests = data.requests || [];
       const trusted = data.trusted_publishers || [];
       const key = JSON.stringify([requests, trusted]);
-      if (key === shown || key === dismissed) return;
+      if (manage) manage.hidden = !(requests.length || trusted.length);
+      if (!open && (key === shown || key === dismissed)) return;
       shown = key;
+      dismissed = "";
+      if (instructions) instructions.hidden = !requests.length;
       const restoreRowFocus = rows.contains(document.activeElement);
       if (title) title.textContent = requests.length ? "Approve a publisher" : "Publisher approvals";
       if (copy) copy.textContent = requests.length
-        ? "This app is signed by a key this Home does not trust yet."
+        ? "A publisher requests your approval. Check its key before you approve."
         : trusted.length ? "Home trusts the publishers shown below. Undo removes the saved approval."
         : "Home has no saved publisher approvals.";
       rows.replaceChildren();
@@ -113,7 +123,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
         rows.appendChild(item);
       }
       // Keep the result and Close control visible after cancel or undo.
-      if (requests.length || trusted.length || !status.hidden) {
+      if (requests.length || open || !panel.hidden || !status.hidden) {
         if (panel.hidden) {
           previousFocus = document.activeElement;
           panel.hidden = false;
@@ -122,9 +132,11 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
         } else if (restoreRowFocus) (rows.querySelector("button") || dismiss).focus();
       } else hide();
     } catch (error) {
+      if (current === generation && (error.status === 401 || error.status === 403)) { stop(); return; }
       if (current === generation && !panel.hidden) message(`${error.message || "Home is unavailable."} Home will try again.`);
     }
   }
+  manage?.addEventListener("click", () => { if (!busy) refresh(true); });
   dismiss?.addEventListener("click", () => { if (!busy) { dismissed = shown; hide(); } });
   panel?.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !busy) { dismissed = shown; hide(); }
@@ -135,21 +147,23 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
   });
+  function stop() {
+    generation += 1;
+    if (timer !== null) unschedule(timer);
+    timer = null;
+    shown = dismissed = "";
+    if (manage) manage.hidden = true;
+    if (panel) { message(""); hide(); }
+  }
   return {
     refresh,
     start() {
       if (!panel || timer !== null) return;
       generation += 1;
       refresh();
-      timer = schedule(refresh, 2000);
+      timer = schedule(() => refresh(), 2000);
     },
-    stop() {
-      generation += 1;
-      if (timer !== null) unschedule(timer);
-      timer = null;
-      shown = dismissed = "";
-      if (panel) { message(""); hide(); }
-    },
+    stop,
   };
 }
 

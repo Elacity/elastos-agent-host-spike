@@ -3,10 +3,10 @@ import {
   homeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
-} from "./shell-core.js?v=home-wallpaper-20261030b";
+} from "./shell-core.js?v=home-publisher-trust-r2";
 
 export { setHomeAuthorityToken };
-import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js";
+import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r2";
 const publisherTrustPrompt = createPublisherTrustPrompt({
   document,
   post: publisherTrustPost(fetchJson),

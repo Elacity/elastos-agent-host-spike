@@ -20,7 +20,7 @@ function harness() {
       click() { this.listeners.click?.(); },
     };
   }
-  const nodes = Object.fromEntries(["prompt", "rows", "status", "dismiss"].map((key) => [key, node()]));
+  const nodes = Object.fromEntries(["prompt", "rows", "status", "dismiss", "manage", "instructions", "title", "copy"].map((key) => [key, node()]));
   nodes.prompt.children = [nodes.rows, nodes.status, nodes.dismiss];
   nodes.dismiss.tag = "button";
   document.querySelector = (selector) => nodes[selector.split("-").at(-1)];
@@ -33,10 +33,11 @@ function harness() {
     document,
     post: async (action, body) => {
       calls.push([action, body]);
-      if (action === "waiting") return data;
+      if (action === "waiting") { if (postError?.status) throw postError; return data; }
       if (postError) throw new Error(postError);
       if (action === "approve") data = { requests: [], trusted_publishers: [row] };
-      if (action === "cancel" || action === "revoke") data = { requests: [], trusted_publishers: [] };
+      if (action === "cancel") data = { ...data, requests: [] };
+      if (action === "revoke") data = { ...data, trusted_publishers: data.trusted_publishers.filter((item) => item.did !== body.did) };
       return {};
     },
     stepUp: async (...args) => { proofs.push(args); return getProof(); },
@@ -44,6 +45,7 @@ function harness() {
     unschedule: (id) => cleared.push(id),
   });
   return { nodes, document, prompt, calls, proofs, schedules, cleared,
+    data: (value) => { data = value; },
     proof: (fn) => { getProof = fn; }, error: (value) => { postError = value; },
     buttons: () => nodes.rows.querySelectorAll("button"),
   };
@@ -99,5 +101,52 @@ test("an expired request gives the person a terminal recovery step", async () =>
   h.error("publisher request is not waiting");
   h.buttons()[0].click(); await settle();
   assert.equal(h.nodes.status.textContent, "This publisher request ended. Start it again in your terminal.");
+  h.prompt.stop();
+});
+
+test("saved approvals stay quiet on load and can be reopened after Close for Undo", async () => {
+  const h = harness(); h.data({ requests: [], trusted_publishers: [row] });
+  h.prompt.start(); await settle();
+  assert.equal(h.nodes.prompt.hidden, true);
+  assert.equal(h.nodes.manage.hidden, false);
+  h.nodes.manage.click(); await settle();
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.equal(h.nodes.instructions.hidden, true);
+  h.nodes.dismiss.click(); await h.prompt.refresh();
+  assert.equal(h.nodes.prompt.hidden, true);
+  h.nodes.manage.click(); await settle();
+  h.buttons()[0].click(); await settle();
+  assert.equal(h.buttons().length, 0);
+  assert.match(h.nodes.status.textContent, /removed/);
+  h.prompt.stop();
+});
+test("cancel after a dismissed empty state removes every stale action", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  h.buttons()[1].click(); await settle(); h.nodes.dismiss.click();
+  h.data({ requests: [row], trusted_publishers: [] }); await h.prompt.refresh();
+  h.buttons()[1].click(); await settle();
+  assert.equal(h.buttons().length, 0);
+  assert.match(h.nodes.status.textContent, /cancelled/);
+  h.prompt.stop();
+});
+test("an authority error stops polling and hides saved controls", async () => {
+  const h = harness(); h.prompt.start(); await settle();
+  h.error(Object.assign(new Error("Guest"), { status: 403 }));
+  await h.prompt.refresh();
+  assert.deepEqual(h.cleared, [1]);
+  assert.equal(h.nodes.prompt.hidden, true);
+  assert.equal(h.nodes.manage.hidden, true);
+});
+
+test("cancel after closing saved approvals restores only the saved Undo control", async () => {
+  const h = harness(); h.data({ requests: [], trusted_publishers: [row] });
+  h.prompt.start(); await settle(); h.nodes.manage.click(); await settle();
+  h.nodes.dismiss.click();
+  h.data({ requests: [{ ...row, request_id: "new-request" }], trusted_publishers: [row] });
+  await h.prompt.refresh();
+  assert.equal(h.buttons().length, 3);
+  h.buttons()[1].click(); await settle();
+  assert.deepEqual(h.buttons().map((button) => button.textContent), ["Undo approval"]);
+  assert.match(h.nodes.status.textContent, /cancelled/);
   h.prompt.stop();
 });
