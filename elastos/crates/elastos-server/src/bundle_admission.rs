@@ -682,7 +682,7 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         for ask in &manifest.asks {
             if ask_reaches_a_runtime_resource(&ask.resource) {
                 return Err(invalid(format!(
-                    "provider ask {:?} belongs to the Runtime",
+                    "provider ask {:?} must use canonical allowlisted spelling outside Runtime-owned resources",
                     ask.resource
                 )));
             }
@@ -778,60 +778,70 @@ fn normalize_resource_path(resource: &str) -> String {
     }
 }
 
-/// The roots the Runtime keeps for itself: the backend scheme names behind
-/// `is_system_only_backend_resource`, and `localhost://ElastOS`, the root of
-/// the Runtime's own storage, with everything under it. A provider ask may
-/// reach none of them, by name or through a wildcard.
-const RUNTIME_OWNED_RESOURCE_ROOTS: [&str; 10] = [
-    "elastos://elacity",
-    "elastos://elacity-sdk",
-    "elastos://exit",
-    "elastos://net",
-    "elastos://gateway",
-    "elastos://ipfs",
-    "elastos://ipfs-cluster",
-    "elastos://ipfs-provider",
-    "elastos://kubo",
-    "localhost://ElastOS",
-];
-
-/// Fold case the way the Runtime folds a name it resolves: through
-/// `to_uppercase().to_lowercase()`, as `provider_resource.rs` folds a
-/// segment against a name a case-folding filesystem keeps.
-fn fold_case(name: &str) -> String {
-    name.to_uppercase().to_lowercase()
+/// Ask characters after the scheme separator. Query and fragment markers
+/// have a separate guard so each parser boundary has a direct regression test.
+fn ask_path_characters(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest.split('/').all(|segment| segment != "..")
+        && rest.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'*')
+        })
 }
 
-/// Whether a provider ask reaches a Runtime-owned resource. The ask is read
-/// by the Runtime's own resource type: one without a scheme, one holding a
-/// `?` or a `#` (the Runtime's readers of a provider scheme split the scheme
-/// name on `['/', '?', '#']` while `ResourceId` does not, so such a name has
-/// no one reading), or one the normalizer rewrites, is refused by name
-/// instead of silently rewritten. The ask and every owned root then fold
-/// case, so a spelling that reaches `ElastOS` or `net` through a case fold
-/// is still refused, and a trailing `/*` is refused when it covers an owned
-/// root or anything under it.
+fn ask_has_query_or_fragment(resource: &str) -> bool {
+    resource.contains(['?', '#'])
+}
+
+fn ask_has_final_wildcard(rest: &str) -> bool {
+    !rest.contains('*')
+        || rest
+            .strip_suffix("/*")
+            .is_some_and(|base| !base.contains('*'))
+}
+
+fn ask_is_canonical(resource: &str) -> bool {
+    if resource.starts_with("elastos://") {
+        normalize_resource_path(resource) == resource
+    } else if resource.starts_with("localhost://") {
+        elastos_common::localhost::rooted_localhost_uri(resource).as_deref() == Some(resource)
+    } else {
+        false
+    }
+}
+
+/// The Runtime backend predicate owns backend names. Localhost storage belongs
+/// to the Runtime at the elastos root, including all descendants. Canonical,
+/// lowercase asks make this comparison independent of filesystem case rules.
 fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
-    if !resource.contains("://") || resource.contains(['?', '#']) {
+    if ask_has_query_or_fragment(resource) {
         return true;
     }
-    if normalize_resource_path(resource) != resource {
+    let Some(rest) = resource
+        .strip_prefix("elastos://")
+        .or_else(|| resource.strip_prefix("localhost://"))
+    else {
+        return true;
+    };
+    if !ask_path_characters(rest) || !ask_has_final_wildcard(rest) || !ask_is_canonical(resource) {
         return true;
     }
-    let folded = fold_case(resource);
-    RUNTIME_OWNED_RESOURCE_ROOTS.iter().any(|owned| {
-        let root = fold_case(owned);
-        if folded.ends_with("/*") {
-            // The pattern covers the root when the root sits under its
-            // prefix, and covers anything under the root when the prefix is
-            // the root or reaches into it. The root's own `/` bounds the
-            // match, so `elastos://network/*` does not reach `net`.
-            let prefix = &folded[..folded.len() - 1];
-            root.starts_with(prefix) || prefix.starts_with(&format!("{root}/"))
-        } else {
-            folded == root || folded.starts_with(&format!("{root}/"))
-        }
-    })
+    ask_matches_runtime_resource(resource)
+}
+
+fn ask_matches_runtime_resource(resource: &str) -> bool {
+    if elastos_common::localhost::is_system_only_backend_resource(resource) {
+        return true;
+    }
+    let root = "localhost://elastos";
+    if let Some(prefix) = resource.strip_suffix("/*") {
+        root == prefix
+            || root.starts_with(&format!("{prefix}/"))
+            || prefix.starts_with(&format!("{root}/"))
+    } else {
+        resource == root || resource.starts_with(&format!("{root}/"))
+    }
 }
 
 /// Whether a provider claim is one allowlisted `elastos://` name: exactly
@@ -861,6 +871,102 @@ pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn provider_ask_allowlist_guards() {
+        assert!(ask_path_characters("network/a_1-b.c/*"));
+        for rest in [
+            "",
+            "foo/../net/*",
+            "network x",
+            "network\nx",
+            "network\tx",
+            "Network",
+            "K",
+            "ſ",
+            "ı",
+            "network%2fhttp",
+            "network:80",
+            "user@net",
+            "[::1]",
+            "net?x",
+            "net#x",
+        ] {
+            assert!(!ask_path_characters(rest), "{rest:?}");
+        }
+        for resource in ["elastos://net?x", "elastos://net#x"] {
+            assert!(ask_has_query_or_fragment(resource), "{resource}");
+        }
+        for rest in [
+            "network/a*b",
+            "network/*/x",
+            "network/**",
+            "network/*/*",
+            "*",
+        ] {
+            assert!(!ask_has_final_wildcard(rest), "{rest}");
+        }
+        for rest in ["network", "network/*"] {
+            assert!(ask_has_final_wildcard(rest), "{rest}");
+        }
+        for resource in [
+            "elastos:///network/*",
+            "elastos://./network/*",
+            "elastos://network/",
+            "elastos://network/.",
+            "localhost:// users/*",
+            "localhost://users/",
+            "localhost:///users",
+            "https://example/path",
+        ] {
+            assert!(!ask_is_canonical(resource), "{resource}");
+        }
+        // Pin the private ResourceId normalizer to its public matcher. The
+        // local canonical spelling must match the exact Runtime resource.
+        for raw in [
+            "elastos:///network/*",
+            "elastos://./network/*",
+            "elastos://network/",
+            "elastos://network/.",
+        ] {
+            let normalized = normalize_resource_path(raw);
+            assert_ne!(normalized, raw);
+            assert!(ResourceId::new(&normalized).matches(&ResourceId::new(raw)));
+        }
+        for resource in ["elastos://network", "elastos://network/*"] {
+            assert!(!ask_reaches_a_runtime_resource(resource), "{resource}");
+        }
+        assert!(ask_is_canonical("localhost://Users/photos"));
+        assert!(ask_is_canonical("elastos://network/http"));
+        for resource in [
+            "localhost://*",
+            "localhost://elastos",
+            "localhost://elastos/systemservices/publisher",
+            "localhost://elastos/*",
+            "localhost://elastos/systemservices/*",
+            "elastos://net",
+            "elastos://net/http",
+            "elastos://net/*",
+        ] {
+            assert!(ask_matches_runtime_resource(resource), "{resource}");
+        }
+        for resource in [
+            "elastos://network",
+            "elastos://network/*",
+            "localhost://users/photos",
+            "localhost://users/photos/*",
+        ] {
+            assert!(!ask_matches_runtime_resource(resource), "{resource}");
+        }
+        for name in [
+            "0a",
+            "-a",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!provider_name_grammar(name), "{name}");
+        }
+        assert!(provider_name_grammar(&"a".repeat(63)));
+    }
 
     /// A CID recorded by the lab for one of its fixtures (`web-app`); the
     /// tests here need a well-formed CID, not that bundle.

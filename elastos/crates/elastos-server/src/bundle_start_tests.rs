@@ -5173,6 +5173,17 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         "elastos://Example/*",
         "elastos://example.com/*",
         "elastos://example/sub/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "elastos://%2f/*",
+        "elastos://0a/*",
+        "elastos://-a/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/*",
     ] {
         let mut json = provider_manifest();
         json["provides"] = provides.into();
@@ -5202,6 +5213,68 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         let mut json = provider_manifest();
         json["asks"][0]["resource"] = resource.into();
         rows.push((resource.into(), json, code, resource.into()));
+    }
+    for resource in [
+        "elastos://foo/../net/*",
+        "localhost://Public/../ElastOS/*",
+        "localhost://Users/../ElastOS/SystemServices/*",
+        "localhost://ElastOS/%53ystemServices/*",
+        "localhost://ElastOS/SystemServices/*",
+        "localhost://Users/self/Documents/photos/*",
+        "localhost://ElastOS./*",
+        "elastos://%6eet/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "localhost:// ElastOS/*",
+        "localhost:// /ElastOS/SystemServices/Publisher",
+        "localhost://ElastOS ",
+        "localhost:// ElastOS/SystemServices/*",
+        "elastos://net?x",
+        "elastos://net#x",
+        "elastos://net",
+        "elastos://net/http",
+        "localhost://ElastOS",
+        "localhost://ElastOS/SystemServices/Publisher",
+        "localhost://elastos",
+        "localhost://elastos/systemservices/publisher",
+        "localhost://elastos/*",
+        "localhost://elastos/systemservices/*",
+        "elastos://network?x",
+        "elastos://network#x",
+        "elastos://network%2fhttp",
+        "elastos://network:80/*",
+        "elastos://user@network/*",
+        "elastos://[::1]/*",
+        "elastos://network x",
+        "elastos://network\nx",
+        "elastos://network\tx",
+        "elastos://Network/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://network/a*b",
+        "elastos://network/*/x",
+        "elastos://network/**",
+        "elastos://network/*/*",
+        "elastos://network/",
+        "elastos://network/.",
+        "localhost://users/",
+        "localhost:///users",
+    ] {
+        let mut json = provider_manifest();
+        json["asks"][0]["resource"] = resource.into();
+        rows.push((
+            resource.into(),
+            json,
+            "bundle_manifest_invalid",
+            if resource.chars().any(char::is_control) {
+                format!("{resource:?}")
+            } else {
+                resource.into()
+            },
+        ));
     }
     let mut wasm = provider_manifest();
     wasm["type"] = "wasm".into();
@@ -5246,12 +5319,13 @@ async fn provider_admission_refuses_unsafe_surfaces() {
     // provides, and one legitimate ask.
     let mut scoped = provider_manifest();
     scoped["provides"] = "elastos://example-sub/*".into();
-    scoped["asks"][0]["resource"] = "localhost://Users/self/Documents/photos/*".into();
+    scoped["asks"][0]["resource"] = "elastos://network/photos/*".into();
     let folder = home.bundle("scoped", &scoped.to_string(), b"native fixture");
     let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
     assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
     let mut bare = provider_manifest();
     bare["provides"] = "elastos://example".into();
+    bare["asks"][0]["resource"] = "elastos://network/http".into();
     let folder = home.bundle("bare", &bare.to_string(), b"native fixture");
     let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
     assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
