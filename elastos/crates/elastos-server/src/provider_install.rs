@@ -10,11 +10,12 @@ use std::{collections::BTreeMap, path::Path};
 #[cfg(unix)]
 const SCHEMA: &str = "elastos.provider.install-grants/v1";
 #[cfg(unix)]
-const MAX_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BYTES: usize = 256 * 1024;
 #[cfg(unix)]
 const MAX_PENDING: usize = 64;
 #[cfg(unix)]
 const MAX_GRANTS: usize = 128;
+pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub(crate) const APPROVE: &str = "provider.install.approve";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,9 @@ pub(crate) struct InstallRequest {
 #[rustfmt::skip]
 pub(crate) struct Grant {
     pub request: InstallRequest, pub granted_by_principal_id: String, pub proof_binding_id: String, pub granted_at: u64,
+    // Authoritative signed approval, saved atomically with its grant. Auth audit is a projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_approval: Option<elastos_runtime::auth::RuntimeAuditEventV1>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +55,7 @@ pub(crate) fn with_store<T>(data: &Path, create: bool, effect: impl FnOnce(&mut 
     if !create && matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return effect(&mut empty()).map(|(result, _)| result);
     }
+    if create { std::fs::create_dir_all(data)?; }
     custody::ensure_regular_auth_parent(data, path.parent().context("provider install parent missing")?)?;
     let _file = crate::host_lock::FileLock::exclusive(custody::open_regular_lock_file(&path.with_extension("json.lock"), "provider install")?)?;
     let mut store = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
@@ -66,16 +71,30 @@ pub(crate) fn with_store<T>(data: &Path, create: bool, effect: impl FnOnce(&mut 
     anyhow::ensure!(store.schema == SCHEMA && store.pending.len() <= MAX_PENDING && store.grants.len() <= MAX_GRANTS, "invalid provider install store");
     let (result, changed) = effect(&mut store)?;
     if changed {
-        anyhow::ensure!(store.pending.len() <= MAX_PENDING && store.grants.len() <= MAX_GRANTS && serde_json::to_vec_pretty(&store)?.len() <= MAX_BYTES, "provider install store is full");
+        validate_store(&store)?;
         custody::write_secret_json_atomic(&path, &store)?;
     }
     Ok(result)
+}
+#[cfg(unix)]
+pub(crate) fn validate_store(store: &Store) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        store.pending.len() <= MAX_PENDING
+            && store.grants.len() <= MAX_GRANTS
+            && serde_json::to_vec_pretty(store)?.len() <= MAX_BYTES,
+        "provider install store is full"
+    );
+    Ok(())
+}
+#[cfg(not(unix))]
+pub(crate) fn validate_store(_: &Store) -> anyhow::Result<()> {
+    anyhow::bail!("provider install custody is unsupported")
 }
 #[cfg(not(unix))]
 #[rustfmt::skip]
 pub(crate) fn with_store<T>(_: &Path, _: bool, _: impl FnOnce(&mut Store) -> anyhow::Result<(T, bool)>) -> anyhow::Result<T> { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "provider install custody is unsupported").into()) }
 #[rustfmt::skip]
-pub(crate) fn record_staged_provider(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<()> {
+pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let authority = surface.authority.as_ref().context("provider authority missing")?;
     let sorted = |mut values: Vec<String>| { values.sort(); values.dedup(); values };
     let request = InstallRequest {
@@ -84,12 +103,44 @@ pub(crate) fn record_staged_provider(data: &Path, cid: &str, publisher: &str, su
         asks: sorted(surface.needs.iter().map(|ask| format!("{} ({})", ask.resource, sorted(ask.actions.iter().map(|a| a.as_str().into()).collect()).join(", "))).collect()),
         rights: sorted(authority.rights.iter().map(|r| r.id.clone()).collect()),
     };
+    // Value serialization is the exact canonical JSON byte count used by step-up.
+    anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
-            anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok(((), false));
+            anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
         }
-        store.pending.insert(cid.into(), request); Ok(((), true))
+        store.pending.insert(cid.into(), request);
+        validate_store(store)?;
+        Ok((persist()?, true))
     })
+}
+// Approval preparation reads an existing identity. It cannot initialize keys or
+// change identity custody before the complete candidate passes its limits.
+pub(crate) fn sign_decision(
+    data: &Path,
+    mut event: elastos_runtime::auth::RuntimeAuditEventV1,
+) -> anyhow::Result<elastos_runtime::auth::RuntimeAuditEventV1> {
+    let (key, did) = elastos_identity::load_existing_did(data)?;
+    event.signer_did = Some(did);
+    event.signature = None;
+    event.signature = Some(
+        crate::crypto::domain_separated_sign(
+            &key,
+            "elastos.audit.event.v1",
+            &serde_json::to_vec(&event)?,
+        )
+        .0,
+    );
+    Ok(event)
+}
+#[cfg(all(test, unix))]
+pub(crate) fn record_staged_provider(
+    data: &Path,
+    cid: &str,
+    publisher: &str,
+    surface: &BundleAuthoritySurface,
+) -> anyhow::Result<()> {
+    stage_provider(data, cid, publisher, surface, || Ok(()))
 }
 #[rustfmt::skip]
 pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
@@ -150,6 +201,7 @@ mod tests {
                                 granted_by_principal_id: "owner".into(),
                                 proof_binding_id: "proof".into(),
                                 granted_at: 1,
+                                signed_approval: None,
                             },
                         );
                         Ok(((), true))
@@ -244,6 +296,7 @@ mod tests {
                     granted_by_principal_id: "owner".into(),
                     proof_binding_id: "proof".into(),
                     granted_at: 1,
+                    signed_approval: None,
                 })
                 .unwrap();
                 value["grants"]["test-cid"]["extra"] = true.into();
@@ -303,6 +356,7 @@ mod tests {
                                 granted_by_principal_id: "owner".into(),
                                 proof_binding_id: "proof".into(),
                                 granted_at: 1,
+                                signed_approval: None,
                             },
                         );
                     } else {
@@ -323,6 +377,7 @@ mod tests {
                             granted_by_principal_id: "owner".into(),
                             proof_binding_id: "proof".into(),
                             granted_at: 1,
+                            signed_approval: None,
                         },
                     );
                 } else {

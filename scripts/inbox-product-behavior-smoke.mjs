@@ -398,6 +398,16 @@ async function runInboxHomeChromeSmoke() {
     }
     const buttons = descendants(detail).filter(node => node.tagName === "BUTTON");
     assert.deepEqual(buttons.map(button => button.textContent), ["Approve", "Deny"]);
+    const rail = context.createRailCard(entry);
+    let railButtons = descendants(rail).filter(node => node.tagName === "BUTTON");
+    assert.deepEqual(railButtons.map(button => button.textContent), ["Show all"], "Clipped card exposes approval");
+    await railButtons[0].listeners.get("click")[0](); await settle();
+    railButtons = descendants(rail).filter(node => node.tagName === "BUTTON");
+    assert.deepEqual(railButtons.map(button => button.textContent), ["Approve", "Deny"]);
+    assert(descendants(rail).some(node => String(node.className).split(/\s+/).includes("entry-facts") && String(node.className).split(/\s+/).includes("entry-body")), "Expanded rail lost full wrapping facts");
+    for (const line of entry.body.split("\n")) {
+      assert(descendants(rail).map(node => node.textContent).join("").includes(line), `Rail fact lost: ${line}`);
+    }
     const saved = { step: context.requestPasskeyStepUp, action: context.inboxAction, load: context.loadInbox };
     const effects = [];
     context.requestPasskeyStepUp = async (operation, request) => {
@@ -419,6 +429,10 @@ async function runInboxHomeChromeSmoke() {
     assert.equal(nodes.get("status-text").textContent, "Passkey verification cancelled.");
     Object.assign(context, { requestPasskeyStepUp: saved.step, inboxAction: saved.action, loadInbox: saved.load });
   }
+  context.setStatus("provider install store is full");
+  assert.equal(nodes.get("status-text").textContent, "This Home has reached its install approval limit.");
+  context.setStatus("provider install request is not pending");
+  assert.equal(nodes.get("status-text").textContent, "This install request has changed. Refresh Inbox and review the current request.");
   context.setStatus("unauthorized provider");
   assert.equal(nodes.get("status-text").textContent, "Inbox action could not be completed.");
 

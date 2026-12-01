@@ -95,6 +95,9 @@ async fn stage_bundle_observed(
         if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
         Some(admitted.surface)
     } else { None };
+    // Hold install custody across preflight and all bundle writes. A refused publisher
+    // or unapprovable card leaves the first publisher's slot and signature intact.
+    let persist = || -> anyhow::Result<bool> {
     let slot = bundle_slot(data_dir, &cid);
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
@@ -108,7 +111,7 @@ async fn stage_bundle_observed(
             return Err(BundleRefusal::SlotDiffers {
                 cid: cid.to_string(),
                 found,
-            });
+            }.into());
         }
         false
     } else {
@@ -124,9 +127,13 @@ async fn stage_bundle_observed(
     file.persist(&signature_path)
         .map_err(|error| store(error.error))?;
 
-    if let Some(surface) = provider {
-        crate::provider_install::record_staged_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface).map_err(|e| BundleRefusal::Store(e.to_string()))?;
-    }
+    Ok(files_written)
+    };
+    let files_written = if let Some(surface) = provider {
+        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, persist)
+    } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
+        Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
+    })?;
     Ok(Staged {
         cid: cid.to_string(),
         signer_did: accepted.signer_did,

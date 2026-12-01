@@ -5429,6 +5429,7 @@ async fn provider_pins_stay_inert_under_program_content_and_page() {
 #[tokio::test]
 async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_cids() {
     use crate::provider_install::{self as install, Grant};
+    use elastos_bundle_identity::checked_bundle_within as walk;
     let publisher = key(123);
     let home = Home::trusting(&[&publisher]).await;
     let mut manifest = provider_manifest();
@@ -5508,6 +5509,7 @@ async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_ci
                 granted_by_principal_id: "fixture-owner".into(),
                 proof_binding_id: "fixture-proof".into(),
                 granted_at: 1,
+                signed_approval: None,
             },
         );
         store.pending.remove(&cid);
@@ -5516,10 +5518,9 @@ async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_ci
     .unwrap();
     home.stage(&source, &publisher).await;
     assert!(install::pending(&home.data()).unwrap().is_empty());
-    let admitted = crate::bundle_admission::admit_bundle_manifest(
-        &elastos_bundle_identity::checked_bundle_within(&source, BUNDLE_WALK_BUDGET).unwrap(),
-    )
-    .unwrap();
+    let admitted =
+        crate::bundle_admission::admit_bundle_manifest(&walk(&source, BUNDLE_WALK_BUDGET).unwrap())
+            .unwrap();
     assert!(install::record_staged_provider(
         &home.data(),
         &cid,
@@ -5616,4 +5617,102 @@ async fn provider_install_stage_records_only_after_signature_commit() {
         .data()
         .join("ElastOS/System/Auth/provider-install-grants.json")
         .exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_second_trusted_publisher_preserves_first_signature() {
+    let first = key(126);
+    let second = key(127);
+    let home = Home::trusting(&[&first, &second]).await;
+    let source = home.bundle(
+        "publisher-collision",
+        &provider_manifest().to_string(),
+        b"native fixture",
+    );
+    let cid = home.stage(&source, &first).await;
+    let signature = bundle_signature_path(&home.data(), &cid.parse().unwrap());
+    let before = fs::read(&signature).unwrap();
+    let store = home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    let store_before = fs::read(&store).unwrap();
+    let next_signature = home.dir.path().join("second.sig.json");
+    fs::write(&next_signature, signed(&cid, &second)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("provider publisher changed"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(signature).unwrap(),
+        before,
+        "refused publisher replaced the first signature"
+    );
+    assert_eq!(fs::read(&store).unwrap(), store_before);
+    // The same refusal protects an already approved CID.
+    crate::provider_install::with_store(&home.data(), false, |s| {
+        let request = s.pending.remove(&cid).unwrap();
+        s.grants.insert(
+            cid.clone(),
+            crate::provider_install::Grant {
+                request,
+                granted_by_principal_id: "fixture-owner".into(),
+                proof_binding_id: "fixture-proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        Ok(((), true))
+    })
+    .unwrap();
+    let granted_before = fs::read(&store).unwrap();
+    assert!(
+        stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("provider publisher changed")
+    );
+    assert_eq!(
+        fs::read(bundle_signature_path(&home.data(), &cid.parse().unwrap())).unwrap(),
+        before
+    );
+    assert_eq!(fs::read(&store).unwrap(), granted_before);
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before_writes() {
+    let publisher = key(128);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    // Each quote occupies two JSON bytes. Raw field length is below 64 KiB,
+    // while the actual canonical approval request is above that limit.
+    manifest["authority"]["capabilities"][0]["operations"] =
+        serde_json::json!(["\"".repeat(33_000)]);
+    let source = home.bundle("oversize-card", &manifest.to_string(), b"native fixture");
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("oversize.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("install approval request exceeds the passkey request limit"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json")
+        .exists());
+    assert!(home.calls().is_empty());
 }

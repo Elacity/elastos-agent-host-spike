@@ -113,7 +113,10 @@ pub(super) async fn append_inbox_requests(
     if context.root().kind() == Some(crate::auth::PrincipalKind::Human)
         && ensure_admin_context(&state.data_dir, context).is_ok()
     {
-        for request in crate::provider_install::pending(&state.data_dir).unwrap_or_default() {
+        for request in crate::provider_install::pending(&state.data_dir).unwrap_or_else(|error| {
+            tracing::warn!(%error, "install requests could not be read");
+            Vec::new()
+        }) {
             notifications.entries.push(HomeNotificationEntrySummary {
                 id: format!("provider-install-request:{}", request.bundle_cid), source_app: "inbox".into(),
                 kind: "provider_install_request".into(), title: format!("Install {}", request.scheme),
@@ -1497,28 +1500,48 @@ pub(super) fn provider_install_owner(data: &std::path::Path, launch: &RequiredHo
 #[rustfmt::skip]
 fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToken, cid: &str, approve: bool, token: Option<&str>) -> anyhow::Result<String> {
     let data = &state.data_dir; provider_install_owner(data, launch)?;
-    crate::provider_install::with_store(data, false, |store| {
+    let decision = if approve { "approved" } else { "denied" };
+    let audit = crate::provider_install::with_store(data, false, |store| {
         let request = store.pending.get(cid).context("provider install request is not pending")?.clone();
-        if approve {
-            anyhow::ensure!(store.grants.len() < 128, "provider install store is full");
-            consume_passkey_step_up_token(data, token.unwrap_or_default(), launch, 180, crate::provider_install::APPROVE, &serde_json::to_value(&request)?)?;
-        }
-        provider_install_owner(data, launch)?;
-        let decision = if approve { "approved" } else { "denied" }; let audit = || {
-            #[cfg(test)]
-            if super::gateway_tests::seams::take_grant_fault(data, false) { anyhow::bail!("injected provider install audit failure"); }
-            crate::auth::append_audit_event(data, elastos_runtime::auth::RuntimeAuditEventV1 {
-                schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(), event_id: format!("audit:{}", gateway_home_token::uuid_like_token()),
-                event_type: format!("provider.install.{decision}"), principal_id: Some(launch.context.principal_id().into()),
-                proof_binding_id: launch.context.proof_binding_id.clone(), session_id: Some(launch.context.session_id().into()),
-                challenge_id: Some(cid.into()), capsule_id: Some(INBOX_CAPSULE_ID.into()), result: decision.into(),
-                reason: serde_json::to_string(&request)?, occurred_at: now_ts(), signer_did: None, signature: None,
-            })
+        let event = elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(), event_id: format!("audit:{}", gateway_home_token::uuid_like_token()),
+            event_type: format!("provider.install.{decision}"), principal_id: Some(launch.context.principal_id().into()),
+            proof_binding_id: launch.context.proof_binding_id.clone(), session_id: Some(launch.context.session_id().into()),
+            challenge_id: Some(cid.into()), capsule_id: Some(INBOX_CAPSULE_ID.into()), result: decision.into(),
+            reason: serde_json::to_string(&request)?, occurred_at: now_ts(), signer_did: None, signature: None,
         };
-        audit().map_err(|e| super::inbox_audit_refusal(e, "Review the install request and try again."))?;
-        if approve { store.grants.insert(cid.into(), crate::provider_install::Grant { request, granted_by_principal_id: launch.context.principal_id().into(), proof_binding_id: launch.context.proof_binding_id.clone().context("admin passkey required")?, granted_at: now_ts() }); }
-        store.pending.remove(cid); Ok((format!("Install request {decision}."), true))
-    })
+        #[cfg(test)]
+        if super::gateway_tests::seams::take_grant_fault(data, false) { return Err(super::inbox_audit_refusal(anyhow::anyhow!("injected provider install audit failure"), "Review the install request and try again.")); }
+        let event = crate::provider_install::sign_decision(data, event)?;
+        if approve {
+            store.grants.insert(cid.into(), crate::provider_install::Grant {
+                request: request.clone(), granted_by_principal_id: launch.context.principal_id().into(),
+                proof_binding_id: launch.context.proof_binding_id.clone().context("admin passkey required")?,
+                granted_at: event.occurred_at, signed_approval: Some(event.clone()),
+            });
+        }
+        store.pending.remove(cid);
+        // Check the complete candidate, including its signed receipt, before spending proof.
+        crate::provider_install::validate_store(store)?;
+        provider_install_owner(data, launch)?;
+        if approve {
+            consume_passkey_step_up_token(data, token.unwrap_or_default(), launch, 180, crate::provider_install::APPROVE, &serde_json::to_value(&request)?)?;
+            provider_install_owner(data, launch)?;
+        } else {
+            crate::auth::append_audit_event(data, event.clone())?;
+        }
+        Ok((event, true))
+    })?;
+    if approve {
+        // The grant and authoritative signed approval are already one durable record.
+        // Failure or interruption of this optional audit-feed copy cannot split them.
+        #[cfg(test)]
+        if super::gateway_tests::seams::take_grant_fault(data, true) { anyhow::bail!("injected interruption after durable install approval"); }
+        if let Err(error) = crate::auth::append_audit_event(data, audit) {
+            tracing::warn!(%error, "install approval saved; audit feed copy failed");
+        }
+    }
+    Ok(format!("Install request {decision}."))
 }
 
 #[cfg(test)]

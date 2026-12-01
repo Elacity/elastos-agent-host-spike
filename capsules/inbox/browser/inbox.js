@@ -107,6 +107,11 @@
 
     function publicInboxText(value, fallback) {
       const text = String(value || "").trim();
+      const installErrors = {
+        "provider install store is full": "This Home has reached its install approval limit.",
+        "provider install request is not pending": "This install request has changed. Refresh Inbox and review the current request.",
+      };
+      if (Object.hasOwn(installErrors, text)) return installErrors[text];
       if (text.startsWith("Nothing ran.")) {
         return text;
       }
@@ -500,7 +505,19 @@
 
       const actions = document.createElement("div");
       actions.className = "entry-actions";
-      fillEntryActions(actions, entry);
+      if (entry.kind === "provider_install_request") {
+        // The collapsed rail card exposes no approval action. Expand the complete
+        // plain-text fact list first, including facts below the rail's line clamp.
+        actions.appendChild(createButton("Show all", () => {
+          const facts = createFactList(inboxEntryText(entry, "body", "Review the install request."));
+          facts.classList.add("entry-body");
+          card.replaceChildren(top, facts, actions);
+          actions.replaceChildren();
+          fillEntryActions(actions, entry);
+        }));
+      } else {
+        fillEntryActions(actions, entry);
+      }
 
       card.append(top, snippet, actions);
       return card;

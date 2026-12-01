@@ -369,6 +369,7 @@ async fn provider_install_full_grant_store_keeps_pending_and_does_not_spend_proo
                     granted_by_principal_id: home.owner.principal_id.clone(),
                     proof_binding_id: home.owner.proof_binding_id.clone(),
                     granted_at: 1,
+                    signed_approval: None,
                 },
             );
         }
@@ -416,4 +417,108 @@ async fn provider_install_operations_cannot_create_extra_fact_labels() {
     );
     assert!(body.contains("Operations: get\\nRights: none\\r\\nPublisher: attacker"));
     assert_eq!(cards[0]["request_binding"]["operations"][0], operation);
+}
+
+#[tokio::test]
+async fn provider_install_post_grant_bytes_refuse_before_proof_or_any_write() {
+    let home = Home::new();
+    let request = home.plant();
+    let token = home.step(&request);
+    install::with_store(home.dir.path(), false, |s| {
+        for i in 0..5 {
+            let mut filler = s.pending[TEST_CIDV1].clone();
+            filler.bundle_cid = format!("filler-{i}");
+            filler.operations = vec!["x".repeat(50_000)];
+            s.pending.insert(filler.bundle_cid.clone(), filler);
+        }
+        let size = serde_json::to_vec_pretty(s)?.len();
+        s.pending.get_mut("filler-0").unwrap().operations[0]
+            .push_str(&"x".repeat(install::MAX_BYTES - size - 10));
+        Ok(((), true))
+    })
+    .unwrap();
+    let path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    let before = std::fs::read(&path).unwrap();
+    let auth_before =
+        serde_json::to_value(crate::auth::load_auth_state(home.dir.path()).unwrap()).unwrap();
+    let (status, body) = home
+        .call(&home.token, Some(("approve", Some(&token))))
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(
+        serde_json::to_value(crate::auth::load_auth_state(home.dir.path()).unwrap()).unwrap(),
+        auth_before
+    );
+    assert_eq!(home.audit("approved"), 0);
+    install::with_store(home.dir.path(), false, |s| {
+        s.pending.retain(|cid, _| cid == TEST_CIDV1);
+        Ok(((), true))
+    })
+    .unwrap();
+    assert_eq!(
+        home.call(&home.token, Some(("approve", Some(&token))))
+            .await
+            .0,
+        StatusCode::OK,
+        "proof was spent by the over-limit candidate"
+    );
+}
+
+#[tokio::test]
+async fn provider_install_crash_before_audit_feed_keeps_grant_and_signed_approval_together() {
+    let home = Home::new();
+    let request = home.plant();
+    let token = home.step(&request);
+    super::seams::arm_grant_fault(home.dir.path(), true);
+    assert_eq!(
+        home.call(&home.token, Some(("approve", Some(&token))))
+            .await
+            .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        home.audit("approved"),
+        0,
+        "interruption must precede the feed copy"
+    );
+    // Reopen custody as a new process would. The authoritative signed row and
+    // grant share the same rename, even when the secondary feed was never written.
+    install::with_store(home.dir.path(), false, |s| {
+        assert!(s.pending.is_empty());
+        let grant = &s.grants[TEST_CIDV1];
+        let row = grant
+            .signed_approval
+            .as_ref()
+            .expect("durable grant lost its audit");
+        assert_eq!(row.event_type, "provider.install.approved");
+        assert_eq!(row.challenge_id.as_deref(), Some(TEST_CIDV1));
+        assert_eq!(
+            row.principal_id.as_deref(),
+            Some(grant.granted_by_principal_id.as_str())
+        );
+        assert_eq!(
+            row.proof_binding_id.as_deref(),
+            Some(grant.proof_binding_id.as_str())
+        );
+        assert_eq!(serde_json::from_str::<Value>(&row.reason).unwrap(), request);
+        assert!(row.signature.is_some() && row.signer_did.is_some());
+        assert_eq!(
+            serde_json::to_value(
+                crate::auth::sign_audit_event(home.dir.path(), row.clone()).unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(row).unwrap()
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(home
+        .registry
+        .registration_for_uri("elastos://example/*")
+        .await
+        .is_none());
 }
