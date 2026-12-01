@@ -4,10 +4,14 @@
 # component. Any drift between the committed sources and the committed
 # artifact fails the check.
 #
-# Usage: scripts/check-bus-v2-fixture-drift.sh
+# The wasm bytes depend on the producing Rust toolchain build, so the byte
+# comparison only runs when the local rustc matches the toolchain recorded in
+# the fixture's built-by.txt. A different toolchain fails closed with the
+# honest reason instead of reporting a source drift that does not exist.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RUSTC_BIN="${RUSTC_BIN:-rustc}"
 FIXTURE="$ROOT/elastos/tests/fixtures/components/bus-v2"
 
 [[ -f "$FIXTURE/capsule.json" ]] || { echo "missing $FIXTURE/capsule.json" >&2; exit 1; }
@@ -29,6 +33,30 @@ PY
     echo "missing committed fixture component $FIXTURE/$ENTRYPOINT" >&2
     exit 1
 }
+
+# Toolchain identity gate. The record names the rustc build that produced the
+# committed component bytes; this check compares byte for byte only on that
+# toolchain.
+RECORDED_TOOLCHAIN="$(cat "$FIXTURE/built-by.txt" 2>/dev/null || true)"
+LOCAL_TOOLCHAIN="$("$RUSTC_BIN" --version --verbose 2>/dev/null || true)"
+if [[ -z "$RECORDED_TOOLCHAIN" ]]; then
+    echo "bus-v2 fixture: missing $FIXTURE/built-by.txt; the drift check refuses to guess which toolchain produced the committed component" >&2
+    exit 1
+fi
+if [[ "$LOCAL_TOOLCHAIN" != "$RECORDED_TOOLCHAIN" ]]; then
+    {
+        echo "bus-v2 fixture: the committed component was built by a different Rust toolchain, so this machine cannot compare the bytes byte for byte."
+        echo "recorded in built-by.txt:"
+        echo "$RECORDED_TOOLCHAIN"
+        echo "this machine (rustc --version --verbose):"
+        echo "$LOCAL_TOOLCHAIN"
+        echo "The wasm output depends on the producing toolchain build. Refresh the committed component and built-by.txt together on one toolchain:"
+        echo "  scripts/build-component-capsule.sh elastos/tests/fixtures/components/bus-v2"
+        echo "  rustc --version --verbose > elastos/tests/fixtures/components/bus-v2/built-by.txt"
+        echo "and run this check on that same toolchain. This is not a source-drift finding."
+    } >&2
+    exit 1
+fi
 
 SCRATCH="$(mktemp -d "$ROOT/elastos/tests/fixtures/components/.bus-v2-drift.XXXXXX")"
 trap 'rm -rf "$SCRATCH"' EXIT
