@@ -1125,6 +1125,46 @@ class CliFixtureTests(unittest.TestCase):
         self.assertIn(unittest.mock.call(36001, observer.signal.SIGKILL), groups.call_args_list)
         self.assertIn(unittest.mock.call(36001, observer.signal.SIGKILL), pids.call_args_list)
 
+    def test_cleanup_ends_provider_group_registered_while_host_was_alive(self):
+        class Host:
+            pid, returncode = 30000, 0
+            live = True
+            def poll(self):
+                return None if self.live else 0
+            def wait(self, timeout=None):
+                return 0
+        host = Host()
+        manager = observer.CliProcesses(self.root)
+        manager.processes = [host]
+        executable = self.root / "payload/kubo"
+        manager.roots[str(executable)] = {observer.digest(executable)}
+        identities = {30000: {"pid": 30000, "parent": 0, "group": 30000, "start": "macos:10:0"},
+                      31000: {"pid": 31000, "parent": 30000, "group": 31000, "start": "macos:11:0"},
+                      31001: {"pid": 31001, "parent": 31000, "group": 31000, "start": "macos:12:0"}}
+        rows = [{"pid": 31000, "parent": host.pid, "group": 31000, "command": "/proc/self/fd/9"},
+                {"pid": 31001, "parent": 31000, "group": 31000, "command": "helper"}]
+        def identity(pid):
+            return None if not host.live and pid == host.pid else identities.get(pid)
+        def killpg(group, sig):
+            if group == 31000 and sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["group"] != group]
+        def kill(pid, sig):
+            if sig == observer.signal.SIGKILL:
+                rows[:] = [row for row in rows if row["pid"] != pid]
+        with patch.object(observer, "cli_census", side_effect=lambda: [dict(row) for row in rows]), \
+             patch.object(observer, "cli_process_identity", side_effect=identity), \
+             patch.object(observer.os, "readlink", return_value=str(executable)), \
+             patch.object(observer.os, "killpg", side_effect=killpg) as groups, \
+             patch.object(observer.os, "kill", side_effect=kill) as pids, patch.object(observer.time, "sleep"):
+            manager.observe_providers(host.pid)
+            host.live = False
+            rows[0]["parent"] = 1
+            cleanup = manager.cleanup()
+        self.assertEqual(cleanup["errors"], [])
+        self.assertEqual(cleanup["remaining_pids"], [])
+        self.assertIn(unittest.mock.call(31000, observer.signal.SIGKILL), groups.call_args_list)
+        self.assertIn(unittest.mock.call(31000, observer.signal.SIGKILL), pids.call_args_list)
+
     def test_cleanup_does_not_signal_recycled_historic_process_groups(self):
         class Exited:
             pid, returncode = 30000, 0
@@ -1867,7 +1907,7 @@ class CliFixtureTests(unittest.TestCase):
     def test_initial_home_matches_signed_controller_live_generation_and_private_attach(self):
         home, directory, process, status, identities, executables, response = self.initial_home_fixture("http://[::1]:8090/home/")
         observer.cli_admit_home_support(self.root, self.manifest)
-        manager = SimpleNamespace(roots={})
+        manager = SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock())
         with patch.object(observer, "cli_process_identity", side_effect=identities.get), \
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
@@ -1876,6 +1916,7 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(proof["home_url"], "http://[::1]:8090/home/")
         self.assertEqual(proof["host"], identities[45002])
         self.assertEqual(proof["home_sha256"], observer.digest(directory / self.manifest["initial_home"]["entrypoint"]))
+        self.assertEqual(manager.observe_providers.call_args.args, (identities[45002]["pid"],))
         self.assertNotIn("attach_secret", json.dumps(proof))
         self.assertNotIn("private fixture token", json.dumps(proof))
 
@@ -2030,7 +2071,7 @@ class CliFixtureTests(unittest.TestCase):
             captured.append((argv, env, cwd, label))
             self.installed_metadata_fixture(home)
             return process
-        manager = SimpleNamespace(roots={}, spawn=spawn)
+        manager = SimpleNamespace(roots={}, spawn=spawn, observe_providers=unittest.mock.Mock())
         real_observe = observer.cli_observe_initial_home
         def observe(*args):
             with patch.object(observer, "lock_state", return_value="held"):

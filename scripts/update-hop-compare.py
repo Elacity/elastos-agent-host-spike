@@ -2506,7 +2506,7 @@ def cli_descendant_pids(rows, roots):
 class CliProcesses:
     def __init__(self, output):
         self.output, self.processes, self.streams, self.roots = output, [], [], {}
-
+        self.providers = {}
     def spawn(self, argv, env, cwd, label, umask=-1):
         """umask applies only in the child (Popen sets it after fork); the observer keeps its own."""
         stdout, stderr = ((self.output / (label + suffix)).open("wb") for suffix in (".stdout", ".stderr"))
@@ -2533,6 +2533,18 @@ class CliProcesses:
 
     def text(self, label, stream="stdout"):
         return (self.output / (label + "." + stream)).read_text(errors="replace")
+
+    def observe_providers(self, host_pid):
+        """Record the kernel identities of a live host's descendant processes so a later
+        cleanup still owns them after the host itself has already exited."""
+        if cli_process_identity(host_pid) is None:
+            return
+        rows = cli_census()
+        for row in rows:
+            if row["pid"] in cli_descendant_pids(rows, {host_pid}) and row["pid"] not in self.providers:
+                identity = cli_process_identity(row["pid"])
+                if identity is not None:
+                    self.providers[row["pid"]] = identity["start"]
 
     def cleanup(self):
         errors, owned = [], []
@@ -2564,6 +2576,14 @@ class CliProcesses:
                     need(digest(root) in self.roots[root], "cleanup executable hash differs")
                     verified_groups.add(row["group"])
                     verified_pids.add(row["pid"])
+                elif row["pid"] in self.providers:
+                    # The host exited before cleanup started, so ancestry can no longer
+                    # verify this pid; the recorded start-time identity still separates
+                    # the registered provider from an unrelated process on a reused pid.
+                    identity = cli_process_identity(row["pid"])
+                    if identity is not None and identity["start"] == self.providers[row["pid"]]:
+                        verified_groups.add(row["group"])
+                        verified_pids.add(row["pid"])
             owned_descendants = cli_descendant_pids(rows, live_groups | verified_pids)
             matches = []
             for row in rows:
@@ -3300,6 +3320,7 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     need(cli_process_identity(process.pid) == controller_identity and cli_process_identity(host_identity["pid"]) == host_identity
          and cli_private_json(coords_path) == coords and process.poll() is None, "Home generation changed during readiness proof")
     processes.roots[str(controller)] = {expected}
+    processes.observe_providers(host_identity["pid"])
     return {"status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home",
             "controller": controller_identity, "host": host_identity, "generation": generation,
             "controller_receipt_sha256": digest(receipt_path), "controller_sha256": expected,
