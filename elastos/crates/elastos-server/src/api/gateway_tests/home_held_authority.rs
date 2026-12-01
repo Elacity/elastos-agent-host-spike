@@ -1332,13 +1332,6 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/provider_install.rs",
-        "sign_decision",
-        "load_existing_did",
-        1,
-        mark("home-own", "provider install approval", "Home", "Home signs the provider install approval with this device key"),
-    ),
-    row(
-        "elastos-server/src/provider_install.rs",
         "verify_approval",
         "load_existing_did",
         1,
@@ -1350,6 +1343,13 @@ fn rows() -> Vec<HeldRow> {
         "load_or_create_device_key",
         1,
         mark("home-own", "provider-host DID", "provider host", "this is the host's Carrier identity, the same `derive_did` the Home server already owns. The raw key is not copied into a child config."),
+    ),
+    row(
+        "elastos-server/src/provider_install.rs",
+        "sign_decision",
+        "load_existing_did",
+        1,
+        mark("home-own", "provider install decision signature", "Home owner", "Home signs the owner's CID-bound approval or denial with its device key. Inbox requires a human admin passkey context before signing; approval is saved only after request-bound owner passkey step-up is consumed. Denial requires the admin context."),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",

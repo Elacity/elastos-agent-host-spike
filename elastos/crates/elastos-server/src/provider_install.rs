@@ -15,6 +15,9 @@ pub(crate) const MAX_BYTES: usize = 256 * 1024;
 const MAX_PENDING: usize = 64;
 #[cfg(unix)]
 const MAX_GRANTS: usize = 128;
+const MAX_OPERATIONS: usize = 16_384;
+#[cfg(unix)]
+const APPROVAL_FIELD_RESERVE_BYTES: usize = 512;
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub(crate) const APPROVE: &str = "provider.install.approve";
 
@@ -86,6 +89,54 @@ pub(crate) fn validate_store(store: &Store) -> anyhow::Result<()> {
     );
     Ok(())
 }
+// Reserve every pending card's fully approved shape, so approval order cannot
+// consume another card's headroom. Use the same pretty serializer as custody.
+#[cfg(unix)]
+fn validate_approval_capacity(store: &mut Store) -> anyhow::Result<()> {
+    let pending = std::mem::take(&mut store.pending);
+    for (cid, request) in &pending {
+        // Runtime-minted person/session ids fit 69 bytes; passkey proof ids
+        // include an RP id capped at 253 bytes (auth.rs). 512 control bytes
+        // conservatively cover each field, including worst-case JSON escaping.
+        let identity = "\0".repeat(APPROVAL_FIELD_RESERVE_BYTES);
+        let event = elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(),
+            event_id: format!("audit:{}", "f".repeat(32)),
+            event_type: "provider.install.approved".into(),
+            principal_id: Some(identity.clone()),
+            proof_binding_id: Some(identity.clone()),
+            session_id: Some(identity.clone()),
+            challenge_id: Some(cid.clone()),
+            capsule_id: Some("elastos://inbox".into()),
+            result: "approved".into(),
+            reason: serde_json::to_string(request)?,
+            occurred_at: u64::MAX,
+            // Ed25519 did:key and base64 signature fit within these bounds.
+            signer_did: Some(identity.clone()),
+            signature: Some(identity.clone()),
+        };
+        store.grants.insert(
+            cid.clone(),
+            Grant {
+                request: request.clone(),
+                granted_by_principal_id: identity.clone(),
+                proof_binding_id: identity,
+                granted_at: u64::MAX,
+                signed_approval: Some(event),
+            },
+        );
+    }
+    let result = validate_store(store);
+    for cid in pending.keys() {
+        store.grants.remove(cid);
+    }
+    store.pending = pending;
+    result
+}
+#[cfg(not(unix))]
+fn validate_approval_capacity(_: &mut Store) -> anyhow::Result<()> {
+    anyhow::bail!("provider install custody is unsupported")
+}
 #[cfg(not(unix))]
 pub(crate) fn validate_store(_: &Store) -> anyhow::Result<()> {
     anyhow::bail!("provider install custody is unsupported")
@@ -96,9 +147,12 @@ pub(crate) fn with_store<T>(_: &Path, _: bool, _: impl FnOnce(&mut Store) -> any
 #[rustfmt::skip]
 fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
     let authority = surface.authority.as_ref().context("provider authority missing")?;
+    let scheme = surface.provider_scheme()?;
+    anyhow::ensure!(authority.capabilities.iter().map(|c| c.operations.len()).sum::<usize>() <= MAX_OPERATIONS,
+        "provider {} install operations exceed MAX_OPERATIONS ({MAX_OPERATIONS})", scheme);
     let sorted = |mut values: Vec<String>| { values.sort(); values.dedup(); values };
     let request = InstallRequest {
-        bundle_cid: cid.into(), publisher_did: publisher.into(), scheme: surface.provider_scheme()?.into(),
+        bundle_cid: cid.into(), publisher_did: publisher.into(), scheme: scheme.into(),
         operations: sorted(authority.capabilities.iter().flat_map(|c| c.operations.clone()).collect()),
         asks: sorted(surface.needs.iter().map(|ask| format!("{} ({})", ask.resource, sorted(ask.actions.iter().map(|a| a.as_str().into()).collect()).join(", "))).collect()),
         rights: sorted(authority.rights.iter().map(|r| r.id.clone()).collect()),
@@ -110,12 +164,14 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
 #[rustfmt::skip]
 pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let request = install_request_from_surface(cid, publisher, surface)?;
+    let scheme = request.scheme.clone();
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
+        validate_approval_capacity(store).with_context(|| format!("provider {} ({cid}) exceeds install approval store limit (MAX_BYTES)", scheme))?;
         Ok((persist()?, true))
     })
 }
@@ -179,6 +235,71 @@ mod tests {
             asks: vec![],
             rights: vec![],
         }
+    }
+    fn surface() -> BundleAuthoritySurface {
+        BundleAuthoritySurface {
+            provides: Some("elastos://example/*".into()),
+            needs: vec![],
+            authority: Some(serde_json::from_value(serde_json::json!({
+                "reason":"Serve the fixture", "capabilities":[{"resource":"elastos://example/*", "actions":["read"], "operations":["get"]}],
+                "audit_events":["example.read"]
+            })).unwrap()),
+        }
+    }
+    #[test]
+    fn provider_install_stage_reserves_existing_grants_and_all_pending_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut large = request();
+        large.operations = vec!["x".repeat(230_000)];
+        with_store(dir.path(), true, |store| {
+            store.grants.insert(
+                "existing".into(),
+                Grant {
+                    request: large,
+                    granted_by_principal_id: "owner".into(),
+                    proof_binding_id: "proof".into(),
+                    granted_at: 1,
+                    signed_approval: None,
+                },
+            );
+            Ok(((), true))
+        })
+        .unwrap();
+        // Both pending cards fit on disk, but their complete approvals do not.
+        record_staged_provider(dir.path(), "first", "did:key:publisher", &surface()).unwrap();
+        let before = fs::read(path(dir.path())).unwrap();
+        let error = stage_provider(
+            dir.path(),
+            "second",
+            "did:key:publisher",
+            &surface(),
+            || -> anyhow::Result<()> {
+                panic!("an unapprovable provider reached bundle persistence")
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "provider example (second) exceeds install approval store limit (MAX_BYTES)"
+            ),
+            "{error}"
+        );
+        assert_eq!(fs::read(path(dir.path())).unwrap(), before);
+        assert_eq!(pending(dir.path()).unwrap().len(), 1);
+    }
+    #[test]
+    fn provider_install_capacity_preflight_preserves_pending_store() {
+        let mut store = empty();
+        store.pending.insert("test-cid".into(), request());
+        let before = serde_json::to_vec_pretty(&store).unwrap();
+        validate_approval_capacity(&mut store).unwrap();
+        assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
+        for n in 0..20 {
+            store.pending.insert(format!("cid-{n}"), request());
+        }
+        let before = serde_json::to_vec_pretty(&store).unwrap();
+        assert!(validate_approval_capacity(&mut store).is_err());
+        assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
     }
     #[test]
     fn provider_install_serializes_pending_to_grant_transactions() {

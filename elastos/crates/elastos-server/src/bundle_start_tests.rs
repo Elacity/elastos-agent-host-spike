@@ -650,6 +650,108 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
     );
 }
 
+/// KT3 c. The built Bus v2 fixture goes through both resident paths. As an
+/// unsigned dev-mode folder start it runs and stops cleanly; as a signed
+/// bundle it is admitted by its manifest and its CID start is then refused
+/// by the one named refusal of a resident.
+#[tokio::test]
+async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_install() {
+    let publisher = key(44);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v2");
+
+    // The resident path: dev mode admits the unsigned folder, the guest
+    // drains its event stream, and a user stop ends it cleanly.
+    home.admit(&[&publisher], true).await;
+    let handle = home
+        .runtime
+        .run_local(&folder, Vec::new())
+        .await
+        .expect("the built v2 fixture starts from its folder");
+    let running = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                if entry.status == crate::runtime::CAPSULE_RUNNING {
+                    return entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fixture resident stays up");
+    assert_eq!(running.session_id, handle.id.as_str());
+
+    // The guest's hostcall sweep exercises the authority path: its capability
+    // ask reaches the bridge while the resident runs unsealed under its asks.
+    // Wait for that record before stopping, so the ordering is deterministic,
+    // then hold every recorded call to the ceiling the manifest declares.
+    let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let calls = home.calls();
+            if !calls.is_empty() {
+                break calls;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the guest's capability ask reaches the bridge");
+    for (_, _, ceiling) in &recorded {
+        assert_eq!(
+            ceiling.clone(),
+            Some(vec![
+                "elastos://conformance/bus-v2-fixture [read]".to_string()
+            ])
+        );
+    }
+
+    let ended = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+
+    // The signed install path: a trusted signer stages the manifest and the
+    // component alone (the fixture folder also carries the guest sources, and
+    // the walk budget counts every file it holds), the walk admits its
+    // manifest as a program, and the CID start is refused by name because a
+    // resident starts from Home, not from a CID.
+    home.trust(&[&publisher]).await;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let install = tempfile::tempdir().unwrap();
+    fs::copy(
+        folder.join("capsule.json"),
+        install.path().join("capsule.json"),
+    )
+    .unwrap();
+    fs::copy(
+        folder.join("bus-v2-conformance.component.wasm"),
+        install.path().join("bus-v2-conformance.component.wasm"),
+    )
+    .unwrap();
+    let walked = walk(install.path(), BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
+    let cid = home.stage(install.path(), &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_start_failed");
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
+    assert_eq!(
+        home.calls().len(),
+        recorded.len(),
+        "the refusal starts no resident, so the bridge sees nothing new"
+    );
+}
+
 /// KT3 b. A v2 component whose WIT hash is wrong, missing or upper case is
 /// refused where that rule lives, `manifest.validate()`, which the walk of a
 /// start by CID runs: by the walk's existing code and the manifest's own
@@ -6327,4 +6429,81 @@ int main(void) {
         let registry = Arc::new(ProviderRegistry::new());
         refused(&home, &registry, &cid, "provider_scheme_interner_full").await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_unapprovable_10800_operations_by_name() {
+    let publisher = key(129);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let operations: Vec<String> = (0..10_800)
+        .map(|n| {
+            String::from_utf8(vec![
+                alphabet[n / 1296],
+                alphabet[n / 36 % 36],
+                alphabet[n % 36],
+            ])
+            .unwrap()
+        })
+        .collect();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(operations);
+    let source = home.bundle(
+        "unapprovable-card",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("unapprovable.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("provider example"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("install approval store limit (MAX_BYTES)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_names_operation_count_limit() {
+    let publisher = key(130);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(vec!["get"; 16_385]);
+    let source = home.bundle(
+        "too-many-operations",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("operations.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("provider example install operations exceed MAX_OPERATIONS (16384)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
 }
