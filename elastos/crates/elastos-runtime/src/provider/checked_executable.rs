@@ -382,8 +382,10 @@ impl CheckedExecutable {
         if hash.finalize().as_slice() != self.digest {
             return Err("provider executable differs from verified release checksum".into());
         }
+        // A bundle names its Home. Copy that executable even when the slot is
+        // already executable, so a same-uid chmod cannot fexecve the live inode.
         #[cfg(target_os = "linux")]
-        if opened.mode() & 0o100 != 0 {
+        if self.home_data_dir.is_none() && opened.mode() & 0o100 != 0 {
             return Self::linux_prepared(file, None, None);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -778,6 +780,35 @@ mod readonly_linux_tests {
         assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o444);
         drop(prepared);
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn executable_staged_slot_still_uses_the_private_copy() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(&slot, bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .verify_at_spawn()
+            .unwrap();
+        assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
+        assert!(
+            prepared._private_dir.is_some(),
+            "an executable slot skipped the private copy"
+        );
+        assert!(prepared._liveness_lock.is_some());
+        assert_ne!(
+            prepared.file.metadata().unwrap().ino(),
+            slot.metadata().unwrap().ino(),
+            "a chmodded slot was executed in place"
+        );
+        assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o755);
     }
 
     #[test]
