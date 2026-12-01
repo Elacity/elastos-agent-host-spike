@@ -87,6 +87,10 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
             (false, "Opaque origin check only"),
         ),
         (
+            "require_grant_proof_binding_owner",
+            (false, "Mint-side grant binding ownership check"),
+        ),
+        (
             "require_exact_home_browser_origin",
             (false, "Same-origin check only"),
         ),
