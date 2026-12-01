@@ -179,8 +179,9 @@ pub async fn run_bundle(cid: &str) -> anyhow::Result<()> {
             let exit_watch = session.exit_watch();
             tokio::select! {
                 signal = tokio::signal::ctrl_c() => {
-                    signal?;
+                    let received = signal;
                     session.shutdown(&runtime).await;
+                    received?;
                 }
                 exit = elastos_server::provider_install::provider_run_ended(exit_watch) => {
                     session.shutdown(&runtime).await;

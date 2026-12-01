@@ -1344,6 +1344,22 @@ mod startup_wiring_tests {
         assert!(!text.contains("provider_scheme_interner_full"), "{text}");
     }
 
+    #[test]
+    fn run_bundle_reaps_before_a_ctrl_c_error_returns() {
+        let body = source_fn(include_str!("run_cmd.rs"), "pub async fn run_bundle");
+        let ctrl = body.find("tokio::signal::ctrl_c()").expect("ctrl_c");
+        let arm = &body[ctrl..];
+        let shutdown = arm.find("session.shutdown").expect("shutdown");
+        assert!(
+            !arm[..shutdown].contains("signal?"),
+            "ctrl_c error drops the host lock before the provider is reaped"
+        );
+        assert!(
+            arm[shutdown..].contains("received?"),
+            "the ctrl_c error still returns after the provider is shut down"
+        );
+    }
+
     fn source_fn<'a>(text: &'a str, signature: &str) -> &'a str {
         let start = text
             .find(signature)
