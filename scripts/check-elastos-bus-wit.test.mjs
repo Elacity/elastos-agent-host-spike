@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { extractTable } from "./check-elastos-bus-wit.mjs";
+
+// The nine-interface authority table the v2 WIT world and both Rust
+// allowlists (componentize tool and runtime admission) must carry.
+const v2AuthorityTable = [
+  "elastos:bus/types@2.0.0",
+  "elastos:bus/runtime@2.0.0",
+  "elastos:bus/identity@2.0.0",
+  "elastos:bus/capabilities@2.0.0",
+  "elastos:bus/providers@2.0.0",
+  "elastos:bus/clock@2.0.0",
+  "elastos:bus/random@2.0.0",
+  "elastos:bus/ui@2.0.0",
+  "elastos:bus/credentials@2.0.0",
+].sort();
+
+const rustTableSource = (entries) => `
+const ALLOWED_BUS_V2_INTERFACES: &[&str] = &[
+${entries.map((entry) => `    "${entry}",`).join("\n")}
+];
+`;
+
+test("extractTable reads every literal in the allowlist slice", () => {
+  const source = rustTableSource(v2AuthorityTable);
+  assert.deepEqual(extractTable(source, "ALLOWED_BUS_V2_INTERFACES"), v2AuthorityTable);
+});
+
+test("extractTable surfaces a planted foreign authority instead of skipping it", () => {
+  // Both shapes below were silently dropped by the earlier pre-filter, so a
+  // smuggled entry left the comparison untouched and the gate stayed green.
+  const planted = rustTableSource([
+    ...v2AuthorityTable,
+    "wasi:filesystem/types@0.2.0",
+    "elastos:bus/runtime@1.0.0",
+  ]);
+  const extracted = extractTable(planted, "ALLOWED_BUS_V2_INTERFACES");
+  assert.ok(
+    extracted.includes("wasi:filesystem/types@0.2.0"),
+    "a WASI authority must reach the comparison",
+  );
+  assert.ok(
+    extracted.includes("elastos:bus/runtime@1.0.0"),
+    "a v1 authority must reach the comparison",
+  );
+  assert.notDeepEqual(extracted, v2AuthorityTable);
+});
+
+test("extractTable refuses a table that is not a slice literal", () => {
+  assert.throws(
+    () => extractTable("const ALLOWED_BUS_V2_INTERFACES: Vec<String> = Vec::new();", "ALLOWED_BUS_V2_INTERFACES"),
+    /must be a slice literal/,
+  );
+});
+
+for (const tableName of ["ALLOWED_BUS_V2_INTERFACES", "ALLOWED_BUS_V2_IMPORTS"]) {
+  const valid = rustTableSource(v2AuthorityTable).replaceAll("ALLOWED_BUS_V2_INTERFACES", tableName);
+  const refuses = (source) => assert.throws(() => extractTable(source, tableName),
+    (error) => error.message.includes(tableName), `${tableName} must name the refused table`);
+
+  for (const entry of ["EXTRA", '""', 'concat!("wasi:", "filesystem/types@0.2.0")',
+    'r"wasi:filesystem/types@0.2.0"', 'b"wasi:filesystem/types@0.2.0"',
+    '"wasi:filesystem/types@0.2.0".trim()', "42", '"bad\\q"']) {
+    test(`${tableName} refuses planted entry ${entry}`, () => {
+      const planted = `const EXTRA: &str = "wasi:filesystem/types@0.2.0";\n${valid}`
+        .replace("];", `    ${entry},\n];`);
+      refuses(planted);
+      assert.deepEqual(extractTable(valid, tableName), v2AuthorityTable);
+    });
+  }
+
+  const malformed = {
+    "non-literal binding followed by unrelated slice": valid.replace("= &[", "= OTHER;\nconst UNRELATED: &[&str] = &["),
+    "unexpected type": valid.replace(": &[&str]", ": Vec<&str>"),
+    "missing terminator": valid.replace("];", "]"),
+    "missing closing bracket": valid.replace("];", ";"),
+    "missing comma": valid.replace('",', '"'),
+    "empty entry": valid.replace("= &[", "= &[,"),
+    "extra comma": valid.replace("];", ",];"),
+    "unparsed tail": valid.replace("];", "] EXTRA;"),
+    "duplicate binding": valid + valid,
+    "prefix name only": valid.replaceAll(tableName, `${tableName}_OTHER`),
+  };
+  for (const [shape, planted] of Object.entries(malformed)) {
+    test(`${tableName} refuses ${shape}`, () => {
+      refuses(planted);
+      assert.deepEqual(extractTable(valid, tableName), v2AuthorityTable);
+    });
+  }
+
+  test(`${tableName} permits line comments and a final entry without a comma`, () => {
+    const source = valid.replace("= &[", '= &[ // "comment is not an entry",\n')
+      .replace(/,\n\];/, " // final entry\n];");
+    assert.deepEqual(extractTable(source, tableName), v2AuthorityTable);
+  });
+}

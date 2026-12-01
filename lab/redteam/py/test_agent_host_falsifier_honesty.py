@@ -11,7 +11,8 @@ run cargo and it does not apply a mutation to the repository. It checks:
   order on the updated text, the way falsify.py's Mutation applies them;
 - capsule.json declares asks: each ask is a resource and Runtime actions.
 - capsule.json has a closed schema, and each resource stays in the allowed
-  localhost scope.
+  localhost scope, names the exact plan submit operation, or names one of the
+  pinned model resources exactly.
 
 Whether a named test exists is task 004's check. This probe does not lex
 Rust and does not walk falsify.py's AST.
@@ -38,6 +39,7 @@ Run: python3 -I -m unittest discover -s lab/redteam/py
 import collections
 import copy
 import functools
+import hashlib
 import io
 import json
 import re
@@ -64,6 +66,21 @@ FIELDS = (("id", str), ("title", str), ("command", str), ("expect", str),
 ASK_FILE = "capsule.json"
 PLAN_SUBMIT_RESOURCE = "elastos://inspect/submit_agent_plan"
 ASK_ACTIONS = ("read", "write", "execute", "message", "delete", "admin")
+# The model asks name the one pinned model provider. The guest derives the
+# same digest from the same model id (hex_digest(&sha256(b"model:openrouter"))),
+# so the schema pins the digest, not a looser shape.
+PINNED_MODEL_DIGEST = hashlib.sha256(b"model:openrouter").hexdigest()
+MODEL_RUN_CREATE_RESOURCE = (
+    f"elastos://model/offers/sha256/{PINNED_MODEL_DIGEST}/runs")
+# Each pinned model resource, the only actions it may carry, and the reason
+# that names the widened ask.
+MODEL_ASK_ACTIONS = {
+    "elastos://model/offers": (("read",), "model offers ask requires read only"),
+    MODEL_RUN_CREATE_RESOURCE: (
+        ("execute",), "model run create ask requires execute only"),
+    "elastos://model/runs/sha256/*": (
+        ("read",), "model runs ask requires read only"),
+}
 CAPSULE_SCHEMA = "elastos.capsule/v1"
 MANIFEST_KEYS = set("schema name version description author role agent type runtime_abi bus_contract wit_world_sha256 execution projections entrypoint asks resources".split())
 MANIFEST_ACTIONS = set(ASK_ACTIONS)
@@ -236,8 +253,10 @@ def asks_problems(read):
 
     The capsule has only its declared manifest fields and schema. ``asks`` is
     a non-empty list of closed resource/action entries. Resources stay under
-    the principal's localhost area or name the exact plan submit operation.
-    Actions are Runtime ask actions.
+    the principal's localhost area, name the exact plan submit operation, or
+    name one of the pinned model resources exactly (the offers list, the
+    pinned model's run create, the run list). Actions are Runtime ask
+    actions, and a pinned model ask carries exactly its pinned actions.
     """
     def problem(entry, reason):
         return Problem("asks", entry, ASK_FILE, reason)
@@ -290,9 +309,12 @@ def ask_reason(ask):
     resource = ask["resource"]
     if not isinstance(resource, str) or not resource:
         return f"resource {resource!r} is not a non-empty string"
-    if resource != PLAN_SUBMIT_RESOURCE and not resource.startswith("localhost://"):
-        return "resource is not a localhost ask"
-    if resource != PLAN_SUBMIT_RESOURCE:
+    model_ask = MODEL_ASK_ACTIONS.get(resource)
+    if resource != PLAN_SUBMIT_RESOURCE and model_ask is None:
+        if resource.startswith("elastos://model/"):
+            return "model ask is not a pinned model resource"
+        if not resource.startswith("localhost://"):
+            return "resource is not a localhost ask"
         boundary = manifest_resource_reason(resource)
         if boundary is not None:
             return boundary
@@ -310,6 +332,8 @@ def ask_reason(ask):
         seen.add(action)
     if resource == PLAN_SUBMIT_RESOURCE and actions != ["write"]:
         return "plan submit ask requires write only"
+    if model_ask is not None and actions != list(model_ask[0]):
+        return model_ask[1]
     return None
 
 
@@ -757,6 +781,22 @@ class ProbeControls(unittest.TestCase):
             encoded({"asks": [{"resource": "Models/", "actions": ["read"]}]}),
             problem("ask 0", "resource is not a localhost ask"))
         self.assertEqual(
+            encoded({"asks": [{"resource": "elastos://model/runs", "actions": ["read"]}]}),
+            problem("ask 0", "model ask is not a pinned model resource"))
+        self.assertEqual(
+            encoded({"asks": [{"resource": "elastos://model/offers", "actions": ["execute"]}]}),
+            problem("ask 0", "model offers ask requires read only"))
+        self.assertEqual(
+            encoded({"asks": [{"resource": "elastos://model/runs/sha256/*",
+                                "actions": ["read", "execute"]}]}),
+            problem("ask 0", "model runs ask requires read only"))
+        self.assertEqual(
+            encoded({"asks": [{"resource": MODEL_RUN_CREATE_RESOURCE, "actions": ["read"]}]}),
+            problem("ask 0", "model run create ask requires execute only"))
+        self.assertEqual(
+            encoded({"asks": [{"resource": "elastos://model/offers", "actions": ["read"]}]}),
+            [])
+        self.assertEqual(
             encoded({"asks": [{"resource": "localhost://Users/self/Public/a/"}]}),
             problem("ask 0", "actions is missing"))
         self.assertEqual(
@@ -937,6 +977,22 @@ class ProbeControls(unittest.TestCase):
             ("a resource outside localhost",
              asks({"asks": [{"resource": "Models/", "actions": ["read"]}]}),
              ask("ask 0", "resource is not a localhost ask")),
+            ("a model ask off the pinned resources",
+             asks({"asks": [{"resource": "elastos://model/offers/sha256/x/runs",
+                             "actions": ["execute"]}]}),
+             ask("ask 0", "model ask is not a pinned model resource")),
+            ("a widened model offers ask",
+             asks({"asks": [{"resource": "elastos://model/offers",
+                             "actions": ["read", "execute"]}]}),
+             ask("ask 0", "model offers ask requires read only")),
+            ("a widened model runs ask",
+             asks({"asks": [{"resource": "elastos://model/runs/sha256/*",
+                             "actions": ["read", "delete"]}]}),
+             ask("ask 0", "model runs ask requires read only")),
+            ("a widened model run create ask",
+             asks({"asks": [{"resource": MODEL_RUN_CREATE_RESOURCE,
+                             "actions": ["execute", "read"]}]}),
+             ask("ask 0", "model run create ask requires execute only")),
             ("actions is missing", asks({"asks": [{"resource": "localhost://Users/self/Public/a/"}]}),
              ask("ask 0", "actions is missing")),
             ("an unknown action",

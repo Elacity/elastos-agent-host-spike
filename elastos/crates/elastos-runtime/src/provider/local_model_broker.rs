@@ -441,6 +441,11 @@ for _ in range(2):
 
     #[tokio::test]
     async fn excess_provider_connections_are_closed_without_new_tasks() {
+        // Bounds a hang only. The 1 s close bound below is also the "no new
+        // task" check: a forwarded excess connection stays open for at least
+        // HEADER_TIMEOUT before the broker closes it, while a rejected one is
+        // dropped at accept and closes immediately.
+        const HANG_GUARD: Duration = Duration::from_secs(30);
         let dir = tempfile::tempdir().unwrap();
         let broker = dir.path().join("broker.sock");
         let task = start(
@@ -452,14 +457,22 @@ for _ in range(2):
         .unwrap();
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS {
-            held.push(UnixStream::connect(&broker).await.unwrap());
+            held.push(
+                tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
+                    .await
+                    .expect("held connection connect timed out")
+                    .unwrap(),
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut excess = UnixStream::connect(&broker).await.unwrap();
+        let mut excess = tokio::time::timeout(HANG_GUARD, UnixStream::connect(&broker))
+            .await
+            .expect("excess connection connect timed out")
+            .unwrap();
         let mut response = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), excess.read_to_end(&mut response))
             .await
-            .unwrap()
+            .expect("excess connection close timed out")
             .unwrap();
         assert!(response.is_empty());
         task.abort();
