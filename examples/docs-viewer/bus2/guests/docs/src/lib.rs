@@ -185,6 +185,8 @@ struct Room {
     t: usize,
     sc: usize,
     tc: usize,
+    /// A text was refused, even if a smaller note still fits.
+    text_exhausted: bool,
     /// A limit whose note did not fit inside the block that passed it.
     pending: Vec<(&'static str, usize)>,
 }
@@ -219,6 +221,7 @@ impl Room {
             let stop =
                 self.s >= self.sc || left > 1 && self.s + 1 >= self.sc || self.t + len > self.tc;
             if stop {
+                self.text_exhausted |= self.t + len > self.tc;
                 if let Some(note) = self.mark(left, "spans") {
                     out.push(note);
                 }
@@ -273,9 +276,12 @@ impl Room {
                 Some(spans) => {
                     out.push(Item::Spans(spans));
                     self.i += 1;
+                    if self.text_exhausted {
+                        break;
+                    }
                 }
                 None => {
-                    // The span budget is already full. The list still names
+                    // The span or text budget is full. The list still names
                     // its own limit, and it is not drawn empty.
                     self.remember("items", left);
                     break;
@@ -294,6 +300,7 @@ impl Room {
 
     fn take_text(&mut self, len: usize) -> bool {
         if self.t + len > self.tc {
+            self.text_exhausted = true;
             return false;
         }
         self.t += len;
@@ -311,7 +318,12 @@ impl Room {
                 let mut out = Vec::new();
                 for part in parts {
                     match self.kept_spans(part) {
-                        Some(part) => out.push(part),
+                        Some(part) => {
+                            out.push(part);
+                            if self.text_exhausted {
+                                break;
+                            }
+                        }
                         None => {
                             return if out.is_empty() {
                                 None
@@ -382,6 +394,39 @@ fn block_items(block: &UiBlock) -> usize {
     }
 }
 
+fn spans_bytes(spans: &[UiSpan]) -> usize {
+    spans.iter().map(span_len).sum()
+}
+
+fn nested_bytes(block: &Nested) -> usize {
+    match block {
+        Nested::Heading((_, spans)) | Nested::Paragraph(spans) => spans_bytes(spans),
+        Nested::Quote(parts) | Nested::List((_, parts)) => {
+            parts.iter().map(|p| spans_bytes(p)).sum()
+        }
+        Nested::CodeBlock(text) => text.len(),
+        Nested::Image(image) => image.alt.len(),
+        Nested::Rule => 0,
+    }
+}
+
+fn block_bytes(block: &UiBlock) -> usize {
+    match block {
+        UiBlock::Heading((_, spans)) | UiBlock::Paragraph(spans) => spans_bytes(spans),
+        UiBlock::Quote(parts) => parts.iter().map(|p| spans_bytes(p)).sum(),
+        UiBlock::List((_, items)) => items
+            .iter()
+            .map(|item| match item {
+                Item::Spans(spans) => spans_bytes(spans),
+                Item::Blocks(blocks) => blocks.iter().map(nested_bytes).sum(),
+            })
+            .sum(),
+        UiBlock::CodeBlock(text) => text.len(),
+        UiBlock::Image(image) => image.alt.len(),
+        UiBlock::Rule => 0,
+    }
+}
+
 /// A note that did not fit inside its block. It uses a span reserved up front,
 /// so the frame stays inside the span cap, and it is never an empty list.
 /// `limit` caps the frame: a caller that still has blocks to draw keeps one
@@ -391,7 +436,12 @@ fn push_pending(out: &mut Vec<UiBlock>, room: &mut Room, limit: usize) {
         if out.len() >= limit {
             break;
         }
-        out.push(paragraph(&format!("… {left} more {kind} are not shown")));
+        let note = format!("… {left} more {kind} are not shown");
+        if room.t + note.len() > MAX_DOCUMENT_BYTES {
+            break;
+        }
+        room.t += note.len();
+        out.push(paragraph(&note));
     }
 }
 
@@ -403,9 +453,14 @@ fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
     let many = blocks.len() > MAX_NODES;
     let span_total: usize = blocks.iter().map(|(block, _)| block_spans(block)).sum();
     let item_total: usize = blocks.iter().map(|(block, _)| block_items(block)).sum();
+    let text_total: usize = blocks
+        .iter()
+        .map(|(block, extra)| block_bytes(block) + extra)
+        .sum();
     let mut reserve = usize::from(many)
         + usize::from(span_total > MAX_SPANS)
-        + usize::from(item_total > MAX_ITEMS);
+        + usize::from(item_total > MAX_ITEMS)
+        + usize::from(text_total > MAX_DOCUMENT_BYTES);
     if reserve >= MAX_SPANS {
         reserve = MAX_SPANS - 1;
     }
@@ -415,6 +470,7 @@ fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
         t: 0,
         sc: MAX_SPANS - reserve,
         tc: MAX_DOCUMENT_BYTES.saturating_sub(reserve * TEXT_RESERVE),
+        text_exhausted: false,
         pending: Vec::new(),
     };
     let total = blocks.len();
@@ -440,6 +496,9 @@ fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
                     break;
                 }
                 push_pending(&mut out, &mut room, pending_limit);
+                if room.text_exhausted {
+                    break;
+                }
                 if room.s >= room.sc || out.len() >= MAX_NODES {
                     let rest = left.saturating_sub(1);
                     if rest > 0 && out.len() < MAX_NODES {
@@ -448,6 +507,9 @@ fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
                     break;
                 }
             }
+        }
+        if room.text_exhausted {
+            break;
         }
     }
     if out.is_empty() {
@@ -589,6 +651,80 @@ mod tests {
                 .map(|_| Item::Spans(vec![UiSpan::Plain("item".to_string())]))
                 .collect(),
         ))
+    }
+
+    #[test]
+    fn text_budget_stops_with_one_note_before_other_caps() {
+        // Fill the host budget, leave room for an inline note, exactly fill
+        // the reserved content budget, or leave too little room for a note.
+        for tail in [
+            MAX_DOCUMENT_BYTES % MAX_TEXT_BYTES,
+            0,
+            MAX_DOCUMENT_BYTES % MAX_TEXT_BYTES - TEXT_RESERVE,
+            MAX_DOCUMENT_BYTES % MAX_TEXT_BYTES - TEXT_RESERVE - 4,
+        ] {
+            for shape in ["paragraphs", "quote", "list"] {
+                let mut parts = vec![
+                    vec![UiSpan::Plain("x".repeat(MAX_TEXT_BYTES))];
+                    MAX_DOCUMENT_BYTES / MAX_TEXT_BYTES
+                ];
+                if tail > 0 {
+                    parts.push(vec![UiSpan::Plain("x".repeat(tail))]);
+                }
+                parts.extend(vec![vec![UiSpan::Plain("x".repeat(MAX_TEXT_BYTES))]; 3]);
+                let blocks: Vec<_> = match shape {
+                    "quote" => vec![(UiBlock::Quote(parts), 0)],
+                    "list" => vec![(
+                        UiBlock::List((false, parts.into_iter().map(Item::Spans).collect())),
+                        0,
+                    )],
+                    _ => parts
+                        .into_iter()
+                        .map(|spans| (Paragraph(spans), 0))
+                        .collect(),
+                };
+                assert!(blocks.len() < MAX_NODES);
+                assert!(blocks.iter().map(|(b, _)| block_spans(b)).sum::<usize>() < MAX_SPANS);
+                assert!(blocks.iter().map(|(b, _)| block_items(b)).sum::<usize>() < MAX_ITEMS);
+                assert!(
+                    (MAX_DOCUMENT_BYTES / MAX_TEXT_BYTES + 3) * MAX_TEXT_BYTES + tail
+                        > MAX_DOCUMENT_BYTES
+                );
+
+                let frame = fit(blocks);
+                let mut text = String::new();
+                for block in frame {
+                    let parts = match block {
+                        Paragraph(spans) => vec![spans],
+                        UiBlock::Quote(parts) => parts,
+                        UiBlock::List((_, items)) => items
+                            .into_iter()
+                            .map(|item| match item {
+                                Item::Spans(spans) => spans,
+                                _ => panic!("expected spans"),
+                            })
+                            .collect(),
+                        _ => panic!("expected text"),
+                    };
+                    for span in parts.into_iter().flatten() {
+                        match span {
+                            UiSpan::Plain(part) => text.push_str(&part),
+                            _ => panic!("expected plain text"),
+                        }
+                    }
+                }
+                assert!(
+                    text.len() <= MAX_DOCUMENT_BYTES,
+                    "{shape}, tail {tail}: {} bytes",
+                    text.len()
+                );
+                assert_eq!(
+                    text.matches("are not shown").count(),
+                    1,
+                    "{shape}, tail {tail}"
+                );
+            }
+        }
     }
 
     /// The merge-round boundary: a 32-block document whose list pends its
