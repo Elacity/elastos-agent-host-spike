@@ -10111,6 +10111,9 @@ struct LibraryProcessCustodyDispatcher {
     /// Release contributions still to answer with the selected node's bound
     /// refusal instead of reaching the node.
     node_refusals: Arc<AtomicUsize>,
+    /// Refusals actually built and handed back to the runtime: an armed
+    /// refusal that failed before it was built is not counted.
+    built_refusals: Arc<AtomicUsize>,
 }
 
 impl LibraryProcessCustodyDispatcher {
@@ -10161,6 +10164,7 @@ impl LibraryProcessCustodyDispatcher {
                 .map_err(|error| ProviderError::Provider(error.to_string()))?,
         )
         .map_err(|error| ProviderError::Provider(error.to_string()))?;
+        self.built_refusals.fetch_add(1, Ordering::SeqCst);
         Ok(Some(json!({ "status": "ok", "data": data })))
     }
 
@@ -13340,6 +13344,7 @@ pub(crate) struct RuntimeCustodyProcessProviderFixture {
     nodes: Vec<(NodePublicKey, Arc<ProviderRegistry>)>,
     composition: RuntimeCustodyCompositionConfigFile,
     node_refusals: Arc<AtomicUsize>,
+    built_refusals: Arc<AtomicUsize>,
 }
 
 #[cfg(unix)]
@@ -13352,6 +13357,11 @@ impl RuntimeCustodyProcessProviderFixture {
     /// Refusals armed but not yet answered.
     pub(crate) fn unanswered_refusals(&self) -> usize {
         self.node_refusals.load(Ordering::SeqCst)
+    }
+
+    /// Refusals actually built and returned to the runtime.
+    pub(crate) fn built_refusals(&self) -> usize {
+        self.built_refusals.load(Ordering::SeqCst)
     }
 }
 
@@ -13487,6 +13497,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
         .collect::<Vec<_>>();
 
     let node_refusals = Arc::new(AtomicUsize::new(0));
+    let built_refusals = Arc::new(AtomicUsize::new(0));
     register_protect_provider(registry, &protect_binary)
         .await
         .unwrap();
@@ -13497,6 +13508,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
                 expected_issuer: runtime_issuer,
                 nodes: nodes.clone(),
                 node_refusals: node_refusals.clone(),
+                built_refusals: built_refusals.clone(),
             }),
         )
         .await
@@ -13512,6 +13524,7 @@ pub(crate) async fn register_runtime_custody_process_providers_for_test_registry
         nodes,
         composition,
         node_refusals,
+        built_refusals,
     }
 }
 
@@ -13533,6 +13546,7 @@ pub(crate) async fn attach_runtime_custody_process_providers_for_buyer_runtime(
                 expected_issuer: runtime_issuer,
                 nodes: fixture.nodes.clone(),
                 node_refusals: fixture.node_refusals.clone(),
+                built_refusals: fixture.built_refusals.clone(),
             }),
         )
         .await

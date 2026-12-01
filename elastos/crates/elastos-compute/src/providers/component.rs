@@ -2058,6 +2058,19 @@ impl Drop for ResumeOnDrop {
     }
 }
 
+/// Test-only: clears the `in_clock_sleep` probe when the sleep future is
+/// dropped. An epoch interrupt drops the future while it is suspended in the
+/// select, so the ordinary clear at the end of the sleep never runs.
+#[cfg(test)]
+struct SleepFlagGuard(Arc<AtomicBool>);
+
+#[cfg(test)]
+impl Drop for SleepFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn resume_guard(
     bucket: &Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
 ) -> ResumeOnDrop {
@@ -3256,7 +3269,7 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
         deadline_ms: u64,
     ) {
-        let (wait, cancel, stop, bucket, wake, sleeping) = accessor.with(|mut access| {
+        let (wait, cancel, stop, bucket, wake) = accessor.with(|mut access| {
             let bucket = access.get().fuel_bucket.clone();
             let wait = bucket
                 .as_ref()
@@ -3272,17 +3285,12 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
                 let _opened = charge_access(&mut access);
             }
             let state = access.get();
-            #[cfg(test)]
-            let sleeping = Some(state.in_clock_sleep.clone());
-            #[cfg(not(test))]
-            let sleeping: Option<Arc<AtomicBool>> = None;
             (
                 wait,
                 state.cancel_requested.clone(),
                 state.stop_requested.clone(),
                 bucket,
                 state.wake.clone(),
-                sleeping,
             )
         });
         if wait.is_zero() {
@@ -3300,9 +3308,12 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
         let host_wait = wait.max(V2_SLEEP_FLOOR);
         let notified = wake.notified();
         tokio::pin!(notified);
-        if let Some(flag) = &sleeping {
+        #[cfg(test)]
+        let _sleeping = accessor.with(|mut access| {
+            let flag = access.get().in_clock_sleep.clone();
             flag.store(true, Ordering::Release);
-        }
+            SleepFlagGuard(flag)
+        });
         let mut finished = false;
         if !cancel.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
             finished = tokio::select! {
@@ -3311,9 +3322,8 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
                 _ = tokio::time::sleep(host_wait) => true,
             };
         }
-        if let Some(flag) = &sleeping {
-            flag.store(false, Ordering::Release);
-        }
+        #[cfg(test)]
+        drop(_sleeping);
         #[cfg(test)]
         if finished {
             accessor.with(|mut access| {
@@ -9457,6 +9467,14 @@ mod tests {
         );
         assert!(source.contains("loop $burn"), "the burn was not patched");
         let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
+        let sleeping = {
+            let instances = provider.instances.read().await;
+            instances
+                .get(&handle.id)
+                .expect("the burner is loaded")
+                .in_clock_sleep
+                .clone()
+        };
         provider.start(&handle).await.expect("the burner starts");
         let ending = tokio::time::timeout(Duration::from_secs(1), v2_ending(&provider, &handle))
             .await
@@ -9464,6 +9482,10 @@ mod tests {
         assert!(
             ending.contains(ENDING_EPOCH_DEADLINE),
             "an unawaited sleep left the burn running: {ending}"
+        );
+        assert!(
+            !sleeping.load(Ordering::Acquire),
+            "an epoch interrupt leaves the clock-sleep probe set"
         );
     }
 

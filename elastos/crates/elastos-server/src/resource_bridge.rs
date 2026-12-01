@@ -636,17 +636,27 @@ fn plan_park_waiting_homes() -> &'static Mutex<HashMap<PathBuf, usize>> {
     WAITING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The park loop is inside its condition wait for this Home.
-#[cfg(unix)]
 #[cfg(test)]
-pub(crate) fn plan_park_is_waiting(home: &Path) -> bool {
-    plan_park_waiting_homes()
+static PLAN_PARK_WAITING_CV: Condvar = Condvar::new();
+
+/// Wait until the park loop is inside its condition wait for this Home. The
+/// limit only bounds a hang; the wait ends on the park itself.
+#[cfg(all(test, unix))]
+pub(crate) fn wait_for_plan_park(home: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let mut homes = plan_park_waiting_homes()
         .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(home)
-        .copied()
-        .unwrap_or(0)
-        > 0
+        .unwrap_or_else(|err| err.into_inner());
+    while homes.get(home).copied().unwrap_or(0) == 0 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        homes = PLAN_PARK_WAITING_CV
+            .wait_timeout(homes, remaining)
+            .unwrap_or_else(|err| err.into_inner())
+            .0;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -656,6 +666,7 @@ fn set_plan_park_waiting(home: &Path, waiting: bool) {
         .unwrap_or_else(|err| err.into_inner());
     if waiting {
         *homes.entry(home.to_path_buf()).or_insert(0) += 1;
+        PLAN_PARK_WAITING_CV.notify_all();
         return;
     }
     let left = homes.get(home).copied().unwrap_or(0).saturating_sub(1);
@@ -2602,11 +2613,15 @@ async fn dispatch_admitted_effect(
         }
     }
 
-    match bridge_ctx
-        .provider_registry
-        .send_raw(&dispatch.scheme, &dispatch.request)
-        .await
-    {
+    let result = if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
+        await_bus_model_run(&bridge_ctx.provider_registry, &dispatch.request).await
+    } else {
+        bridge_ctx
+            .provider_registry
+            .send_raw(&dispatch.scheme, &dispatch.request)
+            .await
+    };
+    match result {
         Ok(mut result) => {
             if dispatch.scheme == "object" {
                 if let Some(data_dir) = bridge_ctx.data_dir.as_deref() {
@@ -3069,6 +3084,36 @@ fn agents_area_dispatch_refusal(dispatch: &ResourceInvokeDispatch) -> Option<ser
 /// once instead of waiting for the shell.
 fn agents_area_capability_refusal(resource: &str, action: &str) -> Option<serde_json::Value> {
     agent_path_refusal(&rooted_localhost_uri(resource)?, action)
+}
+
+/// Park pending Bus reads so guests can wait without spending component fuel.
+/// The deadline also bounds a provider that stops answering. A timeout leaves
+/// the run active; the caller can read it again with the same run authority.
+async fn await_bus_model_run(
+    registry: &elastos_runtime::provider::ProviderRegistry,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let result = registry.send_raw("model", request).await?;
+            if result["status"] != "ok"
+                || !matches!(
+                    result["data"]["status"].as_str(),
+                    Some("prepared" | "running" | "reconciling")
+                )
+            {
+                return Ok(result);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Ok(serde_json::json!({
+            "status": "error", "code": "model_run_wait_timeout",
+            "message": "The model run wait timed out. Read the run again."
+        }))
+    })
 }
 
 /// What a completed invoke is audited as: a result whose status is not ok is
@@ -11967,6 +12012,7 @@ pub(crate) mod tests {
     /// The next module is the row a build without agents lists, with the reason.
     mod hosted_agent_rows;
     mod hosted_agent_rows_feature_off;
+    mod model_wait;
 
     /// The seven macOS rows stay declared from this module. Linux CI runs this
     /// count in job `test-elastos`, in the step that tests the agents build.
