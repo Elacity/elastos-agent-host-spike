@@ -384,9 +384,11 @@ fn block_items(block: &UiBlock) -> usize {
 
 /// A note that did not fit inside its block. It uses a span reserved up front,
 /// so the frame stays inside the span cap, and it is never an empty list.
-fn push_pending(out: &mut Vec<UiBlock>, room: &mut Room) {
+/// `limit` caps the frame: a caller that still has blocks to draw keeps one
+/// slot free, so the next block can name its limit.
+fn push_pending(out: &mut Vec<UiBlock>, room: &mut Room, limit: usize) {
     for (kind, left) in room.pending.drain(..) {
-        if out.len() >= MAX_NODES {
+        if out.len() >= limit {
             break;
         }
         out.push(paragraph(&format!("… {left} more {kind} are not shown")));
@@ -418,22 +420,26 @@ fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
     let total = blocks.len();
     let mut out = Vec::new();
     for (at, (block, extra)) in blocks.into_iter().enumerate() {
+        if out.len() >= MAX_NODES {
+            break;
+        }
         let left = total - at;
         if left > 1 && out.len() + 1 >= MAX_NODES {
             out.push(more(left));
             break;
         }
+        let pending_limit = if left > 1 { MAX_NODES - 1 } else { MAX_NODES };
         match room.block(block, extra) {
             Some(node) => {
                 out.push(node);
-                push_pending(&mut out, &mut room);
+                push_pending(&mut out, &mut room, pending_limit);
             }
             None => {
                 if room.pending.is_empty() {
                     out.push(more(left));
                     break;
                 }
-                push_pending(&mut out, &mut room);
+                push_pending(&mut out, &mut room, pending_limit);
                 if room.s >= room.sc || out.len() >= MAX_NODES {
                     let rest = left.saturating_sub(1);
                     if rest > 0 && out.len() < MAX_NODES {
@@ -564,3 +570,97 @@ impl exports::elastos::bus::lifecycle::Guest for Reader {
 }
 
 export!(Reader);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use UiBlock::{Paragraph, Rule};
+
+    fn plain_spans(count: usize) -> Vec<UiSpan> {
+        (0..count)
+            .map(|at| UiSpan::Plain(format!("s{at}")))
+            .collect()
+    }
+
+    fn item_list(items: usize) -> UiBlock {
+        UiBlock::List((
+            false,
+            (0..items)
+                .map(|_| Item::Spans(vec![UiSpan::Plain("item".to_string())]))
+                .collect(),
+        ))
+    }
+
+    /// The merge-round boundary: a 32-block document whose list pends its
+    /// overflow note on the frame's last slot. The paragraph leaves the list
+    /// one span, the list draws one item and pends the rest, and the final
+    /// rule takes the last slot: the frame holds exactly `MAX_NODES` blocks —
+    /// never one more.
+    #[test]
+    fn a_full_document_fills_the_frame_without_overrunning_it() {
+        let mut blocks: Vec<(UiBlock, usize)> = Vec::new();
+        blocks.push((Paragraph(plain_spans(MAX_SPANS - 3)), 0));
+        blocks.extend(std::iter::repeat_n((Rule, 0), 29));
+        blocks.push((item_list(MAX_ITEMS + 1), 0));
+        blocks.push((Rule, 0));
+        assert_eq!(blocks.len(), MAX_NODES);
+
+        let frame = fit(blocks);
+        assert_eq!(frame.len(), MAX_NODES);
+        assert!(matches!(frame.last(), Some(Rule)));
+    }
+
+    #[test]
+    fn the_review_boundary_with_31_spans_stays_within_the_host_cap() {
+        let mut blocks = vec![(Paragraph(plain_spans(31)), 0)];
+        blocks.extend(std::iter::repeat_n((Rule, 0), 29));
+        blocks.push((item_list(33), 0));
+        blocks.push((Rule, 0));
+        let frame = fit(blocks);
+        assert_eq!(frame.len(), MAX_NODES);
+        assert!(matches!(frame.last(), Some(Rule)));
+    }
+
+    #[test]
+    fn exactly_32_rules_fit_and_a_33rd_uses_the_last_slot_for_a_note() {
+        let frame = fit(vec![(Rule, 0); MAX_NODES]);
+        assert_eq!(frame.len(), MAX_NODES);
+        assert!(frame.iter().all(|block| matches!(block, Rule)));
+
+        let frame = fit(vec![(Rule, 0); MAX_NODES + 1]);
+        assert_eq!(frame.len(), MAX_NODES);
+        assert!(frame[..MAX_NODES - 1]
+            .iter()
+            .all(|block| matches!(block, Rule)));
+        assert!(matches!(frame.last(), Some(Paragraph(spans))
+            if matches!(spans.as_slice(), [UiSpan::Plain(text)]
+                if text.contains("2 more blocks"))));
+    }
+
+    /// Any document, however shaped, never draws more blocks than the host
+    /// accepts (`ui::present` refuses above `MAX_BLOCKS`).
+    #[test]
+    fn fit_never_passes_the_host_block_cap() {
+        let shapes = [
+            MAX_NODES + 1,
+            2 * MAX_NODES,
+            3 * MAX_NODES + 7,
+            MAX_NODES,
+            MAX_NODES - 1,
+        ];
+        for count in shapes {
+            for spans in [1, MAX_SPANS - 1, MAX_SPANS, MAX_SPANS + 5] {
+                for items in [1, MAX_ITEMS, MAX_ITEMS + 3] {
+                    let mut blocks: Vec<(UiBlock, usize)> = Vec::new();
+                    blocks.push((Paragraph(plain_spans(spans)), 0));
+                    blocks.extend(std::iter::repeat_n((Rule, 0), count.saturating_sub(2)));
+                    blocks.push((item_list(items), 0));
+                    assert!(
+                        fit(blocks).len() <= MAX_NODES,
+                        "{count} blocks, {spans} spans, {items} items"
+                    );
+                }
+            }
+        }
+    }
+}

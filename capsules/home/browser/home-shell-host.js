@@ -230,6 +230,7 @@ let shownV2App = "";
 
 function showV2App(id) {
   shownV2App = typeof id === "string" ? id : "";
+  if (!homeV2Frame) return;
   if (shownV2App) homeV2Frame.dataset.app = shownV2App;
   else delete homeV2Frame.dataset.app;
 }
@@ -239,6 +240,7 @@ function retireLaunchedAppContext(homeToken) {
   if (!context) {
     return false;
   }
+  cancelBrowserAuthorityRenewalsForToken(homeToken);
   if (context.capsuleId && context.capsuleId === shownV2App) showV2App("");
   cancelFrameRenewal(context);
   cancelLibraryPicker(context);
@@ -602,6 +604,7 @@ async function launchHomeTarget(target, query = {}) {
   // a launch with no capsule id leave the frame that is already showing.
   // Closing that app clears it.
   if (launched?.attach_kind === "component" && capsuleId) showV2App(capsuleId);
+  return launched;
 }
 
 function homeGuiActive() {
