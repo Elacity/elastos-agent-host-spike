@@ -124,7 +124,7 @@
       }
       // Contact and service copy contains names chosen by people, which can
       // include words used in technical messages. Render those names as text.
-      const namedRequest = entry.kind === "contact_request"
+      const namedRequest = entry.kind === "provider_install_request" || entry.kind === "contact_request"
         || entry.kind === "service_access_request"
         || entry.kind === "service_access_grant"
         || entry.kind === "hosted_route_decision"
@@ -557,7 +557,17 @@
         actions.appendChild(createButton("Open", () => openSource(entry.source_app, query)));
       }
 
-      if (typeof actionId === "string" && actionId.startsWith("browser-internet-allow:")) {
+      if (entry.kind === "provider_install_request" && actionId?.startsWith("provider-install-approve:")) {
+        actions.appendChild(createButton("Approve", async () => {
+          setButtonsDisabled(true);
+          try {
+            const stepUpToken = await requestPasskeyStepUp("provider.install.approve", entry.request_binding);
+            await inboxAction(actionId, {step_up_token: stepUpToken});
+            await loadInbox(); notifyHome();
+          } finally { setButtonsDisabled(false); }
+        }, "primary"));
+        actions.appendChild(createActionButton("Deny", actionId.replace("provider-install-approve:", "provider-install-deny:"), "danger"));
+      } else if (typeof actionId === "string" && actionId.startsWith("browser-internet-allow:")) {
         actions.appendChild(createActionButton("Don't Allow", actionId.replace("browser-internet-allow:", "browser-internet-deny:")));
         actions.appendChild(createButton("Allow", () => allowBrowserInternet(actionId), "primary"));
       } else if (typeof actionId === "string" && actionId.startsWith("room-approve-request:")) {
@@ -617,7 +627,7 @@
         actions.appendChild(createActionButton("Never", "community-presence-never:" + request, "danger"));
       }
 
-      if (entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "capability_request" && entry.kind !== "inspect_action_request" && entry.kind !== "agent_plan" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "community_presence_request") {
+      if (entry.kind !== "provider_install_request" && entry.kind !== "browser_internet_request" && entry.kind !== "wallet_approval_request" && entry.kind !== "capability_request" && entry.kind !== "inspect_action_request" && entry.kind !== "agent_plan" && entry.kind !== "external_http_request" && entry.kind !== "hosted_route_decision" && entry.kind !== "hosted_route_history" && entry.kind !== "contact_request" && entry.kind !== "service_access_request" && entry.kind !== "service_access_grant" && entry.kind !== "community_presence_request") {
         actions.appendChild(createActionButton("Dismiss", "notification-dismiss:" + entry.id));
       }
     }
@@ -661,7 +671,7 @@
       }
 
       const bodyText = inboxEntryText(entry, "body", "This request needs your review.");
-      const body = entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
+      const body = entry.kind === "provider_install_request" || entry.kind === "hosted_route_decision" || entry.kind === "hosted_route_history" || entry.kind === "agent_plan"
         ? createFactList(bodyText) : document.createElement("p");
       body.classList.add("entry-body");
       if (body.tagName === "P") body.textContent = bodyText;

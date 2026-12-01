@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 
 pub(super) async fn inbox_summary(
     State(state): State<GatewayState>,
@@ -108,6 +109,21 @@ pub(super) async fn append_inbox_requests(
         notifications.unread_count += usize::from(!card.read);
         notifications.attention_count += usize::from(card.severity == "attention");
         notifications.entries.push(card);
+    }
+    if context.root().kind() == Some(crate::auth::PrincipalKind::Human)
+        && ensure_admin_context(&state.data_dir, context).is_ok()
+    {
+        for request in crate::provider_install::pending(&state.data_dir).unwrap_or_default() {
+            notifications.entries.push(HomeNotificationEntrySummary {
+                id: format!("provider-install-request:{}", request.bundle_cid), source_app: "inbox".into(),
+                kind: "provider_install_request".into(), title: format!("Install {}", request.scheme),
+                body: format!("Scheme: {}\nOperations: {}\nAsks: {}\nRights: {}\nBundle CID: {}\nPublisher: {}", request.scheme, request.operations.iter().map(|op| op.escape_debug().to_string()).collect::<Vec<_>>().join(", "), request.asks.join(", "), request.rights.join(", "), request.bundle_cid, request.publisher_did),
+                action_ref: Some(HomeNotificationActionSummary { app: "inbox".into(), action_id: format!("provider-install-approve:{}", request.bundle_cid) }),
+                request_binding: serde_json::to_value(&request).ok(), severity: "attention".into(), read: false, created_at: 0,
+            });
+            notifications.unread_count += 1;
+            notifications.attention_count += 1;
+        }
     }
     append_wallet_approval_notifications(notifications, wallet_approvals);
     let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
@@ -674,6 +690,12 @@ async fn dispatch_inbox_action(
             action.step_up_token.as_deref(),
         )
         .await;
+    }
+    if let Some(cid) = action_id.strip_prefix("provider-install-approve:") {
+        return provider_install_answer(state, launch, cid, true, action.step_up_token.as_deref());
+    }
+    if let Some(cid) = action_id.strip_prefix("provider-install-deny:") {
+        return provider_install_answer(state, launch, cid, false, None);
     }
     let data_dir = &state.data_dir;
     // Entries one account owns, such as its direct messages, change only for
@@ -1465,6 +1487,38 @@ pub(crate) async fn settle_unminted_agent_grants(data_dir: &std::path::Path) -> 
         }
     }
     Ok(())
+}
+
+#[rustfmt::skip]
+pub(super) fn provider_install_owner(data: &std::path::Path, launch: &RequiredHomeLaunchToken) -> anyhow::Result<()> {
+    anyhow::ensure!(launch.launch_context.executable_actor == INBOX_CAPSULE_ID && launch.context.root().kind() == Some(crate::auth::PrincipalKind::Human), "admin passkey required for provider install");
+    ensure_admin_context(data, &launch.context)
+}
+#[rustfmt::skip]
+fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToken, cid: &str, approve: bool, token: Option<&str>) -> anyhow::Result<String> {
+    let data = &state.data_dir; provider_install_owner(data, launch)?;
+    crate::provider_install::with_store(data, false, |store| {
+        let request = store.pending.get(cid).context("provider install request is not pending")?.clone();
+        if approve {
+            anyhow::ensure!(store.grants.len() < 128, "provider install store is full");
+            consume_passkey_step_up_token(data, token.unwrap_or_default(), launch, 180, crate::provider_install::APPROVE, &serde_json::to_value(&request)?)?;
+        }
+        provider_install_owner(data, launch)?;
+        let decision = if approve { "approved" } else { "denied" }; let audit = || {
+            #[cfg(test)]
+            if super::gateway_tests::seams::take_grant_fault(data, false) { anyhow::bail!("injected provider install audit failure"); }
+            crate::auth::append_audit_event(data, elastos_runtime::auth::RuntimeAuditEventV1 {
+                schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(), event_id: format!("audit:{}", gateway_home_token::uuid_like_token()),
+                event_type: format!("provider.install.{decision}"), principal_id: Some(launch.context.principal_id().into()),
+                proof_binding_id: launch.context.proof_binding_id.clone(), session_id: Some(launch.context.session_id().into()),
+                challenge_id: Some(cid.into()), capsule_id: Some(INBOX_CAPSULE_ID.into()), result: decision.into(),
+                reason: serde_json::to_string(&request)?, occurred_at: now_ts(), signer_did: None, signature: None,
+            })
+        };
+        audit().map_err(|e| super::inbox_audit_refusal(e, "Review the install request and try again."))?;
+        if approve { store.grants.insert(cid.into(), crate::provider_install::Grant { request, granted_by_principal_id: launch.context.principal_id().into(), proof_binding_id: launch.context.proof_binding_id.clone().context("admin passkey required")?, granted_at: now_ts() }); }
+        store.pending.remove(cid); Ok((format!("Install request {decision}."), true))
+    })
 }
 
 #[cfg(test)]
