@@ -682,6 +682,11 @@ pub trait Provider: Send + Sync {
     fn top_level_scheme(&self) -> bool {
         true
     }
+
+    /// The scheme table refused this provider. Registration returns this name.
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Reserved sub-provider names for `elastos://` hierarchical dispatch.
@@ -928,6 +933,13 @@ impl ProviderRegistry {
         invoker.remember_peer_ticket(peer_did, ticket).await
     }
 
+    fn refused_scheme(provider: &dyn Provider) -> Result<(), ProviderError> {
+        match provider.scheme_refusal() {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
+        }
+    }
+
     /// Claim every scheme atomically; replacement requires the same owner.
     pub async fn register(
         &self,
@@ -935,6 +947,7 @@ impl ProviderRegistry {
         provider: Arc<dyn Provider>,
         replace_own: bool,
     ) -> Result<(), ProviderError> {
+        Self::refused_scheme(provider.as_ref())?;
         let schemes: Vec<String> = provider
             .schemes()
             .iter()
@@ -1040,6 +1053,7 @@ impl ProviderRegistry {
         provider: Arc<dyn Provider>,
         visibility: ProviderTargetVisibility,
     ) -> Result<(), ProviderError> {
+        Self::refused_scheme(provider.as_ref())?;
         let mut sub_providers = self.sub_providers.write().await;
         if sub_providers.contains_key(&name) {
             let label = match visibility {

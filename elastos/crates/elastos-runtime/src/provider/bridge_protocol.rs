@@ -152,35 +152,32 @@ impl std::error::Error for BridgeError {}
 static SCHEMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
     std::sync::OnceLock::new();
 
+pub(super) const PROVIDER_SCHEME_INTERNER_FULL: &str = "provider_scheme_interner_full";
+
 /// Each scheme has one process-lifetime allocation; exhausted capacity refuses a claim.
-pub(super) fn intern_scheme(scheme: String) -> &'static str {
+pub(super) fn intern_scheme(scheme: String) -> Result<&'static str, &'static str> {
+    if scheme.is_empty() {
+        return Err(PROVIDER_SCHEME_INTERNER_FULL);
+    }
     let mut schemes = SCHEMES
         .get_or_init(Default::default)
         .lock()
         .expect("scheme interner lock");
     if let Some(existing) = schemes.get(scheme.as_str()) {
-        return existing;
+        return Ok(*existing);
     }
     if schemes.len() == 256 {
-        return "";
+        return Err(PROVIDER_SCHEME_INTERNER_FULL);
     }
     let scheme = Box::leak(scheme.into_boxed_str());
     schemes.insert(scheme);
-    scheme
+    Ok(scheme)
 }
 
 /// Reserve one interned scheme before a provider process is created.
 /// A full table refuses the claim and does not allocate another entry.
 pub fn reserve_provider_scheme(scheme: &str) -> Result<&'static str, &'static str> {
-    if scheme.is_empty() {
-        return Err("provider_scheme_interner_full");
-    }
-    let reserved = intern_scheme(scheme.to_string());
-    if reserved.is_empty() {
-        Err("provider_scheme_interner_full")
-    } else {
-        Ok(reserved)
-    }
+    intern_scheme(scheme.to_string())
 }
 
 /// Whether this process has already reserved `scheme`.
@@ -211,12 +208,50 @@ mod scheme_tests {
             assert!(status.success());
             return;
         }
-        let first = intern_scheme("example".into());
-        assert!(std::ptr::eq(first, intern_scheme("example".into())));
+        assert_eq!(
+            intern_scheme(String::new()),
+            Err(PROVIDER_SCHEME_INTERNER_FULL)
+        );
+        let first = intern_scheme("example".into()).expect("example");
+        assert!(std::ptr::eq(
+            first,
+            intern_scheme("example".into()).expect("example again")
+        ));
         for index in 1..256 {
-            assert!(!intern_scheme(format!("fixture-{index}")).is_empty());
+            assert!(intern_scheme(format!("fixture-{index}")).is_ok());
         }
-        assert!(intern_scheme("over-capacity".into()).is_empty());
-        assert!(std::ptr::eq(first, intern_scheme("example".into())));
+        assert_eq!(
+            intern_scheme("over-capacity".into()),
+            Err(PROVIDER_SCHEME_INTERNER_FULL)
+        );
+        assert!(std::ptr::eq(
+            first,
+            intern_scheme("example".into()).expect("example stays")
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            use super::super::bridge::CapsuleProvider;
+            use super::super::registry::{Provider as _, ProviderRegistry};
+            let registry = ProviderRegistry::new();
+            let bridge = std::sync::Arc::new(super::super::bridge::ProviderBridge::from_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+            ));
+            let provider = CapsuleProvider::with_scheme(bridge, "over-capacity");
+            assert!(provider.schemes().is_empty());
+            assert_eq!(
+                provider.scheme_refusal(),
+                Some(PROVIDER_SCHEME_INTERNER_FULL)
+            );
+            let error = registry
+                .register("builtin:overflow", std::sync::Arc::new(provider), false)
+                .await
+                .expect_err("a full interner still registered");
+            let text = error.to_string();
+            assert!(text.contains(PROVIDER_SCHEME_INTERNER_FULL), "{text}");
+            assert!(!text.contains("invalid claim"), "{text}");
+        });
     }
 }

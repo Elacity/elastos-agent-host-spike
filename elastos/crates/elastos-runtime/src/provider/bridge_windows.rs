@@ -100,6 +100,7 @@ impl ProviderBridge {
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
     scheme: &'static str,
+    refusal: Option<&'static str>,
     top_level: bool,
 }
 
@@ -121,10 +122,22 @@ impl CapsuleProvider {
         scheme: impl Into<String>,
         top_level: bool,
     ) -> Self {
+        let (scheme, refusal) = match super::bridge_protocol::intern_scheme(scheme.into()) {
+            Ok(scheme) => (scheme, None),
+            Err(refusal) => ("", Some(refusal)),
+        };
         Self {
             bridge,
-            scheme: super::bridge_protocol::intern_scheme(scheme.into()),
+            scheme,
+            refusal,
             top_level,
+        }
+    }
+
+    fn reject_uninterned_scheme(&self) -> Result<(), ProviderError> {
+        match self.refusal {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -140,11 +153,20 @@ impl CapsuleProvider {
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
     async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.reject_uninterned_scheme()?;
         Err(ProviderError::Provider(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec![self.scheme]
+        if self.refusal.is_some() {
+            Vec::new()
+        } else {
+            vec![self.scheme]
+        }
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn name(&self) -> &'static str {
@@ -159,6 +181,7 @@ impl Provider for CapsuleProvider {
         &self,
         _request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
         Err(ProviderError::Provider(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 }

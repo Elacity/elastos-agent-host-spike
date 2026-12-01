@@ -3407,6 +3407,8 @@ pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
     /// Interned once per distinct scheme, with a process-wide bound.
     scheme_static: &'static str,
+    /// Set when the scheme table refuses the claim. The scheme is not stored.
+    refusal: Option<&'static str>,
     /// Bundle namespaces are reached only through `elastos://<scheme>/...`.
     top_level: bool,
 }
@@ -3433,11 +3435,22 @@ impl CapsuleProvider {
         scheme: impl Into<String>,
         top_level: bool,
     ) -> Self {
-        let scheme_static = super::bridge_protocol::intern_scheme(scheme.into());
+        let (scheme_static, refusal) = match super::bridge_protocol::intern_scheme(scheme.into()) {
+            Ok(scheme) => (scheme, None),
+            Err(refusal) => ("", Some(refusal)),
+        };
         Self {
             bridge,
             scheme_static,
+            refusal,
             top_level,
+        }
+    }
+
+    fn reject_uninterned_scheme(&self) -> Result<(), ProviderError> {
+        match self.refusal {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -3597,6 +3610,7 @@ impl CapsuleProvider {
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.reject_uninterned_scheme()?;
         let action = request.action;
         let provider_req = Self::to_provider_request(&request);
 
@@ -3610,7 +3624,15 @@ impl Provider for CapsuleProvider {
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec![self.scheme_static]
+        if self.refusal.is_some() {
+            Vec::new()
+        } else {
+            vec![self.scheme_static]
+        }
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn name(&self) -> &'static str {
@@ -3625,6 +3647,7 @@ impl Provider for CapsuleProvider {
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
         self.bridge
             .send_raw(request)
             .await
