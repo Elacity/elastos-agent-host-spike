@@ -1367,7 +1367,9 @@ async fn home_session_cannot_invoke_an_app_only_documents_operation() {
     let mut state = test_state(dir.path());
     let registry = Arc::new(ProviderRegistry::new());
     let provider = Arc::new(CountedDocumentsProvider::default());
-    registry.register(provider.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+        .await
+        .expect("test provider claim");
     state.provider_registry = Some(registry);
     let app = gateway_router(state);
     let token = issue_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();
