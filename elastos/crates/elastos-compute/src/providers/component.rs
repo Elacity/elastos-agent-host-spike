@@ -242,6 +242,23 @@ pub enum ActivationOutcome {
     Stopped,
 }
 
+impl ActivationOutcome {
+    /// A Runtime resource limit can race an accepted stop before the worker
+    /// observes its stop flag. Guest errors keep their own failure cause.
+    pub fn is_runtime_limit(&self) -> bool {
+        let Self::Trapped(message) = self else {
+            return false;
+        };
+        [
+            ENDING_FUEL_EXHAUSTED,
+            ENDING_EPOCH_DEADLINE,
+            ENDING_EXECUTION_BOUND,
+        ]
+        .iter()
+        .any(|ending| message.contains(&format!("(ending: {ending})")))
+    }
+}
+
 impl std::fmt::Display for ActivationOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

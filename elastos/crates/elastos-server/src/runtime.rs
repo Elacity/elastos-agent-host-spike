@@ -1799,7 +1799,10 @@ impl ActivationContextHeld {
         self.stop.cause()
     }
 
-    async fn wait_for_open_stops(&self) {
+    // A stop-related exit joins every open caller: successful calls commit
+    // their cause, and failed or dropped calls withdraw their ticket. A
+    // scheduler delay cannot turn the stop's exit into a guest failure.
+    async fn wait_for_open_stops(&self, stop_related: bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         #[cfg(test)]
         let started = std::time::Instant::now();
@@ -1816,7 +1819,7 @@ impl ActivationContextHeld {
                 return;
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
+            if !stop_related && left.is_zero() {
                 #[cfg(test)]
                 note_stop_ticket_wait_done(&self.id.0, started.elapsed());
                 return;
@@ -1826,7 +1829,9 @@ impl ActivationContextHeld {
                 parked = true;
                 note_stop_ticket_wait(&self.id.0);
             }
-            if tokio::time::timeout(left, notified).await.is_err() {
+            if stop_related {
+                notified.await;
+            } else if tokio::time::timeout(left, notified).await.is_err() {
                 #[cfg(test)]
                 note_stop_ticket_wait_done(&self.id.0, started.elapsed());
                 return;
@@ -5242,8 +5247,9 @@ impl Runtime {
     /// [`ENDED_CAPSULE_RETENTION`]. A stop requested before the outcome ends
     /// the activation as `stopped` with the reason it was requested with when
     /// the worker's ending is that stop's doing: a return or a `stopped`
-    /// after the request, a trap after the bridge left the guest's call for
-    /// it, or a start the stop took away or interrupted.
+    /// after the request, a Runtime limit racing the stop flag, a trap after
+    /// the bridge left the guest's call for it, or a start the stop took away
+    /// or interrupted.
     fn watch_activation(
         &self,
         id: elastos_common::CapsuleId,
@@ -5295,17 +5301,28 @@ impl Runtime {
                 }
                 Err(err) => Err(err),
             };
-            held.wait_for_open_stops().await;
+            #[cfg(all(test, unix))]
+            pause_watch(&held.plant_key, "outcome-ready").await;
+            let limit_ending = match &outcome {
+                Ok(outcome) => outcome.is_runtime_limit(),
+                Err(error) => ActivationOutcome::Trapped(error.to_string()).is_runtime_limit(),
+            };
+            let stop_related = limit_ending
+                || matches!(&outcome, Ok(ActivationOutcome::Stopped))
+                || outcome.as_ref().is_err_and(start_ended_by_stop);
+            held.wait_for_open_stops(stop_related).await;
             let (status, cause) = match outcome {
                 Ok(ActivationOutcome::Returned) => match held.requested_stop() {
                     Some(cause) => (CAPSULE_STOPPED, cause),
                     None => (CAPSULE_STOPPED, CAUSE_COMPLETED.to_string()),
                 },
-                // A trap is the guest's own ending unless the stop is
-                // what ended it: the worker's epoch interrupt, or the
-                // bridge leaving the guest's call for the stop.
+                // A Runtime limit can win the worker's race with its stop
+                // flag. An accepted stop owns that ending as well as a
+                // bridge cancellation; a guest error keeps its own cause.
                 Ok(ActivationOutcome::Trapped(message)) => match held.requested_stop() {
-                    Some(cause) if held.stop_cancelled_guest() => (CAPSULE_STOPPED, cause),
+                    Some(cause) if held.stop_cancelled_guest() || limit_ending => {
+                        (CAPSULE_STOPPED, cause)
+                    }
                     _ => (CAPSULE_FAILED, message),
                 },
                 Ok(ActivationOutcome::Stopped) => (
@@ -5314,7 +5331,9 @@ impl Runtime {
                         .unwrap_or_else(|| "stopped by request".to_string()),
                 ),
                 Err(err) => match held.requested_stop() {
-                    Some(cause) if start_ended_by_stop(&err) => (CAPSULE_STOPPED, cause),
+                    Some(cause) if start_ended_by_stop(&err) || limit_ending => {
+                        (CAPSULE_STOPPED, cause)
+                    }
                     _ => (CAPSULE_FAILED, err.to_string()),
                 },
             };
@@ -6959,6 +6978,44 @@ pub(crate) mod tests {
         let held = ActivationContextHeld::new(runtime, &handle, component, None)
             .retained_for(ROW_RETENTION);
         (held, id)
+    }
+
+    /// An exit caused by a stop or Runtime limit keeps its open ticket
+    /// across scheduler time. Commit and withdrawal both release the waiter.
+    #[tokio::test(start_paused = true)]
+    async fn routes_stop_related_exit_joins_its_ticket_past_the_old_timeout() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        for commit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (runtime, component) = retention_runtime(&dir).await;
+            let (held, id) = retained_activation(&runtime, component, "stop-ticket").await;
+            let stop = Arc::clone(&held.stop);
+            let ticket = OpenStop::stage(&stop, "user");
+            {
+                let waiting = held.wait_for_open_stops(true);
+                tokio::pin!(waiting);
+                let first = std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "the exit waits for its open stop");
+                tokio::time::advance(std::time::Duration::from_secs(3)).await;
+                let delayed =
+                    std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+                assert!(
+                    delayed.is_pending(),
+                    "scheduler time cannot settle an open stop"
+                );
+                if commit {
+                    ticket.commit();
+                } else {
+                    drop(ticket);
+                }
+                waiting.await;
+            }
+            assert_eq!(stop.cause().as_deref(), commit.then_some("stopped: user"));
+            assert!(runtime.get_capsule(&id).await.unwrap().ended_at.is_none());
+            held.end_instance(CAPSULE_STOPPED, "test cleanup").await;
+        }
     }
 
     /// The instant the end recorded, read from the registry map itself: a

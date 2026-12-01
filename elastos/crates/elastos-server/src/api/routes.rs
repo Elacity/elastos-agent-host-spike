@@ -4846,6 +4846,51 @@ pub(crate) mod tests {
         assert_eq!(entry.cause.as_deref(), Some("stopped: user"));
     }
 
+    /// The worker exhausts its fuel before the bodyless stop commits. The
+    /// watcher must join that stop's result before it records the ending.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bodyless_stop_after_fuel_exit_records_the_user_reason() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&["a"]).await);
+        let outcome = home.runtime.arm_watch_pause_for_test("outcome-ready");
+        let (dir, cid) = home.spin_host();
+        let agent = home.create_agent_for_host("exit-before-stop", &cid);
+        let run = home.launch_from(&dir, &agent).await.unwrap().0;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            outcome.entered.notified(),
+        )
+        .await
+        .expect("the worker publishes its fuel exit before the stop");
+        assert_eq!(
+            home.runtime.component_status_for_test(&run.id).await,
+            None,
+            "the worker has already removed its provider entry"
+        );
+        let commit = home.runtime.arm_pre_commit_stop_gate(&run.id);
+        let stopping = Arc::clone(&home);
+        let id = run.id.clone();
+        let stop = tokio::spawn(async move { stop_route(&stopping, &id, None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), commit.entered())
+            .await
+            .expect("the provider accepts the stop before its reason is committed");
+        assert!(home.runtime.requested_stop_for_test(&run.id).is_none());
+        outcome.release.notify_one();
+        commit.release();
+        let (status, body) = stop.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let end = home.wait_ended(&run.id).await;
+        assert_eq!(end.status, "stopped", "{end:?}");
+        assert_eq!(end.cause.as_deref(), Some("stopped: user"));
+        assert!(matches!(
+            stops_of(&home, &run.id).as_slice(),
+            [elastos_runtime::primitives::audit::StopReason::Requested]
+        ));
+    }
+
     /// A10-R's mid-wait proof (S5). A's guest is inside its first bridge call,
     /// holding a capability request no shell answers. `DELETE` with a reason
     /// returns while that call is still waiting: the bridge's wait loop leaves
