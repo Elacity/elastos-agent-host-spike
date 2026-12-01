@@ -132,7 +132,28 @@ fn launch(
             .map(|(handle, _)| handle)
     })
 }
-
+/// The model path is not available in these journeys: the fixture denies the
+/// guest's model asks, so the guest falls back to its fixed planner and still
+/// stores the plan whose wait is under test.
+async fn deny_model_asks(store: &elastos_runtime::capability::pending::PendingRequestStore) {
+    use elastos_runtime::capability::pending::Settler;
+    for _ in 0..500 {
+        if let Some(pending) = store
+            .list_pending()
+            .await
+            .into_iter()
+            .find(|pending| pending.resource.as_str().starts_with("elastos://model/"))
+        {
+            store
+                .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
+                .await
+                .unwrap();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the guest did not ask for a model grant");
+}
 async fn grant_opening_asks(
     host: &Host,
     task: &mut tokio::task::JoinHandle<elastos_common::Result<elastos_compute::CapsuleHandle>>,
@@ -222,6 +243,7 @@ async fn the_real_guest_waits_out_the_owner_approval_time() {
         crate::api::gateway::seams::set_plan_park_ms(&host.data_dir, 120_000);
         let mut task = launch(&host);
         grant_opening_asks(&host, &mut task).await;
+        deny_model_asks(&host.store).await;
         let path = plan_file(&host.data_dir).await;
         tokio::time::sleep(Duration::from_millis(owner_ms)).await;
         assert!(
@@ -240,6 +262,7 @@ async fn the_real_guest_waits_out_the_owner_approval_time() {
     crate::api::gateway::seams::set_plan_park_ms(&host.data_dir, 30);
     let mut task = launch(&host);
     grant_opening_asks(&host, &mut task).await;
+    deny_model_asks(&host.store).await;
     let _plan = plan_file(&host.data_dir).await;
     let error = finish(task).await.expect_err("the limit returned success");
     let text = format!("{error:#}");
