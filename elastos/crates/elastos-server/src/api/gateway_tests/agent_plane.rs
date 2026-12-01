@@ -1155,6 +1155,31 @@ async fn a_hung_guest_leaves_the_gateway_up() {
     let agent = home.create_agent("Hung", &cid);
     let gateway = Gateway::start(&home.data).await;
     let session = home.launch(&agent, &dir).await;
+    // The hang is the guest's parked capability request. The bridge holds it
+    // for a bounded wait before the guest gives up, so reach the park before
+    // the health checks and fail fast with the cause if the guest already
+    // left on its own.
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let (store, _, _) = runtime.instance_authority_plane().expect("authority plane");
+    let park_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if store.list_session_pending(&session).await.is_empty() {
+            if let Some(info) = runtime.get_capsule(&session).await {
+                assert!(
+                    info.ended_at.is_none(),
+                    "the guest ended before it parked: {:?}",
+                    info.cause
+                );
+            }
+            assert!(
+                tokio::time::Instant::now() < park_deadline,
+                "the guest did not park a pending capability request within 30 seconds"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } else {
+            break;
+        }
+    }
     for _ in 0..8 {
         gateway.health().await;
         assert!(
@@ -6611,8 +6636,11 @@ async fn a_panicked_runtime_signs_the_stop_and_stop_reports_it() {
     let gateway = Gateway::start(&home.data).await;
     let session = home.launch(&agent, &dir).await;
     let done = crate::api::agent_plane::plant_task_panic(&home.data);
-    // A hang bound only: the notice fires once Home has finished the ended task.
-    tokio::time::timeout(Duration::from_secs(30), done.notified())
+    // A hang bound only: the notice fires once Home has finished the ended
+    // task. The product path bounds its own wait for the leaving guest, so
+    // this outer bound must stay above that wait plus signing, even on a
+    // saturated machine.
+    tokio::time::timeout(Duration::from_secs(120), done.notified())
         .await
         .expect("the planted panic did not end the task");
     let signed = stopped_rows(&home.data)
