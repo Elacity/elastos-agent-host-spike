@@ -2196,6 +2196,86 @@ async fn home_http(addr: &str, token: &str, method: reqwest::Method, path: &str)
     (status, response.text().await.unwrap())
 }
 
+/// The step-up token and body that remove the account behind `target`, asked
+/// with the System token `token`. Upstream v2.0.2 refuses removing an
+/// account's last passkey as a plain revoke ("Keep a passkey on this account,
+/// or choose Remove account."), so a last-passkey loss is an account removal
+/// approved by a passkey step-up.
+fn account_removal(data: &Path, token: &str, target: &str) -> (String, String) {
+    let account = crate::auth::load_principal_for_proof_binding(data, target)
+        .unwrap()
+        .principal_id;
+    let step_up = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        data,
+        token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.remove",
+        &json!({"proof_binding_id": target, "account_id": account, "remove_account": true}),
+    )
+    .unwrap();
+    let body = json!({"remove_account": true, "account_id": account}).to_string();
+    (step_up, body)
+}
+
+/// Sends an account removal `account_removal` prepared. Answers the status,
+/// whether a cookie was set, and the body.
+async fn post_account_removal(
+    addr: &str,
+    token: &str,
+    target: &str,
+    (step_up, body): (String, String),
+) -> (u16, bool, String) {
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/auth/passkeys/{target}/revoke"))
+        .header("host", addr)
+        .header("origin", "null")
+        .header("x-elastos-home-token", token)
+        .header("x-elastos-step-up-token", step_up)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
+    (status, cookie, response.text().await.unwrap())
+}
+
+/// Removes the account behind `target`: the only way v2.0.2 takes an
+/// account's last passkey.
+async fn remove_account(addr: &str, data: &Path, token: &str, target: &str) -> (u16, String) {
+    let removal = account_removal(data, token, target);
+    let (status, _, body) = post_account_removal(addr, token, target, removal).await;
+    (status, body)
+}
+
+/// `other` takes `owner`'s admin standing by `route`: demote-guest, or
+/// revoke, which for the owner's last passkey is an account removal.
+async fn owner_loss(
+    gateway: &Gateway,
+    home: &Home,
+    other: &super::TestPasskeyAuthority,
+    owner: &super::TestPasskeyAuthority,
+    route: &str,
+) -> (u16, String) {
+    if route == "revoke" {
+        return remove_account(
+            &gateway.addr,
+            &home.data,
+            &other.system_token,
+            &owner.proof_binding_id,
+        )
+        .await;
+    }
+    home_http(
+        &gateway.addr,
+        &other.system_token,
+        reqwest::Method::POST,
+        &format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id),
+    )
+    .await
+}
+
 fn cause_of(data: &Path, request_id: &str, result: &str) -> String {
     let event = grant_events(data, request_id)
         .into_iter()
@@ -3532,11 +3612,11 @@ async fn last_passkey_revoke_stops_the_guest_when_the_follow_up_fails() {
     }
     assert!(up, "guest is up before the last passkey is revoked");
     crate::api::auth_gateway::fail_next_passkey_revoke_followup(&home.data);
-    let (status, body) = home_http(
+    let (status, body) = remove_account(
         &gateway.addr,
+        &home.data,
         &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
+        &owner.proof_binding_id,
     )
     .await;
     assert_ne!(status, 200, "{body}");
@@ -3710,13 +3790,7 @@ async fn loading_start_must_refuse_after_owner_loss(route: &'static str) {
     tokio::time::timeout(Duration::from_secs(20), pause.entered.notified())
         .await
         .expect("the start did not reach load");
-    let (status, body) = home_http(
-        &gateway.addr,
-        &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id),
-    )
-    .await;
+    let (status, body) = owner_loss(&gateway, &home, &other, &owner, route).await;
     assert_eq!(status, 200, "{body}");
     pause.release.notify_one();
     let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(20), started)
@@ -4389,11 +4463,11 @@ async fn the_last_passkey_revocation_stops_the_agent_and_one_of_two_does_not() {
     )
     .unwrap();
     let plan_id = plan["request_id"].as_str().unwrap();
-    let (status, body) = home_http(
+    let (status, body) = remove_account(
         &gateway.addr,
+        &home.data,
         &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
+        &owner.proof_binding_id,
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -4468,15 +4542,18 @@ async fn revoke_with_failed_admin_read(
                 .unwrap();
         sessions.push(launched.session_id);
     }
+    // The owner's only passkey goes by account removal; its approval is
+    // issued before the owner-role read is armed to fail.
+    let removal = account_removal(&home.data, &other.system_token, &owner.proof_binding_id);
     crate::agents::fail_owner_admin_read(&home.data);
     if let Some(then) = then {
         crate::agents::tests::after_failed_owner_admin_read(&home.data, then);
     }
-    let (status, body) = home_http(
+    let (status, _, body) = post_account_removal(
         &gateway.addr,
         &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
+        &owner.proof_binding_id,
+        removal,
     )
     .await;
     (home, gateway, sessions, status, body)
@@ -6056,13 +6133,7 @@ async fn admin_loss_stops_only_a_live_agent_and_signs_it_once() {
                 "live" => session = Some(launch_owned(&home, &owner, &agent).await),
                 _ => {}
             }
-            let (status, body) = home_http(
-                &gateway.addr,
-                &other.system_token,
-                reqwest::Method::POST,
-                &format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id),
-            )
-            .await;
+            let (status, body) = owner_loss(&gateway, &home, &other, &owner, route).await;
             assert_eq!(status, 200, "{state} {route}: {body}");
             let rows = stopped_rows(&home.data);
             assert!(
@@ -6090,22 +6161,15 @@ async fn a_self_revoke_with_an_idle_agent_clears_the_cookie() {
     let dir = home._temp.path().join("probe");
     create_owned_agent(&home.data, &owner, &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
-    let response = reqwest::Client::new()
-        .post(format!(
-            "http://{}/api/auth/passkeys/{}/revoke",
-            gateway.addr, owner.proof_binding_id
-        ))
-        .header("host", &gateway.addr)
-        .header("origin", "null")
-        .header("x-elastos-home-token", &owner.system_token)
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let cleared = response.headers().contains_key(reqwest::header::SET_COOKIE);
-    let body = response.text().await.unwrap();
+    // The owner's only passkey: v2.0.2 takes it by removing the account.
+    let removal = account_removal(&home.data, &owner.system_token, &owner.proof_binding_id);
+    let (status, cleared, body) = post_account_removal(
+        &gateway.addr,
+        &owner.system_token,
+        &owner.proof_binding_id,
+        removal,
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     assert!(cleared, "a self-revoke did not clear the cookie: {body}");
     assert!(stopped_rows(&home.data).is_empty());

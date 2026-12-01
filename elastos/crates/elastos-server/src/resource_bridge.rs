@@ -12467,7 +12467,12 @@ fn after() {
     fn gateway_launch_token_issuers_and_context_sites_hold_tree_wide() {
         assert_eq!(
             production_counts_ignoring_cfg_test("issue_home_launch_token_for_auth_grant("),
-            expected_counts(&[("elastos-server/src/api/auth_gateway.rs", 4)]),
+            expected_counts(&[
+                ("elastos-server/src/api/auth_gateway.rs", 4),
+                // v2.0.2 WalletConnect sign-in completion: the Home and System
+                // tokens go through the same stored-root person issuer.
+                ("elastos-server/src/api/gateway_wallet_signin.rs", 2),
+            ]),
             "person Home launch issuer callers"
         );
         assert_eq!(
@@ -12561,16 +12566,23 @@ fn after() {
         );
         // Gateway admission had two refusal calls. Home page/CLI launch,
         // internal shell content open, and launch-bound reads now fence the
-        // same resolved agent principal before they use its context.
+        // same resolved agent principal before they use its context. The
+        // v2.0.2 sync adds two: the app Wallet authority
+        // (`require_app_runtime_wallet_authority`) and the launch-token binding
+        // that the wallet sign-in and WalletConnect routes reach past the
+        // front door (`require_home_launch_token_binding`).
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 5)]),
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 7)]),
             "agent-principal refusal callers"
         );
         // Blast radius of the one helper: the direct callers and the front
         // door's path through `require_gateway_launch_for`, which runs only
-        // when the request is not public, not sign-in, not a terminal ticket,
-        // not a runtime session, and not a bound CLI mint request.
+        // when the request is not public, not sign-in, not a wallet attempt,
+        // not a terminal ticket, not the WalletConnect transport, not a
+        // runtime session, and not a bound CLI mint request. The two wallet
+        // exclusions are v2.0.2's; the launch-token binding those routes reach
+        // refuses an agent principal (counted above).
         assert_eq!(
             production_counts_ignoring_cfg_test("require_gateway_launch("),
             expected_counts(&[
@@ -12584,11 +12596,13 @@ fn after() {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/gateway_frontdoor.rs"),
         )
         .unwrap();
+        let one_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            source.contains(
-                "if !public && !sign_in && !ticket && !runtime_session && !cli_mint_request {"
+            one_line.contains(
+                "if !public && !sign_in && !wallet_attempt && !ticket \
+                 && !walletconnect_transport && !runtime_session && !cli_mint_request {"
             ),
-            "the front-door match keeps its five exclusions"
+            "the front-door match keeps its seven exclusions"
         );
         let start = source
             .find("match gateway_home_token::require_gateway_launch_for(")

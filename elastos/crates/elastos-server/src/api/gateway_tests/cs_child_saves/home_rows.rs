@@ -224,27 +224,43 @@ fn snapshot(dir: &std::path::Path) -> Vec<(String, Vec<u8>, std::time::SystemTim
 }
 
 /// On the CHILD, for a principal whose record is on the parent but whose root
-/// has no protection there either, the save is not refused: the child writes
-/// it as the parent would.
+/// has no protection there either. Upstream 2.0.2 lets this save through
+/// (`..._is_not_refused`): the child would write it plain, as the parent
+/// would. Our fork's held-root rule (`write_held_root_object`, R8D) refuses
+/// any held-root write on a Runtime that does not keep the person's record
+/// and holds no protection for it, whatever the parent's protection; it
+/// wraps upstream's parent-fence check (G1) and is not weakened (G2). So the
+/// save is refused as kept elsewhere and the child writes no file.
 #[test]
-fn cs_child_save_for_a_parent_principal_without_protection_is_not_refused() {
-    const ROW: &str = "cs_child_save_for_a_parent_principal_without_protection_is_not_refused";
+fn cs_child_save_for_a_parent_principal_without_protection_is_refused() {
+    const ROW: &str = "cs_child_save_for_a_parent_principal_without_protection_is_refused";
     let person = parent_person(HOME_CAPSULE_ID);
     crate::auth::mutate_auth_state_for_test(person.parent.path(), |state| {
         state.principal_root_protections.clear()
     });
     let child = person.child.path();
-    let saved = home_save_background_overlay(child, &person.on_child.context, true, 0.4);
+    let saved = refusal(home_save_background_overlay(
+        child,
+        &person.on_child.context,
+        true,
+        0.4,
+    ));
     answer(
         ROW,
         "home_save_background_overlay",
-        format!("{:?}", saved.as_ref().err()),
+        format!("refusal: {saved:?}"),
     );
-    assert!(saved.is_ok(), "{:?}", saved.err());
-    assert!(child
+    assert_kept_elsewhere(
+        "home_save_background_overlay",
+        saved.as_deref().unwrap_or("passed"),
+    );
+    assert!(!child
         .join(ROOT_DIR)
         .join(".AppData/ElastOS/Home/Appearance/background-overlay.json")
-        .is_file());
+        .exists());
+    let left = person_folders_left(child);
+    let left: Vec<&str> = left.iter().map(String::as_str).collect();
+    person.assert_child_holds_only(ROW, &left);
 }
 
 /// On the CHILD, a copy of the person's record in the child's own sign-in

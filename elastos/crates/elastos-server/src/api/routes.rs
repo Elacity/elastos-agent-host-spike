@@ -2604,8 +2604,10 @@ pub(crate) mod tests {
     enum PlanExpect {
         /// `principal_context_required` with the UsersAI scope sentence.
         Scope,
-        /// `manifest_capability_denied` with the ceiling sentence.
-        Ceiling,
+        /// The parent-segment guard (upstream v2.0.2): a `..` segment in a
+        /// user-area path is refused before any capability lookup or
+        /// provider, so the spelling never names the other agent's root.
+        ParentSegment,
         /// `invalid_resource_invoke` with the UsersAI scope sentence.
         Invalid,
         /// The capability request is granted: the spelling stays inside the
@@ -5972,8 +5974,13 @@ pub(crate) mod tests {
         for index in [5, 6] {
             assert!(at(index).contains(ceiling), "{index}: {}", at(index));
         }
-        // The `..` suffix is on no wildcard, even under the own prefix.
-        assert!(at(7).contains(ceiling), "{}", at(7));
+        // A `..` segment, even under the own prefix, is refused by v2.0.2's
+        // parent-segment guard before the manifest ceiling is asked.
+        assert!(
+            at(7).contains("localhost paths cannot contain .."),
+            "{}",
+            at(7)
+        );
         // `.`, `//`, an upper-cased segment and an encoded traversal are not
         // the agent's stored root.
         for index in [8, 9, 10] {
@@ -6017,7 +6024,7 @@ pub(crate) mod tests {
         let (root_x, root_y) = (home.root(x), home.root(y));
         let seg_y = root_y.trim_start_matches("localhost://UsersAI/");
         let scope = "localhost://UsersAI roots must use UsersAI/self or the active principal root";
-        let ceiling = "capsule manifest does not declare authority for ";
+        let parent = "localhost paths cannot contain ..";
         let own_notes = format!("{root_x}/memory/notes.md");
         let y_notes = format!("{root_y}/memory/notes.md");
         let encoded = format!("{root_x}/%2e%2e%2f{seg_y}/memory/notes.md");
@@ -6059,7 +6066,11 @@ pub(crate) mod tests {
                 ("S1", root_y.clone(), PlanExpect::Scope),
                 ("S2", format!("{root_y}/"), PlanExpect::Scope),
                 ("S3", y_notes.clone(), PlanExpect::Scope),
-                ("S4", format!("{root_x}/../{seg_y}"), PlanExpect::Ceiling),
+                (
+                    "S4",
+                    format!("{root_x}/../{seg_y}"),
+                    PlanExpect::ParentSegment,
+                ),
                 (
                     "S5",
                     format!("localhost://UsersAI/./{seg_y}"),
@@ -6170,18 +6181,20 @@ pub(crate) mod tests {
 
         let results = home.results(x);
         assert_eq!(results.len(), lines.len(), "{results:?}");
-        for (index, (label, line, expect)) in lines.iter().enumerate() {
+        for (index, (label, _, expect)) in lines.iter().enumerate() {
             let outcome = plan_outcome(&results, index);
             match expect {
                 PlanExpect::Scope => {
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
                     assert!(outcome.contains(scope), "{label}: {outcome}");
                 }
-                PlanExpect::Ceiling => {
-                    let resource = line.split('\t').nth(1).unwrap();
+                PlanExpect::ParentSegment => {
+                    // v2.0.2's stricter guard answers before the manifest
+                    // ceiling, which refused this spelling until then.
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
-                    assert!(outcome.contains(ceiling), "{label}: {outcome}");
-                    assert!(outcome.contains(resource), "{label}: {outcome}");
+                    assert!(outcome.contains(parent), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_name), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_text), "{label}: {outcome}");
                 }
                 PlanExpect::Invalid => {
                     assert!(outcome.contains("Invalid("), "{label}: {outcome}");
@@ -6314,7 +6327,7 @@ pub(crate) mod tests {
         let (root_x, root_y) = (home.root(x), home.root(y));
         let seg_y = root_y.trim_start_matches("localhost://UsersAI/");
         let scope = "localhost://UsersAI roots must use UsersAI/self or the active principal root";
-        let ceiling = "capsule manifest does not declare authority for ";
+        let parent = "localhost paths cannot contain ..";
         let own_notes = format!("{root_x}/memory/notes.md");
         let y_notes = format!("{root_y}/memory/notes.md");
         let encoded = format!("{root_x}/%2e%2e%2f{seg_y}/memory/notes.md");
@@ -6349,7 +6362,11 @@ pub(crate) mod tests {
                 ("S1", root_y.clone(), PlanExpect::Scope),
                 ("S2", format!("{root_y}/"), PlanExpect::Scope),
                 ("S3", y_notes.clone(), PlanExpect::Scope),
-                ("S4", format!("{root_x}/../{seg_y}"), PlanExpect::Ceiling),
+                (
+                    "S4",
+                    format!("{root_x}/../{seg_y}"),
+                    PlanExpect::ParentSegment,
+                ),
                 (
                     "S5",
                     format!("localhost://UsersAI/./{seg_y}"),
@@ -6464,18 +6481,20 @@ pub(crate) mod tests {
 
         let results = home.results(x);
         assert_eq!(results.len(), lines.len(), "{results:?}");
-        for (index, (label, line, expect)) in lines.iter().enumerate() {
+        for (index, (label, _, expect)) in lines.iter().enumerate() {
             let outcome = plan_outcome(&results, index);
             match expect {
                 PlanExpect::Scope => {
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
                     assert!(outcome.contains(scope), "{label}: {outcome}");
                 }
-                PlanExpect::Ceiling => {
-                    let resource = line.split('\t').nth(1).unwrap();
+                PlanExpect::ParentSegment => {
+                    // v2.0.2's stricter guard answers before the manifest
+                    // ceiling, which refused this spelling until then.
                     assert!(outcome.contains("Internal("), "{label}: {outcome}");
-                    assert!(outcome.contains(ceiling), "{label}: {outcome}");
-                    assert!(outcome.contains(resource), "{label}: {outcome}");
+                    assert!(outcome.contains(parent), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_name), "{label}: {outcome}");
+                    assert!(!outcome.contains(canary_text), "{label}: {outcome}");
                 }
                 PlanExpect::Invalid => {
                     assert!(outcome.contains("Invalid("), "{label}: {outcome}");

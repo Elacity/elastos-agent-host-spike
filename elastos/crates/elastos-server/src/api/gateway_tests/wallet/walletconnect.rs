@@ -1382,7 +1382,10 @@ async fn walletconnect_capsule_owns_storage_and_admission() {
         &f.connector,
     )
     .home_launch_context();
-    let expired = gateway_home_token::issue_expired_home_launch_token_with_context(
+    // The connector's launch is a Home projection, so its expired twin is
+    // one too: the fork's grant binding will not sign a direct WalletConnect
+    // launch, because the passkey grant does not name that app.
+    let expired = gateway_home_token::issue_expired_home_projection_token_with_context(
         f.data.path(),
         WALLET_WALLETCONNECT_CAPSULE_ID,
         &context,
@@ -1950,7 +1953,10 @@ async fn walletconnect_invalid_launch_precedes_stale_revision() {
         &f.connector,
     )
     .home_launch_context();
-    let expired = gateway_home_token::issue_expired_home_launch_token_with_context(
+    // The connector's launch is a Home projection, so its expired twin is
+    // one too: the fork's grant binding will not sign a direct WalletConnect
+    // launch, because the passkey grant does not name that app.
+    let expired = gateway_home_token::issue_expired_home_projection_token_with_context(
         f.data.path(),
         WALLET_WALLETCONNECT_CAPSULE_ID,
         &context,

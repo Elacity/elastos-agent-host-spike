@@ -85,6 +85,9 @@ pub(in crate::api) struct PasskeyPerson {
     /// Keeps `home_launch_auth_data_dir` answering the parent's directory on
     /// this thread for the row's body. See the module comment.
     _auth: TestHomeLaunchAuthDataDir,
+    /// Set once `route_headers` has signed a token with the child's own key.
+    /// See `CHILD_SIGNED`.
+    signed_on_child: std::sync::atomic::AtomicBool,
 }
 
 fn owner_only_dir() -> tempfile::TempDir {
@@ -204,6 +207,7 @@ pub(in crate::api) fn passkey_person(app: &str) -> PasskeyPerson {
         required,
         parent_tree: on_parent,
         _auth: auth,
+        signed_on_child: std::sync::atomic::AtomicBool::new(false),
     };
     person.assert_child_holds_only(&[]);
     person
@@ -245,17 +249,33 @@ const CHILD_OWN: &[&str] = &[
     "identity/identity.lock",
 ];
 
+/// What the stand-in signature in `route_headers` adds to the child, and
+/// only once a row has called it. Since 2.0.2 the launch-token issuer
+/// prepares the principal-root lifecycle fence in the signing Runtime's own
+/// data directory (`prepare_principal_root_lifecycle`), so its parent can
+/// fence a child's plaintext save. A real child never signs this token; its
+/// parent does. The file is empty and owner-only and holds no state. A
+/// refused child save only opens the parent's fence and never creates one.
+const CHILD_SIGNED: &str = "ElastOS/System/Auth/principal-root-lifecycle.lock";
+
 impl PasskeyPerson {
-    /// The whole child data directory holds exactly `CHILD_OWN` plus `also`,
+    /// The whole child data directory holds exactly `CHILD_OWN` plus `also`
+    /// (plus `CHILD_SIGNED` once `route_headers` has signed on the child),
     /// the parent data directory holds the same files it held when the row
     /// started, and the child's auth state holds no record, no protection and
     /// no session at all, so none for the person. Every problem is reported.
     pub(in crate::api) fn assert_child_holds_only(&self, also: &[&str]) {
         let child = self.child.path();
         let mut problems = Vec::new();
+        let signed = self
+            .signed_on_child
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(CHILD_SIGNED);
         let mut expected: Vec<String> = CHILD_OWN
             .iter()
             .chain(also)
+            .copied()
+            .chain(signed)
             .map(|s| s.to_string())
             .collect();
         expected.sort();
@@ -316,11 +336,23 @@ impl PasskeyPerson {
     /// grant and Home projection as the parent-signed one, and is signed by
     /// the child's own key. Only the signature differs: the verifier's steps
     /// after the signature check are the same, and the context it builds is
-    /// asserted equal to the one built from the parent-signed token.
+    /// asserted equal to the one built from the parent-signed token. Signing
+    /// leaves `CHILD_SIGNED` in the child and nothing else.
     pub(in crate::api) fn route_headers(&self, app: &str) -> HeaderMap {
         let child = self.child.path();
+        let before = tree(child);
         let token =
             issue_home_projection_launch_token_with_context(child, app, app, &self.ctx).unwrap();
+        let added: Vec<String> = tree(child)
+            .into_iter()
+            .filter(|entry| !before.contains(entry))
+            .collect();
+        assert!(
+            added.iter().all(|entry| entry == CHILD_SIGNED),
+            "signing on the child added {added:?}"
+        );
+        self.signed_on_child
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("localhost:61180"));
         headers.insert("origin", HeaderValue::from_static("null"));

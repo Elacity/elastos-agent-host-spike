@@ -15912,6 +15912,9 @@ pub(crate) mod tests {
             let path = rooted_localhost_fs_path(child.path(), &uri).unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, b"first").unwrap();
+            // The child stores the person (S12): the stored-record binding
+            // check passes, so the missing parent fence is what refuses.
+            store_test_human_principal(child.path(), principal);
             let lock_path = auth_state_path(parent.path())
                 .unwrap()
                 .with_file_name(PRINCIPAL_ROOT_LIFECYCLE_LOCK_FILE);
@@ -15934,7 +15937,10 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read_dir(unchanged).unwrap().count(), 0);
 
             // Only the parent can restore the fence. Activation still owns
-            // that same file before publishing protection.
+            // that same file before publishing protection. Activation checks
+            // the parent's stored record, so the parent stores the person now,
+            // after the empty-folder check above.
+            store_test_human_principal(parent.path(), principal);
             let activation =
                 begin_declarative_principal_root_protection_activation_migrating_plaintext(
                     parent.path(),
@@ -15974,6 +15980,11 @@ pub(crate) mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"first").unwrap();
         let revision = principal_root_object_revision(principal, &uri, b"first");
+        // Both Runtimes store the person (S12): activation checks the
+        // parent's record and each child writer the child's, so the parent
+        // fence is what refuses below, not a missing record.
+        store_test_human_principal(parent.path(), principal);
+        store_test_human_principal(child.path(), principal);
         let _launch = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
         let mut activation = Some(
             begin_declarative_principal_root_protection_activation_migrating_plaintext(
@@ -16103,6 +16114,11 @@ pub(crate) mod tests {
         let parent = tempfile::tempdir().unwrap();
         let child = tempfile::tempdir().unwrap();
         let principal = "person:local:child-first";
+        // Both Runtimes store the person (S12): the child's save passes the
+        // stored-record check, and activation inside the hook meets the held
+        // fence (WouldBlock), not a missing record.
+        store_test_human_principal(parent.path(), principal);
+        store_test_human_principal(child.path(), principal);
         prepare_principal_root_lifecycle(parent.path()).unwrap();
         let root = principal_localhost_root(principal);
         let uri = format!("{root}/Documents/save.md");

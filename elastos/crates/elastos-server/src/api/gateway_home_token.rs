@@ -2509,7 +2509,37 @@ mod tests {
     #[test]
     fn browser_renewal_preserves_identity_and_validates_stored_authority() {
         let dir = tempfile::tempdir().unwrap();
-        let context = local_home_launch_token_context(dir.path()).unwrap();
+        // A device context's stored grant names Home and the Home CLI only,
+        // and a proofless token is limited to them, so it cannot open Browser
+        // (`device_context_refuses_an_app_outside_the_grant`). A stored person
+        // with a session grant for Home stands in (S12): the Browser
+        // projection is bound to that grant's `home` authority.
+        let record =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:browser-renewal");
+        let now = now_ts();
+        let grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:browser-renewal".to_string(),
+            session_id: "session:browser-renewal".to_string(),
+            principal_id: record.principal_id.clone(),
+            proof_binding_id: record.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        };
+        crate::auth::plant_session_grant(dir.path(), grant.clone());
+        let root = crate::auth::ResolvedPrincipalRoot::resolve(
+            dir.path(),
+            dir.path(),
+            &record.principal_id,
+        )
+        .unwrap();
+        let context = HomeLaunchTokenContext::resolved(
+            root,
+            grant.session_id.clone(),
+            Some(grant.proof_binding_id.clone()),
+            grant.grant_id.clone(),
+        );
         let old = issue_home_projection_launch_token_with_context(
             dir.path(),
             BROWSER_CAPSULE_ID,

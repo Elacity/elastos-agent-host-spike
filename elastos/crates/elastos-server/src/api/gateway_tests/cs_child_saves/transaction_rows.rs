@@ -18,7 +18,7 @@
 
 use super::super::gateway_tests::cs_child_saves::{
     answer, assert_stored_protected, is_envelope, parent_person, person_folders_left, read_written,
-    report_person_files, tree, ParentPerson, ENVELOPE_START, KEPT_ELSEWHERE, PERSON, ROOT_DIR,
+    report_person_files, tree, ParentPerson, ENVELOPE_START, PERSON, ROOT_DIR,
 };
 use super::*;
 
@@ -163,11 +163,21 @@ const UNKNOWN: &str = "Err 404 Runtime transaction effect not found";
 const SAVED: &str = "Ok";
 const COMPLETED: &str = "Err 503 wallet-provider unavailable: wallet provider unavailable";
 
+/// What the direct save answers on the child. Upstream 2.0.2 answers 403
+/// "kept elsewhere" from its parent-fence check. Our fork checks the object's
+/// binding against the record this Runtime stores first
+/// (`validate_principal_root_object_binding_in_state`); the child stores no
+/// record for the person, so that check refuses before the fence is reached,
+/// as `r8d_child_transaction_effects_load_and_save_under_the_passkey_persons_root`
+/// asserts for the same call. Both refusals write no file (G1, G2).
+const CHILD_SAVE_REFUSED: &str = "Err 500 failed to persist Runtime transaction effects: \
+     principal has no stored record; its kind cannot be chosen";
+
 /// On the CHILD, with the person's verified Wallet context. The direct save
-/// of the store is refused with 403, because the person's record is kept on
-/// the parent and the child holds no protection for their root; no file is
-/// written. The route-level call then finds no stored effect, so it records
-/// no audit event and the child's sign-in state stays empty.
+/// of the store is refused, because the child stores no record for the
+/// person (see `CHILD_SAVE_REFUSED`); no file is written. The route-level
+/// call then finds no stored effect, so it records no audit event and the
+/// child's sign-in state stays empty.
 #[tokio::test(flavor = "current_thread")]
 async fn cs_child_transaction_effect_save_for_the_parent_person() {
     const ROW: &str = "cs_child_transaction_effect_save_for_the_parent_person";
@@ -182,7 +192,7 @@ async fn cs_child_transaction_effect_save_for_the_parent_person() {
     let saved = shown(&save_transaction_effect_store(&state, &store));
     answer(ROW, "save_transaction_effect_store", &saved);
     report_person_files(ROW, "after the direct save:", child);
-    assert_eq!(saved, format!("Err 403 {KEPT_ELSEWHERE}"));
+    assert_eq!(saved, CHILD_SAVE_REFUSED);
 
     let lookup = RuntimeTransactionLookup::EffectId(EFFECT_ID);
     let completed =

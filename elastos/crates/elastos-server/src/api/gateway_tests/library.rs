@@ -14669,15 +14669,24 @@ mod route_17_two_person_purchases {
         route_17_open_on(fixture, &[wall, wall]).await.0
     }
 
+    /// The approval a pending open waits on. Upstream v2.0.2 carries it as
+    /// data in the typed `open_progress` (the cause chain, which used to hold
+    /// `approval_request_id=`, no longer reaches the caller), so it is read
+    /// there, with the stage that says the open waits on a rights approval.
     fn route_17_approval_id(pending: &serde_json::Value) -> String {
         assert_eq!(
             pending["message"],
             crate::protected_content_runtime::RUNTIME_CUSTODY_OPEN_PENDING_MESSAGE,
             "{pending}"
         );
-        pending["detail"]
+        assert_eq!(
+            pending["open_progress"]["stage"], "rights_approval",
+            "{pending}"
+        );
+        assert_eq!(pending["open_progress"]["resumable"], true, "{pending}");
+        pending["open_progress"]["approval_request_id"]
             .as_str()
-            .and_then(|detail| detail.split("approval_request_id=").nth(1))
+            .filter(|id| !id.is_empty())
             .expect("pending approval id")
             .to_string()
     }
@@ -22177,15 +22186,19 @@ impl PedHome {
         })
     }
 
-    /// The object provider's own answer, asked the way the gateway asks it.
+    /// The object provider's own answer, asked the way the gateway asks it:
+    /// the gateway fills the fenced Library fields on every object reply.
     async fn provider_list(&self) -> Value {
-        self.state
+        let mut answer = self
+            .state
             .provider_registry
             .as_ref()
             .unwrap()
             .send_raw("object", &self.list_request())
             .await
-            .unwrap()
+            .unwrap();
+        crate::library::fill_fenced_library_fields(self.dir.path(), &mut answer);
+        answer
     }
 
     /// The HTTP status and body a capsule holding `token` receives from
@@ -22280,14 +22293,41 @@ async fn ped_library_list_with_a_wrongly_typed_auth_state_value_does_not_quote_t
 
     // A string where any string is accepted: the file parses, the list
     // answers as before, and the marker is not in the answer.
-    for position in ["/principals/0/display_name", "/principals/0/principal_id"] {
-        let (text, _, _) = PedHome::auth_state_with_marker_at(&healthy_bytes, position);
-        std::fs::write(&path, text).unwrap();
-        let answer = home.provider_list().await;
-        println!("PED-ANSWER marker at {position}, object provider: {answer}");
-        assert_eq!(answer, healthy, "{position}: {answer}");
-        assert!(!answer.to_string().contains(PED_MARKER), "{answer}");
-    }
+    let position = "/principals/0/display_name";
+    let (text, _, _) = PedHome::auth_state_with_marker_at(&healthy_bytes, position);
+    std::fs::write(&path, text).unwrap();
+    let answer = home.provider_list().await;
+    println!("PED-ANSWER marker at {position}, object provider: {answer}");
+    assert_eq!(answer, healthy, "{position}: {answer}");
+    assert!(!answer.to_string().contains(PED_MARKER), "{answer}");
+
+    // The record's own id: the file parses, but the asking principal no longer
+    // has a stored record, and a root is chosen only from a stored record (our
+    // stored-root rule; upstream derives the root from the id and lists as
+    // before). The refusal names the asking principal, never the marker or a
+    // path.
+    let position = "/principals/0/principal_id";
+    let (text, _, _) = PedHome::auth_state_with_marker_at(&healthy_bytes, position);
+    std::fs::write(&path, text).unwrap();
+    let answer = home.provider_list().await;
+    println!("PED-ANSWER marker at {position}, object provider: {answer}");
+    assert_eq!(
+        answer,
+        json!({
+            "status": "error",
+            "code": "library_error",
+            "message": format!(
+                "principal '{}' has no stored record; its root cannot be chosen",
+                home.principal_id
+            ),
+        }),
+        "{position}: {answer}"
+    );
+    assert!(!answer.to_string().contains(PED_MARKER), "{answer}");
+    assert!(
+        !answer.to_string().contains(&home.data_folder()),
+        "{answer}"
+    );
 
     // A string that parses and then fails its own format rule: a fixed
     // sentence, no `detail`, no path and no marker.
@@ -22363,10 +22403,14 @@ async fn ped_gateway_list_with_unparsable_auth_state_and_a_passkey_session_answe
 }
 
 /// Runs the same route with a Library launch token of the Runtime's own
-/// device authority, which is checked without reading the auth state file.
-/// The gateway's audit step fails before the provider is asked; the body is
-/// one fixed sentence, without the file's path. With a wrongly typed value in
-/// the file the body is the same and the marker is not in it.
+/// device authority. Upstream checks that token without reading the auth
+/// state file and fails later, at the gateway's audit step. Our launch gate
+/// resolves every token's root from the auth store first (stored records
+/// before the device arm, so a quarantine or an Agent record is never
+/// skipped), so an unreadable file refuses the device token at the gate, as
+/// it refuses a passkey session: 403, one fixed sentence, before the provider
+/// is asked, without the file's path. With a wrongly typed value in the file
+/// the body is the same and the marker is not in it.
 #[tokio::test]
 async fn ped_gateway_list_with_unparsable_auth_state_and_the_device_token_answers_without_the_file_path(
 ) {
@@ -22380,12 +22424,12 @@ async fn ped_gateway_list_with_unparsable_auth_state_and_the_device_token_answer
     assert_eq!(listed["status"], "ok", "{body}");
     assert_eq!(listed["data"]["objects"], json!([]), "{body}");
     let healthy_bytes = std::fs::read(&path).unwrap();
-    let expected = "object request failed on this Runtime; the Runtime log has the cause";
+    let expected = "Gateway request requires an admitted host and caller";
 
     std::fs::write(&path, b"not json").unwrap();
     let (status, body) = home.gateway_list(&device_token, json!({})).await;
     println!("PED-ANSWER unparsable, device token, capsule HTTP body: {status} {body}");
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body, expected);
     assert!(!body.contains(&home.data_folder()), "{body}");
 
@@ -22395,9 +22439,10 @@ async fn ped_gateway_list_with_unparsable_auth_state_and_the_device_token_answer
     println!(
         "PED-ANSWER marker at /principals/0, device token, capsule HTTP body: {status} {body}"
     );
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body, expected);
     assert!(!body.contains(PED_MARKER), "{body}");
+    assert!(!body.contains(&home.data_folder()), "{body}");
 }
 
 /// Gives the Home, Inbox and system error mappers an error whose text names

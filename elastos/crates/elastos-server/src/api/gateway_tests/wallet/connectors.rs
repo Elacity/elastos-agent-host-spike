@@ -545,7 +545,10 @@ async fn test_home_refuses_unconfigured_walletconnect_before_package_repair() {
                     .header(HOST, "localhost:61180")
                     .header("origin", "http://localhost:61180")
                     .header("sec-fetch-site", "same-origin")
-                    .header("x-elastos-home-token", home_app_token(dir.path()))
+                    // The fork launches only from Home's own page (P2-4
+                    // token-c), with a grant that lets Home mint the projection.
+                    .header("referer", "http://localhost:61180/home/")
+                    .header("x-elastos-home-token", granted_home_app_token(dir.path()))
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"target":"wallet-walletconnect"}"#))
                     .unwrap(),
@@ -1516,7 +1519,10 @@ async fn test_walletconnect_capsule_config_link_and_effect_authority_matrix() {
     let context =
         runtime_wallet_authority_for_app_token(dir.path(), WALLET_WALLETCONNECT_CAPSULE_ID, &token)
             .home_launch_context();
-    let expired = gateway_home_token::issue_expired_home_launch_token_with_context(
+    // The connector's launch is a Home projection, so its expired twin is
+    // one too: the fork's grant binding will not sign a direct WalletConnect
+    // launch, because the passkey grant does not name that app.
+    let expired = gateway_home_token::issue_expired_home_projection_token_with_context(
         dir.path(),
         WALLET_WALLETCONNECT_CAPSULE_ID,
         &context,

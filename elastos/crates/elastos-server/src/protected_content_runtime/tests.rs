@@ -1484,6 +1484,9 @@ fn object_source_above_the_old_cap_is_read() {
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let principal_id = "person:local:object-source";
+    // The source is read under the stored root (our stored-root rule), so the
+    // principal needs its stored record.
+    crate::auth::store_test_human_principal(&data_dir, principal_id);
     let object_uri = format!(
         "{}/Documents/large.bin",
         crate::auth::principal_localhost_root(principal_id)

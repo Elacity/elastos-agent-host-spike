@@ -15047,10 +15047,15 @@ fn main() {
         binary
     }
 
-    /// Read and append a plain `localhost://Users` file through the provider
-    /// proxy, and refuse a file past the hard limit before its body is read.
+    /// Read and append a plain `localhost://Users` file at the localhost
+    /// provider, and refuse a file past the hard limit before its body is
+    /// read. The provider proxy no longer reaches a user area for any session,
+    /// the owner's shell included (upstream v2.0.2: the plain localhost route
+    /// has no principal-root protection), so the same Users requests are first
+    /// shown refused there before dispatch, and the provider is then asked the
+    /// way the in-Runtime bridge asks it: the rooted path, through the registry.
     #[tokio::test]
-    async fn a_plain_users_file_is_read_and_appended_through_provider_proxy() {
+    async fn a_plain_users_file_is_read_and_appended_by_the_provider_and_refused_at_the_proxy() {
         use axum::extract::{Path, State};
         use axum::http::HeaderMap;
         use axum::{Extension, Json};
@@ -15100,37 +15105,86 @@ fn main() {
             ))))
             .await;
         let state = elastos_server::api::handlers::provider::ProviderProxyState {
-            registry,
+            registry: Arc::clone(&registry),
             capability_manager: None,
             data_dir: root.path().to_path_buf(),
         };
-        let ask = |op: &str, body: serde_json::Value| {
-            let state = state.clone();
-            let op = op.to_string();
-            let body = body.to_string();
-            async move { provider_proxy_value(state, op, body).await }
+        for (op, body) in [
+            ("read", serde_json::json!({"path": "Users/plain.txt"})),
+            (
+                "write",
+                serde_json::json!({
+                    "path": "Users/plain.txt",
+                    "append": true,
+                    "content": b"-more".to_vec(),
+                }),
+            ),
+            ("read", serde_json::json!({"path": "Users/huge.bin"})),
+        ] {
+            let (code, message) =
+                provider_proxy_refusal(state.clone(), op.to_string(), body.to_string()).await;
+            assert_eq!(code, axum::http::StatusCode::FORBIDDEN, "{op}: {message}");
+            assert_eq!(
+                message, "Capsules cannot access a localhost user area root",
+                "{op}"
+            );
+        }
+        assert_eq!(
+            fs::read(&note).unwrap(),
+            plain,
+            "the proxy refused before dispatch"
+        );
+        // The provider's own answer, with the proxy's mapping of a provider
+        // error into an error answer.
+        let ask = |op: &str, mut body: serde_json::Value| {
+            let registry = Arc::clone(&registry);
+            body["op"] = serde_json::Value::String(op.to_string());
+            async move {
+                registry
+                    .send_raw("localhost", &body)
+                    .await
+                    .unwrap_or_else(|error| {
+                        serde_json::json!({
+                            "status": "error",
+                            "code": "provider_error",
+                            "message": error.to_string(),
+                        })
+                    })
+            }
         };
-        let read = ask("read", serde_json::json!({"path": "Users/plain.txt"})).await;
+        let read = ask(
+            "read",
+            serde_json::json!({"path": "localhost://Users/plain.txt"}),
+        )
+        .await;
         assert_eq!(read["status"], "ok", "{read}");
         assert_eq!(read["data"]["content"], serde_json::json!(plain.to_vec()));
         assert_eq!(fs::read(&note).unwrap(), plain);
         let appended = ask(
             "write",
             serde_json::json!({
-                "path": "Users/plain.txt",
+                "path": "localhost://Users/plain.txt",
                 "append": true,
                 "content": b"-more".to_vec(),
             }),
         )
         .await;
         assert_eq!(appended["status"], "ok", "{appended}");
-        let again = ask("read", serde_json::json!({"path": "Users/plain.txt"})).await;
+        let again = ask(
+            "read",
+            serde_json::json!({"path": "localhost://Users/plain.txt"}),
+        )
+        .await;
         assert_eq!(again["status"], "ok", "{again}");
         assert_eq!(
             again["data"]["content"],
             serde_json::json!(b"hello-plain-more".to_vec())
         );
-        let refused = ask("read", serde_json::json!({"path": "Users/huge.bin"})).await;
+        let refused = ask(
+            "read",
+            serde_json::json!({"path": "localhost://Users/huge.bin"}),
+        )
+        .await;
         let message = refused["message"].as_str().unwrap_or("");
         assert!(
             message.contains("is larger than this process can read. Move it out of the folder."),
@@ -15141,12 +15195,12 @@ fn main() {
             .await
             .expect("localhost-provider shutdown");
 
-        async fn provider_proxy_value(
+        async fn provider_proxy_refusal(
             state: elastos_server::api::handlers::provider::ProviderProxyState,
             op: String,
             body: String,
-        ) -> serde_json::Value {
-            let Json(value) = elastos_server::api::handlers::provider::provider_proxy(
+        ) -> (axum::http::StatusCode, String) {
+            match elastos_server::api::handlers::provider::provider_proxy(
                 State(state),
                 Extension(Session::new(SessionType::Shell, None)),
                 Path(("localhost".to_string(), op)),
@@ -15154,8 +15208,10 @@ fn main() {
                 body,
             )
             .await
-            .unwrap_or_else(|(code, message)| panic!("proxy {code}: {message}"));
-            value
+            {
+                Ok(Json(value)) => panic!("the proxy dispatched a user area request: {value}"),
+                Err(refusal) => refusal,
+            }
         }
     }
 
