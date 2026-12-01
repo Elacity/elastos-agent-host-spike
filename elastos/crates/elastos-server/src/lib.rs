@@ -85,6 +85,7 @@ pub(crate) mod page_launch;
 pub mod protected_content_config;
 pub mod protected_content_runtime;
 pub mod provider_resource;
+pub mod publisher_key;
 #[cfg(unix)]
 pub mod release_publication;
 #[cfg(windows)]

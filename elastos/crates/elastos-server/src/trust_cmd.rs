@@ -16,6 +16,8 @@ pub enum KeysCommand {
     },
     /// Print the stable P2P node ID (derived from device key)
     NodeId,
+    /// Open the publisher key in this Home's ElastOS data folder
+    Publisher,
 }
 
 pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
@@ -42,6 +44,11 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
             let data_dir = elastos_server::sources::default_data_dir();
             let (_signing_key, did) = elastos_identity::load_or_create_did(&data_dir)?;
             println!("{}", did);
+        }
+        KeysCommand::Publisher => {
+            elastos_server::publisher_key::print_publisher_key(
+                &elastos_server::sources::default_data_dir(),
+            )?;
         }
     }
 
