@@ -4383,6 +4383,18 @@ async fn another_admin_stops_an_agent_whose_owner_was_demoted_directly() {
             .await
             .unwrap()
             .session_id;
+    // `Home::open` gives the Home's own device owner record a live admin
+    // passkey (the agent routes admit only a passkey person). That record is
+    // stored first, so the direct demote would pick it as the other admin.
+    // Here it is a guest, as on main where it had no passkey: `other` is the
+    // one remaining admin, and the stop row must name `other`.
+    crate::auth::demote_passkey_to_guest(&home.data, &home.proof, crate::auth::now_ts()).unwrap();
+    assert_eq!(
+        crate::agent_record_audit::another_live_admin(&home.data, &owner.principal_id)
+            .map(|admin| admin.principal_id),
+        Some(other.principal_id.clone()),
+        "`other` is the one admin left to sign the stop"
+    );
     let demoted = crate::agents::demote_passkey_and_stop_owner(
         &home.data,
         &owner.proof_binding_id,
