@@ -211,6 +211,19 @@ mod tests {
     }
 
     #[test]
+    fn componentize_core_applies_the_contract_after_encoding() {
+        componentize_core(TRIVIAL_CORE_MODULE, None)
+            .expect("the v1 passthrough must still encode a component");
+        let err = componentize_core(TRIVIAL_CORE_MODULE, Some(BUS_V2_CONTRACT))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(REQUIRED_V2_EXPORT),
+            "the pipeline must validate under the v2 contract, got: {err}"
+        );
+    }
+
+    #[test]
     fn parse_args_accepts_the_documented_two_and_three_argument_forms() {
         let (input, output, contract) =
             parse_args(["a.wasm", "b.wasm"].iter().map(|s| s.to_string()))
