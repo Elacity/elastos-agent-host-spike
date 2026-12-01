@@ -307,7 +307,7 @@ impl CheckedExecutable {
     /// Copy this executable into its private slot even when the file is
     /// already executable. An approved bundle provider asks for this, so a
     /// same-uid chmod cannot fexecve the live inode. Other providers leave
-    /// the flag unset and keep the resolution they already had.
+    /// the flag unset and keep the verified inode on Linux.
     pub fn require_private_copy(mut self) -> Self {
         self.private_copy_required = true;
         self
@@ -400,10 +400,10 @@ impl CheckedExecutable {
         }
         // An approved bundle asks for a private copy even when its slot is
         // already executable, so a same-uid chmod cannot fexecve the live
-        // inode. Every other provider keeps the verified inode when that
-        // file is executable.
+        // inode. Every other Linux provider keeps the verified inode and
+        // lets the kernel enforce its execute permissions.
         #[cfg(target_os = "linux")]
-        if !self.private_copy_required && opened.mode() & 0o100 != 0 {
+        if !self.private_copy_required {
             return Self::linux_prepared(file, None, None);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -790,6 +790,7 @@ mod readonly_linux_tests {
         let prepared = CheckedExecutable::pinned(&slot, &checksum)
             .unwrap()
             .with_home_data_dir(home.path())
+            .require_private_copy()
             .verify_at_spawn()
             .unwrap();
         assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
@@ -802,7 +803,7 @@ mod readonly_linux_tests {
     }
 
     #[test]
-    fn executable_staged_slot_still_uses_the_private_copy() {
+    fn executable_staged_slot_uses_the_explicitly_required_private_copy() {
         let home = tempfile::tempdir().unwrap();
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let slot = home.path().join("entry");
@@ -832,7 +833,7 @@ mod readonly_linux_tests {
     }
 
     #[test]
-    fn locked_private_copy_survives_recovery_until_the_lock_drops() {
+    fn locked_private_copy_survives_recovery_until_the_lock_is_released() {
         let home = tempfile::tempdir().unwrap();
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let slot = home.path().join("entry");
@@ -843,6 +844,7 @@ mod readonly_linux_tests {
         let prepared = CheckedExecutable::pinned(&slot, &checksum)
             .unwrap()
             .with_home_data_dir(home.path())
+            .require_private_copy()
             .verify_at_spawn()
             .unwrap();
         assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
@@ -868,7 +870,11 @@ mod readonly_linux_tests {
             exec_path: _,
         } = prepared;
         std::mem::forget(_private_dir);
-        drop(_liveness_lock);
+        // Forked sibling tests can inherit this open file description. Unlock
+        // it explicitly so their handles cannot extend the lock's lifetime.
+        let lock = _liveness_lock.unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        drop(lock);
         recover_verified_copies(home.path()).unwrap();
         assert!(
             !directory.exists(),
@@ -901,6 +907,37 @@ mod readonly_linux_tests {
         );
     }
 
+    // Linux-only: native providers retain chmod -x and fail at kernel exec.
+    #[test]
+    fn non_executable_native_provider_keeps_inode_and_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let slot = home.path().join("entry");
+        let bytes = std::fs::read("/bin/true").unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        for mode in [0o644, 0o444] {
+            std::fs::write(&slot, &bytes).unwrap();
+            std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(mode)).unwrap();
+            let prepared = CheckedExecutable::pinned(&slot, &checksum)
+                .unwrap()
+                .with_home_data_dir(home.path())
+                .verify_at_spawn()
+                .unwrap();
+            assert!(prepared._private_dir.is_none(), "mode {mode:o} was copied");
+            assert_eq!(
+                prepared.file.metadata().unwrap().ino(),
+                slot.metadata().unwrap().ino()
+            );
+            assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, mode);
+            let error = std::process::Command::new(prepared.exec_path())
+                .spawn()
+                .expect_err("the kernel refuses a native provider with execute bits cleared");
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES), "mode {mode:o}");
+            assert!(!copy_root(home.path()).exists());
+            // Replace the read-only fixture before the next mode.
+            std::fs::remove_file(&slot).unwrap();
+        }
+    }
+
     #[test]
     fn foreign_executable_is_the_verified_inode() {
         let prepared = CheckedExecutable::for_test(Path::new("/bin/true"))
@@ -914,15 +951,19 @@ mod readonly_linux_tests {
 mod copy_gate {
     #[test]
     fn linux_copy_follows_the_bundle_flag_not_the_home() {
-        let text = include_str!("checked_executable.rs");
+        let text = include_str!("checked_executable.rs")
+            .split_once("\n#[cfg(test)]")
+            .unwrap()
+            .0;
         let gate = ["home_data_dir", ".is_none()"].concat();
         assert!(
             !text.contains(&gate),
             "a Home data directory copied every executable provider"
         );
         assert!(
-            text.contains("!self.private_copy_required && opened.mode() & 0o100 != 0"),
-            "Linux no longer keeps an executable inode unless the bundle flag is set"
+            text.lines()
+                .any(|line| line.trim() == ["if !self.private_copy_required", " {"].concat()),
+            "Linux keeps every native provider inode unless the bundle flag is set"
         );
     }
 }

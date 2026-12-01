@@ -794,12 +794,13 @@ mod tests {
     #[test]
     fn exec_refusal_crosses_pipe_and_child_is_reaped() {
         let root = tempfile::tempdir().unwrap();
-        let executable = root.path().join("invalid-executable");
-        // A 64-bit little-endian ELF with no program headers passes the plan
-        // and fails in fexecve with ENOEXEC (errno 8). The executable mode
-        // keeps this row focused on the fork report, rather than copy admission.
+        let executable = root.path().join("not-executable");
+        // A 64-bit little-endian ELF with no program headers is Static, so
+        // the ELF check does not refuse it before fork. Mode 0644 makes
+        // fexecve return EACCES (errno 13). The report still crosses the pipe
+        // and the child is reaped.
         std::fs::write(&executable, static_elf_header()).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o644)).unwrap();
         let rows = did_rows();
         let (pid, reason) = match start(
             RuntimeProviderId::Did,
@@ -819,7 +820,7 @@ mod tests {
             other => panic!("execve failure must refuse the launch: {other:?}"),
         };
         assert_eq!(
-            reason, "provider exec refused: execve failed with errno 8",
+            reason, "provider exec refused: execve failed with errno 13",
             "execve failure must cross the report pipe"
         );
         let mut status = 0;
