@@ -366,10 +366,15 @@ fn the_model_maximum_document_is_cut_and_the_reader_continues() {
     );
     assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
     let flat = frames(&outcome)[0].join("\n");
-    assert!(flat.contains("more items are not shown"), "{flat}");
-    assert!(flat.contains("more spans are not shown"), "{flat}");
-    assert!(flat.contains("\n… more"), "{flat}");
-    assert!(flat.contains("more blocks are not shown"), "{flat}");
+    assert_eq!(
+        flat.matches("… more content is not shown").count(),
+        1,
+        "{flat}"
+    );
+    assert!(
+        !flat.contains('b'),
+        "later code stays outside the prefix: {flat}"
+    );
     assert_no_empty(frames(&outcome));
 }
 
@@ -389,13 +394,17 @@ fn two_legal_lists_keep_a_more_line_for_the_second() {
     let shown = frames(&outcome);
     let flat = shown[0].join("\n");
     assert!(flat.contains("• a"), "{flat}");
-    assert!(flat.contains("more items are not shown"), "{flat}");
+    assert_eq!(
+        flat.matches("… more content is not shown").count(),
+        1,
+        "{flat}"
+    );
     assert!(!flat.contains("1. b") && !flat.contains("• b"), "{flat}");
     assert_no_empty(shown);
 }
 
 /// One list item of 256 spans, the number the model allows. The frame keeps
-/// 62 of them and says 194 are not shown: 62 + 194 = 256.
+/// 63 content spans and uses the final span for its notice.
 #[test]
 fn a_list_item_of_256_spans_keeps_a_more_line() {
     let text = format!("- {}\n", spans_256());
@@ -407,12 +416,21 @@ fn a_list_item_of_256_spans_keeps_a_more_line() {
     assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
     let shown = frames(&outcome);
     let flat = shown[0].join("\n");
-    assert!(flat.contains("194 more spans are not shown"), "{flat}");
+    assert_eq!(
+        flat.matches("… more content is not shown").count(),
+        1,
+        "{flat}"
+    );
+    assert_eq!(
+        flat.matches('a').count(),
+        32,
+        "63 content spans keep 32 code spans"
+    );
     assert_no_empty(shown);
 }
 
-/// A paragraph that fills the span budget, then a list. The list is a
-/// "more items" line, not an empty list.
+/// A paragraph that fills the span budget, then a list. The single final
+/// notice reports the cut, and the later list stays outside the prefix.
 #[test]
 fn a_full_span_budget_still_names_the_list_that_follows() {
     let mut text = String::new();
@@ -427,8 +445,15 @@ fn a_full_span_budget_still_names_the_list_that_follows() {
     assert_eq!(outcome.ending, Ending::Stopped, "{:?}", outcome.ending);
     let shown = frames(&outcome);
     let flat = shown[0].join("\n");
-    assert!(flat.contains("more spans are not shown"), "{flat}");
-    assert!(flat.contains("more items are not shown"), "{flat}");
+    assert_eq!(
+        flat.matches("… more content is not shown").count(),
+        1,
+        "{flat}"
+    );
+    assert!(
+        !flat.contains("item"),
+        "the list follows the first cut: {flat}"
+    );
     assert_no_empty(shown);
 }
 
@@ -534,7 +559,7 @@ fn a_long_document_is_cut_to_one_frame_and_the_frame_says_so() {
     assert_eq!(shown[0].len(), 32);
     assert_eq!(shown[0][0], "paragraph 0");
     assert!(
-        shown[0][31].starts_with("… 9 more blocks are not shown"),
+        shown[0][31] == "… more content is not shown",
         "{:?}",
         shown[0][31]
     );

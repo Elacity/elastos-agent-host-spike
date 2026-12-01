@@ -10,7 +10,7 @@
 //! - checks they are text and parses them into blocks (`docs-model`, the same
 //!   model as the Bus v1 core);
 //! - draws one frame with `ui.present`, cut to the host caps. Each limit it
-//!   passes gets its own "more" line, and a list is never drawn empty.
+//!   exceeds gets one final "more" line, and a list is never drawn empty.
 //!
 //! A refused grant or a denied read ends the run with its reason (pattern 1:
 //! authority stops). A document that is not shown (the wrong kind, not text,
@@ -28,8 +28,8 @@ use elastos::bus::{capabilities, providers, ui};
 use wit_bindgen::StreamResult;
 
 pub use elastos_frame_rules::{
-    control_refusal, is_image, ANSWER_DOES_NOT_FIT, MAX_BLOCKS, MAX_DOCUMENT_BYTES, MAX_ITEMS,
-    MAX_SPANS, MAX_TEXT_BYTES,
+    control_refusal, is_image, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH,
+    MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_SPANS, MAX_TEXT_BYTES,
 };
 
 /// A name that cannot be shown. The name itself stays out of the line.
@@ -41,7 +41,22 @@ const NOT_DISPLAYED: &str = "Not shown: this document could not be displayed";
 const READ_BUFFER: usize = 16 * 1024;
 /// The same block cap as `elastos_frame_rules`, which the Runtime and the proof host use.
 const MAX_NODES: usize = MAX_BLOCKS;
-const TEXT_RESERVE: usize = 80;
+const TRUNCATION_NOTICE: &str = "… more content is not shown";
+#[cfg(test)]
+const TEXT_RESERVE: usize = TRUNCATION_NOTICE.len();
+
+// wire_answer uses at most two encoded bytes per allowed text byte. These
+// bounds exceed the JSON punctuation/key overhead of each host wire unit.
+const _: () = assert!(TRUNCATION_NOTICE.len() <= MAX_TEXT_BYTES);
+const _: () = assert!(
+    2 * MAX_DOCUMENT_BYTES
+        + 128 * MAX_BLOCKS
+        + 64 * MAX_SPANS
+        + 32 * MAX_ITEMS
+        + 4 * MAX_QUOTE_PARAGRAPHS
+        + 32
+        <= MAX_ANSWER_BYTES
+);
 
 struct Reader;
 
@@ -128,7 +143,7 @@ fn ui_spans(spans: &[Span]) -> Vec<UiSpan> {
     spans
         .iter()
         .map(|span| {
-            let text = cut_bytes(&span.text);
+            let text = span.text.clone();
             match span.style {
                 Style::Plain => UiSpan::Plain(text),
                 Style::Strong => UiSpan::Strong(text),
@@ -151,7 +166,7 @@ fn ui_block(block: &Block) -> UiBlock {
                 .map(|item| Item::Spans(ui_spans(item)))
                 .collect(),
         )),
-        Block::Code { text } => UiBlock::CodeBlock(cut_bytes(text)),
+        Block::Code { text } => UiBlock::CodeBlock(text.clone()),
         Block::Rule => UiBlock::Rule,
     }
 }
@@ -173,356 +188,266 @@ fn localhost_image(line: &str) -> Option<(String, String)> {
     Some((alt.to_string(), uri.to_string()))
 }
 
+#[cfg(test)]
 fn span_len(span: &UiSpan) -> usize {
     match span {
         UiSpan::Plain(t) | UiSpan::Strong(t) | UiSpan::Emphasis(t) | UiSpan::Code(t) => t.len(),
     }
 }
 
+/// Remaining host budgets. Every emitted unit consumes its budget here.
 struct Room {
-    s: usize,
-    i: usize,
-    t: usize,
-    sc: usize,
-    tc: usize,
-    /// A text was refused, even if a smaller note still fits.
-    text_exhausted: bool,
-    /// A limit whose note did not fit inside the block that passed it.
-    pending: Vec<(&'static str, usize)>,
+    nodes: usize,
+    spans: usize,
+    items: usize,
+    paragraphs: usize,
+    bytes: usize,
+    cut: bool,
 }
 
 impl Room {
-    fn remember(&mut self, kind: &'static str, left: usize) {
-        if left == 0 || self.pending.iter().any(|(kept, _)| *kept == kind) {
-            return;
-        }
-        self.pending.push((kind, left));
-    }
-
-    fn mark(&mut self, left: usize, kind: &str) -> Option<UiSpan> {
-        let note = format!("… {left} more {kind} are not shown");
-        if self.s >= self.sc || self.t + note.len() > self.tc {
-            return None;
-        }
-        self.s += 1;
-        self.t += note.len();
-        Some(UiSpan::Plain(note))
-    }
-
-    fn cut(&mut self, spans: Vec<UiSpan>) -> Option<Vec<UiSpan>> {
-        if spans.is_empty() {
-            return Some(spans);
-        }
-        let total = spans.len();
-        let mut out = Vec::new();
-        for (at, span) in spans.into_iter().enumerate() {
-            let left = total - at;
-            let len = span_len(&span);
-            let stop =
-                self.s >= self.sc || left > 1 && self.s + 1 >= self.sc || self.t + len > self.tc;
-            if stop {
-                self.text_exhausted |= self.t + len > self.tc;
-                if let Some(note) = self.mark(left, "spans") {
-                    out.push(note);
-                } else {
-                    self.remember("spans", left);
-                }
-                break;
-            }
-            self.s += 1;
-            self.t += len;
-            out.push(span);
-        }
-        (!out.is_empty()).then_some(out)
-    }
-
-    /// Spans that fit, or a pending spans note when none of them fit.
-    fn kept_spans(&mut self, spans: Vec<UiSpan>) -> Option<Vec<UiSpan>> {
-        let left = spans.len().max(1);
-        match self.cut(spans) {
-            Some(spans) => Some(spans),
-            None => {
-                self.remember("spans", left);
-                None
-            }
+    fn new(notice: bool) -> Self {
+        let reserve = usize::from(notice);
+        Self {
+            nodes: MAX_NODES - reserve,
+            spans: MAX_SPANS - reserve,
+            items: MAX_ITEMS,
+            paragraphs: MAX_QUOTE_PARAGRAPHS,
+            bytes: MAX_DOCUMENT_BYTES - reserve * TRUNCATION_NOTICE.len(),
+            cut: false,
         }
     }
 
-    fn list(&mut self, ordered: bool, items: Vec<Item>) -> Option<UiBlock> {
-        let total = items.len();
-        if total == 0 || self.i >= MAX_ITEMS {
-            self.remember("items", total);
-            return None;
-        }
-        let mut out = Vec::new();
-        for (at, item) in items.into_iter().enumerate() {
-            if self.i >= MAX_ITEMS {
-                self.remember("items", total - at);
-                break;
-            }
-            let left = total - at;
-            if left > 1 && self.i + 1 >= MAX_ITEMS {
-                if let Some(note) = self.mark(left, "items") {
-                    self.i += 1;
-                    out.push(Item::Spans(vec![note]));
-                } else {
-                    self.remember("items", left);
-                }
-                break;
-            }
-            let Item::Spans(spans) = item else {
-                self.remember("items", left);
-                break;
-            };
-            match self.cut(spans) {
-                Some(spans) => {
-                    out.push(Item::Spans(spans));
-                    self.i += 1;
-                    if self.text_exhausted {
-                        break;
-                    }
-                }
-                None => {
-                    // `cut` already queued the span or text limit's note.
-                    // Keep that one notice; the item cap did not stop us.
-                    break;
-                }
-            }
-        }
-        if out.is_empty() {
-            if self.pending.is_empty() {
-                self.remember("items", total);
-            }
-            None
+    fn take(&mut self, available: fn(&mut Self) -> &mut usize) -> bool {
+        let left = available(self);
+        if *left == 0 {
+            self.cut = true;
+            false
         } else {
-            Some(UiBlock::List((ordered, out)))
+            *left -= 1;
+            true
         }
     }
 
-    fn take_text(&mut self, len: usize) -> bool {
-        if self.t + len > self.tc {
-            self.text_exhausted = true;
-            return false;
+    /// Keep the longest valid UTF-8 prefix of this string, then stop the walk.
+    fn text(&mut self, text: &str) -> String {
+        let controls = text
+            .char_indices()
+            .find(|(_, c)| (*c as u32) < 0x20 && *c != '\n' && *c != '\t')
+            .map_or(text.len(), |(at, _)| at);
+        let mut end = text.len().min(MAX_TEXT_BYTES).min(self.bytes).min(controls);
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
-        self.t += len;
-        true
+        self.bytes -= end;
+        self.cut |= end < text.len();
+        text[..end].to_string()
     }
 
-    /// `extra` is the text the host adds to this block: an image's resource name.
-    fn block(&mut self, block: UiBlock, extra: usize) -> Option<UiBlock> {
-        match block {
-            UiBlock::Heading((level, spans)) => self
-                .kept_spans(spans)
-                .map(|spans| UiBlock::Heading((level, spans))),
-            UiBlock::Paragraph(spans) => self.kept_spans(spans).map(UiBlock::Paragraph),
+    fn pieces(&mut self, spans: &[UiSpan]) -> Vec<UiSpan> {
+        let mut out = Vec::new();
+        for span in spans {
+            if !self.take(|r| &mut r.spans) {
+                break;
+            }
+            let (UiSpan::Plain(t) | UiSpan::Strong(t) | UiSpan::Emphasis(t) | UiSpan::Code(t)) =
+                span;
+            let text = self.text(t);
+            // A refused nonempty string contributes no empty placeholder.
+            if text.is_empty() && !t.is_empty() {
+                self.spans += 1;
+                break;
+            }
+            out.push(match span {
+                UiSpan::Plain(_) => UiSpan::Plain(text),
+                UiSpan::Strong(_) => UiSpan::Strong(text),
+                UiSpan::Emphasis(_) => UiSpan::Emphasis(text),
+                UiSpan::Code(_) => UiSpan::Code(text),
+            });
+            if self.cut {
+                break;
+            }
+        }
+        out
+    }
+
+    fn block(&mut self, block: &UiBlock, extra: usize, depth: usize) -> Option<UiBlock> {
+        if depth > MAX_DEPTH || !self.take(|r| &mut r.nodes) {
+            self.cut = true;
+            return None;
+        }
+        let node = match block {
+            UiBlock::Heading((level, spans)) => {
+                if !(1..=6).contains(level) {
+                    self.cut = true;
+                    return None;
+                }
+                UiBlock::Heading((*level, self.pieces(spans)))
+            }
+            UiBlock::Paragraph(spans) => UiBlock::Paragraph(self.pieces(spans)),
             UiBlock::Quote(parts) => {
                 let mut out = Vec::new();
                 for part in parts {
-                    match self.kept_spans(part) {
-                        Some(part) => {
-                            out.push(part);
-                            if self.text_exhausted {
-                                break;
-                            }
-                        }
-                        None => {
-                            return if out.is_empty() {
-                                None
-                            } else {
-                                Some(UiBlock::Quote(out))
-                            };
-                        }
+                    if !self.take(|r| &mut r.paragraphs) {
+                        break;
+                    }
+                    let kept = self.pieces(part);
+                    if kept.is_empty() && !part.is_empty() {
+                        break;
+                    }
+                    out.push(kept);
+                    if self.cut {
+                        break;
                     }
                 }
-                if out.is_empty() {
-                    None
-                } else {
-                    Some(UiBlock::Quote(out))
+                UiBlock::Quote(out)
+            }
+            UiBlock::List((ordered, items)) => {
+                let mut out = Vec::new();
+                for item in items {
+                    if !self.take(|r| &mut r.items) {
+                        break;
+                    }
+                    let kept = match item {
+                        Item::Spans(spans) => {
+                            let kept = self.pieces(spans);
+                            if kept.is_empty() && !spans.is_empty() {
+                                break;
+                            }
+                            Item::Spans(kept)
+                        }
+                        Item::Blocks(blocks) => {
+                            let mut kept = Vec::new();
+                            for block in blocks {
+                                // Nested images are outside the reader's input: their
+                                // resource byte cost is supplied only for root images.
+                                if matches!(block, Nested::Image(_)) {
+                                    self.cut = true;
+                                    break;
+                                }
+                                let block = nested_block(block);
+                                if let Some(block) = self.block(&block, 0, depth + 1) {
+                                    kept.push(as_nested(block));
+                                }
+                                if self.cut {
+                                    break;
+                                }
+                            }
+                            if kept.is_empty() && !blocks.is_empty() {
+                                break;
+                            }
+                            Item::Blocks(kept)
+                        }
+                    };
+                    out.push(kept);
+                    if self.cut {
+                        break;
+                    }
                 }
-            }
-            UiBlock::List((ordered, items)) => self.list(ordered, items),
-            UiBlock::CodeBlock(text) if self.take_text(text.len()) => {
-                Some(UiBlock::CodeBlock(text))
-            }
-            UiBlock::CodeBlock(_) => None,
-            UiBlock::Rule => Some(UiBlock::Rule),
-            UiBlock::Image(image) => {
-                let Image { grant, alt } = image;
-                let alt = cut_bytes(&alt);
-                if extra > MAX_TEXT_BYTES || !self.take_text(alt.len() + extra) {
+                if out.is_empty() && !items.is_empty() {
+                    self.cut = true;
                     return None;
                 }
-                Some(UiBlock::Image(Image { grant, alt }))
+                UiBlock::List((*ordered, out))
             }
+            UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
+            UiBlock::Rule => UiBlock::Rule,
+            UiBlock::Image(image) => {
+                // Grants and resource text are checked by nodes_for before fit.
+                if image.grant.is_empty() || extra > MAX_TEXT_BYTES || extra > self.bytes {
+                    self.cut = true;
+                    return None;
+                }
+                self.bytes -= extra;
+                UiBlock::Image(Image {
+                    grant: image.grant.clone(),
+                    alt: self.text(&image.alt),
+                })
+            }
+        };
+        let empty_cut = self.cut
+            && match &node {
+                UiBlock::Paragraph(s) | UiBlock::Heading((_, s)) => s.is_empty(),
+                UiBlock::Quote(p) => p.is_empty(),
+                UiBlock::CodeBlock(t) => t.is_empty(),
+                _ => false,
+            };
+        (!empty_cut).then_some(node)
+    }
+}
+
+fn nested_block(block: &Nested) -> UiBlock {
+    match block {
+        Nested::Heading(v) => UiBlock::Heading(v.clone()),
+        Nested::Paragraph(v) => UiBlock::Paragraph(v.clone()),
+        Nested::CodeBlock(v) => UiBlock::CodeBlock(v.clone()),
+        Nested::Quote(v) => UiBlock::Quote(v.clone()),
+        Nested::List((ordered, items)) => {
+            UiBlock::List((*ordered, items.iter().cloned().map(Item::Spans).collect()))
         }
+        Nested::Rule => UiBlock::Rule,
+        Nested::Image(v) => UiBlock::Image(v.clone()),
     }
 }
 
-fn more(left: usize) -> UiBlock {
-    paragraph(&format!(
-        "… {left} more blocks are not shown: a frame holds {MAX_NODES} blocks"
-    ))
-}
-
-fn block_spans(block: &UiBlock) -> usize {
+fn as_nested(block: UiBlock) -> Nested {
     match block {
-        UiBlock::Heading((_, spans)) | UiBlock::Paragraph(spans) => spans.len(),
-        UiBlock::Quote(parts) => parts.iter().map(Vec::len).sum(),
-        UiBlock::List((_, items)) => items
-            .iter()
-            .map(|item| match item {
-                Item::Spans(spans) => spans.len(),
-                Item::Blocks(blocks) => blocks.iter().map(nested_spans).sum(),
-            })
-            .sum(),
-        UiBlock::CodeBlock(_) | UiBlock::Rule | UiBlock::Image(_) => 0,
+        UiBlock::Heading(v) => Nested::Heading(v),
+        UiBlock::Paragraph(v) => Nested::Paragraph(v),
+        UiBlock::CodeBlock(v) => Nested::CodeBlock(v),
+        UiBlock::Quote(v) => Nested::Quote(v),
+        UiBlock::List((ordered, items)) => Nested::List((
+            ordered,
+            items
+                .into_iter()
+                .map(|i| match i {
+                    Item::Spans(s) => s,
+                    Item::Blocks(_) => unreachable!("Nested lists have spans only"),
+                })
+                .collect(),
+        )),
+        UiBlock::Rule => Nested::Rule,
+        UiBlock::Image(v) => Nested::Image(v),
     }
 }
 
-fn nested_spans(block: &Nested) -> usize {
-    match block {
-        Nested::Heading((_, spans)) | Nested::Paragraph(spans) => spans.len(),
-        Nested::Quote(parts) => parts.iter().map(Vec::len).sum(),
-        Nested::List((_, items)) => items.iter().map(Vec::len).sum(),
-        Nested::CodeBlock(_) | Nested::Rule | Nested::Image(_) => 0,
-    }
-}
-
-fn block_items(block: &UiBlock) -> usize {
-    match block {
-        UiBlock::List((_, items)) => items.len(),
-        _ => 0,
-    }
-}
-
-fn spans_bytes(spans: &[UiSpan]) -> usize {
-    spans.iter().map(span_len).sum()
-}
-
-fn nested_bytes(block: &Nested) -> usize {
-    match block {
-        Nested::Heading((_, spans)) | Nested::Paragraph(spans) => spans_bytes(spans),
-        Nested::Quote(parts) | Nested::List((_, parts)) => {
-            parts.iter().map(|p| spans_bytes(p)).sum()
+fn prefix(blocks: &[(UiBlock, usize)], notice: bool) -> (Vec<UiBlock>, bool) {
+    let mut room = Room::new(notice);
+    let mut out = Vec::new();
+    for (block, extra) in blocks {
+        if let Some(block) = room.block(block, *extra, 1) {
+            out.push(block);
         }
-        Nested::CodeBlock(text) => text.len(),
-        Nested::Image(image) => image.alt.len(),
-        Nested::Rule => 0,
-    }
-}
-
-fn block_bytes(block: &UiBlock) -> usize {
-    match block {
-        UiBlock::Heading((_, spans)) | UiBlock::Paragraph(spans) => spans_bytes(spans),
-        UiBlock::Quote(parts) => parts.iter().map(|p| spans_bytes(p)).sum(),
-        UiBlock::List((_, items)) => items
-            .iter()
-            .map(|item| match item {
-                Item::Spans(spans) => spans_bytes(spans),
-                Item::Blocks(blocks) => blocks.iter().map(nested_bytes).sum(),
-            })
-            .sum(),
-        UiBlock::CodeBlock(text) => text.len(),
-        UiBlock::Image(image) => image.alt.len(),
-        UiBlock::Rule => 0,
-    }
-}
-
-/// A note that did not fit inside its block. It uses a span reserved up front,
-/// so the frame stays inside the span cap, and it is never an empty list.
-/// `limit` caps the frame: a caller that still has blocks to draw keeps one
-/// slot free, so the next block can name its limit.
-fn push_pending(out: &mut Vec<UiBlock>, room: &mut Room, limit: usize) {
-    for (kind, left) in room.pending.drain(..) {
-        if out.len() >= limit {
+        if room.cut {
             break;
         }
-        let note = format!("… {left} more {kind} are not shown");
-        if room.t + note.len() > MAX_DOCUMENT_BYTES {
-            break;
-        }
-        room.t += note.len();
-        out.push(paragraph(&note));
     }
+    (out, room.cut)
 }
 
-/// Each block comes with the text the host adds to it (see [`Room::block`]).
+/// For any input, return a host-valid frame and exactly one final truncation
+/// notice iff content was cut. Keep the longest ordered prefix, preserving
+/// block/item/span boundaries and allowing a final UTF-8 text prefix; stop at
+/// the first invalid unit or exhausted budget. A whole fitting input uses all
+/// host budgets; a cut input reserves the notice's node, span and exact bytes.
+/// Shared frame-rules limits cover nodes (including nested nodes), spans,
+/// items, quote paragraphs, depth, individual strings and document bytes.
+/// Allowed text escapes at most double its bytes; structural overhead under
+/// these caps keeps the host's encoded answer below MAX_ANSWER_BYTES as well.
+/// Image grants remain owned by nodes_for: each root image has a current read
+/// grant for a verified image and `extra` is its valid resource string's bytes.
+/// Nested images have no resource metadata here, so they end the prefix.
 fn fit(blocks: Vec<(UiBlock, usize)>) -> Vec<UiBlock> {
     if blocks.is_empty() {
         return vec![paragraph("(this document is empty)")];
     }
-    let many = blocks.len() > MAX_NODES;
-    let span_total: usize = blocks.iter().map(|(block, _)| block_spans(block)).sum();
-    let item_total: usize = blocks.iter().map(|(block, _)| block_items(block)).sum();
-    let text_total: usize = blocks
-        .iter()
-        .map(|(block, extra)| block_bytes(block) + extra)
-        .sum();
-    let mut reserve = usize::from(many)
-        + usize::from(span_total > MAX_SPANS)
-        + usize::from(item_total > MAX_ITEMS)
-        + usize::from(text_total > MAX_DOCUMENT_BYTES);
-    if reserve >= MAX_SPANS {
-        reserve = MAX_SPANS - 1;
+    let (whole, cut) = prefix(&blocks, false);
+    if !cut {
+        return whole;
     }
-    let mut room = Room {
-        s: 0,
-        i: 0,
-        t: 0,
-        sc: MAX_SPANS - reserve,
-        tc: MAX_DOCUMENT_BYTES.saturating_sub(reserve * TEXT_RESERVE),
-        text_exhausted: false,
-        pending: Vec::new(),
-    };
-    let total = blocks.len();
-    let mut out = Vec::new();
-    for (at, (block, extra)) in blocks.into_iter().enumerate() {
-        if out.len() >= MAX_NODES {
-            break;
-        }
-        let left = total - at;
-        if left > 1 && out.len() + 1 >= MAX_NODES {
-            out.push(more(left));
-            break;
-        }
-        let node = room.block(block, extra);
-        let pending_limit = if left > 1 && !room.text_exhausted {
-            MAX_NODES - 1
-        } else {
-            MAX_NODES
-        };
-        match node {
-            Some(node) => {
-                out.push(node);
-                push_pending(&mut out, &mut room, pending_limit);
-            }
-            None => {
-                if room.pending.is_empty() {
-                    out.push(more(left));
-                    break;
-                }
-                push_pending(&mut out, &mut room, pending_limit);
-                if room.text_exhausted {
-                    break;
-                }
-                if room.s >= room.sc || out.len() >= MAX_NODES {
-                    let rest = left.saturating_sub(1);
-                    if rest > 0 && out.len() < MAX_NODES {
-                        out.push(more(rest));
-                    }
-                    break;
-                }
-            }
-        }
-        if room.text_exhausted {
-            break;
-        }
-    }
-    if out.is_empty() {
-        vec![paragraph("… more is not shown")]
-    } else {
-        out
-    }
+    let (mut out, _) = prefix(&blocks, true);
+    out.push(paragraph(TRUNCATION_NOTICE));
+    out
 }
 
 enum Segment {
@@ -639,10 +564,84 @@ impl exports::elastos::bus::lifecycle::Guest for Reader {
 
 export!(Reader);
 
+// Compile the host's actual validator against the guest's identical WIT types.
+// Only the authority store is a fixture; validation and wire encoding are unmodified.
+#[cfg(test)]
+#[derive(Default)]
+struct HostState {
+    grants: Vec<TestGrant>,
+    seen_image: std::collections::HashMap<String, bool>,
+    revoked: Vec<String>,
+    dropped: Vec<String>,
+    now_ms: u64,
+}
+#[cfg(test)]
+struct TestGrant {
+    id: String,
+    resource: String,
+    actions: Vec<String>,
+    expires_at_ms: Option<u64>,
+}
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../../bus2-proof/host/src/ui.rs"]
+mod host_validator;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use UiBlock::{Paragraph, Rule};
+
+    fn block_spans(block: &UiBlock) -> usize {
+        match block {
+            UiBlock::Heading((_, s)) | Paragraph(s) => s.len(),
+            UiBlock::Quote(p) => p.iter().map(Vec::len).sum(),
+            UiBlock::List((_, items)) => items
+                .iter()
+                .map(|i| match i {
+                    Item::Spans(s) => s.len(),
+                    Item::Blocks(b) => b.iter().map(|b| block_spans(&nested_block(b))).sum(),
+                })
+                .sum(),
+            _ => 0,
+        }
+    }
+    fn block_items(block: &UiBlock) -> usize {
+        match block {
+            UiBlock::List((_, items)) => {
+                items.len()
+                    + items
+                        .iter()
+                        .map(|i| match i {
+                            Item::Spans(_) => 0,
+                            Item::Blocks(b) => {
+                                b.iter().map(|b| block_items(&nested_block(b))).sum()
+                            }
+                        })
+                        .sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+    fn block_bytes(block: &UiBlock) -> usize {
+        match block {
+            UiBlock::Heading((_, s)) | Paragraph(s) => s.iter().map(span_len).sum(),
+            UiBlock::Quote(p) => p.iter().flatten().map(span_len).sum(),
+            UiBlock::List((_, items)) => items
+                .iter()
+                .map(|i| match i {
+                    Item::Spans(s) => s.iter().map(span_len).sum::<usize>(),
+                    Item::Blocks(b) => b
+                        .iter()
+                        .map(|b| block_bytes(&nested_block(b)))
+                        .sum::<usize>(),
+                })
+                .sum(),
+            UiBlock::CodeBlock(t) => t.len(),
+            UiBlock::Image(i) => i.alt.len(),
+            Rule => 0,
+        }
+    }
 
     fn plain_spans(count: usize) -> Vec<UiSpan> {
         (0..count)
@@ -657,6 +656,238 @@ mod tests {
                 .map(|_| Item::Spans(vec![UiSpan::Plain("item".to_string())]))
                 .collect(),
         ))
+    }
+
+    fn assert_contract(input: Vec<(UiBlock, usize)>, case: usize) {
+        let mut state = HostState::default();
+        state.grants.push(TestGrant {
+            id: "image".into(),
+            resource: "localhost://picture".into(),
+            actions: vec!["read".into()],
+            expires_at_ms: None,
+        });
+        state.seen_image.insert("image".into(), true);
+        let original: Vec<_> = input.iter().map(|(b, _)| b.clone()).collect();
+        let fits = host_validator::check_document(&state, &original).is_ok();
+        let output = fit(input);
+        let result = host_validator::check_document(&state, &output);
+        assert!(result.is_ok(), "case {case}: {result:?}; {output:?}");
+        let is_notice = |b: &&UiBlock| {
+            matches!(b, Paragraph(s)
+            if matches!(&s[..], [UiSpan::Plain(t)] if t == TRUNCATION_NOTICE))
+        };
+        let notices = output.iter().filter(is_notice).count();
+        assert_eq!(
+            notices,
+            usize::from(!fits && !original.is_empty()),
+            "case {case}"
+        );
+        if fits {
+            assert_eq!(
+                format!("{output:?}"),
+                format!("{original:?}"),
+                "case {case}"
+            );
+        } else if !original.is_empty() {
+            assert!(is_notice(&output.last().unwrap()), "case {case}");
+            // The reader keeps an ordered prefix: the first differing root
+            // is partial, and every later root is excluded.
+            let content = &output[..output.len() - 1];
+            let matching = content
+                .iter()
+                .zip(&original)
+                .take_while(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+                .count();
+            assert!(content.len() <= matching + 1, "case {case}");
+            let flatten = |blocks: &[UiBlock]| {
+                fn text(b: &UiBlock, out: &mut String) {
+                    match b {
+                        Paragraph(s) | UiBlock::Heading((_, s)) => {
+                            for s in s {
+                                let (UiSpan::Plain(t)
+                                | UiSpan::Strong(t)
+                                | UiSpan::Emphasis(t)
+                                | UiSpan::Code(t)) = s;
+                                out.push_str(t);
+                            }
+                        }
+                        UiBlock::Quote(p) => {
+                            for s in p {
+                                text(&Paragraph(s.clone()), out);
+                            }
+                        }
+                        UiBlock::List((_, items)) => {
+                            for item in items {
+                                match item {
+                                    Item::Spans(s) => text(&Paragraph(s.clone()), out),
+                                    Item::Blocks(b) => {
+                                        for b in b {
+                                            text(&nested_block(b), out);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        UiBlock::CodeBlock(t) => out.push_str(t),
+                        UiBlock::Image(i) => out.push_str(&i.alt),
+                        Rule => {}
+                    }
+                }
+                let mut out = String::new();
+                for b in blocks {
+                    text(b, &mut out);
+                }
+                out
+            };
+            assert!(
+                flatten(&original).starts_with(&flatten(content)),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_documents_obey_the_host_contract() {
+        // Fixed xorshift64 seed: failures are reproducible without extra crates.
+        struct Rng(u64);
+        impl Rng {
+            fn pick(&mut self, max: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % max as u64) as usize
+            }
+            fn text(&mut self) -> String {
+                let len = if self.pick(8) == 0 {
+                    [999, 1000, 1001, 4000][self.pick(4)]
+                } else {
+                    self.pick(12)
+                };
+                ["a", "é", "界", "\\", "\"", "\t", "\n"][self.pick(7)].repeat(len)
+            }
+            fn spans(&mut self) -> Vec<UiSpan> {
+                let count = if self.pick(8) == 0 {
+                    [31, 63, 64, 65, 100][self.pick(5)]
+                } else {
+                    self.pick(4)
+                };
+                (0..count)
+                    .map(|_| {
+                        let t = self.text();
+                        match self.pick(4) {
+                            0 => UiSpan::Plain(t),
+                            1 => UiSpan::Strong(t),
+                            2 => UiSpan::Emphasis(t),
+                            _ => UiSpan::Code(t),
+                        }
+                    })
+                    .collect()
+            }
+            fn block(&mut self, nested: bool) -> UiBlock {
+                match self.pick(if nested { 7 } else { 8 }) {
+                    0 => Paragraph(self.spans()),
+                    1 => UiBlock::Heading((1 + self.pick(6) as u8, self.spans())),
+                    2 => {
+                        let count = if self.pick(8) == 0 { 33 } else { self.pick(4) };
+                        UiBlock::Quote((0..count).map(|_| self.spans()).collect())
+                    }
+                    3 => {
+                        let items = (0..1 + self.pick(40))
+                            .map(|_| {
+                                if !nested && self.pick(3) == 0 {
+                                    Item::Blocks(
+                                        (0..1 + self.pick(4))
+                                            .map(|_| as_nested(self.block(true)))
+                                            .collect(),
+                                    )
+                                } else {
+                                    Item::Spans(self.spans())
+                                }
+                            })
+                            .collect();
+                        UiBlock::List((self.pick(2) == 0, items))
+                    }
+                    4 => UiBlock::CodeBlock(self.text()),
+                    5 => Rule,
+                    6 => paragraph("tiny"),
+                    _ => UiBlock::Image(Image {
+                        grant: "image".into(),
+                        alt: self.text(),
+                    }),
+                }
+            }
+        }
+        let mut rng = Rng(0x5241_335f_4649_5404);
+        for case in 0..5000 {
+            let count = [0, 1, 2, 3, 31, 32, 33, 100][rng.pick(8)];
+            let input = (0..count)
+                .map(|_| {
+                    let block = match case % 10 {
+                        0 => paragraph("tiny"),
+                        1 => Paragraph(plain_spans(1 + rng.pick(70))),
+                        2 => item_list(1 + rng.pick(40)),
+                        3 => Rule,
+                        _ => rng.block(false),
+                    };
+                    let extra = if matches!(block, UiBlock::Image(_)) {
+                        "localhost://picture".len()
+                    } else {
+                        0
+                    };
+                    (block, extra)
+                })
+                .collect();
+            assert_contract(input, case);
+        }
+    }
+
+    #[test]
+    fn exact_budgets_keep_the_longest_prefix() {
+        let frame = fit(vec![(Paragraph(plain_spans(65)), 0)]);
+        assert_eq!(block_spans(&frame[0]), MAX_SPANS - 1);
+        let frame = fit(vec![(item_list(33), 0)]);
+        assert_eq!(block_items(&frame[0]), MAX_ITEMS);
+        let frame = fit(vec![(UiBlock::CodeBlock("é".repeat(1000)), 0)]);
+        assert!(matches!(&frame[0], UiBlock::CodeBlock(t) if t.len() == MAX_TEXT_BYTES));
+        let mut blocks = vec![(UiBlock::CodeBlock("x".repeat(1000)), 0); 17];
+        let frame = fit(blocks.clone());
+        assert_eq!(
+            frame.iter().map(block_bytes).sum::<usize>(),
+            MAX_DOCUMENT_BYTES
+        );
+        blocks.truncate(16);
+        blocks.push((UiBlock::CodeBlock("x".repeat(384)), 0));
+        assert_contract(blocks, 5001);
+    }
+
+    #[test]
+    fn review_regressions_and_invalid_units_obey_the_contract() {
+        assert_contract(
+            vec![
+                (Paragraph(plain_spans(63)), 0),
+                (paragraph("second"), 0),
+                (paragraph("third"), 0),
+            ],
+            5002,
+        );
+        let mut blocks = vec![(Paragraph(plain_spans(20)), 0), (item_list(32), 0)];
+        blocks.extend((0..20).map(|_| (item_list(1), 0)));
+        assert_contract(blocks, 5003);
+        let mut blocks = vec![(paragraph(&"x".repeat(1000)), 0); 16];
+        let mut spans = vec![UiSpan::Plain("x".repeat(257))];
+        spans.extend((0..46).map(|_| UiSpan::Plain("x".into())));
+        blocks.extend([
+            (Paragraph(spans), 0),
+            (paragraph("a"), 0),
+            (paragraph("b"), 0),
+        ]);
+        assert_contract(blocks, 5004);
+        for block in [
+            Paragraph(vec![UiSpan::Plain("valid\u{0001}cut".into())]),
+            UiBlock::Heading((0, plain_spans(1))),
+        ] {
+            assert_contract(vec![(block, 0), (paragraph("later"), 0)], 5005);
+        }
     }
 
     #[test]
@@ -725,7 +956,7 @@ mod tests {
                     text.len()
                 );
                 assert_eq!(
-                    text.matches("are not shown").count(),
+                    text.matches(TRUNCATION_NOTICE).count(),
                     1,
                     "{shape}, tail {tail}"
                 );
@@ -735,8 +966,8 @@ mod tests {
 
     #[test]
     fn a_partly_kept_multi_span_block_names_its_cut_once() {
-        // Exercise an inline note and pending notes with zero or four bytes
-        // left in the content budget, including the frame's last two slots.
+        // Exercise the final notice with zero, four or 54 bytes left in
+        // the content budget, including the frame's last two slots.
         for gap in [0, 4, 54] {
             for last_slots in [false, true] {
                 for shape in ["paragraph", "heading", "quote", "list"] {
@@ -772,11 +1003,7 @@ mod tests {
                     assert!(frame.iter().map(block_spans).sum::<usize>() <= MAX_SPANS);
                     assert!(frame.iter().map(block_items).sum::<usize>() <= MAX_ITEMS);
                     assert!(frame.iter().map(block_bytes).sum::<usize>() <= MAX_DOCUMENT_BYTES);
-                    assert_eq!(
-                        frame.len(),
-                        prefix + if gap == 54 { 1 } else { 2 },
-                        "{context}"
-                    );
+                    assert_eq!(frame.len(), prefix + 2, "{context}");
                     let mut text = String::new();
                     for block in &frame {
                         let spans: Vec<_> = match block {
@@ -797,12 +1024,14 @@ mod tests {
                         for span in spans {
                             match span {
                                 UiSpan::Plain(part) => text.push_str(part),
-                                _ => panic!("a cut span was kept: {context}"),
+                                UiSpan::Strong(part)
+                                | UiSpan::Emphasis(part)
+                                | UiSpan::Code(part) => text.push_str(part),
                             }
                         }
                     }
                     assert_eq!(text.matches("more").count(), 1, "{context}");
-                    assert!(text.ends_with("… 2 more spans are not shown"), "{context}");
+                    assert!(text.ends_with(TRUNCATION_NOTICE), "{context}");
                     assert_eq!(text.matches('y').count(), first, "{context}");
                     assert!(!text.contains("later block"), "{context}");
                 }
@@ -810,11 +1039,8 @@ mod tests {
         }
     }
 
-    /// The merge-round boundary: a 32-block document whose list pends its
-    /// overflow note on the frame's last slot. The paragraph leaves the list
-    /// one span, the list draws one item and pends the rest, and the final
-    /// rule takes the last slot: the frame holds exactly `MAX_NODES` blocks —
-    /// never one more.
+    /// The merge-round boundary: a cut list in slot 31 leaves slot 32 for
+    /// the single notice, and the later rule stays outside the prefix.
     #[test]
     fn a_full_document_fills_the_frame_without_overrunning_it() {
         let mut blocks: Vec<(UiBlock, usize)> = Vec::new();
@@ -826,7 +1052,9 @@ mod tests {
 
         let frame = fit(blocks);
         assert_eq!(frame.len(), MAX_NODES);
-        assert!(matches!(frame.last(), Some(Rule)));
+        assert!(
+            matches!(frame.last(), Some(Paragraph(s)) if matches!(&s[..], [UiSpan::Plain(t)] if t == TRUNCATION_NOTICE))
+        );
     }
 
     #[test]
@@ -837,7 +1065,9 @@ mod tests {
         blocks.push((Rule, 0));
         let frame = fit(blocks);
         assert_eq!(frame.len(), MAX_NODES);
-        assert!(matches!(frame.last(), Some(Rule)));
+        assert!(
+            matches!(frame.last(), Some(Paragraph(s)) if matches!(&s[..], [UiSpan::Plain(t)] if t == TRUNCATION_NOTICE))
+        );
     }
 
     #[test]
@@ -853,7 +1083,7 @@ mod tests {
             .all(|block| matches!(block, Rule)));
         assert!(matches!(frame.last(), Some(Paragraph(spans))
             if matches!(spans.as_slice(), [UiSpan::Plain(text)]
-                if text.contains("2 more blocks"))));
+                if text == TRUNCATION_NOTICE)));
     }
 
     /// Any document, however shaped, never draws more blocks than the host

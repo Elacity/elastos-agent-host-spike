@@ -309,8 +309,8 @@ BUS2 = [
     (
         "a frame is not cut to what a frame holds",
         "bus2/guests/docs/src/lib.rs",
-        "        if left > 1 && out.len() + 1 >= MAX_NODES {",
-        "        if false {",
+        "            nodes: MAX_NODES - reserve,",
+        "            nodes: usize::MAX - reserve,",
         ["a_long_document_is_cut_to_one_frame_and_the_frame_says_so"],
     ),
     (

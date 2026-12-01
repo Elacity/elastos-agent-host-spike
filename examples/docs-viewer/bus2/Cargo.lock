@@ -365,6 +365,8 @@ version = "0.1.0"
 dependencies = [
  "docs-model",
  "elastos-frame-rules",
+ "serde",
+ "serde_json",
  "wit-bindgen",
 ]
 
