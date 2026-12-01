@@ -721,16 +721,15 @@ impl CollaborationTransportDriver {
             return Ok(CollaborationIncomingOnceOutcome::RetryRequired(summary));
         }
         summary.carrier_rejected_frames = batch.rejected_frames();
-        let mut ingested = self.ingested_frames(batch.cursor(), batch.envelopes())?;
-        for envelope in batch.envelopes().iter().skip(ingested) {
+        let ingested = self.ingested_frames(batch.cursor(), batch.envelopes())?;
+        for (position, envelope) in batch.envelopes().iter().enumerate().skip(ingested) {
             if !self.core.community_membership().joined() {
                 return Ok(CollaborationIncomingOnceOutcome::RetryRequired(summary));
             }
             if !self.ingest_frame(envelope, now, &mut summary).await {
                 return Ok(CollaborationIncomingOnceOutcome::RetryRequired(summary));
             }
-            self.record_ingested_frame(batch.cursor(), ingested, envelope)?;
-            ingested += 1;
+            self.record_ingested_frame(batch.cursor(), position, envelope)?;
         }
 
         match self.network.ack(&batch).await {

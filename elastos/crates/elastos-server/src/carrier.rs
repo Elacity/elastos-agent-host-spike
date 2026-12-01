@@ -4230,7 +4230,7 @@ pub(crate) async fn carrier_provider_invoke_registry(
         ) {
             if !minter_copy_operation(operation, &request)
                 || is_trusted_source_runtime(data_dir)
-                || !crate::custody_consent::minter_copy_admitted(data_dir, &source_endpoint_did)
+                || !crate::custody_consent::minter_copy_admitted(data_dir, source_endpoint_did)
             {
                 return Ok(answer);
             }
@@ -4263,7 +4263,7 @@ pub(crate) async fn carrier_provider_invoke_registry(
                 .get("cid")
                 .and_then(|value| value.as_str())
                 .unwrap_or_default();
-            match keep_member_copies(registry, data_dir, &source_endpoint_did, cid).await {
+            match keep_member_copies(registry, data_dir, source_endpoint_did, cid).await {
                 Ok(MemberCopyOutcome::Kept) => {}
                 Ok(MemberCopyOutcome::NotKept(reason)) => {
                     debug!(reason, "carrier: no copy kept for a replica ensure");

@@ -165,7 +165,7 @@ impl Fixture {
                             let Ok(mut socket) = tokio_tungstenite::accept_async(tls).await else { return; };
                             while let Some(Ok(frame)) = socket.next().await {
                                 match frame {
-                                    Message::Text(_) => { if socket.send(frame).await.is_err() { break; } }
+                                    Message::Text(_) => { let sent = socket.send(frame).await; if sent.is_err() { break; } }
                                     Message::Ping(_) => { pings.fetch_add(1, Ordering::SeqCst); if socket.flush().await.is_err() { break; } }
                                     Message::Close(_) => break,
                                     _ => {}

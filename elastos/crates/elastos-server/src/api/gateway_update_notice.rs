@@ -418,10 +418,7 @@ pub(super) async fn run<F, O>(
             continue;
         }
         let delay = CHECK_INTERVAL + spread().min(MAX_SPREAD);
-        loop {
-            let Some((_, source, key)) = update::update_inputs(&data_dir) else {
-                break;
-            };
+        while let Some((_, source, key)) = update::update_inputs(&data_dir) {
             if crate::update::installed_release_version(&source.installed_version).is_err() {
                 break;
             }
