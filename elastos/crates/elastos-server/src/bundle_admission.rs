@@ -18,9 +18,6 @@ use std::sync::LazyLock;
 use ed25519_dalek::{Signature, VerifyingKey};
 
 use elastos_bundle_identity::{Budget, CheckedBundle, LabCid, Refusal, MANIFEST_FILE};
-use elastos_common::localhost::{
-    is_runtime_system_service_resource, is_system_only_backend_resource,
-};
 use elastos_common::{
     CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, ManifestAsk,
     PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
@@ -465,8 +462,11 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
 /// `provides`, `providers`, `authority`, `interfaces`, `microvm`, `viewer`,
 /// `model_content` and `signature`. Each is, or carries, an authority or a
 /// relation to another capsule, and a field would be admitted without the
-/// code that gives it meaning. So the one authority field this start takes
-/// is `asks`, and what starts has its asks as its ceiling, or an empty one.
+/// code that gives it meaning. So the authority fields this start takes are
+/// `asks` for every kind it admits, and `provides` and `authority` for the
+/// one provider shape alone, each read by the checks in
+/// [`admit_bundle_manifest`]; what starts has its asks as its ceiling, or an
+/// empty one.
 ///
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
@@ -673,11 +673,10 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     // Whatever is neither is held to the program contract.
     let kind = if native_provider {
         let provides = manifest.provides.as_deref().unwrap_or_default();
-        if !provides_names_a_scoped_resource(provides)
-            || (covers(provides, "a") && covers(provides, "b"))
-        {
+        if !provides_names_a_scoped_resource(provides) {
             return Err(invalid(format!(
-                "provides {provides:?} must name a scoped elastos resource"
+                "provides {provides:?} must be elastos://<name> or elastos://<name>/*, \
+                 <name> matching [a-z][a-z0-9-]{{0,62}}"
             )));
         }
         for ask in &manifest.asks {
@@ -761,10 +760,10 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
 }
 
 /// The path rules of `ResourceId::normalize` (elastos-runtime
-/// `capability/token.rs`): after the scheme, drop empty and `.` segments, so
-/// the Runtime-resource checks read the name the bridge reads, not the
-/// spelling a manifest wrote. A `..` segment stays: the Runtime's own
-/// matcher keeps it too, and it covers no Runtime-owned name.
+/// `capability/token.rs`): after the scheme, drop empty and `.` segments.
+/// The ask guard uses it to tell a spelling the Runtime's own normalizer
+/// rewrites from one it compares as written. A `..` segment stays: the
+/// Runtime's own matcher keeps it too, and it covers no Runtime-owned name.
 fn normalize_resource_path(resource: &str) -> String {
     match resource.find("://") {
         Some(scheme_end) => {
@@ -779,11 +778,11 @@ fn normalize_resource_path(resource: &str) -> String {
     }
 }
 
-/// Names the Runtime keeps for itself: the backend scheme roots behind
-/// `is_system_only_backend_resource` and the system-service root behind
-/// `is_runtime_system_service_resource`. A provider ask may reach none of
-/// them, by name or through a wildcard.
-const RUNTIME_OWNED_RESOURCES: [&str; 10] = [
+/// The roots the Runtime keeps for itself: the backend scheme names behind
+/// `is_system_only_backend_resource`, and `localhost://ElastOS`, the root of
+/// the Runtime's own storage, with everything under it. A provider ask may
+/// reach none of them, by name or through a wildcard.
+const RUNTIME_OWNED_RESOURCE_ROOTS: [&str; 10] = [
     "elastos://elacity",
     "elastos://elacity-sdk",
     "elastos://exit",
@@ -793,42 +792,70 @@ const RUNTIME_OWNED_RESOURCES: [&str; 10] = [
     "elastos://ipfs-cluster",
     "elastos://ipfs-provider",
     "elastos://kubo",
-    "localhost://ElastOS/SystemServices",
+    "localhost://ElastOS",
 ];
 
-/// Whether a provider ask reaches a Runtime-owned resource. The normalized
-/// name is judged by the same predicates the Runtime applies to a
-/// capability, and a trailing `/*` is judged by the Runtime's own matcher
-/// against every owned name, so `localhost://ElastOS/*` is refused because
-/// it covers `localhost://ElastOS/SystemServices/x`.
-fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
-    let normalized = normalize_resource_path(resource);
-    if is_system_only_backend_resource(&normalized)
-        || is_runtime_system_service_resource(&normalized)
-    {
-        return true;
-    }
-    normalized.ends_with("/*")
-        && RUNTIME_OWNED_RESOURCES
-            .iter()
-            .any(|owned| ResourceId::new(*owned).matches(&ResourceId::new(&normalized)))
+/// Fold case the way the Runtime folds a name it resolves: through
+/// `to_uppercase().to_lowercase()`, as `provider_resource.rs` folds a
+/// segment against a name a case-folding filesystem keeps.
+fn fold_case(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
 }
 
-/// Whether a provider claim names one scoped `elastos://` resource: a first
-/// segment that names something, with no traversal, whitespace or control
-/// spelling anywhere in the claim.
+/// Whether a provider ask reaches a Runtime-owned resource. The ask is read
+/// by the Runtime's own resource type: one without a scheme, one holding a
+/// `?` or a `#` (the Runtime's readers of a provider scheme split the scheme
+/// name on `['/', '?', '#']` while `ResourceId` does not, so such a name has
+/// no one reading), or one the normalizer rewrites, is refused by name
+/// instead of silently rewritten. The ask and every owned root then fold
+/// case, so a spelling that reaches `ElastOS` or `net` through a case fold
+/// is still refused, and a trailing `/*` is refused when it covers an owned
+/// root or anything under it.
+fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
+    if !resource.contains("://") || resource.contains(['?', '#']) {
+        return true;
+    }
+    if normalize_resource_path(resource) != resource {
+        return true;
+    }
+    let folded = fold_case(resource);
+    RUNTIME_OWNED_RESOURCE_ROOTS.iter().any(|owned| {
+        let root = fold_case(owned);
+        if folded.ends_with("/*") {
+            // The pattern covers the root when the root sits under its
+            // prefix, and covers anything under the root when the prefix is
+            // the root or reaches into it. The root's own `/` bounds the
+            // match, so `elastos://network/*` does not reach `net`.
+            let prefix = &folded[..folded.len() - 1];
+            root.starts_with(prefix) || prefix.starts_with(&format!("{root}/"))
+        } else {
+            folded == root || folded.starts_with(&format!("{root}/"))
+        }
+    })
+}
+
+/// Whether a provider claim is one allowlisted `elastos://` name: exactly
+/// `elastos://<name>` or `elastos://<name>/*`, where `<name>` matches
+/// `[a-z][a-z0-9-]{0,62}`. No `.`, `..`, `*`, `%`, `?`, `#`, whitespace,
+/// control, uppercase, non-ASCII or sub-path spelling is on the list: the
+/// Runtime registers a provider by one name, so the claim names one name,
+/// or one name's wildcard, and anything else is refused.
 fn provides_names_a_scoped_resource(provides: &str) -> bool {
     let Some(rest) = provides.strip_prefix("elastos://") else {
         return false;
     };
-    let first = rest.split('/').next().unwrap_or_default();
-    !first.is_empty()
-        && !matches!(first, "." | ".." | "*")
-        && rest.split('/').all(|segment| segment != "..")
-        && !rest
-            .chars()
-            .any(|char| char.is_whitespace() || char.is_control())
+    provider_name_grammar(rest.strip_suffix("/*").unwrap_or(rest))
 }
+
+/// The provider-name grammar of the provides allowlist: one lowercase ASCII
+/// name, `[a-z][a-z0-9-]{0,62}`.
+fn provider_name_grammar(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 63
+        && matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && chars.all(|rest| rest.is_ascii_lowercase() || rest.is_ascii_digit() || rest == '-')
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -5164,6 +5164,15 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         "elastos://.",
         "elastos://..",
         "elastos://../*",
+        "elastos://?/*",
+        "elastos://#/*",
+        "elastos://net?x/*",
+        "elastos://example/../*",
+        "elastos://example /x",
+        "elastos://example\nx",
+        "elastos://Example/*",
+        "elastos://example.com/*",
+        "elastos://example/sub/*",
     ] {
         let mut json = provider_manifest();
         json["provides"] = provides.into();
@@ -5184,6 +5193,11 @@ async fn provider_admission_refuses_unsafe_surfaces() {
             "bundle_manifest_invalid",
         ),
         ("localhost://ElastOS/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS/systemservices/*",
+            "bundle_manifest_invalid",
+        ),
+        ("elastos://NET/*", "bundle_manifest_invalid"),
     ] {
         let mut json = provider_manifest();
         json["asks"][0]["resource"] = resource.into();
@@ -5197,7 +5211,7 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         "wasm".into(),
         wasm,
         "bundle_not_a_component",
-        "provider".into(),
+        "native-provider".into(),
     ));
     let mut missing = provider_manifest();
     missing["entrypoint"] = "missing".into();
@@ -5228,11 +5242,17 @@ async fn provider_admission_refuses_unsafe_surfaces() {
         assert!(refusal.to_string().contains(&detail), "{name}: {refusal}");
     }
     // The guards refuse the spellings above and still admit a scoped
-    // provider: one legitimate provides and one legitimate ask.
+    // provider: one legitimate wildcard provides, one legitimate bare-name
+    // provides, and one legitimate ask.
     let mut scoped = provider_manifest();
-    scoped["provides"] = "elastos://example/sub/*".into();
+    scoped["provides"] = "elastos://example-sub/*".into();
     scoped["asks"][0]["resource"] = "localhost://Users/self/Documents/photos/*".into();
     let folder = home.bundle("scoped", &scoped.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
+    let mut bare = provider_manifest();
+    bare["provides"] = "elastos://example".into();
+    let folder = home.bundle("bare", &bare.to_string(), b"native fixture");
     let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
     assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
     let mut invalid = provider_manifest();
