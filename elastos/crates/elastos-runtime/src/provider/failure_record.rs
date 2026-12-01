@@ -761,7 +761,7 @@ mod tests {
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
-            Ok((pid, _verified)) => {
+            Ok(pid) => {
                 let mut status = 0;
                 unsafe { libc::waitpid(pid, &mut status, 0) };
                 panic!("the failed installer must refuse the launch");
@@ -811,7 +811,7 @@ mod tests {
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
-            Ok(pid) => {
+            Ok((pid, _verified)) => {
                 let mut status = 0;
                 unsafe { libc::waitpid(pid, &mut status, 0) };
                 panic!("execve failure must refuse the launch");

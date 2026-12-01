@@ -1323,6 +1323,40 @@ mod tests {
     }
 
     #[test]
+    fn linux_reap_match_arms_follow_launch_and_start() {
+        let body = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/failure_record.rs"),
+        )
+        .unwrap();
+        fn test_body<'a>(body: &'a str, name: &str) -> &'a str {
+            let signature = format!("fn {name}(");
+            let start = body
+                .find(&signature)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let rest = &body[start..];
+            let next = rest[signature.len()..]
+                .find("\n    #[")
+                .map(|index| signature.len() + index)
+                .unwrap_or(rest.len());
+            &rest[..next]
+        }
+        let installer = test_body(&body, "installer_failure_crosses_pipe_and_child_is_reaped");
+        assert!(
+            installer.contains("Ok(pid) =>"),
+            "launch returns a pid, so the reap arm must bind that pid"
+        );
+        assert!(
+            !installer.contains("Ok((pid"),
+            "launch's success arm bound a prepared tuple"
+        );
+        let exec_refusal = test_body(&body, "exec_refusal_crosses_pipe_and_child_is_reaped");
+        assert!(
+            exec_refusal.contains("Ok((pid, _verified)) =>"),
+            "start returns the pid and the prepared executable"
+        );
+    }
+
+    #[test]
     fn installer_is_reached_only_through_the_entry() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut named = Vec::new();
