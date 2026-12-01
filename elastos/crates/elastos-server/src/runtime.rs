@@ -4479,6 +4479,9 @@ impl Runtime {
             (BundleKind::Program, _) => BundleKind::Program,
             (BundleKind::Content, 1) => BundleKind::Page,
             (BundleKind::Content, pins) => return Err(BundleRefusal::ContentRequiresInvalid(pins)),
+            (BundleKind::Provider, _) => {
+                return Err(bundle_admission::misplaced(BundleKind::Provider, None))
+            }
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
@@ -4502,7 +4505,7 @@ impl Runtime {
                     content.map_err(BundleRefusal::ContentListingTooLong)?,
                 ))
             }
-            BundleKind::Program | BundleKind::Page => None,
+            BundleKind::Program | BundleKind::Page | BundleKind::Provider => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let pins = admitted.take_pins();

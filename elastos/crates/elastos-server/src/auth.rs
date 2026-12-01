@@ -7928,7 +7928,7 @@ pub fn revoke_passkey_binding(
     })
 }
 
-fn active_passkey(principal: &PrincipalRecord) -> bool {
+pub(crate) fn active_passkey(principal: &PrincipalRecord) -> bool {
     principal
         .proof_binding
         .passkey

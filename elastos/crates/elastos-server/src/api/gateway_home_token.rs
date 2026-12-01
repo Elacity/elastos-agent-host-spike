@@ -555,7 +555,24 @@ pub(crate) fn issue_home_launch_token_for_auth_grant(
         &home_launch_auth_data_dir(data_dir),
         &grant.principal_id,
     )?;
+    require_grant_proof_binding_owner(&home_launch_auth_data_dir(data_dir), grant)?;
     issue_home_launch_token_for_verified_grant(data_dir, app, grant, root)
+}
+
+/// The stored grant names one principal, so its proof binding must be the
+/// record stored on that same principal. Runtime sign-in writes grants today,
+/// but a stored grant that names person B while carrying person A's proof
+/// binding must not mint B a token from A's record.
+fn require_grant_proof_binding_owner(
+    auth_data_dir: &std::path::Path,
+    grant: &elastos_runtime::auth::AuthSessionGrantV1,
+) -> anyhow::Result<()> {
+    let binding_owner =
+        crate::auth::load_principal_for_proof_binding(auth_data_dir, &grant.proof_binding_id)?;
+    if binding_owner.principal_id != grant.principal_id {
+        anyhow::bail!("auth session grant proof binding belongs to another principal");
+    }
+    Ok(())
 }
 
 /// The same issuer for a grant whose root verified recovery material proves,
@@ -2969,12 +2986,15 @@ mod tests {
     fn proof_bound_tokens_end_with_the_grant() {
         let data = tempfile::tempdir().unwrap();
         let now = now_ts();
+        // The grant issuer resolves the principal's stored root and binding;
+        // give the fixture both from one stored record.
+        let record = crate::auth::store_test_human_principal(data.path(), "person:local:expiry");
         let grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:expiry".into(),
             session_id: "auth:expiry".into(),
-            principal_id: "person:local:expiry".into(),
-            proof_binding_id: "proof:expiry".into(),
+            principal_id: record.principal_id.clone(),
+            proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
             expires_at: now + 300,
             apps: vec![HOME_CAPSULE_ID.into()],
@@ -2986,8 +3006,6 @@ mod tests {
             grant.grant_id.clone(),
             crate::auth::PrincipalKind::Human,
         );
-        // The grant issuer reads the principal's stored root; give the fixture one.
-        crate::auth::store_test_human_principal(data.path(), &grant.principal_id);
         let direct =
             issue_home_launch_token_for_auth_grant(data.path(), HOME_CAPSULE_ID, &grant).unwrap();
         crate::auth::store_session_grant(data.path(), grant.clone()).unwrap();
@@ -3598,13 +3616,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let now = now_ts();
-        let build = |principal_id: String| -> anyhow::Result<RuntimeWalletAuthority> {
+        let build = |principal_id: String,
+                     proof_binding_id: String|
+         -> anyhow::Result<RuntimeWalletAuthority> {
             let grant = AuthSessionGrantV1 {
                 schema: AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: format!("grant:{}", uuid_like_token()),
                 session_id: format!("auth:{}", uuid_like_token()),
                 principal_id,
-                proof_binding_id: "proof:p2a-ii-0b".to_string(),
+                proof_binding_id,
                 issued_at: now,
                 expires_at: now + 600,
                 apps: vec!["wallet".to_string()],
@@ -3614,7 +3634,11 @@ mod tests {
             require_runtime_wallet_authority(dir.path(), &capsule_headers(&token), &["wallet"])
         };
 
-        let err = build("person:local:no-stored-record".to_string()).unwrap_err();
+        let err = build(
+            "person:local:no-stored-record".to_string(),
+            "proof:p2a-ii-0b".to_string(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("principal root unresolved"));
         // Control: the production upsert stores that principal; the flow then builds.
         let stored = crate::auth::upsert_principal_for_binding(
@@ -3623,7 +3647,7 @@ mod tests {
             now,
         )
         .unwrap();
-        let control = build(stored.principal_id.clone()).unwrap();
+        let control = build(stored.principal_id.clone(), stored.proof_binding_id.clone()).unwrap();
         let launched = control.home_launch_context();
         assert_eq!(launched.principal_id(), stored.principal_id);
         // R1: the wallet authority's context carries the root the token
@@ -3740,6 +3764,73 @@ mod tests {
         let err = issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant)
             .unwrap_err();
         assert_eq!(err.to_string(), "Home launch principal root unresolved");
+    }
+
+    /// Defence in depth: a stored grant naming person B while carrying
+    /// person A's proof binding refuses instead of minting B a token from
+    /// A's record.
+    #[cfg(unix)]
+    #[test]
+    fn auth_grant_issue_refuses_a_proof_binding_owned_by_another_principal() {
+        use elastos_runtime::auth::{AuthSessionGrantV1, ProofBinding};
+
+        let dir = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let now = now_ts();
+        let owner = crate::auth::upsert_principal_for_binding(
+            dir.path(),
+            ProofBinding::evm_account(20, "0x3333333333333333333333333333333333333333", now),
+            now,
+        )
+        .unwrap();
+        let other =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:grant-binding-other");
+        assert_ne!(owner.principal_id, other.principal_id);
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: format!("grant:{}", uuid_like_token()),
+            session_id: format!("auth:{}", uuid_like_token()),
+            principal_id: other.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        };
+        crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+        let err = issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auth session grant proof binding belongs to another principal"
+        );
+    }
+
+    /// Defence in depth: a grant whose proof binding has no stored owner
+    /// refuses instead of minting a token.
+    #[cfg(unix)]
+    #[test]
+    fn auth_grant_issue_refuses_a_proof_binding_with_no_stored_owner() {
+        use elastos_runtime::auth::AuthSessionGrantV1;
+
+        let dir = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let now = now_ts();
+        let record =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:r1-orphan-binding");
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: format!("grant:{}", uuid_like_token()),
+            session_id: format!("auth:{}", uuid_like_token()),
+            principal_id: record.principal_id.clone(),
+            proof_binding_id: "proof:vanished-binding".to_string(),
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        };
+        crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+        let err = issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "proof binding not found");
     }
 
     /// R1: a token whose principal has no stored record refuses when verified,
@@ -4720,14 +4811,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         elastos_identity::load_or_create_did(dir.path()).unwrap();
         let now = now_ts();
+        let record =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:passkey-home");
         let context = HomeLaunchTokenContext::for_test(
             "person:local:passkey-home",
             "auth:passkey-home",
-            Some("proof:passkey:home".to_string()),
+            Some(record.proof_binding_id.clone()),
             "grant:passkey-home",
             crate::auth::PrincipalKind::Human,
         );
-        crate::auth::store_test_human_principal(dir.path(), context.principal_id());
         let grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: context.grant_id.clone(),

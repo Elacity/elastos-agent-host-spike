@@ -168,9 +168,13 @@ class NativeSourceHomeTest(unittest.TestCase):
         write(self.repo / 'components.json', json.dumps(self.manifest))
 
     def run_setup(self, overrides=None):
+        # Image verification alone has a 120-second budget in the real installer.
+        # The whole-setup bound must also cover native fixture builds and capsule
+        # staging: concurrent lib-suite load can exhaust 60 seconds before the
+        # installer reports the image rejection this harness needs to inspect.
         return subprocess.run(['bash', str(self.repo / 'scripts/setup-source-home.sh')],
                               env={**self.env, **(overrides or {})},
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=180)
 
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
