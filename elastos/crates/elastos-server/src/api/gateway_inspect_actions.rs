@@ -463,7 +463,7 @@ pub(super) fn approve_agent_plan_request(
             Ok(())
         },
     )?;
-    crate::resource_bridge::notify_plan_waiters();
+    crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
     Ok("Approved agent plan. The step is ready for Runtime dispatch.".to_string())
 }
 
@@ -554,7 +554,7 @@ fn finish_closed_plans(
         crate::resource_bridge::forget_one_agent_plan_authority(&record.request_id);
     }
     if !records.is_empty() {
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(Some(data_dir));
     }
     let mut failed = None;
     for record in &records {
@@ -674,7 +674,7 @@ pub(crate) fn reconcile_lost_plan_receipts(data_dir: &FsPath) -> anyhow::Result<
         append_agent_plan_dispatch_audit(data_dir, &updated, &outcome)?;
         updated.audit_recorded = true;
         store::write_inspect_action_record(data_dir, &updated)?;
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(Some(data_dir));
         settled += 1;
     }
     Ok(settled)
@@ -1183,7 +1183,7 @@ fn settle_agent_plan_dispatch(
     if !wrote {
         anyhow::bail!("plan record write failed");
     }
-    crate::resource_bridge::notify_plan_waiters();
+    crate::resource_bridge::notify_plan_waiters(Some(data_dir));
     if take_plan_settle_fault(data_dir, &record.request_id, "audit") {
         tracing::warn!(
             "agent plan dispatch audit was not stored: injected plan audit write failure"

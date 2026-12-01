@@ -1091,13 +1091,13 @@ pub(super) async fn agents_disable(
     let (ended, _) = match ended {
         Ok(ended) => ended,
         Err(error) => {
-            crate::resource_bridge::notify_plan_waiters();
+            crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
             return agents_response(Err(error) as anyhow::Result<serde_json::Value>);
         }
     };
     if ended.runs.is_empty() {
         if let Err(error) = confirm_stopping_rows(&state.data_dir).await {
-            crate::resource_bridge::notify_plan_waiters();
+            crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
             return agents_response(Err(error) as anyhow::Result<serde_json::Value>);
         }
     }
@@ -1105,10 +1105,10 @@ pub(super) async fn agents_disable(
         &state.data_dir,
         "agents off",
     )) {
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
         return agents_response(Err(error) as anyhow::Result<serde_json::Value>);
     }
-    crate::resource_bridge::notify_plan_waiters();
+    crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
     let disabled = match recorded
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -1197,7 +1197,7 @@ pub(super) async fn agents_retire(
             &request.agent_id,
             "instance ended",
         ))?;
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
         // A test holds the route after Stop and before the tombstone. The
         // product path does not wait.
         #[cfg(all(test, unix))]
@@ -1447,7 +1447,7 @@ pub(super) async fn agents_activate(
             &request.agent_id,
             "agent off",
         ));
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(Some(&state.data_dir));
         stopped?;
         plans?;
         let written = recorded

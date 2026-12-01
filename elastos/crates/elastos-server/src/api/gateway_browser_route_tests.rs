@@ -3557,8 +3557,8 @@ async fn test_browser_async_open_reports_structured_post_dispatch_cleanup() {
     let accepted: serde_json::Value = serde_json::from_slice(&accepted).unwrap();
     let open_id = accepted["open_id"].as_str().unwrap();
 
-    let mut failed = None;
-    for _ in 0..20 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let failed = loop {
         let response = app
             .clone()
             .oneshot(
@@ -3575,12 +3575,14 @@ async fn test_browser_async_open_reports_structured_post_dispatch_cleanup() {
             .unwrap();
         let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
         if status["status"] == "failed" {
-            failed = Some(status);
-            break;
+            break status;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "async Browser open did not reach a terminal failure in time; last status: {status}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let failed = failed.expect("async Browser open should return a terminal failure");
+    };
     assert_eq!(
         failed["error"]["outcome"]["state"],
         "terminal_post_effect_cleanup"

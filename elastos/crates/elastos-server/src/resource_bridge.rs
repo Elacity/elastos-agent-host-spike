@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::RwLock as StdRwLock;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::local_http::LoopbackHttpBaseUrl;
@@ -545,13 +545,24 @@ pub(crate) const MAX_CONCURRENT_PLAN_WAITS: usize = 2;
 pub(crate) const PLAN_PARK_SECS: u64 = 30;
 pub(crate) const PLAN_WAIT_FULL: &str = "too many agents are waiting for a plan decision";
 
-struct PlanWaitState {
-    held: HashMap<PathBuf, usize>,
-    generation: HashMap<PathBuf, u64>,
+/// One Home's parked plan waits: how many waits are held and how many
+/// notifies this Home has seen. The state and its condition variable are
+/// per Home, so a notify for another Home cannot wake this one.
+struct HomePlanWaitState {
+    held: usize,
+    generation: u64,
 }
 
-static PLAN_WAITS: OnceLock<Mutex<PlanWaitState>> = OnceLock::new();
-static PLAN_WAIT_CV: Condvar = Condvar::new();
+struct HomePlanWait {
+    state: Mutex<HomePlanWaitState>,
+    cv: Condvar,
+}
+
+/// Live plan waits per Home. Entries hold `Weak` refs, so a Home with no
+/// parked wait leaves no entry behind. The map lock is never held while a
+/// `HomePlanWait` state lock is taken.
+static PLAN_WAITS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<HomePlanWait>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PlanUseKey {
@@ -568,56 +579,111 @@ fn plan_one_use(
     PLAN_ONE_USE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn plan_waits() -> std::sync::MutexGuard<'static, PlanWaitState> {
-    PLAN_WAITS
-        .get_or_init(|| {
-            Mutex::new(PlanWaitState {
-                held: HashMap::new(),
-                generation: HashMap::new(),
-            })
-        })
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
+fn plan_waits() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Weak<HomePlanWait>>> {
+    PLAN_WAITS.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 pub(crate) fn plan_waits_block_another_start(home: &Path) -> bool {
-    plan_waits().held.get(home).copied().unwrap_or(0) >= MAX_CONCURRENT_PLAN_WAITS
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let map = plan_waits();
+        map.get(&key).and_then(|weak| weak.upgrade())
+    };
+    let Some(wait) = wait else {
+        return false;
+    };
+    let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+    state.held >= MAX_CONCURRENT_PLAN_WAITS
 }
 
-pub(crate) fn notify_plan_waiters() {
-    {
-        let mut waits = plan_waits();
-        for generation in waits.generation.values_mut() {
-            *generation = generation.wrapping_add(1);
+/// Wake the parked plan waits of one Home. `None` wakes every Home's waits,
+/// for a caller that cannot name its Home.
+pub(crate) fn notify_plan_waiters(home: Option<&Path>) {
+    match home {
+        Some(home) => {
+            let key = crate::auth_state_files::home_key(home);
+            let wait = {
+                let map = plan_waits();
+                map.get(&key).and_then(|weak| weak.upgrade())
+            };
+            if let Some(wait) = wait {
+                wake_plan_wait(&wait);
+            }
+        }
+        None => {
+            let waits: Vec<Arc<HomePlanWait>> = {
+                let map = plan_waits();
+                map.values().filter_map(|weak| weak.upgrade()).collect()
+            };
+            for wait in &waits {
+                wake_plan_wait(wait);
+            }
         }
     }
-    PLAN_WAIT_CV.notify_all();
+}
+
+fn wake_plan_wait(wait: &Arc<HomePlanWait>) {
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+    }
+    wait.cv.notify_all();
 }
 
 struct PlanWaitPermit {
-    home: PathBuf,
+    key: PathBuf,
+    wait: Arc<HomePlanWait>,
 }
 
 impl Drop for PlanWaitPermit {
     fn drop(&mut self) {
-        let mut waits = plan_waits();
-        if let Some(held) = waits.held.get_mut(&self.home) {
-            *held = held.saturating_sub(1);
+        {
+            let mut state = self
+                .wait
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            state.held = state.held.saturating_sub(1);
+        }
+        let mut map = plan_waits();
+        // Holding the table lock keeps a concurrent try_acquire_plan_wait
+        // from upgrading the entry while this drop decides. The wait Arc is
+        // still alive here, so its strong count is at least one: a count of
+        // one means this permit holds the last strong reference and the entry
+        // dies with this drop.
+        if map.contains_key(&self.key) && Arc::strong_count(&self.wait) == 1 {
+            map.remove(&self.key);
         }
     }
 }
 
 fn try_acquire_plan_wait(home: &Path) -> Option<PlanWaitPermit> {
-    let mut waits = plan_waits();
-    let held = waits.held.entry(home.to_path_buf()).or_insert(0);
-    if *held >= MAX_CONCURRENT_PLAN_WAITS {
-        return None;
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let mut map = plan_waits();
+        match map.get(&key).and_then(|weak| weak.upgrade()) {
+            Some(wait) => wait,
+            None => {
+                let wait = Arc::new(HomePlanWait {
+                    state: Mutex::new(HomePlanWaitState {
+                        held: 0,
+                        generation: 0,
+                    }),
+                    cv: Condvar::new(),
+                });
+                map.insert(key.clone(), Arc::downgrade(&wait));
+                wait
+            }
+        }
+    };
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.held >= MAX_CONCURRENT_PLAN_WAITS {
+            return None;
+        }
+        state.held += 1;
     }
-    *held += 1;
-    waits.generation.entry(home.to_path_buf()).or_insert(0);
-    Some(PlanWaitPermit {
-        home: home.to_path_buf(),
-    })
+    Some(PlanWaitPermit { key, wait })
 }
 
 #[cfg(test)]
@@ -643,11 +709,12 @@ static PLAN_PARK_WAITING_CV: Condvar = Condvar::new();
 /// limit only bounds a hang; the wait ends on the park itself.
 #[cfg(all(test, unix))]
 pub(crate) fn wait_for_plan_park(home: &Path, limit: Duration) -> bool {
+    let key = crate::auth_state_files::home_key(home);
     let deadline = Instant::now() + limit;
     let mut homes = plan_park_waiting_homes()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    while homes.get(home).copied().unwrap_or(0) == 0 {
+    while homes.get(&key).copied().unwrap_or(0) == 0 {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return false;
         };
@@ -661,19 +728,20 @@ pub(crate) fn wait_for_plan_park(home: &Path, limit: Duration) -> bool {
 
 #[cfg(test)]
 fn set_plan_park_waiting(home: &Path, waiting: bool) {
+    let key = crate::auth_state_files::home_key(home);
     let mut homes = plan_park_waiting_homes()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     if waiting {
-        *homes.entry(home.to_path_buf()).or_insert(0) += 1;
+        *homes.entry(key).or_insert(0) += 1;
         PLAN_PARK_WAITING_CV.notify_all();
         return;
     }
-    let left = homes.get(home).copied().unwrap_or(0).saturating_sub(1);
+    let left = homes.get(&key).copied().unwrap_or(0).saturating_sub(1);
     if left == 0 {
-        homes.remove(home);
+        homes.remove(&key);
     } else {
-        homes.insert(home.to_path_buf(), left);
+        homes.insert(key, left);
     }
 }
 
@@ -787,6 +855,242 @@ fn two_plan_waits_refuse_a_third_start() {
     assert!(!plan_waits_block_another_start(home));
 }
 
+/// The notify generation this Home's parked waits sit behind.
+#[cfg(test)]
+fn plan_wait_generation_for_test(home: &Path) -> u64 {
+    let key = crate::auth_state_files::home_key(home);
+    let map = plan_waits();
+    map.get(&key)
+        .and_then(|weak| weak.upgrade())
+        .map(|wait| {
+            wait.state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .generation
+        })
+        .unwrap_or(0)
+}
+
+/// Whether the plan-wait table still holds an entry for this Home, live or
+/// not. A concurrent Home-less notify can transiently hold a strong
+/// reference while the last permit drops, which defers the entry's removal;
+/// apart from that window the table must be empty once the last permit is
+/// gone.
+#[cfg(test)]
+fn plan_wait_entry_present_for_test(home: &Path) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    plan_waits().contains_key(&key)
+}
+
+/// A control Home that detects the wake-everyone bursts of foreign tests.
+/// Runtime tests in this binary stop guests whose Runtime has no instance
+/// authority, and each such stop fires a Home-less notify that wakes every
+/// Home's wait in the process. While the control holds a permit its entry
+/// sits in the table, so such a burst moves its generation too, and a moved
+/// generation marks the trial it landed in.
+#[cfg(test)]
+struct PlanWaitBurstWatch {
+    home: &'static Path,
+    _permit: PlanWaitHold,
+    before: u64,
+}
+
+#[cfg(test)]
+impl PlanWaitBurstWatch {
+    fn hold(home: &'static Path) -> Self {
+        let _permit = hold_plan_wait_for_test(home).expect("control Home permit");
+        let before = plan_wait_generation_for_test(home);
+        Self {
+            home,
+            _permit,
+            before,
+        }
+    }
+
+    /// Whether a wake-everyone burst has fired since `baseline`. A burst's
+    /// table walk takes a moment to reach this control, so the check lets
+    /// one that just fired finish before trusting a clean reading.
+    fn burst_fired_since(&self, baseline: u64) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        plan_wait_generation_for_test(self.home) != baseline
+    }
+
+    fn burst_fired(&self) -> bool {
+        self.burst_fired_since(self.before)
+    }
+}
+
+/// How many times a notify trial restarts when a wake-everyone burst lands
+/// in it. The bursts come from foreign tests and are rare and short, so a
+/// handful of restarts always finds a clean window.
+#[cfg(test)]
+const PLAN_WAIT_NOTIFY_TRIES: usize = 8;
+
+/// What a test waiter's park ended with.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum TestParkOutcome {
+    WokenByNotify,
+    TimedOut,
+}
+
+/// A notify for another Home leaves this Home's wait alone; a notify for
+/// this Home wakes a parked waiter, and the last dropped permit leaves no
+/// plan-wait entry for the Home.
+#[cfg(test)]
+#[test]
+fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
+    // The wake-everyone test below is itself a Home-less notify producer,
+    // and the two tests therefore serialize. Foreign Runtime tests in this
+    // binary stop guests without an instance authority and each such stop
+    // fires a Home-less notify that would wake this Home's parked waiter,
+    // so a trial one lands in is detected by the burst watch and retried;
+    // only a clean trial decides.
+    let _serial = plan_wait_notify_all_test_lock();
+    let home = std::path::Path::new("/plan-notify-home");
+    let other = std::path::Path::new("/plan-notify-other");
+    let watch_home = std::path::Path::new("/plan-notify-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        let permit = hold_plan_wait_for_test(home).expect("held wait");
+
+        // The negative half needs no parked waiter: wake_plan_wait bumps
+        // this Home's generation under the same state lock a parked waiter
+        // holds, so a foreign notify that would wake one moves the
+        // generation first, and an unchanged generation proves no wake was
+        // targeted at this Home.
+        let before = plan_wait_generation_for_test(home);
+        notify_plan_waiters(Some(other));
+        if plan_wait_generation_for_test(home) != before {
+            if watch.burst_fired() {
+                continue; // a wake-everyone burst stole this trial
+            }
+            panic!("another Home's notify must not wake this Home's wait");
+        }
+
+        // The positive half parks a real waiter: the waiter holds this
+        // Home's state lock until it sits inside its condvar wait, so this
+        // Home's notify cannot lose its wake. The waiter re-parks on a
+        // spurious wakeup and only reports a wake the generation confirms.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let wait = Arc::clone(&permit._permit.wait);
+            std::thread::spawn(move || {
+                let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+                parked_tx.send(()).expect("parked signal");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let generation = state.generation;
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    let (guard, waited) = wait
+                        .cv
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|err| err.into_inner());
+                    state = guard;
+                    if waited.timed_out() {
+                        return TestParkOutcome::TimedOut;
+                    }
+                    if state.generation != generation {
+                        return TestParkOutcome::WokenByNotify;
+                    }
+                    // A spurious wakeup: park again for the rest of the
+                    // window.
+                }
+            })
+        };
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the waiter reached its park");
+        notify_plan_waiters(Some(home));
+        if waiter.join().expect("the waiter thread") == TestParkOutcome::TimedOut {
+            panic!("this Home's notify must wake its own wait");
+        }
+        if watch.burst_fired() {
+            drop(permit);
+            continue; // a burst may have caused the wake
+        }
+
+        // The last permit's drop must leave no plan-wait entry. A
+        // wake-everyone burst holding a transient clone while this permit
+        // drops defers the prune past this point, so a burst around the
+        // drop taints the trial; anything else means the prune is broken.
+        let watch_before_drop = plan_wait_generation_for_test(watch_home);
+        drop(permit);
+        if plan_wait_entry_present_for_test(home) {
+            if watch.burst_fired_since(watch_before_drop) {
+                continue; // the burst's transient clone deferred the prune
+            }
+            panic!("the last dropped permit must leave no plan-wait entry");
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every notify trial was burst-tainted");
+}
+
+/// A notify that cannot name a Home wakes every Home's wait, and the last
+/// dropped permit leaves no plan-wait entry for either Home.
+#[cfg(test)]
+#[test]
+fn a_notify_without_a_home_wakes_every_homes_wait() {
+    // This test is itself the Home-less notify producer the test above
+    // serializes against; it takes the same lock so its wake-everyone burst
+    // cannot land inside the other test's trial. A burst from a foreign
+    // Runtime test that lands in one of this test's own trials is detected
+    // by the burst watch and the trial is retried.
+    let _serial = plan_wait_notify_all_test_lock();
+    let home = std::path::Path::new("/plan-notify-all-home");
+    let other = std::path::Path::new("/plan-notify-all-other");
+    let watch_home = std::path::Path::new("/plan-notify-all-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        let first = hold_plan_wait_for_test(home).expect("first held wait");
+        let second = hold_plan_wait_for_test(other).expect("second held wait");
+        let before = (
+            plan_wait_generation_for_test(home),
+            plan_wait_generation_for_test(other),
+        );
+        notify_plan_waiters(None);
+        // This test's own notify moved the control too; the prune check
+        // below only cares about bursts that fire after it.
+        let watch_after_own_notify = plan_wait_generation_for_test(watch_home);
+        // A concurrent foreign Home-less notify can add wakes, never take
+        // them, so this one must have advanced each generation by at least
+        // one.
+        assert!(
+            plan_wait_generation_for_test(home) >= before.0.wrapping_add(1),
+            "a Home-less notify wakes this Home's wait"
+        );
+        assert!(
+            plan_wait_generation_for_test(other) >= before.1.wrapping_add(1),
+            "a Home-less notify wakes the other Home's wait too"
+        );
+        drop(first);
+        drop(second);
+        if plan_wait_entry_present_for_test(home) || plan_wait_entry_present_for_test(other) {
+            if watch.burst_fired_since(watch_after_own_notify) {
+                continue; // a burst's transient clone deferred a prune
+            }
+            panic!("the last dropped permits must leave no plan-wait entries");
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every notify trial was burst-tainted");
+}
+
+/// Serializes the two notify tests: the wake-everyone test is itself a
+/// Home-less notify producer, and the other test's trial would catch it.
+#[cfg(test)]
+fn plan_wait_notify_all_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 fn plan_result_value(
     data_dir: &Path,
     request_id: &str,
@@ -853,12 +1157,17 @@ fn park_for_agent_plan_result(
         }
         return resource_error_response("stopped", "the agent was stopped");
     }
-    let Some(_permit) = try_acquire_plan_wait(data_dir) else {
+    let Some(permit) = try_acquire_plan_wait(data_dir) else {
         return resource_error_response("plan_wait_full", PLAN_WAIT_FULL);
     };
+    let wait = &permit.wait;
     let deadline = Instant::now() + plan_park_limit(data_dir);
     loop {
-        let generation = plan_waits().generation.get(data_dir).copied().unwrap_or(0);
+        let generation = wait
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation;
         let current = read();
         if !plan_result_is_unsettled(&current) {
             return current;
@@ -879,20 +1188,22 @@ fn park_for_agent_plan_result(
         if now >= deadline {
             return current;
         }
-        let waits = plan_waits();
-        if waits.generation.get(data_dir).copied().unwrap_or(0) != generation {
+        let remaining = deadline.saturating_duration_since(now);
+        let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.generation != generation {
+            drop(state);
             continue;
         }
-        let remaining = deadline.saturating_duration_since(now);
         #[cfg(test)]
         set_plan_park_waiting(data_dir, true);
-        let (guard, wait) = PLAN_WAIT_CV
-            .wait_timeout(waits, remaining)
+        let (guard, waited) = wait
+            .cv
+            .wait_timeout(state, remaining)
             .unwrap_or_else(|err| err.into_inner());
         #[cfg(test)]
         set_plan_park_waiting(data_dir, false);
         drop(guard);
-        if wait.timed_out() {
+        if waited.timed_out() {
             return read();
         }
     }
@@ -10247,6 +10558,18 @@ pub(crate) mod tests {
                     resource: "localhost://UsersAI/self/Documents/*".to_string(),
                     actions: Some(vec![elastos_common::AskAction::Write]),
                 },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Execute]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/runs/sha256/*".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
             ]
         );
         let temp = tempfile::tempdir().unwrap();
@@ -12344,20 +12667,21 @@ pub(crate) mod tests {
     mod hosted_agent_rows_feature_off;
     mod model_wait;
 
-    /// The seven macOS rows stay declared from this module. Linux CI runs this
-    /// count in job `test-elastos`, in the step that tests the agents build.
-    /// A Studio receipt of that library test on a Mac runs the seven rows.
-    /// The default Studio receipt is featureless, so it lists the ignored row
-    /// and does not run the seven. Job `source-home-macos`, step "hosted agent
-    /// rows", runs the seven after merge and requires 7 passed. The rows file
-    /// names the cargo line.
+    /// The eight macOS rows stay declared from this module. Linux CI runs
+    /// this count in job `test-elastos`, in the step that tests the agents
+    /// build. A Studio receipt of that library test on a Mac runs the eight
+    /// rows. The default Studio receipt is featureless, so it lists the
+    /// ignored row and does not run the eight. Job `source-home-macos`, step
+    /// "hosted agent rows", runs the eight after merge and requires 8 passed.
+    /// The rows file names the cargo line.
     #[test]
     fn hosted_agent_rows_stay_in_the_agents_build() {
-        const HOSTED_AGENT_ROWS: usize = 7;
+        const HOSTED_AGENT_ROWS: usize = 8;
         const NAMES: [&str; HOSTED_AGENT_ROWS] = [
             "fn agent_hosted_run_reaches_the_egress_broker_once",
             "fn agent_hosted_run_without_admin_owner_is_refused",
             "fn agent_hosted_run_over_its_ceiling_is_refused_before_dispatch",
+            "fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third",
             "fn spent_total_survives_a_new_runtime_and_blocks_the_next_create",
             "fn unreadable_agent_record_refuses_the_create_by_name",
             "fn two_runtimes_refuse_from_the_stored_total_before_dispatch",
