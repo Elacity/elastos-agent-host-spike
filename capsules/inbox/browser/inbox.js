@@ -538,7 +538,10 @@
         "contact-accept-request:", "room-approve-request:",
         "capability-approve-request:", "service-approve-request:",
         "model-egress-approve:", "hosted-http-approve:",
-      ].some(prefix => actionId.startsWith(prefix)) || actionId === "wallet-price-http-approve:coingecko";
+      ].some(prefix => actionId.startsWith(prefix))
+        || actionId === "wallet-price-http-approve:coingecko"
+        || actionId === "creator-channels-http-approve:onchain-graphql"
+        || actionId === "marketplace-directory-http-approve:onchain-graphql";
       if (state.walletSession && positive) {
         const stepUpToken = await requestPasskeyStepUp("inbox.approve", { action_id: actionId });
         fields = { ...fields, step_up_token: stepUpToken };

@@ -478,6 +478,16 @@ pub(in crate::api) fn consume_passkey_step_up_token_with_approver(
     request: &serde_json::Value,
 ) -> anyhow::Result<String> {
     consume_passkey_step_up_token(data_dir, token, launch, max_age_secs, operation, request)?;
+    passkey_step_up_token_approver_unchecked(token)
+}
+
+/// The passkey a step-up token names as its approver, read without checking
+/// the token. Use it only to prepare a record before the token is consumed,
+/// and compare it with what `consume_passkey_step_up_token_with_approver`
+/// returns before the record counts.
+pub(in crate::api) fn passkey_step_up_token_approver_unchecked(
+    token: &str,
+) -> anyhow::Result<String> {
     let envelope: PasskeyStepUpEnvelope =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.trim())?)?;
     Ok(envelope

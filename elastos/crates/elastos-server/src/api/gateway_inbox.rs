@@ -1711,12 +1711,21 @@ pub(super) fn provider_install_owner(data: &std::path::Path, launch: &RequiredHo
 fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToken, cid: &str, approve: bool, token: Option<&str>) -> anyhow::Result<String> {
     let data = &state.data_dir; provider_install_owner(data, launch)?;
     let decision = if approve { "approved" } else { "denied" };
+    // An approval names the passkey that approved it, which differs from the
+    // session's proof when the admin signed in with a wallet. The token is
+    // checked when it is consumed below, and must name this same passkey; a
+    // token that cannot be read is refused there with its own error.
+    let session_proof = launch.context.proof_binding_id.clone();
+    let approver = match (approve, &session_proof) {
+        (true, Some(session)) => Some(passkey_step_up_token_approver_unchecked(token.unwrap_or_default()).unwrap_or_else(|_| session.clone())),
+        _ => session_proof.clone(),
+    };
     let audit = crate::provider_install::with_store(data, false, |store| {
         let request = store.pending.get(cid).context("provider install request is not pending")?.clone();
         let event = elastos_runtime::auth::RuntimeAuditEventV1 {
             schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(), event_id: format!("audit:{}", gateway_home_token::uuid_like_token()),
             event_type: format!("provider.install.{decision}"), principal_id: Some(launch.context.principal_id().into()),
-            proof_binding_id: launch.context.proof_binding_id.clone(), session_id: Some(launch.context.session_id().into()),
+            proof_binding_id: approver.clone(), session_id: Some(launch.context.session_id().into()),
             challenge_id: Some(cid.into()), capsule_id: Some(INBOX_CAPSULE_ID.into()), result: decision.into(),
             reason: serde_json::to_string(&request)?, occurred_at: now_ts(), signer_did: None, signature: None,
         };
@@ -1726,7 +1735,7 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
         if approve {
             store.grants.insert(cid.into(), crate::provider_install::Grant {
                 request: request.clone(), granted_by_principal_id: launch.context.principal_id().into(),
-                proof_binding_id: launch.context.proof_binding_id.clone().context("admin passkey required")?,
+                proof_binding_id: approver.clone().context("admin passkey required")?,
                 granted_at: event.occurred_at, signed_approval: Some(event.clone()),
             });
         }
@@ -1735,7 +1744,8 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
         crate::provider_install::validate_store(store)?;
         provider_install_owner(data, launch)?;
         if approve {
-            consume_passkey_step_up_token(data, token.unwrap_or_default(), launch, 180, crate::provider_install::APPROVE, &serde_json::to_value(&request)?)?;
+            let approved_by = consume_passkey_step_up_token_with_approver(data, token.unwrap_or_default(), launch, 180, crate::provider_install::APPROVE, &serde_json::to_value(&request)?)?;
+            anyhow::ensure!(Some(approved_by) == approver, "passkey step-up approver changed");
             provider_install_owner(data, launch)?;
         } else {
             crate::auth::append_audit_event(data, event.clone())?;

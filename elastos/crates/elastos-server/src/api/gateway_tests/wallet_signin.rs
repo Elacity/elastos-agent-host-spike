@@ -942,6 +942,8 @@ async fn wallet_inbox_positive_permissions_require_exact_fresh_passkey() {
         "model-egress-approve:test",
         "hosted-http-approve:test",
         WALLET_PRICE_HTTP_APPROVE_ACTION_ID,
+        CREATOR_CHANNELS_HTTP_APPROVE_ACTION_ID,
+        MARKETPLACE_DIRECTORY_HTTP_APPROVE_ACTION_ID,
     ] {
         let (status, result) = call(
             &app,
@@ -1000,6 +1002,67 @@ async fn wallet_inbox_positive_permissions_require_exact_fresh_passkey() {
         .0,
         StatusCode::OK
     );
+}
+
+/// A wallet-signed-in admin approves a provider install with a passkey. The
+/// durable grant and its signed receipt name that passkey, not the wallet
+/// sign-in proof the session carries.
+#[cfg(unix)]
+#[tokio::test]
+async fn wallet_session_provider_install_grant_names_the_approving_passkey() {
+    use crate::provider_install::{self as install, InstallRequest};
+    let f = wallet_fixture::fixture();
+    wallet_fixture::enabled(&f);
+    let session = wallet_fixture::signin(&f);
+    let (approver, credential) =
+        install_real_approver(f.data.path(), "person:local:alice", b"install-approver");
+    assert_ne!(approver, session.proof_binding_id);
+    let app = gateway_router(test_state(f.data.path()));
+    let home =
+        issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &session).unwrap();
+    let inbox = wallet_app_token(f.data.path(), INBOX_CAPSULE_ID, &session);
+    let request = InstallRequest {
+        bundle_cid: TEST_CIDV1.into(),
+        publisher_did: "did:key:publisher".into(),
+        scheme: "example".into(),
+        operations: vec!["get".into()],
+        asks: vec![],
+        rights: vec![],
+    };
+    install::plant_pending_install_for_test(f.data.path(), request.clone());
+    let request = serde_json::to_value(request).unwrap();
+    let approval = real_step_up_for_launch(
+        &app,
+        &home,
+        &inbox,
+        install::APPROVE,
+        &request,
+        PasskeyApproval {
+            approver: &approver,
+            credential: &credential,
+            count: 1,
+        },
+    )
+    .await;
+    let action = format!("provider-install-approve:{TEST_CIDV1}");
+    let (status, result) = call(
+        &app,
+        "/api/apps/inbox/actions",
+        Some(&inbox),
+        Some(json!({"action_id":action,"step_up_token":approval})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    install::with_store(f.data.path(), false, |s| {
+        let grant = &s.grants[TEST_CIDV1];
+        assert_eq!(grant.proof_binding_id, approver);
+        assert_eq!(grant.granted_by_principal_id, session.principal_id);
+        let receipt = grant.signed_approval.as_ref().unwrap();
+        assert_eq!(receipt.proof_binding_id.as_deref(), Some(approver.as_str()));
+        assert!(receipt.signature.is_some());
+        Ok(((), false))
+    })
+    .unwrap();
 }
 
 #[tokio::test]
