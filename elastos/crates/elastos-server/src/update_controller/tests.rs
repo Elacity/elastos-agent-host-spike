@@ -3474,6 +3474,87 @@ async fn real_controller_hung_start_restores_previous_home_once() {
     real_controller_restart_failure("hung", 0).await;
 }
 
+/// The restored status is written by renaming a temp file inside
+/// `update-controller`. Removing that directory in the rename window must
+/// still leave the result recorded.
+#[test]
+fn restored_result_is_recorded_when_the_controller_directory_is_removed_before_rename() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    let (_, request, _) = choice_fixture();
+    let launch = LaunchPlan {
+        args: Vec::new(),
+        environment: Vec::new(),
+        cwd: String::new(),
+    };
+    let controller = Controller {
+        receipt: Receipt {
+            schema: "elastos.update-controller/v1".into(),
+            data_dir: fixture.data.clone(),
+            binary: fixture.binary.clone(),
+            controller: fixture.directory.join("runtime"),
+            controller_sha256: String::new(),
+            signed_controller_release: String::new(),
+            trusted_source: test_source(),
+            launch_sha256: String::new(),
+            launch,
+        },
+        directory: fixture.directory.clone(),
+        child: None,
+        request: Some(request),
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: String::new(),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        test_readiness: Some(ReadinessClock::new(None)),
+    };
+    let removed = Arc::new(AtomicBool::new(false));
+    let observed = removed.clone();
+    let directory = fixture.directory.clone();
+    WRITE_PRIVATE_RENAME_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |temporary| {
+            let name = temporary.file_name().unwrap().to_string_lossy();
+            assert!(
+                name.starts_with("status."),
+                "status rename was not the private write: {name}"
+            );
+            fs::remove_dir_all(&directory).unwrap();
+            observed.store(true, Ordering::SeqCst);
+        }));
+    });
+    let failure = Err(anyhow::anyhow!(
+        "Home did not become ready within 3 seconds."
+    ));
+    let published = controller.publish_apply_result(&failure);
+    WRITE_PRIVATE_RENAME_HOOK.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    assert!(
+        removed.load(Ordering::SeqCst),
+        "publish did not reach the status rename"
+    );
+    published.unwrap();
+    let recorded = status(&fixture.data).unwrap().expect("restored status");
+    assert_eq!(recorded.phase, "restored");
+    assert_eq!(
+        recorded.message,
+        "The update could not start. Your previous release is ready. Check the update again."
+    );
+    assert_eq!(recorded.current_version, "0.7.0");
+    let metadata = fs::symlink_metadata(&fixture.directory).unwrap();
+    assert!(metadata.is_dir());
+    assert!(!metadata.file_type().is_symlink());
+    assert_eq!(metadata.mode() & 0o7777, 0o700);
+    let status_file = fs::symlink_metadata(fixture.directory.join(STATUS)).unwrap();
+    assert!(status_file.is_file());
+    assert_eq!(status_file.mode() & 0o777, 0o600);
+}
+
 /// A rollback start as slow as Home on a busy Jetson still restores the previous Home.
 #[tokio::test]
 async fn real_controller_rollback_start_taking_45_seconds_restores_previous_home() {

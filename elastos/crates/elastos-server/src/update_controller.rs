@@ -1260,9 +1260,22 @@ impl Controller {
     }
 
     fn publish(&self, phase: &str, message: &str) -> Result<()> {
+        // The status file is renamed into update-controller. If that directory
+        // is missing or replaced during the rename, create it and write once more.
+        let mut retried = false;
+        loop {
+            match self.publish_status(phase, message) {
+                Err(error) if !retried && io_error_is_not_found(&error) => retried = true,
+                result => return result,
+            }
+        }
+    }
+
+    fn publish_status(&self, phase: &str, message: &str) -> Result<()> {
         let source = installed_source(&self.receipt.data_dir)?;
+        let directory = controller_directory(&self.receipt.data_dir)?;
         write_private(
-            &self.directory.join(STATUS),
+            &directory.join(STATUS),
             &UpdateStatus {
                 id: self.request.as_ref().map(|request| request.id.clone()),
                 phase: phase.into(),
@@ -2354,6 +2367,24 @@ fn write_new_private(_path: &Path, _bytes: &[u8], _mode: u32) -> Result<()> {
     ))
 }
 
+fn io_error_is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|found| found.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+#[cfg(all(test, unix))]
+type WritePrivateRenameHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    // One-shot injection after the temp file exists and before rename.
+    static WRITE_PRIVATE_RENAME_HOOK: std::cell::RefCell<Option<WritePrivateRenameHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(unix)]
 fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     if fs::symlink_metadata(path).is_ok() {
@@ -2366,6 +2397,13 @@ fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", hex::encode(rand::random::<[u8; 16]>())));
     let result = (|| {
         write_new_private(&temporary, &serde_json::to_vec(value)?, 0o600)?;
+        #[cfg(test)]
+        {
+            let hook = WRITE_PRIVATE_RENAME_HOOK.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook(&temporary);
+            }
+        }
         fs::rename(&temporary, path)?;
         File::open(path.parent().unwrap())?.sync_all()?;
         Ok(())
