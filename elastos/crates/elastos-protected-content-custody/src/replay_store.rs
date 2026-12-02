@@ -1423,6 +1423,76 @@ mod tests {
     }
 
     #[test]
+    fn node_release_after_a_backward_clock_step_keeps_the_operation_skew() {
+        let envelope = provisioned_envelope();
+        let decision = allowed_decision_for(&envelope, 0x30);
+        let share = node_share_for(&envelope, 1);
+        let key = node_signing_key(1);
+        let secret = node_custody_secret(1);
+        let recipient = recipient_public_key(0x30);
+        let operation = || {
+            authenticated_runtime_release_operation_for_envelope_and_recipient_seed(&envelope, 0x30)
+        };
+        // The operation starts at NOW + 2 and the decision at NOW + 4.
+        // Step backward five seconds after that decision, to NOW - 1.
+        let temp = owner_only_tempdir();
+        let mut store = durable_store(1, &temp);
+        let mut release_at = |now| {
+            store.claim_or_replay_node_contribution_at(
+                NodeContributionInputsV1 {
+                    operation: operation(),
+                    signed_rights_decision: &decision,
+                    node_share: &share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                    recipient_public_key: &recipient,
+                },
+                now,
+            )
+        };
+        let response_now = NOW + 4 - 5;
+        let operation_start = operation().statement().issued_at();
+        share
+            .validate_release_claim_context(&operation(), node_public_key(1), operation_start - 5)
+            .unwrap();
+        assert!(matches!(
+            share.validate_release_claim_context(
+                &operation(),
+                node_public_key(1),
+                operation_start - 6
+            ),
+            Err(CustodyError::RuntimeReleaseOperation(
+                elastos_protected_content_contracts::RuntimeReleaseOperationError::NotYetValid
+            ))
+        ));
+        assert!(matches!(
+            share.validate_release_claim_context(
+                &operation(),
+                node_public_key(1),
+                operation().statement().expires_at()
+            ),
+            Err(CustodyError::RuntimeReleaseOperation(
+                elastos_protected_content_contracts::RuntimeReleaseOperationError::Expired
+            ))
+        ));
+        operation()
+            .verify_node_rights_decision(&decision, &share.node_set().unwrap(), response_now)
+            .unwrap();
+        let contribution = release_at(response_now).unwrap();
+        assert_eq!(contribution.statement().issued_at(), NOW + 4);
+        assert_eq!(
+            contribution.statement().expires_at(),
+            decision.statement().expires_at()
+        );
+        operation()
+            .verify_node_contribution(&contribution, &share.node_set().unwrap(), response_now)
+            .unwrap();
+        assert_eq!(release_at(response_now).unwrap(), contribution);
+        assert!(release_at(NOW + 4 - 6).is_err());
+        assert!(release_at(operation().statement().expires_at()).is_err());
+    }
+
+    #[test]
     fn node_release_after_a_backward_clock_step_keeps_the_decision_window() {
         let temp = owner_only_tempdir();
         let envelope = provisioned_envelope();
