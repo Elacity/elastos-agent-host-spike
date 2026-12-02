@@ -3,6 +3,9 @@
 mod bus2_stream;
 pub mod bus2_ui;
 mod component;
+
+pub use bus2_stream::HOST_MAX_READ_BYTES;
+pub use component::COMPONENT_MAX_BYTES;
 mod fuel_bucket;
 
 use std::cell::Cell;

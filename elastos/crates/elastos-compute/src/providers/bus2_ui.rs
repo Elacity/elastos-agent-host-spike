@@ -107,18 +107,83 @@ fn one_node(value: &Value) -> Result<Node, String> {
 /// serde_json keeps the last copy of a repeated key. This walk refuses that
 /// before the value is built. Keys are compared after string escapes.
 /// Guest JSON, bounded before any recursive walk. `read` params use this too.
-pub(crate) fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
-    reject_duplicate_keys(bytes)
+/// A UI document uses [`MAX_DEPTH`]. A worker frame passes its own cap.
+pub fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
+    reject_json(bytes, MAX_DEPTH, None)
 }
 
-fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+/// Depth, duplicate keys, and unknown keys, before a JSON value is built.
+/// `allow` refuses a key that is not part of that document.
+pub fn reject_closed_json(
+    bytes: &[u8],
+    max_depth: usize,
+    allow: fn(&str) -> bool,
+) -> Result<(), String> {
+    reject_json(bytes, max_depth, Some(allow))
+}
+
+fn reject_json(
+    bytes: &[u8],
+    max_depth: usize,
+    allow: Option<fn(&str) -> bool>,
+) -> Result<(), String> {
     let mut i = 0;
-    scan_value(bytes, &mut i, 1)?;
+    scan_value(bytes, &mut i, 1, max_depth, allow)?;
     skip_ws(bytes, &mut i);
     if i != bytes.len() {
         return Err("document is not JSON".to_string());
     }
     Ok(())
+}
+
+/// Keys of one flat object, and the text of each string value. Nested values
+/// contribute no text. The caller has already applied its depth and key rules.
+pub fn root_string_fields(
+    bytes: &[u8],
+    max_depth: usize,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut i = 0;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return Err("document is not JSON".to_string());
+    }
+    i += 1;
+    let mut fields = Vec::new();
+    loop {
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'}') {
+            i += 1;
+            break;
+        }
+        if !fields.is_empty() {
+            if bytes.get(i) != Some(&b',') {
+                return Err("document is not JSON".to_string());
+            }
+            i += 1;
+            skip_ws(bytes, &mut i);
+        }
+        let key = scan_string(bytes, &mut i)?;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return Err("document is not JSON".to_string());
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        let text = if bytes.get(i) == Some(&b'"') {
+            Some(scan_string(bytes, &mut i)?)
+        } else if matches!(bytes.get(i), Some(b'{') | Some(b'[')) {
+            return Err("nested value".to_string());
+        } else {
+            scan_value(bytes, &mut i, 2, max_depth, None)?;
+            None
+        };
+        fields.push((key, text));
+    }
+    skip_ws(bytes, &mut i);
+    if i != bytes.len() {
+        return Err("document is not JSON".to_string());
+    }
+    Ok(fields)
 }
 
 fn skip_ws(bytes: &[u8], i: &mut usize) {
@@ -127,15 +192,21 @@ fn skip_ws(bytes: &[u8], i: &mut usize) {
     }
 }
 
-fn scan_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
-    // Checked before any further call. Eight is this checker's own cap.
-    if depth > MAX_DEPTH {
-        return Err(format!("depth cap {MAX_DEPTH}"));
+fn scan_value(
+    bytes: &[u8],
+    i: &mut usize,
+    depth: usize,
+    max_depth: usize,
+    allow: Option<fn(&str) -> bool>,
+) -> Result<(), String> {
+    // Checked before any further call. The caller names the cap.
+    if depth > max_depth {
+        return Err(format!("depth cap {max_depth}"));
     }
     skip_ws(bytes, i);
     match bytes.get(*i).copied() {
-        Some(b'{') => scan_object(bytes, i, depth),
-        Some(b'[') => scan_array(bytes, i, depth),
+        Some(b'{') => scan_object(bytes, i, depth, max_depth, allow),
+        Some(b'[') => scan_array(bytes, i, depth, max_depth, allow),
         Some(b'"') => {
             scan_string(bytes, i)?;
             Ok(())
@@ -148,7 +219,13 @@ fn scan_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
     }
 }
 
-fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+fn scan_object(
+    bytes: &[u8],
+    i: &mut usize,
+    depth: usize,
+    max_depth: usize,
+    allow: Option<fn(&str) -> bool>,
+) -> Result<(), String> {
     *i += 1;
     let mut keys = HashSet::new();
     loop {
@@ -165,6 +242,11 @@ fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> 
             skip_ws(bytes, i);
         }
         let key = scan_string(bytes, i)?;
+        if let Some(allow) = allow {
+            if !allow(&key) {
+                return Err(format!("unknown key {key:?}"));
+            }
+        }
         if !keys.insert(key.clone()) {
             return Err(format!("duplicate key {key:?}"));
         }
@@ -173,11 +255,17 @@ fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> 
             return Err("document is not JSON".to_string());
         }
         *i += 1;
-        scan_value(bytes, i, depth + 1)?;
+        scan_value(bytes, i, depth + 1, max_depth, allow)?;
     }
 }
 
-fn scan_array(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+fn scan_array(
+    bytes: &[u8],
+    i: &mut usize,
+    depth: usize,
+    max_depth: usize,
+    allow: Option<fn(&str) -> bool>,
+) -> Result<(), String> {
     *i += 1;
     let mut seen = false;
     loop {
@@ -192,7 +280,7 @@ fn scan_array(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
             }
             *i += 1;
         }
-        scan_value(bytes, i, depth + 1)?;
+        scan_value(bytes, i, depth + 1, max_depth, allow)?;
         seen = true;
     }
 }
@@ -295,7 +383,7 @@ pub fn check_document(media_type: &str, document: &[u8]) -> Result<Vec<Node>, St
             document.len()
         ));
     }
-    reject_duplicate_keys(document)?;
+    reject_guest_json(document)?;
     // serde_json::from_slice keeps its own depth limit (128). This crate does
     // not turn that limit off. The scan above already refused anything past 8,
     // so this parse never walks a deeper tree.

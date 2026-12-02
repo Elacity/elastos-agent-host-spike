@@ -16,7 +16,7 @@ use wasmtime::StoreContextMut;
 /// Bytes one guest chunk may hold. The bridge call itself asks once.
 pub(crate) const READ_CHUNK: usize = 64 * 1024;
 /// The host cap on one read, and on every read one provider holds together.
-pub(crate) const HOST_MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+pub const HOST_MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 /// How many reads one provider may hold open. Each hold is its own allocation,
 /// so a count is capped as well as the bytes.
 const MAX_OPEN_HOLDS: usize = 256;
