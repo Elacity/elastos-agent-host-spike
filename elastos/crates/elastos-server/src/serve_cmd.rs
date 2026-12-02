@@ -36,6 +36,7 @@ async fn load_microvm_capsule(
             manifest,
             &checked_image.rootfs,
             &checked_image.rootfs_sha256,
+            checked_image.rootfs_size,
             checked_image.kernel,
         )
         .await

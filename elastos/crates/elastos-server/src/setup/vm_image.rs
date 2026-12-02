@@ -13,6 +13,7 @@ use std::path::{Component, Path};
 pub struct CheckedVmImage {
     pub rootfs: File,
     pub rootfs_sha256: String,
+    pub rootfs_size: u64,
     pub kernel: File,
 }
 
@@ -141,6 +142,7 @@ fn open_signed_image(
     Ok(CheckedVmImage {
         rootfs: image,
         rootfs_sha256: entry.sha256,
+        rootfs_size: entry.size,
         kernel,
     })
 }
@@ -304,7 +306,13 @@ mod tests {
         let overlays = RootfsManager::new(temp.path().join("cache"));
         overlays.init().await.unwrap();
         let (overlay, mut file) = overlays
-            .create_verified_overlay("valid", &image, &image_path, &digest)
+            .create_verified_overlay(
+                "valid",
+                &image,
+                &image_path,
+                &digest,
+                image.metadata().unwrap().len(),
+            )
             .await
             .unwrap();
         assert!(!overlay.exists());
@@ -337,7 +345,14 @@ mod tests {
             .to_string()
             .contains("Unsigned VM image refused"));
         let handle = provider
-            .load_verified(temp.path(), manifest, &image, &digest, checked.kernel)
+            .load_verified(
+                temp.path(),
+                manifest,
+                &image,
+                &digest,
+                checked.rootfs_size,
+                checked.kernel,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -361,7 +376,13 @@ mod tests {
         let image = checked.rootfs;
         let digest = checked.rootfs_sha256;
         let err = overlays
-            .create_verified_overlay("changed", &image, &image_path, &digest)
+            .create_verified_overlay(
+                "changed",
+                &image,
+                &image_path,
+                &digest,
+                image.metadata().unwrap().len(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -384,7 +405,13 @@ mod tests {
         overlays.init().await.unwrap();
         fs::write(temp.path().join("cache/overlays/stale.ext4"), b"old").unwrap();
         let err = overlays
-            .create_verified_overlay("stale", &image, &path, &digest)
+            .create_verified_overlay(
+                "stale",
+                &image,
+                &path,
+                &digest,
+                image.metadata().unwrap().len(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -398,7 +425,13 @@ mod tests {
         fs::rename(&path, temp.path().join("old.ext4")).unwrap();
         fs::write(&path, b"signed image").unwrap();
         let err = overlays
-            .create_verified_overlay("replaced", &image, &path, &digest)
+            .create_verified_overlay(
+                "replaced",
+                &image,
+                &path,
+                &digest,
+                image.metadata().unwrap().len(),
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("path replaced"), "{err}");
@@ -617,7 +650,14 @@ mod tests {
         let image = checked.rootfs;
         let digest = checked.rootfs_sha256;
         provider
-            .load_verified(temp.path(), manifest, &image, &digest, checked.kernel)
+            .load_verified(
+                temp.path(),
+                manifest,
+                &image,
+                &digest,
+                checked.rootfs_size,
+                checked.kernel,
+            )
             .await
             .unwrap();
     }

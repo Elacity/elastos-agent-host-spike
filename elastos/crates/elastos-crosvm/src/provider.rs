@@ -36,6 +36,7 @@ impl CrosvmProvider {
         manifest: CapsuleManifest,
         image: &std::fs::File,
         sha256: &str,
+        expected_size: u64,
         kernel: std::fs::File,
     ) -> Result<CapsuleHandle> {
         let id = CapsuleId::new(format!("microvm-{}", uuid::Uuid::new_v4()));
@@ -48,6 +49,7 @@ impl CrosvmProvider {
                 image,
                 &path.join(&manifest.entrypoint),
                 sha256,
+                expected_size,
             )
             .await?;
         config.rootfs_path = overlay;

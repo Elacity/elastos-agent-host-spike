@@ -1036,7 +1036,10 @@ async fn run() -> Result<(), String> {
         post_effect_try!(provider.retain_writer_locks(&handle, locks));
         // Bind the crosvm boot to the supervisor's held checked boot
         // descriptors before start, so the guest boots the checked bytes.
-        let launch = owner.launch_rootfs.as_ref().expect("Browser VZ boot files owner");
+        let launch = owner
+            .launch_rootfs
+            .as_ref()
+            .expect("Browser VZ boot files owner");
         let boot = &launch.boot;
         let kernel_fd = boot
             .kernel_file
@@ -3443,8 +3446,11 @@ struct PreparedBootFiles {
 
     /// The held checked copies: the boot reopens these descriptors, not the
     /// session paths, so a same-UID swap after the check cannot boot.
+    #[cfg(target_os = "linux")]
     rootfs_copy_file: Option<File>,
+    #[cfg(target_os = "linux")]
     kernel_file: Option<File>,
+    #[cfg(target_os = "linux")]
     initrd_file: Option<File>,
 }
 
@@ -3818,11 +3824,14 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
         kernel_path: paths.session_dir.join("verified-vmlinux"),
         initrd_path: paths.session_dir.join("verified-initrd"),
         owned: [false; 3],
+        #[cfg(target_os = "linux")]
         rootfs_copy_file: None,
+        #[cfg(target_os = "linux")]
         kernel_file: None,
+        #[cfg(target_os = "linux")]
         initrd_file: None,
     };
-    boot.rootfs_copy_file = Some(copy_verified_boot_file_in(
+    let rootfs_copy_file = copy_verified_boot_file_in(
         &paths.rootfs_path,
         &session,
         OsStr::new("verified-rootfs.ext4"),
@@ -3830,9 +3839,15 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
         rootfs_hash,
         verified.admitted_len(),
         |path| verified.check(path),
-    )?);
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        boot.rootfs_copy_file = Some(rootfs_copy_file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(rootfs_copy_file);
     boot.owned[0] = true;
-    boot.kernel_file = Some(copy_verified_boot_file_in(
+    let kernel_file = copy_verified_boot_file_in(
         &paths.kernel_path,
         &session,
         OsStr::new("verified-vmlinux"),
@@ -3840,9 +3855,15 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
         &kernel.sha256,
         kernel.admitted_len(),
         |path| kernel.check(path),
-    )?);
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        boot.kernel_file = Some(kernel_file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(kernel_file);
     boot.owned[1] = true;
-    boot.initrd_file = Some(copy_verified_boot_file_in(
+    let initrd_file = copy_verified_boot_file_in(
         initrd_source,
         &session,
         OsStr::new("verified-initrd"),
@@ -3850,7 +3871,13 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
         &initrd.sha256,
         initrd.admitted_len(),
         |path| initrd.check(path),
-    )?);
+    )?;
+    #[cfg(target_os = "linux")]
+    {
+        boot.initrd_file = Some(initrd_file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(initrd_file);
     boot.owned[2] = true;
     for path in [&boot.kernel_path, &boot.initrd_path] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o400))
@@ -3993,14 +4020,6 @@ fn remove_stale_rootfs_overlays(session_root: &Path) {
 
 #[cfg(any(target_os = "macos", test))]
 const GUEST_SELKIES_CONTROL_SERVICE: &str = "/opt/elastos/bin/browser-selkies-control-service.mjs";
-// Guest file overlays edit a launch's rootfs copy; a Linux launch boots an
-// overlay of the read-only seed instead.
-#[cfg(any(not(target_os = "linux"), test))]
-const GUEST_GSTWEBRTC_APP: &str =
-    "/usr/local/lib/python3.11/dist-packages/selkies_gstreamer/gstwebrtc_app.py";
-#[cfg(any(not(target_os = "linux"), test))]
-const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
-
 #[cfg(any(not(target_os = "linux"), test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("ELASTOS_DEBUGFS_BIN") {
@@ -4028,11 +4047,44 @@ fn find_debugfs_bin() -> Result<PathBuf, String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn source_home_control_override_allowed(data: &Path) -> bool {
+    if !source_home_dev_mode(data) {
+        return false;
+    }
+    // Consumed release state always owns admission, even with dev_mode set.
+    match fs::symlink_metadata(data.join("installation")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let bytes = match fs::read(data.join("sources.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(sources) = config["sources"].as_array() else {
+        return false;
+    };
+    let selected = config["default_source"]
+        .as_str()
+        .filter(|name| !name.is_empty());
+    let source = match selected {
+        Some(name) => sources
+            .iter()
+            .find(|source| source["name"].as_str() == Some(name)),
+        None => sources.first(),
+    };
+    source.is_none_or(|source| source["install_path"].as_str().is_none_or(str::is_empty))
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn host_selkies_control_service_path() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE") {
         // Only the installed release's signed script reaches a production
         // launch; the override is a source-home dev escape hatch.
-        if !source_home_dev_mode(&browser_data_dir()) {
+        if !source_home_control_override_allowed(&browser_data_dir()) {
             return Err(
                 "ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE requires the source-home dev opt-in; production launches use the installed release script".to_string(),
             );
@@ -4046,14 +4098,9 @@ fn host_selkies_control_service_path() -> Result<PathBuf, String> {
             path.display()
         ));
     }
-    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    if let Some(bin_dir) = exe.parent() {
-        if let Some(data_dir) = bin_dir.parent() {
-            let candidate = data_dir.join("scripts/browser-selkies-control-service.mjs");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
+    let candidate = browser_data_dir().join("scripts/browser-selkies-control-service.mjs");
+    if candidate.is_file() {
+        return Ok(candidate);
     }
     Err("Browser selkies control service source is missing".to_string())
 }
@@ -4064,7 +4111,8 @@ fn overlay_guest_selkies_control_service(
     admitted: Option<&elastos_common::browser_vm_seed::BrowserVmBootArtifact>,
 ) -> Result<(), String> {
     let source = host_selkies_control_service_path()?;
-    let admitted = admitted.ok_or("Browser launch requires signed control-service digest")?;
+    let admitted =
+        admitted.ok_or("Browser launch requires Runtime-admitted control-service digest")?;
     let directory = rootfs.parent().ok_or("Browser launch session is absent")?;
     let session = open_private_session(directory)?;
     let staging = directory.join("verified-control-service.mjs");
@@ -4136,13 +4184,6 @@ fn overlay_guest_selkies_control_service(
     Ok(())
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
-fn host_data_script(name: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let candidate = exe.parent()?.parent()?.join("scripts").join(name);
-    candidate.is_file().then_some(candidate)
-}
-
 fn webrtc_send_overlay_requested() -> bool {
     std::env::var("ELASTOS_BROWSER_WEBRTC_SEND_OVERLAY")
         .ok()
@@ -4151,116 +4192,10 @@ fn webrtc_send_overlay_requested() -> bool {
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
-fn host_webrtc_send_overlay_sources() -> Option<(PathBuf, PathBuf)> {
-    let gst = std::env::var("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| host_data_script("browser-webrtc-send-gstwebrtc.py"));
-    let start = std::env::var("ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| host_data_script("browser-webrtc-send-selkies-start.sh"));
-    match (gst, start) {
-        (Some(gst), Some(start)) if gst.is_file() && start.is_file() => Some((gst, start)),
-        _ => None,
+fn overlay_guest_webrtc_send_diagnostic(_rootfs: &Path) -> Result<(), String> {
+    if webrtc_send_overlay_requested() {
+        return Err("Browser WebRTC overlay requires signed-release admission; environment-selected files are refused".to_string());
     }
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn sha256_file_label(path: &Path) -> Result<String, String> {
-    let bytes =
-        fs::read(path).map_err(|err| format!("read overlay {} failed: {err}", path.display()))?;
-    Ok(sha256_label(&bytes))
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn require_overlay_input_hash(env_name: &str, actual: &str) -> Result<(), String> {
-    let expected = std::env::var(env_name).map_err(|_| {
-        format!("{env_name} is required when Browser webrtc send overlay is enabled")
-    })?;
-    let expected = expected
-        .strip_prefix("sha256:")
-        .unwrap_or(expected.as_str());
-    let actual = actual.strip_prefix("sha256:").unwrap_or(actual);
-    if expected != actual {
-        return Err(format!("{env_name} does not match overlay input"));
-    }
-    Ok(())
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<(), String> {
-    let debugfs = find_debugfs_bin()?;
-    let staging = std::env::temp_dir().join(format!(
-        "evz-overlay-{}-{}",
-        std::process::id(),
-        source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("guest")
-    ));
-    fs::copy(source, &staging)
-        .map_err(|err| format!("stage guest overlay {} failed: {err}", source.display()))?;
-    let rootfs_text = rootfs
-        .as_os_str()
-        .to_str()
-        .ok_or_else(|| "per-launch Browser VM rootfs path is not UTF-8".to_string())?;
-    let rm = Command::new(&debugfs)
-        .args(["-w", "-R", &format!("rm {guest_path}"), rootfs_text])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn_gated()
-        .and_then(|mut child| child.wait())
-        .map_err(|err| format!("debugfs rm {guest_path} failed: {err}"))?;
-    if !rm.success() {
-        let _ = fs::remove_file(&staging);
-        return Err(format!("debugfs rm {guest_path} failed"));
-    }
-    let write = Command::new(&debugfs)
-        .args([
-            "-w",
-            "-R",
-            &format!("write {} {guest_path}", staging.display()),
-            rootfs_text,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn_gated()
-        .and_then(|mut child| child.wait())
-        .map_err(|err| format!("debugfs write {guest_path} failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
-    if !write.success() {
-        return Err(format!("debugfs write {guest_path} failed"));
-    }
-    Ok(())
-}
-
-#[cfg(any(not(target_os = "linux"), test))]
-fn overlay_guest_webrtc_send_diagnostic(rootfs: &Path) -> Result<(), String> {
-    if !webrtc_send_overlay_requested() {
-        return Ok(());
-    }
-    let Some((gst, start)) = host_webrtc_send_overlay_sources() else {
-        return Err(
-            "Browser webrtc send overlay is enabled but host overlay files are absent".to_string(),
-        );
-    };
-    let gst_hash = sha256_file_label(&gst)?;
-    let start_hash = sha256_file_label(&start)?;
-    require_overlay_input_hash("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256", &gst_hash)?;
-    require_overlay_input_hash(
-        "ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START_SHA256",
-        &start_hash,
-    )?;
-    overlay_guest_file(rootfs, &gst, GUEST_GSTWEBRTC_APP)?;
-    overlay_guest_file(rootfs, &start, GUEST_SELKIES_START)?;
-    emit_stderr_line(&format!(
-        "browser-vz-engine-supervisor stage=guest_webrtc_send_overlay gst={} gst_sha256={} start={} start_sha256={}",
-        gst.display(),
-        gst_hash,
-        start.display(),
-        start_hash
-    ));
     Ok(())
 }
 
@@ -6915,8 +6850,11 @@ mod tests {
                 kernel_path: root.path().join("kernel"),
                 initrd_path: root.path().join("initrd"),
                 owned: [false; 3],
+                #[cfg(target_os = "linux")]
                 rootfs_copy_file: None,
+                #[cfg(target_os = "linux")]
                 kernel_file: None,
+                #[cfg(target_os = "linux")]
                 initrd_file: None,
             },
             overlay: false,
@@ -8729,7 +8667,7 @@ mod tests {
         assert!(!session.join("verified-control-service.mjs").exists());
         assert!(overlay_guest_selkies_control_service(&rootfs, None)
             .unwrap_err()
-            .contains("requires signed control-service digest"));
+            .contains("requires Runtime-admitted control-service digest"));
     }
 
     #[test]
@@ -8758,8 +8696,13 @@ mod tests {
         // With the dev opt-in the override names the launched script.
         fs::write(data_dir.join("config.toml"), b"dev_mode = true\n").unwrap();
         assert_eq!(host_selkies_control_service_path().unwrap(), source);
-        // Production keeps the installed release's script path: without the
-        // override the runtime binary's release scripts dir is consulted.
+        fs::write(data_dir.join("sources.json"), br#"{"default_source":"release","sources":[{"name":"release","install_path":"/release/elastos"}]}"#).unwrap();
+        assert!(host_selkies_control_service_path().is_err());
+        fs::remove_file(data_dir.join("sources.json")).unwrap();
+        fs::create_dir(data_dir.join("installation")).unwrap();
+        assert!(host_selkies_control_service_path().is_err());
+        fs::remove_dir(data_dir.join("installation")).unwrap();
+        // The default service stays in this Home's staged scripts directory.
         std::env::remove_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
         let error = host_selkies_control_service_path().unwrap_err();
         assert!(
@@ -8787,7 +8730,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_webrtc_send_fails_closed_without_bound_hashes() {
+    fn overlay_webrtc_send_refuses_even_attacker_matching_hashes() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _overlay = EnvVarRestore::capture("ELASTOS_BROWSER_WEBRTC_SEND_OVERLAY");
         let _gst = EnvVarRestore::capture("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC");
@@ -8803,15 +8746,22 @@ mod tests {
         fs::write(&start, b"guest-start").unwrap();
         std::env::set_var("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC", &gst);
         std::env::set_var("ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START", &start);
-        std::env::remove_var("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256");
-        std::env::remove_var("ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START_SHA256");
+        std::env::set_var(
+            "ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256",
+            sha256_label(b"guest-gst"),
+        );
+        std::env::set_var(
+            "ELASTOS_BROWSER_WEBRTC_SEND_SELKIES_START_SHA256",
+            sha256_label(b"guest-start"),
+        );
         let rootfs = tmp.path().join("rootfs.ext4");
         fs::write(&rootfs, b"rootfs").unwrap();
         let error = overlay_guest_webrtc_send_diagnostic(&rootfs).unwrap_err();
         assert!(
-            error.contains("ELASTOS_BROWSER_WEBRTC_SEND_GSTWEBRTC_SHA256"),
+            error.contains("requires signed-release admission"),
             "{error}"
         );
+        assert_eq!(fs::read(&rootfs).unwrap(), b"rootfs");
     }
 
     #[test]
@@ -9227,7 +9177,7 @@ mod tests {
         fs::write(
             &crosvm,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nbacking=\"$3\"\nsize=${{#backing}}\nprintf 'QFI\\373' > \"$4\"\nprintf '\\000\\000\\000\\003' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\000\\024' >> \"$4\"\nprintf '\\000\\000\\000' >> \"$4\"\nprintf \"\\\\$(printf '%03o' \"$size\")\" >> \"$4\"\nprintf '%s' \"$backing\" >> \"$4\"\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nbacking=\"$3\"\nsize=${{#backing}}\nprintf 'QFI\\373' > \"$4\"\nprintf '\\000\\000\\000\\003' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\000\\064' >> \"$4\"\nprintf '\\000\\000\\000' >> \"$4\"\nprintf \"\\\\$(printf '%03o' \"$size\")\" >> \"$4\"\ndd if=/dev/zero bs=1 count=16 >> \"$4\" 2>/dev/null\nprintf '\\000\\000\\000\\001' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\020\\000' >> \"$4\"\nprintf '\\000\\000\\000\\000' >> \"$4\"\nprintf '%s' \"$backing\" >> \"$4\"\ndd if=/dev/zero bs=1 count=8 seek=4096 of=\"$4\" conv=notrunc 2>/dev/null\n",
                 calls.display()
             ),
         )
@@ -9290,14 +9240,8 @@ mod tests {
         assert_eq!(prepared.path, overlay);
         let metadata = fs::metadata(&overlay).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o600);
-        let seed_fd = prepared
-            .boot
-            .rootfs_copy_file
-            .as_ref()
-            .unwrap()
-            .as_raw_fd();
-        let backing = format!("/proc/self/fd/{seed_fd}");
-        assert_eq!(metadata.len() as usize, 20 + backing.len());
+        let seed_fd = prepared.boot.rootfs_copy_file.as_ref().unwrap().as_raw_fd();
+        assert_eq!(metadata.len(), 4104);
         assert_eq!(
             fs::read(&prepared.boot.rootfs_copy_path).unwrap(),
             seed_bytes

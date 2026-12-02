@@ -5,9 +5,9 @@ use super::{LockFile, SpawnGated};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -119,7 +119,8 @@ pub(super) fn create_rootfs_overlay(
         return Err("rootfs seed is not a regular file".into());
     }
     // create_qcow2 truncates the file it is given and keeps its mode.
-    OpenOptions::new()
+    let mut file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -162,8 +163,14 @@ pub(super) fn create_rootfs_overlay(
         }
         Some(_) => {}
     }
-    let mut file = File::open(overlay).map_err(|e| e.to_string())?;
+    let selected = fs::symlink_metadata(overlay).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !selected.file_type().is_file()
+        || selected.dev() != metadata.dev()
+        || selected.ino() != metadata.ino()
+    {
+        return Err("crosvm overlay path replaced during creation".into());
+    }
     let mut header = [0_u8; 8];
     file.read_exact(&mut header)
         .map_err(|e| format!("read overlay header: {e}"))?;
@@ -199,7 +206,35 @@ pub(super) fn create_rootfs_overlay(
             "crosvm create_qcow2 did not bind the overlay to the held seed descriptor".into(),
         );
     }
+    verify_empty_overlay_l1(&mut file, metadata.len())?;
     Ok(file)
+}
+
+fn verify_empty_overlay_l1(file: &mut File, length: u64) -> Result<(), String> {
+    file.seek(SeekFrom::Start(36)).map_err(|e| e.to_string())?;
+    let mut fields = [0; 12];
+    file.read_exact(&mut fields)
+        .map_err(|e| format!("read overlay L1 fields: {e}"))?;
+    let entries = u64::from(u32::from_be_bytes(fields[..4].try_into().unwrap()));
+    let offset = u64::from_be_bytes(fields[4..].try_into().unwrap());
+    let bytes = entries * 8;
+    if entries == 0 || offset < 104 || offset.checked_add(bytes).is_none_or(|end| end > length) {
+        return Err("crosvm overlay has an invalid L1 table".into());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut remaining = bytes;
+    let mut chunk = [0; 4096];
+    while remaining > 0 {
+        let count = remaining.min(chunk.len() as u64) as usize;
+        file.read_exact(&mut chunk[..count])
+            .map_err(|e| format!("read overlay L1 table: {e}"))?;
+        if chunk[..count].iter().any(|byte| *byte != 0) {
+            return Err("crosvm overlay contains guest data before boot".into());
+        }
+        remaining -= count as u64;
+    }
+    Ok(())
 }
 
 fn trusted_program(path: &Path) -> Result<PathBuf, String> {
@@ -869,7 +904,12 @@ fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(log));
-    let keep_open = [boot.kernel_fd, boot.initrd_fd, boot.seed_fd, boot.overlay_fd];
+    let keep_open = [
+        boot.kernel_fd,
+        boot.initrd_fd,
+        boot.seed_fd,
+        boot.overlay_fd,
+    ];
     own_command(&mut command, vm, &keep_open)?;
     Ok(command)
 }
@@ -1455,6 +1495,51 @@ fn connect_userspace_with_budget(
 
 #[cfg(test)]
 pub(super) mod tests {
+    #[test]
+    fn rootfs_overlay_refuses_replacement_and_nonempty_l1_before_boot() {
+        let temp = tempfile::tempdir().unwrap();
+        let seed = temp.path().join("seed");
+        fs::write(&seed, b"checked seed").unwrap();
+        let held = File::open(&seed).unwrap();
+        for attack in ["clean", "replace", "symlink", "guest-data", "truncated-l1"] {
+            let program = temp.path().join(format!("crosvm-{attack}"));
+            let overlay = temp.path().join(format!("disk-{attack}"));
+            fs::write(
+                &program,
+                format!(
+                    r#"#!/usr/bin/python3
+import os, struct, sys
+path = sys.argv[4]
+backing = sys.argv[3].encode()
+if '{attack}' in ('replace', 'symlink'):
+    os.rename(path, path + '.original')
+    if '{attack}' == 'symlink':
+        os.symlink(path + '.replacement', path)
+header = bytearray(104)
+struct.pack_into('>4sIQI', header, 0, b'QFI\xfb', 3, 104, len(backing))
+struct.pack_into('>IQ', header, 36, 1, 4096)
+with open(path, 'wb') as f:
+    f.write(header)
+    f.write(backing)
+    f.seek(4096)
+    f.write(struct.pack('>Q', 4096 if '{attack}' == 'guest-data' else 0))
+    if '{attack}' == 'truncated-l1':
+        f.truncate(4099)
+os.chmod(path, 0o600)
+"#
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let result = create_rootfs_overlay(&program, &seed, held.as_raw_fd(), &overlay);
+            if attack == "clean" {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(result.is_err(), "accepted {attack}");
+            }
+        }
+    }
+
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -1609,9 +1694,11 @@ pub(super) mod tests {
         let fd = unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
         assert!(fd >= 64);
         let handle = provider
-            .load_reserved_vm(config.clone(), super::super::browser_vm_manifest(2048, 2), unsafe {
-                LockFile::new(File::from_raw_fd(fd))
-            })
+            .load_reserved_vm(
+                config.clone(),
+                super::super::browser_vm_manifest(2048, 2),
+                unsafe { LockFile::new(File::from_raw_fd(fd)) },
+            )
             .unwrap();
         let profile =
             super::super::open_lifetime_lock(&provider.socket_dir.join("profile.lock"), true)
@@ -1675,10 +1762,8 @@ pub(super) mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         let boot = vm.boot.lock().unwrap().unwrap();
-        assert!(args
-            .iter()
-            .any(|a| a.starts_with("path=/proc/self/fd/")
-                && a.ends_with(",root=true,lock=true,lifecycle-fds=[3,4]")));
+        assert!(args.iter().any(|a| a.starts_with("path=/proc/self/fd/")
+            && a.ends_with(",root=true,lock=true,lifecycle-fds=[3,4]")));
         assert!(args.contains(&format!("/proc/self/fd/{}", boot.kernel_fd)));
         assert!(args.contains(&format!("/proc/self/fd/{}", boot.initrd_fd)));
         assert!(args
@@ -1820,10 +1905,8 @@ pub(super) mod tests {
         assert!(args
             .iter()
             .all(|a| !a.ends_with("root.ext4") && !a.ends_with("/initrd")));
-        assert!(args
-            .iter()
-            .any(|a| a.starts_with("path=/proc/self/fd/")
-                && a.ends_with(",root=true,lock=true,lifecycle-fds=[3,4]")));
+        assert!(args.iter().any(|a| a.starts_with("path=/proc/self/fd/")
+            && a.ends_with(",root=true,lock=true,lifecycle-fds=[3,4]")));
         assert_eq!(
             args.last().unwrap(),
             &format!("/proc/self/fd/{}", boot.kernel_fd)

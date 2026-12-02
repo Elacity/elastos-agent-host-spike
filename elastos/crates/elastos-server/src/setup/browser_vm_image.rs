@@ -272,18 +272,87 @@ fn verified_sets() -> &'static Mutex<VecDeque<VerifiedSet>> {
 pub(crate) fn verified_seed_identity(
     data: &Path,
     rootfs: &Path,
+    kernel: &Path,
+    initrd: &Path,
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
-    let mut identity = verified_seed_identity_in(verified_sets(), rootfs, platform)?;
+    let mut identity = verified_boot_paths_in(verified_sets(), rootfs, kernel, initrd, platform)?;
     if platform.starts_with("darwin-") {
         identity.control_service = Some(checked_control_service(data)?);
     }
     Ok(identity)
 }
 
+fn verified_boot_paths_in(
+    cache: &Mutex<VecDeque<VerifiedSet>>,
+    rootfs: &Path,
+    kernel: &Path,
+    initrd: &Path,
+    platform: &str,
+) -> anyhow::Result<BrowserVmSeedIdentity> {
+    let mut identity = verified_seed_identity_in(cache, rootfs, platform)?;
+    bind_boot_alias(
+        identity
+            .kernel
+            .as_mut()
+            .context("Missing admitted kernel")?,
+        kernel,
+    )?;
+    bind_boot_alias(
+        identity
+            .initrd
+            .as_mut()
+            .context("Missing admitted initrd")?,
+        initrd,
+    )?;
+    Ok(identity)
+}
+
+fn bind_boot_alias(artifact: &mut BrowserVmBootArtifact, path: &Path) -> anyhow::Result<()> {
+    let selected = BrowserVmSeedIdentity::read(path)?;
+    ensure!(
+        selected.target == artifact.target,
+        "Browser boot alias selects an unadmitted target"
+    );
+    artifact.link = selected.link;
+    Ok(())
+}
+
 fn checked_control_service(data: &Path) -> anyhow::Result<BrowserVmBootArtifact> {
-    let source = super::installed_release_source(data)?
-        .context("Browser control service requires a signed release")?;
+    checked_control_service_in(
+        data,
+        std::env::var_os("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE")
+            .as_deref()
+            .map(Path::new),
+    )
+}
+
+fn checked_control_service_in(
+    data: &Path,
+    override_path: Option<&Path>,
+) -> anyhow::Result<BrowserVmBootArtifact> {
+    let source = super::installed_release_source(data)?;
+    if source.is_none() {
+        ensure!(
+            super::source_home_dev_mode(data),
+            "Browser control service requires a signed release or source Home dev opt-in"
+        );
+        let default = data.join("scripts/browser-selkies-control-service.mjs");
+        let path = override_path.unwrap_or(&default);
+        let identity = BrowserVmSeedIdentity::read(path)?;
+        let sha256 = super::compute_sha256_checksum(path)?;
+        identity.check(path).map_err(anyhow::Error::msg)?;
+        return Ok(BrowserVmBootArtifact {
+            link: identity.link,
+            target: identity.target,
+            sha256: super::bare_sha256(&sha256).to_string(),
+        });
+    }
+    ensure!(
+        override_path.is_none(),
+        "Browser control service override is reserved for source Homes"
+    );
+    let source = source.context("Browser control service requires a signed release")?;
     let binary = fs::canonicalize(&source.install_path)?;
     let signed = crate::installed_release::read_signed_components(data, &binary, &source, false)?;
     let path = data.join("scripts/browser-selkies-control-service.mjs");
@@ -1363,6 +1432,8 @@ pub(super) mod tests {
         .unwrap();
         assert!(checked_control_service(&data).is_err());
         let (server, serving, _) = super::super::tests::signed_engine_fixture(&data, "none").await;
+        fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+        assert!(checked_control_service_in(&data, Some(&path)).is_err());
         let admitted = checked_control_service(&data).unwrap();
         assert_eq!(admitted.sha256, sha(bytes));
         assert_eq!(admitted.admitted_len(), bytes.len() as u64);
@@ -1383,6 +1454,79 @@ pub(super) mod tests {
         assert!(checked_control_service(&data).is_err());
         server.close().await;
         assert_eq!(serving.await.unwrap(), 0);
+    }
+
+    #[test]
+    fn source_control_service_admits_staged_and_override_bytes_only_with_dev_opt_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        fs::create_dir(data.join("scripts")).unwrap();
+        let staged = data.join("scripts/browser-selkies-control-service.mjs");
+        let explicit = data.join("dev-service.mjs");
+        fs::write(&staged, b"staged source").unwrap();
+        fs::write(&explicit, b"explicit source").unwrap();
+        for selected in [None, Some(explicit.as_path())] {
+            assert!(checked_control_service_in(data, selected).is_err());
+        }
+        fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+        for (selected, path, bytes) in [
+            (None, &staged, b"staged source".as_slice()),
+            (
+                Some(explicit.as_path()),
+                &explicit,
+                b"explicit source".as_slice(),
+            ),
+        ] {
+            let admitted = checked_control_service_in(data, selected).unwrap();
+            admitted.check(path).unwrap();
+            assert_eq!(admitted.sha256, sha(bytes));
+        }
+        fs::create_dir(data.join("installation")).unwrap();
+        assert!(checked_control_service_in(data, Some(&explicit)).is_err());
+        assert!(checked_control_service_in(data, None).is_err());
+    }
+
+    #[test]
+    fn browser_boot_aliases_bind_admitted_kernel_and_initrd_targets() {
+        use std::os::unix::fs::symlink;
+        for platform in ["darwin-arm64", "linux-arm64"] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = cache_fixture(temp.path());
+            let cache = Mutex::new(VecDeque::new());
+            verify_cached_payload_in(&cache, &paths, platform, "legacy", || {
+                verify_payload_paths(&paths, platform)
+            })
+            .unwrap();
+            for alias_dir in ["bin", "browser-vm"] {
+                let directory = temp.path().join(alias_dir);
+                fs::create_dir(&directory).unwrap();
+                let kernel = directory.join("vmlinux");
+                let initrd = directory.join("initrd");
+                symlink(&paths[2], &kernel).unwrap();
+                symlink(&paths[3], &initrd).unwrap();
+                let identity =
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).unwrap();
+                identity.kernel.as_ref().unwrap().check(&kernel).unwrap();
+                identity.initrd.as_ref().unwrap().check(&initrd).unwrap();
+                fs::remove_file(&kernel).unwrap();
+                symlink(&paths[2], &kernel).unwrap();
+                assert!(identity.kernel.as_ref().unwrap().check(&kernel).is_err());
+                let other = directory.join("forged-kernel");
+                fs::write(&other, b"different target").unwrap();
+                fs::remove_file(&kernel).unwrap();
+                symlink(other, &kernel).unwrap();
+                assert!(
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
+                );
+                fs::remove_file(&kernel).unwrap();
+                symlink(&paths[2], &kernel).unwrap();
+                fs::remove_file(&initrd).unwrap();
+                fs::write(&initrd, b"unadmitted initrd").unwrap();
+                assert!(
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
+                );
+            }
+        }
     }
 
     fn fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {

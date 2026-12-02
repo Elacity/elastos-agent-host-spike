@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::{fs, io, io::Seek, io::Write};
+use std::{fs, io, io::Seek};
 
 use elastos_common::{ElastosError, Result};
 
@@ -48,6 +48,7 @@ impl RootfsManager {
         image: &fs::File,
         source: &Path,
         expected_sha256: &str,
+        expected_size: u64,
     ) -> Result<(PathBuf, fs::File)> {
         let overlay_path = self.overlay_dir.join(format!("{}.ext4", vm_id));
         let mut input = image
@@ -60,27 +61,15 @@ impl RootfsManager {
             input
                 .rewind()
                 .map_err(|e| ElastosError::Storage(e.to_string()))?;
+            require_overlay_space(output.parent().unwrap(), expected_size)
+                .map_err(|e| ElastosError::Storage(e.to_string()))?;
             let mut target = open_anonymous_overlay(&output).map_err(|e| {
                 ElastosError::Storage(format!(
                     "Stale VM overlay refused or anonymous disk unavailable: {e}"
                 ))
             })?;
             let copied = (|| -> io::Result<()> {
-                let mut hash = Sha256::new();
-                let mut chunk = [0; 64 * 1024];
-                loop {
-                    let count = io::Read::read(&mut input, &mut chunk)?;
-                    if count == 0 {
-                        break;
-                    }
-                    hash.update(&chunk[..count]);
-                    target.write_all(&chunk[..count])?;
-                }
-                if format!("{:x}", hash.finalize()) != expected_sha256 {
-                    return Err(io::Error::other(
-                        "Changed VM image refused: SHA-256/CID differs from signed entry",
-                    ));
-                }
+                copy_verified_image(&mut input, &mut target, expected_size, &expected_sha256)?;
                 let opened = input.metadata()?;
                 let selected = fs::symlink_metadata(&source)?;
                 if !selected.file_type().is_file()
@@ -177,6 +166,51 @@ impl RootfsManager {
     }
 }
 
+fn require_overlay_space(directory: &Path, expected_size: u64) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(directory.as_os_str().as_bytes())?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stats = unsafe { stats.assume_init() };
+    let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+    elastos_common::require_free_space(available, u128::from(expected_size))
+        .map_err(io::Error::other)
+}
+
+fn copy_verified_image(
+    input: &mut impl io::Read,
+    target: &mut impl io::Write,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> io::Result<()> {
+    let mut limited = io::Read::take(input, expected_size.saturating_add(1));
+    let mut copied = 0u64;
+    let mut hash = Sha256::new();
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        let count = io::Read::read(&mut limited, &mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        if copied.saturating_add(count as u64) > expected_size {
+            return Err(io::Error::other(
+                "Changed VM image refused: larger than signed size",
+            ));
+        }
+        hash.update(&chunk[..count]);
+        target.write_all(&chunk[..count])?;
+        copied += count as u64;
+    }
+    if copied != expected_size || format!("{:x}", hash.finalize()) != expected_sha256 {
+        return Err(io::Error::other(
+            "Changed VM image refused: size or SHA-256/CID differs from signed entry",
+        ));
+    }
+    Ok(())
+}
+
 fn open_anonymous_overlay(path: &Path) -> io::Result<fs::File> {
     if fs::symlink_metadata(path).is_ok() {
         return Err(io::Error::new(
@@ -252,6 +286,39 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn verified_copy_stops_at_signed_size_before_writing_excess_bytes() {
+        // Endless appends cannot keep the copy alive or fill its target.
+        let mut input = io::repeat(0x5a);
+        let mut target = Vec::new();
+        let error = copy_verified_image(&mut input, &mut target, 8, "unused").unwrap_err();
+        assert!(error.to_string().contains("larger than signed size"));
+        assert!(target.len() <= 8);
+        let mut exact = b"signed".as_slice();
+        let digest = format!("{:x}", Sha256::digest(exact));
+        copy_verified_image(&mut exact, &mut target, 6, &digest).unwrap();
+        assert_eq!(target, b"signed");
+        assert!(
+            copy_verified_image(&mut b"short".as_slice(), &mut Vec::new(), 6, &digest).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_overlay_refuses_size_exceeding_free_space_before_copy() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("rootfs.ext4");
+        fs::write(&source, b"signed image").unwrap();
+        let image = fs::File::open(&source).unwrap();
+        let manager = RootfsManager::new(temp.path().join("cache"));
+        manager.init().await.unwrap();
+        let error = manager
+            .create_verified_overlay("too-large", &image, &source, "unused", u64::MAX)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("free space"), "{error}");
+        assert_eq!(fs::read_dir(manager.overlay_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn open_private_file_leaves_no_named_file() {
         let temp = tempdir().unwrap();
         let file = open_private_file(temp.path()).unwrap();
@@ -295,7 +362,7 @@ mod tests {
         manager.init().await.unwrap();
         let digest = format!("{:x}", Sha256::digest(b"signed image"));
         let (overlay, mut file) = manager
-            .create_verified_overlay("valid", &image, &source, &digest)
+            .create_verified_overlay("valid", &image, &source, &digest, 12)
             .await
             .unwrap();
         assert!(!overlay.exists());
@@ -305,7 +372,7 @@ mod tests {
         assert_eq!(checked, b"signed image");
         fs::write(&source, b"other  image").unwrap();
         assert!(manager
-            .create_verified_overlay("changed", &image, &source, &digest)
+            .create_verified_overlay("changed", &image, &source, &digest, 12)
             .await
             .unwrap_err()
             .to_string()
@@ -324,7 +391,7 @@ mod tests {
         fs::write(manager.overlay_dir().join("stale.ext4"), b"old").unwrap();
         let digest = format!("{:x}", Sha256::digest(b"signed image"));
         assert!(manager
-            .create_verified_overlay("stale", &image, &source, &digest)
+            .create_verified_overlay("stale", &image, &source, &digest, 12)
             .await
             .unwrap_err()
             .to_string()
@@ -345,7 +412,7 @@ mod tests {
         manager.init().await.unwrap();
         let digest = format!("{:x}", Sha256::digest(b"signed image"));
         let (overlay, mut file) = manager
-            .create_verified_overlay("swapped", &image, &source, &digest)
+            .create_verified_overlay("swapped", &image, &source, &digest, 12)
             .await
             .unwrap();
         fs::write(&overlay, b"attacker data").unwrap();
@@ -371,7 +438,7 @@ mod tests {
         manager.init().await.unwrap();
         let digest = format!("{:x}", Sha256::digest(b"signed image"));
         assert!(manager
-            .create_verified_overlay("replaced", &image, &source, &digest)
+            .create_verified_overlay("replaced", &image, &source, &digest, 12)
             .await
             .unwrap_err()
             .to_string()

@@ -1094,6 +1094,7 @@ impl Supervisor {
                 &checked_image.rootfs,
                 &rootfs_base,
                 &checked_image.rootfs_sha256,
+                checked_image.rootfs_size,
             )
             .await?;
         let launch_overlay = Some(overlay_path.clone());
