@@ -16,6 +16,10 @@ pub(crate) const V2_BUCKET_CAPACITY: u64 = 3_800_000_000;
 /// far above that and about 0.2% of the measured full burn, so a busy loop
 /// still empties the bucket in about two seconds.
 pub(crate) const V2_BUCKET_REFILL_PER_SEC: u64 = 4_000_000;
+/// Fuel below one deadline tick of guest work. The debug busy loop burned
+/// about 1.9e9 fuel per second, so 100_000 is about 50 microseconds and a 10 ms tick
+/// is about 1.9e7. A host return's prologue stays under this. A spin does not.
+pub(crate) const V2_GUEST_TICK_FUEL: u64 = 100_000;
 
 /// One v2 guest's linear memories and tables, summed. A dropped memory is
 /// not returned: Wasmtime 48 has no drop callback, so the count only grows.
@@ -71,8 +75,8 @@ pub(crate) struct FuelBucket {
     pub(crate) window_ticks: u64,
     event_wait: GuestWait,
     sleep_wait: GuestWait,
-    /// Store fuel right after a host wait armed the deadline. A tick with
-    /// no burn since that arm is host or scheduler time, not guest time.
+    /// Store fuel at the last yield. The arm stays until the guest burns
+    /// [`V2_GUEST_TICK_FUEL`]. A smaller burn is host or scheduler time.
     pub(crate) host_arm: Option<u64>,
     /// Refill below one fuel unit, kept across wakes.
     remainder: u64,
@@ -104,14 +108,24 @@ impl FuelBucket {
         }
     }
 
-    /// Record the loan after a host wait. The next unburned tick is not guest time.
+    /// Record the loan at a yield. A later yield replaces this baseline.
     pub(crate) fn arm_after_host(&mut self, fuel: u64) {
         self.host_arm = Some(fuel);
     }
 
-    /// True when the deadline fired with no guest burn since [`Self::arm_after_host`].
-    pub(crate) fn take_host_arm_if_unburned(&mut self, remaining: u64) -> bool {
-        matches!(self.host_arm.take(), Some(armed) if remaining >= armed)
+    /// True while this epoch observation is still the yield prologue.
+    /// The arm stays, so a later safepoint in the same yield also skips,
+    /// until the guest has burned [`V2_GUEST_TICK_FUEL`].
+    pub(crate) fn yield_prologue(&mut self, remaining: u64) -> bool {
+        let Some(armed) = self.host_arm else {
+            return false;
+        };
+        let burned = armed.saturating_sub(remaining);
+        if burned >= V2_GUEST_TICK_FUEL {
+            self.host_arm = None;
+            return false;
+        }
+        true
     }
 
     /// Charge `lent - remaining`, refill, and lend again. `None` means the
@@ -408,23 +422,31 @@ mod tests {
     }
 
     #[test]
-    fn an_unburned_arm_after_a_host_wait_is_not_guest_time() {
-        let mut bucket = FuelBucket::full(10_000, Instant::now());
+    fn a_yield_prologue_stays_until_a_tick_of_guest_fuel() {
+        let armed = V2_GUEST_TICK_FUEL + 10_000;
+        let mut bucket = FuelBucket::full(armed, Instant::now());
         bucket.window_ticks = 9;
-        bucket.arm_after_host(10_000);
+        bucket.arm_after_host(armed);
         assert!(
-            bucket.take_host_arm_if_unburned(10_000),
+            bucket.yield_prologue(armed),
             "no burn since the arm is not a guest tick"
         );
-        assert!(bucket.host_arm.is_none());
+        assert!(bucket.host_arm.is_some(), "a skip keeps the arm");
         assert_eq!(bucket.window_ticks, 9);
-
-        bucket.arm_after_host(10_000);
         assert!(
-            !bucket.take_host_arm_if_unburned(9_000),
-            "a burn since the arm is guest time"
+            bucket.yield_prologue(armed - 1_000),
+            "a few instructions are still the prologue"
+        );
+        assert!(bucket.host_arm.is_some(), "the arm is not rebased");
+        assert!(
+            !bucket.yield_prologue(armed - V2_GUEST_TICK_FUEL),
+            "a tick of guest fuel ends the prologue"
         );
         assert!(bucket.host_arm.is_none());
+        assert!(
+            !bucket.yield_prologue(0),
+            "once the arm is clear every observation is guest time"
+        );
     }
 
     #[test]

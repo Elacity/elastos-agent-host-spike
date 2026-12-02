@@ -1556,15 +1556,16 @@ impl ComponentProvider {
             if bucket.fault.is_some() {
                 return Ok(UpdateDeadline::Interrupt);
             }
-            // A parked guest does not spend a tick. An arm after a host wait
-            // with no guest burn is host or scheduler time on a slow machine,
-            // not guest running time: skip it. `wake_from_park` is the one
-            // refill, and only while `parked` is still set.
+            // A parked guest does not spend a tick. After a yield, epoch
+            // checks are host or scheduler time until the guest has burned
+            // a tick of fuel. That covers a slow machine between safepoints.
+            // The arm stays for every skip in that window. `wake_from_park`
+            // is the one refill, and only while `parked` is still set.
             if bucket.parked {
                 return Ok(UpdateDeadline::Continue(1));
             }
             if let Some(left) = remaining {
-                if bucket.take_host_arm_if_unburned(left) {
+                if bucket.yield_prologue(left) {
                     return Ok(UpdateDeadline::Continue(1));
                 }
             } else {
@@ -2092,16 +2093,23 @@ fn charge_access(access: &mut impl wasmtime::AsContextMut<Data = ComponentState>
     charge_bucket(&bucket, access).unwrap_or(false)
 }
 
-fn release_access(access: &mut impl wasmtime::AsContextMut<Data = ComponentState>) {
+/// The guest is leaving wasm, or has just come back. Record the loan and
+/// start a fresh deadline. Epoch checks until the guest burns a tick of
+/// fuel are host or scheduler time, and the arm stays across those checks.
+fn rearm_yield(access: &mut impl wasmtime::AsContextMut<Data = ComponentState>) {
     if let Some(bucket) = access.as_context().data().fuel_bucket.clone() {
-        close_wait_loan(&bucket, access);
         if let Ok(fuel) = read_fuel(access) {
             bucket.lock().expect("fuel").arm_after_host(fuel);
         }
     }
-    // Host and scheduler time after this arm is not guest time: the epoch
-    // callback skips a tick with no burn since the arm.
     access.as_context_mut().set_epoch_deadline(1);
+}
+
+fn release_access(access: &mut impl wasmtime::AsContextMut<Data = ComponentState>) {
+    if let Some(bucket) = access.as_context().data().fuel_bucket.clone() {
+        close_wait_loan(&bucket, access);
+    }
+    rearm_yield(access);
     #[cfg(test)]
     {
         let ms = access
@@ -3228,6 +3236,9 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
                 }
             } else {
                 let _opened = charge_access(&mut access);
+                // A positive sleep leaves wasm. Arm before that wait so the
+                // deadline is fresh while the guest is parked or descheduled.
+                rearm_yield(&mut access);
             }
             let state = access.get();
             (
@@ -3328,6 +3339,7 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
         });
         let _guard = arm_host_wait(opened, &bucket);
         let pending = pending.map_err(v2_error)?;
+        accessor.with(|mut access| rearm_yield(&mut access));
         let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
         let decided = accessor.with(|mut access| {
             release_access(&mut access);
@@ -3382,6 +3394,7 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
             });
         let _guard = arm_host_wait(opened, &bucket);
         let pending = pending?;
+        accessor.with(|mut access| rearm_yield(&mut access));
         let grant_id = pending.grant.clone();
         let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
         let super::bus2_stream::PreparedRead { bytes, audit, hold } =
@@ -3434,6 +3447,7 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
         let deadline = std::time::Instant::now() + V2_HOST_DEADLINE;
         let outcome = async {
             let (frame, bridges) = prepared?;
+            accessor.with(|mut access| rearm_yield(&mut access));
             let half = bridges.len() / 2;
             let mut raws = await_bridges(&bridges[..half], deadline, false).await;
             let checks = raws.len();
@@ -8522,6 +8536,83 @@ mod tests {
         assert!(
             elapsed >= Duration::from_secs(20),
             "2000 invokes of at least 10 ms finished in {elapsed:?}"
+        );
+    }
+
+    /// The host blocks the guest thread for several ticks inside each invoke,
+    /// after the guest has already run the instructions that return from the
+    /// previous call. That stall is host time. The tick budget stays put.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_stall_between_ticks_does_not_cut_a_yielding_guest() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let provider = ComponentProvider::new();
+        provider.set_bus_hostcall_async(Arc::new(move |_line, _capsule, _principal| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                std::thread::sleep(DEADLINE_TICK * 4);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                seen.fetch_add(1, Ordering::Release);
+                Ok("{}".to_string())
+            })
+        }));
+        let bytes = wat::parse_str(
+            include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat")
+                .replace("(i32.const 2000)", "(i32.const 6)"),
+        )
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
+            .await;
+        let pending = {
+            let mut entries = provider.instances.write().await;
+            let guest = entries.get_mut(&handle.id).unwrap();
+            guest.test_max_ticks = 3;
+            guest.pending_read.clone()
+        };
+        provider.start(&handle).await.expect("the invoker starts");
+        let ending = tokio::time::timeout(Duration::from_secs(8), v2_ending(&provider, &handle))
+            .await
+            .expect("six stalled invokes did not finish");
+        assert_eq!(ending, "returned", "{ending}");
+        assert_eq!(calls.load(Ordering::Acquire), 6, "host calls");
+        assert!(
+            pending.load(Ordering::Acquire),
+            "the events read must still be pending"
+        );
+    }
+
+    /// A guest that never leaves wasm still spends a tick per deadline.
+    /// Forgiving host time must not cover this loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_loop_is_still_cut() {
+        let provider = ComponentProvider::new();
+        let bytes = v2_variant(&[(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
+        )]);
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .test_max_ticks = 4;
+        provider.start(&handle).await.expect("the spin starts");
+        let started = Instant::now();
+        let ending = tokio::time::timeout(Duration::from_secs(2), v2_ending(&provider, &handle))
+            .await
+            .expect("the busy loop did not end");
+        let elapsed = started.elapsed();
+        assert!(
+            ending.contains(ENDING_EPOCH_DEADLINE),
+            "busy loop ended {ending} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "four ticks of spinning took {elapsed:?}"
         );
     }
 
