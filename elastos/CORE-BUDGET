@@ -79,4 +79,6 @@
 # most one argument, taken from the bytes verified at spawn. A relative
 # interpreter, a second argument, a missing newline, non-ASCII whitespace, or
 # an overlong header is refused. Measured 2 Dec 2026.
-13602
+# -88: production spawn starts the checked executable. Shebang parsing stays in
+# the test helper that writes provider scripts. Measured 2 Dec 2026.
+13514

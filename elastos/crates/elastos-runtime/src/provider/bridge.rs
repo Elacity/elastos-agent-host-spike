@@ -2466,22 +2466,6 @@ impl ProviderBridge {
         })
     }
 
-    /// On macOS a verified `#!` script starts through the absolute interpreter
-    /// recorded from the bytes checked at spawn. A binary starts as itself.
-    /// `posix_spawn` of the copied script waits on script-image checks.
-    fn command_for_provider(prepared: &PreparedExecutable) -> Command {
-        #[cfg(target_os = "macos")]
-        if let Some(interpreter) = prepared.script_command() {
-            let mut command = Command::new(&interpreter.program);
-            if let Some(argument) = &interpreter.argument {
-                command.arg(argument);
-            }
-            command.arg(prepared.exec_path());
-            return command;
-        }
-        Command::new(prepared.exec_path())
-    }
-
     async fn spawn_with_timeouts(
         binary_path: &CheckedExecutable,
         config: ProviderConfig,
@@ -2491,7 +2475,7 @@ impl ProviderBridge {
         let prepared = binary_path
             .verify_at_spawn()
             .map_err(BridgeError::Refused)?;
-        let command = Self::command_for_provider(&prepared);
+        let command = Command::new(prepared.exec_path());
         Self::spawn_command(
             prepared,
             command,
@@ -2512,7 +2496,7 @@ impl ProviderBridge {
         let prepared = binary_path
             .verify_at_spawn()
             .map_err(BridgeError::Refused)?;
-        let command = Self::command_for_provider(&prepared);
+        let command = Command::new(prepared.exec_path());
         Self::spawn_command(
             prepared,
             command,
@@ -3467,6 +3451,117 @@ mod tests {
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    /// Bytes of a test provider script kept for its shebang line. A header
+    /// with no newline inside this prefix is refused, not truncated.
+    #[cfg(target_os = "macos")]
+    const SCRIPT_HEADER_LIMIT: usize = 1024;
+
+    /// The interpreter on a test provider's `#!` line: an absolute program
+    /// and at most one argument.
+    #[cfg(target_os = "macos")]
+    struct ScriptCommand {
+        program: std::ffi::OsString,
+        argument: Option<std::ffi::OsString>,
+    }
+
+    /// The verified copy's prefix, and whether the copy ends inside it.
+    #[cfg(target_os = "macos")]
+    fn read_script_header(path: &Path) -> Result<(Vec<u8>, bool), String> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| format!("provider script header cannot be read: {error}"))?;
+        let mut buf = [0u8; SCRIPT_HEADER_LIMIT];
+        let mut filled = 0usize;
+        while filled < SCRIPT_HEADER_LIMIT {
+            let read = file
+                .read(&mut buf[filled..])
+                .map_err(|error| format!("provider script header cannot be read: {error}"))?;
+            if read == 0 {
+                return Ok((buf[..filled].to_vec(), true));
+            }
+            filled += read;
+        }
+        let mut extra = [0u8; 1];
+        let more = file
+            .read(&mut extra)
+            .map_err(|error| format!("provider script header cannot be read: {error}"))?;
+        Ok((buf.to_vec(), more == 0))
+    }
+
+    /// `Ok(None)` is a binary. A `#!` line must name an absolute interpreter
+    /// and at most one argument, and the newline must sit inside the prefix.
+    /// An ASCII control character other than tab is refused here, with the
+    /// same `Refused` cause as the other header checks.
+    #[cfg(target_os = "macos")]
+    fn script_command(header: &[u8], whole_file: bool) -> Result<Option<ScriptCommand>, String> {
+        if header.len() < 2 || header[0] != b'#' || header[1] != b'!' {
+            return Ok(None);
+        }
+        let Some(newline) = header.iter().position(|byte| *byte == b'\n') else {
+            if whole_file && header.len() < SCRIPT_HEADER_LIMIT {
+                return Err("provider script header has no newline".into());
+            }
+            return Err("provider script header is too long".into());
+        };
+        let mut line = &header[..newline];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        if line
+            .iter()
+            .any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
+        {
+            return Err("provider script header has a control character".into());
+        }
+        let text = std::str::from_utf8(line)
+            .map_err(|_| "provider script header is not UTF-8".to_string())?;
+        if text.chars().any(|ch| ch.is_whitespace() && !ch.is_ascii()) {
+            return Err("provider script header has non-ASCII whitespace".into());
+        }
+        let mut words = text[2..].split([' ', '\t']).filter(|word| !word.is_empty());
+        let Some(program) = words.next() else {
+            return Err("provider script interpreter is missing".into());
+        };
+        if !program.starts_with('/') {
+            return Err("provider script interpreter is relative".into());
+        }
+        let argument = words.next();
+        if words.next().is_some() {
+            return Err("provider script interpreter has more than one argument".into());
+        }
+        Ok(Some(ScriptCommand {
+            program: std::ffi::OsString::from(program),
+            argument: argument.map(std::ffi::OsString::from),
+        }))
+    }
+
+    /// A test provider script starts through the interpreter named in the
+    /// verified copy. `posix_spawn` of that copy waits on script-image checks
+    /// and misses the marker budget. A binary starts as itself. Production
+    /// `spawn` does not call this: a release provider is the checked executable.
+    #[cfg(target_os = "macos")]
+    fn command_for_provider(prepared: &PreparedExecutable) -> Result<Command, String> {
+        let (header, whole_file) = read_script_header(prepared.exec_path())?;
+        let Some(interpreter) = script_command(&header, whole_file)? else {
+            return Ok(Command::new(prepared.exec_path()));
+        };
+        let mut command = Command::new(&interpreter.program);
+        if let Some(argument) = &interpreter.argument {
+            command.arg(argument);
+        }
+        command.arg(prepared.exec_path());
+        Ok(command)
+    }
+
+    #[cfg(unix)]
+    fn test_provider_command(prepared: &PreparedExecutable) -> Result<Command, BridgeError> {
+        #[cfg(target_os = "macos")]
+        let command = command_for_provider(prepared).map_err(BridgeError::Refused)?;
+        #[cfg(not(target_os = "macos"))]
+        let command = Command::new(prepared.exec_path());
+        Ok(command)
     }
 
     #[cfg(unix)]
@@ -4593,6 +4688,30 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Verify the provider, then start it. On macOS a test script goes through
+    /// the interpreter named in the verified copy. Production `spawn` starts
+    /// the checked executable itself.
+    #[cfg(unix)]
+    async fn launch_checked_test_provider(
+        checked: &CheckedExecutable,
+        config: ProviderConfig,
+        init_timeout: std::time::Duration,
+        shutdown_timeout: std::time::Duration,
+    ) -> Result<ProviderBridge, BridgeError> {
+        let prepared = checked.verify_at_spawn().map_err(BridgeError::Refused)?;
+        let command = test_provider_command(&prepared)?;
+        ProviderBridge::spawn_command(
+            prepared,
+            command,
+            config,
+            init_timeout,
+            shutdown_timeout,
+            std::process::Stdio::inherit(),
+            false,
+        )
+        .await
+    }
+
     /// Spawn a just-written mock provider script, tolerating Linux ETXTBSY:
     /// a concurrently forking test can briefly hold the script's write fd
     /// (fork duplicates open descriptors before exec closes them), and exec
@@ -4614,7 +4733,7 @@ mod tests {
     ) -> Result<ProviderBridge, BridgeError> {
         let mut attempts = 0u32;
         loop {
-            match ProviderBridge::spawn_with_timeouts(
+            match launch_checked_test_provider(
                 &CheckedExecutable::for_test(binary),
                 config.clone(),
                 init_timeout,
@@ -4650,7 +4769,14 @@ mod tests {
     ) -> Result<ProviderBridge, BridgeError> {
         let mut attempts = 0u32;
         loop {
-            match ProviderBridge::spawn(checked, ProviderConfig::default()).await {
+            match launch_checked_test_provider(
+                checked,
+                ProviderConfig::default(),
+                INIT_TIMEOUT,
+                SHUTDOWN_TIMEOUT,
+            )
+            .await
+            {
                 Err(BridgeError::Spawn(error))
                     if error.kind() == std::io::ErrorKind::ExecutableFileBusy =>
                 {
@@ -4740,7 +4866,7 @@ mod tests {
                 }
             }));
         });
-        let bridge = ProviderBridge::spawn(&checked, ProviderConfig::default())
+        let bridge = spawn_checked_test_bridge(&checked)
             .await
             .expect("the verified bytes still start after a path swap");
         assert!(pid_file.exists(), "the verified provider ran");
@@ -4812,12 +4938,9 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let bridge = ProviderBridge::spawn(
-            &CheckedExecutable::for_test(&binary),
-            ProviderConfig::default(),
-        )
-        .await
-        .unwrap();
+        let bridge = spawn_checked_test_bridge(&CheckedExecutable::for_test(&binary))
+            .await
+            .unwrap();
         let copy_dir = bridge
             .executable_copy
             .lock()
@@ -4857,12 +4980,9 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let bridge = ProviderBridge::spawn(
-            &CheckedExecutable::for_test(&binary),
-            ProviderConfig::default(),
-        )
-        .await
-        .unwrap();
+        let bridge = spawn_checked_test_bridge(&CheckedExecutable::for_test(&binary))
+            .await
+            .unwrap();
         let copy_dir = bridge
             .executable_copy
             .lock()
@@ -5027,16 +5147,81 @@ int main(void) {
     #[cfg(target_os = "macos")]
     async fn refused_provider_script(bytes: &[u8]) -> String {
         let (_temp, binary) = write_provider_bytes(bytes);
-        match ProviderBridge::spawn(
-            &CheckedExecutable::for_test(&binary),
-            ProviderConfig::default(),
-        )
-        .await
-        {
+        match spawn_checked_test_bridge(&CheckedExecutable::for_test(&binary)).await {
             Err(BridgeError::Refused(reason)) => reason,
             Err(other) => panic!("expected Refused, got {other}"),
             Ok(_) => panic!("a provider script header that is not safe was launched"),
         }
+    }
+
+    /// Production `spawn` and `spawn_with_owned_helpers` start the checked
+    /// executable. Routing either through the test script interpreter turns
+    /// this red.
+    #[test]
+    fn production_launch_does_not_route_through_the_script_interpreter() {
+        let bridge = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/bridge.rs"),
+        )
+        .unwrap();
+        let checked = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/checked_executable.rs"),
+        )
+        .unwrap();
+        let bridge_tests = bridge
+            .find("\n#[cfg(test)]\nmod tests {\n")
+            .expect("bridge test module");
+        let bridge_production = &bridge[..bridge_tests];
+        assert!(
+            !bridge_production.contains("fn command_for_provider")
+                && !bridge_production.contains("fn script_command")
+                && !bridge_production.contains("script_interpreter"),
+            "production bridge code parses a provider script"
+        );
+        for name in ["spawn_with_timeouts", "spawn_with_owned_helpers"] {
+            let body = rust_fn_body(bridge_production, name);
+            assert!(
+                body.contains("Command::new(prepared.exec_path())"),
+                "{name} does not start the checked executable"
+            );
+            assert!(
+                !body.contains("command_for_provider") && !body.contains("script_command"),
+                "{name} routes through the script interpreter"
+            );
+        }
+        assert!(
+            !checked.contains("script_command")
+                && !checked.contains("ScriptCommand")
+                && !checked.contains("SCRIPT_HEADER"),
+            "production verification parses a provider script"
+        );
+    }
+
+    fn rust_fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let needle = format!("fn {name}(");
+        let start = source
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let after = &source[start..];
+        let open = after
+            .find('{')
+            .unwrap_or_else(|| panic!("missing body of {name}"));
+        let bytes = after.as_bytes();
+        let mut depth = 0i32;
+        let mut index = open;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after[open..=index];
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        panic!("unclosed {name}")
     }
 
     #[cfg(target_os = "macos")]
@@ -5046,7 +5231,7 @@ int main(void) {
         let prepared = CheckedExecutable::for_test(&binary)
             .verify_at_spawn()
             .unwrap();
-        let command = ProviderBridge::command_for_provider(&prepared);
+        let command = command_for_provider(&prepared).unwrap();
         assert_eq!(
             command.as_std().get_program(),
             std::ffi::OsStr::new("/usr/bin/env")
@@ -5064,13 +5249,28 @@ int main(void) {
         let prepared = CheckedExecutable::for_test(&binary)
             .verify_at_spawn()
             .unwrap();
-        let command = ProviderBridge::command_for_provider(&prepared);
+        let command = command_for_provider(&prepared).unwrap();
         assert_eq!(
             command.as_std().get_program(),
             std::ffi::OsStr::new("/bin/sh")
         );
         let args: Vec<_> = command.as_std().get_args().collect();
         assert_eq!(args, [prepared.exec_path().as_os_str()]);
+
+        let (_temp, binary) = write_provider_bytes(b"#!/bin/sh\t-e\nexit 0\n");
+        let prepared = CheckedExecutable::for_test(&binary)
+            .verify_at_spawn()
+            .unwrap();
+        let command = command_for_provider(&prepared).unwrap();
+        assert_eq!(
+            command.as_std().get_program(),
+            std::ffi::OsStr::new("/bin/sh")
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [std::ffi::OsStr::new("-e"), prepared.exec_path().as_os_str(),]
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -5083,7 +5283,7 @@ int main(void) {
         let binary = home.join("provider");
         let pid_file = home.join("provider.pid");
         let mut script = String::from("#!/bin/sh\n");
-        let limit = super::super::checked_executable::SCRIPT_HEADER_LIMIT;
+        let limit = SCRIPT_HEADER_LIMIT;
         script.push_str(&"#".repeat(limit));
         script.push('\n');
         script.push_str(&format!(
@@ -5101,7 +5301,7 @@ int main(void) {
         let prepared = CheckedExecutable::for_test(&binary)
             .verify_at_spawn()
             .unwrap();
-        let command = ProviderBridge::command_for_provider(&prepared);
+        let command = command_for_provider(&prepared).unwrap();
         assert_eq!(
             command.as_std().get_program(),
             std::ffi::OsStr::new("/bin/sh")
@@ -5138,7 +5338,7 @@ int main(void) {
         let prepared = CheckedExecutable::for_test(&binary)
             .verify_at_spawn()
             .unwrap();
-        let command = ProviderBridge::command_for_provider(&prepared);
+        let command = command_for_provider(&prepared).unwrap();
         assert_eq!(
             command.as_std().get_program(),
             prepared.exec_path().as_os_str(),
@@ -5156,7 +5356,8 @@ int main(void) {
         )
         .await
         {
-            Err(BridgeError::InitFailed(detail)) if detail.contains("exited") => {}
+            Err(BridgeError::InitFailed(detail))
+                if detail.contains("exited") || detail.contains("Broken pipe") => {}
             Err(error) => panic!("expected the binary to start and exit, got {error}"),
             Ok(_) => panic!("true answered provider init"),
         }
@@ -5168,7 +5369,7 @@ int main(void) {
         let mut non_ascii = b"#!/bin/sh".to_vec();
         non_ascii.extend("\u{00a0}-e\nexit 0\n".as_bytes());
         let mut overlong = b"#!/bin/sh ".to_vec();
-        overlong.resize(super::super::checked_executable::SCRIPT_HEADER_LIMIT, b' ');
+        overlong.resize(SCRIPT_HEADER_LIMIT, b' ');
         overlong.extend_from_slice(b"-e\nexit 0\n");
         let rows = [
             (
@@ -5210,6 +5411,31 @@ int main(void) {
                 "not UTF-8",
                 b"#!/bin/sh\xff\nexit 0\n".to_vec(),
                 "provider script header is not UTF-8",
+            ),
+            (
+                "vertical tab",
+                b"#!/bin/sh\x0b-e\nexit 0\n".to_vec(),
+                "provider script header has a control character",
+            ),
+            (
+                "form feed",
+                b"#!/bin/sh\x0c-e\nexit 0\n".to_vec(),
+                "provider script header has a control character",
+            ),
+            (
+                "null",
+                b"#!/bin/sh\x00-e\nexit 0\n".to_vec(),
+                "provider script header has a control character",
+            ),
+            (
+                "embedded carriage return",
+                b"#!/bin/sh\r-e\nexit 0\n".to_vec(),
+                "provider script header has a control character",
+            ),
+            (
+                "delete",
+                b"#!/bin/sh\x7f-e\nexit 0\n".to_vec(),
+                "provider script header has a control character",
             ),
         ];
         for (name, bytes, reason) in rows {

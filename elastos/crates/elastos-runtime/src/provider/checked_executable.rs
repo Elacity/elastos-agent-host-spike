@@ -33,28 +33,11 @@ pub struct PreparedExecutable {
     _private_dir: tempfile::TempDir,
     #[cfg(target_os = "macos")]
     _liveness_lock: std::fs::File,
-    /// Set when the verified bytes are a `#!` script whose interpreter passed
-    /// the launch check. A binary leaves this empty and is executed itself.
-    #[cfg(target_os = "macos")]
-    script: Option<ScriptCommand>,
     exec_path: PathBuf,
 }
 
 #[cfg(target_os = "macos")]
 const COPY_PREFIX: &str = "elastos-provider-";
-/// Bytes of the verified file kept for the shebang line. A header with no
-/// newline inside this prefix is refused, not truncated.
-#[cfg(target_os = "macos")]
-pub(super) const SCRIPT_HEADER_LIMIT: usize = 1024;
-
-/// The interpreter taken from a verified `#!` line: an absolute program and
-/// at most one argument.
-#[cfg(target_os = "macos")]
-#[derive(Debug)]
-pub(super) struct ScriptCommand {
-    pub(super) program: std::ffi::OsString,
-    pub(super) argument: Option<std::ffi::OsString>,
-}
 #[cfg(target_os = "macos")]
 const COPY_LOCK: &str = ".copy-live.lock";
 #[cfg(target_os = "macos")]
@@ -243,82 +226,9 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Hash `copy` and keep the prefix that holds a shebang line. The prefix is
-/// the same bytes that entered the digest.
-#[cfg(target_os = "macos")]
-fn hash_verified_copy(copy: &mut std::fs::File) -> Result<(Vec<u8>, [u8; 32], u64), String> {
-    use std::io::Read;
-    let mut header = Vec::new();
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    let mut total = 0u64;
-    loop {
-        let read = copy
-            .read(&mut buf)
-            .map_err(|e| format!("provider executable copy cannot be read: {e}"))?;
-        if read == 0 {
-            break;
-        }
-        if header.len() < SCRIPT_HEADER_LIMIT {
-            let room = SCRIPT_HEADER_LIMIT - header.len();
-            let take = read.min(room);
-            header.extend_from_slice(&buf[..take]);
-        }
-        hasher.update(&buf[..read]);
-        total += read as u64;
-    }
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(&hasher.finalize());
-    Ok((header, digest, total))
-}
-
-/// `Ok(None)` is a binary. A `#!` line must name an absolute interpreter and
-/// at most one argument, and the newline must sit inside the verified prefix.
-#[cfg(target_os = "macos")]
-fn script_command(header: &[u8], whole_file: bool) -> Result<Option<ScriptCommand>, String> {
-    if header.len() < 2 || header[0] != b'#' || header[1] != b'!' {
-        return Ok(None);
-    }
-    let Some(newline) = header.iter().position(|byte| *byte == b'\n') else {
-        if whole_file && header.len() < SCRIPT_HEADER_LIMIT {
-            return Err("provider script header has no newline".into());
-        }
-        return Err("provider script header is too long".into());
-    };
-    let mut line = &header[..newline];
-    if line.last() == Some(&b'\r') {
-        line = &line[..line.len() - 1];
-    }
-    let text =
-        std::str::from_utf8(line).map_err(|_| "provider script header is not UTF-8".to_string())?;
-    if text.chars().any(|ch| ch.is_whitespace() && !ch.is_ascii()) {
-        return Err("provider script header has non-ASCII whitespace".into());
-    }
-    let mut words = text[2..].split([' ', '\t']).filter(|word| !word.is_empty());
-    let Some(program) = words.next() else {
-        return Err("provider script interpreter is missing".into());
-    };
-    if !program.starts_with('/') {
-        return Err("provider script interpreter is relative".into());
-    }
-    let argument = words.next();
-    if words.next().is_some() {
-        return Err("provider script interpreter has more than one argument".into());
-    }
-    Ok(Some(ScriptCommand {
-        program: std::ffi::OsString::from(program),
-        argument: argument.map(std::ffi::OsString::from),
-    }))
-}
-
 impl PreparedExecutable {
     pub(super) fn exec_path(&self) -> &Path {
         &self.exec_path
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn script_command(&self) -> Option<&ScriptCommand> {
-        self.script.as_ref()
     }
 
     #[cfg(target_os = "linux")]
@@ -504,13 +414,14 @@ impl CheckedExecutable {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&exec_path)
                 .map_err(|e| format!("provider executable copy cannot be reopened: {e}"))?;
-            let (header, copied_hash, total) = hash_verified_copy(&mut copy)?;
-            if copied_hash != self.digest {
+            let mut copied_hash = Sha256::new();
+            std::io::copy(&mut copy, &mut copied_hash)
+                .map_err(|e| format!("provider executable copy cannot be read: {e}"))?;
+            if copied_hash.finalize().as_slice() != self.digest {
                 return Err(
                     "provider executable copy differs from verified release checksum".into(),
                 );
             }
-            let script = script_command(&header, total == header.len() as u64)?;
             if !self.siblings.is_empty() {
                 let installed_dir = self
                     .path
@@ -535,7 +446,6 @@ impl CheckedExecutable {
             Ok(PreparedExecutable {
                 _private_dir: private_dir,
                 _liveness_lock: liveness_lock,
-                script,
                 exec_path,
             })
         }
@@ -629,7 +539,6 @@ int main(void) {
         let PreparedExecutable {
             _private_dir,
             _liveness_lock,
-            script: _,
             exec_path,
         } = prepared;
         // A killed owner leaves a stale directory for the next recovery.
