@@ -2466,6 +2466,49 @@ impl ProviderBridge {
         })
     }
 
+    /// A copied script is not itself the image macOS should activate.
+    /// `posix_spawn` of a new shebang file waits on script-image checks and,
+    /// under a parallel test run, misses the real-time marker budget. The
+    /// interpreter on the first line is the program the kernel would run;
+    /// this starts that program with the verified copy as its script.
+    #[cfg(target_os = "macos")]
+    fn script_interpreter(path: &Path) -> Option<(std::ffi::OsString, Option<std::ffi::OsString>)> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut header = [0u8; 1024];
+        let read = file.read(&mut header).ok()?;
+        let header = &header[..read];
+        if header.len() < 2 || header[0] != b'#' || header[1] != b'!' {
+            return None;
+        }
+        let line_end = header
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(header.len());
+        let mut line = &header[..line_end];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let text = std::str::from_utf8(line).ok()?;
+        let mut words = text[2..].split_whitespace();
+        let program = words.next()?;
+        let argument = words.next().map(std::ffi::OsString::from);
+        Some((std::ffi::OsString::from(program), argument))
+    }
+
+    fn command_for_provider(path: &Path) -> Command {
+        #[cfg(target_os = "macos")]
+        if let Some((program, argument)) = Self::script_interpreter(path) {
+            let mut command = Command::new(program);
+            if let Some(argument) = argument {
+                command.arg(argument);
+            }
+            command.arg(path);
+            return command;
+        }
+        Command::new(path)
+    }
+
     async fn spawn_with_timeouts(
         binary_path: &CheckedExecutable,
         config: ProviderConfig,
@@ -2475,7 +2518,7 @@ impl ProviderBridge {
         let prepared = binary_path
             .verify_at_spawn()
             .map_err(BridgeError::Refused)?;
-        let command = Command::new(prepared.exec_path());
+        let command = Self::command_for_provider(prepared.exec_path());
         Self::spawn_command(
             prepared,
             command,
@@ -2496,7 +2539,7 @@ impl ProviderBridge {
         let prepared = binary_path
             .verify_at_spawn()
             .map_err(BridgeError::Refused)?;
-        let command = Command::new(prepared.exec_path());
+        let command = Self::command_for_provider(prepared.exec_path());
         Self::spawn_command(
             prepared,
             command,
