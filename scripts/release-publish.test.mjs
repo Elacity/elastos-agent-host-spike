@@ -277,6 +277,7 @@ fs.writeFileSync(output + '/signing-input.json', JSON.stringify({ source: { comm
     RELEASE_SEED_USER: 'fixture-user',
     RELEASE_SEED_RUNTIME: '/fixture/elastos', VERIFY_LOG: join(root, 'verify.jsonl'),
     ARGUMENT_LOG: join(root, 'arguments.json') };
+  delete env.RELEASE_SEED_PUBLISH_RUNTIME;
   const ciScript = join(repo, 'scripts/checked-ci-fixture.sh');
   writeFileSync(ciScript, readFileSync(join(repo, 'scripts/release-publish.sh'), 'utf8')
     .split('\npublication_record() {')[0] + '\nchecked_ci "$1"\n');
@@ -482,7 +483,7 @@ test('seed-upgrade verifies an attested receipt and prints pinned payload hashes
   assert.match(result.stdout, /seed\/ipfs-provider' \| sha256sum -c --quiet/);
   assert.match(result.stdout, /seed\/source.tar.gz' \| sha256sum -c --quiet/);
   assert.match(result.stdout, /install -m 755 seed\/elastos \/opt\/elastos\/release-tools\/elastos/);
-  assert.match(result.stdout, /Set RELEASE_SEED_PUBLISH_RUNTIME=\/opt\/elastos\/release-tools\/elastos/);
+  assert.match(result.stdout, /Publication tool ready at \/opt\/elastos\/release-tools\/elastos \(default for seed VERSION SIGNED_DIR\)\./);
   assert.doesNotMatch(result.stdout, /install -m .*seed\/ipfs-provider|install -m .*components\.json|jq --arg c/);
   assert.doesNotMatch(result.stdout, /install -m 755 seed\/elastos \/opt\/elastos\/elastos(?:\s|$)/);
   run('bash', ['-n'], { input: result.stdout });
@@ -657,13 +658,17 @@ test('a final version prepares on stable from its tag on main and pins that tag 
   writeFileSync(join(signedDir, 'release-head.json'), JSON.stringify({ signer_did: did }));
   const seed = run('bash', [f.script, 'seed', '1.2.3', signedDir], { env: f.env });
   assert.match(seed.stdout, /publish-release --version 1\.2\.3 --channel stable --signed-publication signed/);
-  assert.ok(seed.stdout.includes(`publish() { ${f.env.RELEASE_SEED_RUNTIME} publish-release`));
-  const upgraded = run('bash', [f.script, 'seed', '1.2.3', signedDir], {
-    env: { ...f.env, RELEASE_SEED_PUBLISH_RUNTIME: '/opt/elastos/release-tools/elastos' },
+  assert.match(seed.stdout, /publish\(\) \{ \/opt\/elastos\/release-tools\/elastos publish-release/);
+  assert.ok(seed.stdout.includes(`[ -x /opt/elastos/release-tools/elastos ]; [ -x ${f.env.RELEASE_SEED_RUNTIME} ];`));
+  assert.ok(seed.stdout.includes(`--ipfs-provider-bin ${f.env.RELEASE_SEED_DATA}/bin/ipfs-provider`));
+  run('bash', ['-n'], { input: seed.stdout });
+  const overridden = run('bash', [f.script, 'seed', '1.2.3', signedDir], {
+    env: { ...f.env, RELEASE_SEED_PUBLISH_RUNTIME: '/opt/elastos/custom-tools/elastos' },
   });
-  assert.match(upgraded.stdout, /publish\(\) \{ \/opt\/elastos\/release-tools\/elastos publish-release/);
-  assert.ok(upgraded.stdout.includes(`--ipfs-provider-bin ${f.env.RELEASE_SEED_DATA}/bin/ipfs-provider`));
-  run('bash', ['-n'], { input: upgraded.stdout });
+  assert.match(overridden.stdout, /publish\(\) \{ \/opt\/elastos\/custom-tools\/elastos publish-release/);
+  assert.ok(overridden.stdout.includes(`[ -x /opt/elastos/custom-tools/elastos ]; [ -x ${f.env.RELEASE_SEED_RUNTIME} ];`));
+  assert.ok(overridden.stdout.includes(`--ipfs-provider-bin ${f.env.RELEASE_SEED_DATA}/bin/ipfs-provider`));
+  run('bash', ['-n'], { input: overridden.stdout });
 });
 
 for (const [label, changes, selected] of [
@@ -822,11 +827,15 @@ test('seed prints each value as one shell word, so the whole printed sequence ru
   writeFileSync(join(tools, 'systemctl'), `#!/bin/sh\nprintf 'systemctl %s\\n' "$*" >> '${log}'\n`, { mode: 0o755 });
   const env = { ...f.env, GH_TOKEN: 'fixture', PATH: `${tools}:${f.env.PATH}`, RELEASE_SEED: `seed${evil}`,
     RELEASE_SEED_DATA: join(f.root, `data ${evil}`, 'elastos'), RELEASE_SEED_STAGE: join(f.root, `stage ${evil}`),
-    RELEASE_SEED_RUNTIME: join(f.root, `runtime ${evil}`, 'elastos'), RELEASE_SEED_UNIT: `elastos${evil}.service` };
+    RELEASE_SEED_RUNTIME: join(f.root, `runtime ${evil}`, 'elastos'),
+    RELEASE_SEED_PUBLISH_RUNTIME: join(f.root, `publish ${evil}`, 'elastos'),
+    RELEASE_SEED_UNIT: `elastos${evil}.service` };
   mkdirSync(join(env.RELEASE_SEED_DATA, 'bin'), { recursive: true });
   writeFileSync(join(env.RELEASE_SEED_DATA, 'bin/ipfs-provider'), '', { mode: 0o755 });
   mkdirSync(dirname(env.RELEASE_SEED_RUNTIME));
-  writeFileSync(env.RELEASE_SEED_RUNTIME, `#!/bin/sh\nprintf 'runtime %s\\n' "$*" >> '${log}'\n`, { mode: 0o755 });
+  writeFileSync(env.RELEASE_SEED_RUNTIME, '', { mode: 0o755 });
+  mkdirSync(dirname(env.RELEASE_SEED_PUBLISH_RUNTIME));
+  writeFileSync(env.RELEASE_SEED_PUBLISH_RUNTIME, `#!/bin/sh\nprintf 'runtime %s\\n' "$*" >> '${log}'\n`, { mode: 0o755 });
   const printed = run('bash', [f.script, 'seed', '1.2.3-alpha.1', signed], { env }).stdout;
   const result = spawnSync('bash', ['-c', printed], { encoding: 'utf8', cwd: f.root, env });
   assert.equal(result.status, 0, result.stderr);
@@ -860,7 +869,10 @@ test('seed runs the Runtime with the data dir it resolves from XDG_DATA_HOME', t
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const runtime = join(root, 'elastos');
   const calls = join(root, 'runtime.log');
-  const { env, stdout } = seedScript(t, { signer_did: did }, { RELEASE_SEED_RUNTIME: runtime });
+  const { env, stdout } = seedScript(t, { signer_did: did }, {
+    RELEASE_SEED_RUNTIME: runtime,
+    RELEASE_SEED_PUBLISH_RUNTIME: runtime,
+  });
   const data = env.RELEASE_SEED_DATA;
   // Like dirs::data_dir()/elastos: ELASTOS_DATA_DIR does not decide where publish state is read.
   writeFileSync(runtime, `#!/bin/sh\n[ "\${XDG_DATA_HOME:-$HOME/.local/share}/elastos" = '${data}' ] || exit 7\necho "$*" >> '${calls}'\n`, { mode: 0o755 });
@@ -1111,4 +1123,40 @@ test('the publication tool has a separate path from the signed service Runtime',
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /separate path from the signed service Runtime/);
   assert.doesNotMatch(result.stdout, /systemctl|install -m 755/);
+});
+
+test('seed defaults to the seed-upgrade publication tool and checks it before stopping the service', t => {
+  const f = fixture(t);
+  assert.equal(f.prepare('1.2.3-alpha.1', ['aarch64-darwin']).status, 0);
+  const signed = join(f.root, 'signed');
+  mkdirSync(signed);
+  writeFileSync(join(signed, 'release-head.json'), JSON.stringify({ signer_did: did }));
+  const serviceRuntime = join(f.root, 'signed-install/elastos');
+  mkdirSync(dirname(serviceRuntime), { recursive: true });
+  writeFileSync(serviceRuntime, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  mkdirSync(join(f.env.RELEASE_SEED_DATA, 'bin'), { recursive: true });
+  writeFileSync(join(f.env.RELEASE_SEED_DATA, 'bin/ipfs-provider'), '', { mode: 0o755 });
+  const env = { ...f.env, RELEASE_SEED_RUNTIME: serviceRuntime };
+  delete env.RELEASE_SEED_PUBLISH_RUNTIME;
+  const result = run('bash', [f.script, 'seed', '1.2.3-alpha.1', signed], { env });
+  assert.match(result.stdout, /publish\(\) \{ \/opt\/elastos\/release-tools\/elastos publish-release/);
+  assert.ok(result.stdout.includes(
+    `[ -x /opt/elastos/release-tools/elastos ]; [ -x ${serviceRuntime} ]; [ -x ${f.env.RELEASE_SEED_DATA}/bin/ipfs-provider ];`
+  ));
+  run('bash', ['-n'], { input: result.stdout });
+
+  // When the default publication tool is absent, the seed fails before stopping the service.
+  const tools = join(f.root, 'default-check-tools');
+  const stopLog = join(f.root, 'systemctl.log');
+  mkdirSync(tools);
+  writeFileSync(join(tools, 'sudo'), '#!/bin/sh\n[ "$1" = -v ] || exec "$@"\n', { mode: 0o755 });
+  writeFileSync(join(tools, 'systemctl'), `#!/bin/sh\necho "$*" >> '${stopLog}'\n`, { mode: 0o755 });
+  const missingRoot = join(f.root, 'missing-opt-elastos');
+  const publication = 'set -euo pipefail\nexport ELASTOS_DATA_DIR='
+    + result.stdout.split('export ELASTOS_DATA_DIR=')[1].replaceAll('/opt/elastos', missingRoot);
+  const missing = spawnSync('bash', ['-c', publication], {
+    encoding: 'utf8', cwd: f.root, env: { ...env, PATH: `${tools}:${env.PATH}` },
+  });
+  assert.notEqual(missing.status, 0);
+  assert.equal(existsSync(stopLog), false);
 });

@@ -14,7 +14,7 @@
 #   scripts/release-publish.sh seed VERSION SIGNED_DIR
 #       Print the seed import sequence for that signed set. It uses the seed's
 #       signed installed provider and RELEASE_SEED_PUBLISH_RUNTIME (defaults
-#       to the installed Runtime).
+#       to /opt/elastos/release-tools/elastos from seed-upgrade).
 #   scripts/release-publish.sh seed-upgrade RUN_ID
 #       Print the sequence that installs the approved CI publication tool and
 #       its source, preserving the seed's signed Runtime/provider installation.
@@ -22,8 +22,8 @@
 # Environment: RELEASE_SEED (ssh host) and RELEASE_SEED_DATA (seed service data
 # dir) for prepare; seed also needs RELEASE_SEED_UNIT (service unit),
 # RELEASE_SEED_STAGE (seed staging dir) and RELEASE_SEED_RUNTIME (installed
-# Runtime path); RELEASE_SEED_PUBLISH_RUNTIME selects the separate publication
-# tool after seed-upgrade; seed-upgrade also needs RELEASE_SEED_USER (service user).
+# Runtime path); RELEASE_SEED_PUBLISH_RUNTIME overrides the publication tool
+# path (default /opt/elastos/release-tools/elastos); seed-upgrade also needs RELEASE_SEED_USER.
 # RELEASE_WORK defaults to ~/.local/share/elastos-release. RELEASE_ORIGIN
 # defaults to the public origin. See docs/VERSIONING.md "Publishing a release".
 # RELEASE_APPROVAL names a pre-existing operator-owned approval outside RELEASE_WORK.
@@ -335,7 +335,7 @@ seed() {
     need_env RELEASE_SEED RELEASE_SEED_UNIT RELEASE_SEED_STAGE RELEASE_SEED_RUNTIME
     need_seed_data
     local version="$1" signed work run name did prev platform id digest stage file artifact_commit artifact_attempt candidate recorded local_files=() state check channel publish_runtime
-    publish_runtime="${RELEASE_SEED_PUBLISH_RUNTIME:-$RELEASE_SEED_RUNTIME}"
+    publish_runtime="${RELEASE_SEED_PUBLISH_RUNTIME:-$PUBLISH_TOOL}"
     signed=$(realpath "$2") work=$(work_dir "$version")
     run=$(jq -er .run "$work/run.json")
     name=$(jq -er .input "$work/run.json")
@@ -458,9 +458,9 @@ trap 'sudo systemctl start $RELEASE_SEED_UNIT' EXIT  # the seed is never left do
 rm -rf $SOURCE_ROOT; mv $SOURCE_ROOT.new $SOURCE_ROOT
 install -m 755 seed/elastos $PUBLISH_TOOL
 $SOURCE_ROOT/scripts/installed-provider-verify.sh --require-verified ipfs-provider
-# Use this tool for the next seed import; its start gate reads the unchanged
+# Use this tool for seed imports; its start gate reads the unchanged
 # signed installed release and holds the provider's matching executable bytes.
-echo 'Set RELEASE_SEED_PUBLISH_RUNTIME=$PUBLISH_TOOL on the operator Mac before seed VERSION SIGNED_DIR.'
+echo 'Publication tool ready at $PUBLISH_TOOL (default for seed VERSION SIGNED_DIR).'
 trap - EXIT; sudo systemctl start $RELEASE_SEED_UNIT
 EOF
     rm -rf "$seed_proof_dir"

@@ -304,19 +304,20 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    operator's `gh auth token` through a file descriptor, which avoids anonymous
    rate limits and keeps the token out of every argv.
 4. **Import.** `scripts/release-publish.sh seed VERSION SIGNED_DIR` prints the
-   seed sequence for the seed's installed Runtime: copy the signed installer
-   and manifests, rebuild the rest from the selected CI artifacts, verify every
-   hash, stop the service, run the preflight, import, and start the service.
-   The import sends no gossip. Older seed Runtimes still print `No running
-   runtime found` after the commit; that is expected, and the sequence accepts
-   only that error. The seed's Runtime admits only release files it knows: the
-   first release that carries `collaboration-network-release-v1.json` needs a
-   publication tool with Community network admission. Run `seed-upgrade` from a
-   package that has it, then set `RELEASE_SEED_PUBLISH_RUNTIME` to
-   `/opt/elastos/release-tools/elastos` on the operator Mac before this import.
-   The tool uses the seed's existing signed provider; its preflight admits the
-   new release files. Releases from 0.8.0 list per-capsule records
-   (`capsule_records`, each `elastos.capsule.record/v1` signed under its own
+   seed sequence for the seed's publication tool (`/opt/elastos/release-tools/elastos`
+   by default, or `RELEASE_SEED_PUBLISH_RUNTIME` when overridden): copy the
+   signed installer and manifests, rebuild the rest from the selected CI
+   artifacts, verify every hash, stop the service, run the preflight, import,
+   and start the service. The import sends no gossip. Older publication tools
+   still print `No running runtime found` after the commit; that is expected,
+   and the sequence accepts only that error. The publication tool admits only
+   release files it knows: the first release that carries
+   `collaboration-network-release-v1.json` needs a publication tool with
+   Community network admission. Run `seed-upgrade` from a package that has it to
+   install `/opt/elastos/release-tools/elastos` and `/opt/elastos/release-source`
+   before this import. The tool uses the seed's existing signed provider; its
+   preflight admits the new release files. Releases from 0.8.0 list per-capsule
+   records (`capsule_records`, each `elastos.capsule.record/v1` signed under its own
    domain `elastos.capsule.record.v1`). `release-signer.py` derives one record
    per released archive from the verified components and signs it; a record
    names the capsule's bytes and declared version, never the release version,
@@ -355,21 +356,25 @@ not push or notify anything. How Homes check and install is in
 
 The seed first needs a publisher-signed installed release, including its matching
 IPFS provider. Use the signed installer to establish this complete installation.
-Upgrade the seed's publication tool when a release needs newer admission code.
-Use the same independent approval and run the workflow with `seed_package` set,
-then `scripts/release-publish.sh seed-upgrade RUN_ID` prints the steps after the
-operator Mac verifies the approved producer, attested payloads and successful
-exact-source CI. The steps install the exact source at
+Every signed-installer seed also runs `seed-upgrade` to install the publication
+tool at `/opt/elastos/release-tools/elastos` and its matching source at
+`/opt/elastos/release-source`, because the signed service binary omits that
+publication helper checkout. Run `seed-upgrade` again when a release needs newer
+admission code. Use the same independent approval and run the workflow with
+`seed_package` set, then `scripts/release-publish.sh seed-upgrade RUN_ID` prints
+the steps after the operator Mac verifies the approved producer, attested
+payloads and successful exact-source CI. The steps install the exact source at
 `/opt/elastos/release-source` and the CI Runtime at
-`/opt/elastos/release-tools/elastos`. Set `RELEASE_SEED_PUBLISH_RUNTIME` to that
-path on the operator Mac, then run `seed VERSION SIGNED_DIR` again.
+`/opt/elastos/release-tools/elastos`, which `seed VERSION SIGNED_DIR` uses by
+default (set `RELEASE_SEED_PUBLISH_RUNTIME` on the operator Mac only to select
+another publication tool path).
 
 The seed's signed installation owns its service Runtime, IPFS provider,
-`components.json` and installed release record. The tool upgrade preserves this
-set. Signed publication uses that installed provider, and the tool checks its
-bytes against the seed's signed release at every start. A service Runtime
-upgrade uses the signed release installation flow, which updates the complete
-set together. The seed needs glibc 2.39 or newer.
+`components.json` and installed release record. The tool installation and
+upgrades preserve this set. Signed publication uses that installed provider,
+and the tool checks its bytes against the seed's signed release at every start.
+A service Runtime upgrade uses the signed release installation flow, which
+updates the complete set together. The seed needs glibc 2.39 or newer.
 
 Both seed sequences check sudo and their output paths before stopping the
 service. An `EXIT` trap starts the service again after a failed step.
@@ -396,8 +401,9 @@ under their existing access controls. Changing the workflow ref, source, ticket 
 tools is an explicit new approval, rather than preparation-time discovery.
 
 Seed details come from `RELEASE_SEED`, `RELEASE_SEED_DATA`,
-`RELEASE_SEED_UNIT`, `RELEASE_SEED_STAGE`, `RELEASE_SEED_RUNTIME` and
-`RELEASE_SEED_USER`, not from this repository. `RELEASE_SEED_DATA` is the
+`RELEASE_SEED_UNIT`, `RELEASE_SEED_STAGE`, `RELEASE_SEED_RUNTIME`,
+`RELEASE_SEED_USER` and optional `RELEASE_SEED_PUBLISH_RUNTIME` (default
+`/opt/elastos/release-tools/elastos`), not from this repository. `RELEASE_SEED_DATA` is the
 service's `$XDG_DATA_HOME/elastos` (absolute, ending in `/elastos`); the seed
 scripts export its parent as `XDG_DATA_HOME`. Publish N first; after N is
 accepted on a real install, prepare N+1 from the same run before its artifacts

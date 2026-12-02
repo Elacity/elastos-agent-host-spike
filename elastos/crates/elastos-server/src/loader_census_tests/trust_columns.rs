@@ -2042,6 +2042,7 @@ fn installed_component_start_callers_keep_the_signed_gate() {
             "elastos-server/src/protected_content_config.rs",
             "provision_custody_node_with_installed_provider",
         ),
+        ("elastos-server/src/publish.rs", "start"),
         ("elastos-server/src/serve_cmd.rs", "run_serve"),
         (
             "elastos-server/src/setup/browser_config.rs",
@@ -2066,22 +2067,31 @@ fn installed_component_start_callers_keep_the_signed_gate() {
         }),
         "custody start must admit the resolver's selected binary"
     );
-    let custody_code = source::code_only(custody);
     let guard = "prepared.signed_checksum()?;";
-    let guard_at = custody_code
-        .find(guard)
-        .expect("custody start lost signed-digest guard");
-    assert_eq!(
-        source::enclosing_fn(&custody_code, guard_at),
-        "provision_custody_node_with_installed_provider"
-    );
-    let spawn_at = custody_code
-        .find("let mut child = command")
-        .expect("custody spawn moved");
-    assert!(
-        guard_at < spawn_at,
-        "custody digest guard moved after spawn"
-    );
+    for (file, function, label) in [
+        (
+            "elastos-server/src/protected_content_config.rs",
+            "provision_custody_node_with_installed_provider",
+            "custody",
+        ),
+        ("elastos-server/src/publish.rs", "start", "publication"),
+    ] {
+        let code = source::code_only(&sources[file]);
+        let guard_at = code
+            .match_indices(guard)
+            .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+            .map(|(at, _)| at)
+            .unwrap_or_else(|| panic!("{label} start lost signed-digest guard"));
+        let spawn_at = code
+            .match_indices("let mut child = command")
+            .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+            .map(|(at, _)| at)
+            .unwrap_or_else(|| panic!("{label} spawn moved"));
+        assert!(
+            guard_at < spawn_at,
+            "{label} digest guard moved after spawn"
+        );
+    }
 }
 
 /// A start path that runs a component with no check, only on an owner's opt-in.
