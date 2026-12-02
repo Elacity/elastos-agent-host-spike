@@ -88,4 +88,5 @@
 # +8: round 8 passes all four variadic prctl arguments at c_ulong width before worker exec.
 # +72: round 10 captures bounded worker stderr through an owned pipe and includes it in Ready failures.
 # +78: rounds 12-13 group launch stdio fds and drain worker stderr to EOF with a 16 KiB capture.
-13877
+# +19: worker-only Wasmtime alternate signal stack query and update forms.
+13896

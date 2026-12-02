@@ -61,6 +61,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
     let answer = instance.get_typed_func::<(), (u32,)>(&mut store, "answer")?;
     assert_eq!(answer.call(&mut store, ())?, (42,));
+    #[cfg(target_os = "linux")]
+    {
+        // The first guest call makes Wasmtime query and install its per-thread
+        // signal stack. The old worker filter returns EACCES on that query.
+        let mut stack = std::mem::MaybeUninit::<libc::stack_t>::uninit();
+        let result = unsafe { libc::sigaltstack(std::ptr::null(), stack.as_mut_ptr()) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let stack = unsafe { stack.assume_init() };
+        assert_eq!(stack.ss_flags & libc::SS_DISABLE, 0);
+        assert!(
+            stack.ss_size >= 64 * 4096,
+            "Wasmtime signal stack is too small"
+        );
+    }
     eprintln!("wasmtime probe: execute and recover from unreachable trap");
     let trap = instance.get_typed_func::<(), ()>(&mut store, "trap")?;
     let error = trap

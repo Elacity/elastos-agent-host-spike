@@ -11,8 +11,19 @@
 use elastos_runtime::provider::{BridgeProviderConfig, CheckedExecutable, ProviderBridge};
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_worker_allows_wasmtime_signal_stack_and_trap_recovery() {
+    wasmtime_under_worker_fence().await;
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn real_wasmtime_48_jit_component_and_trap_under_worker_fence() {
+    wasmtime_under_worker_fence().await;
+}
+
+async fn wasmtime_under_worker_fence() {
     let binary = std::env::var_os("ELASTOS_TEST_WASMTIME_PROBE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

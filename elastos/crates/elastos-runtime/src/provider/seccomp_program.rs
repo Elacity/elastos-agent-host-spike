@@ -20,7 +20,7 @@ const NUMBERS: &str = concat!(
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
     "renameat:-:38 renameat2:316:276 rmdir:84:- rseq:334:293 rt_sigaction:13:134 socketpair:53:199 statx:332:291 ",
     "sysinfo:99:179 uname:63:160 unlink:87:- unlinkat:263:35 write:1:64 writev:20:66 ",
-    "clone:56:220 clone3:435:435 prctl:157:167 getcwd:79:17 ",
+    "clone:56:220 clone3:435:435 prctl:157:167 getcwd:79:17 sigaltstack:131:132 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
     "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
@@ -151,6 +151,29 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
         jump(0x15, 1, 2, 0),
         jump(0x15, 9, 1, 0),
         jump(0x15, 10, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    // Wasmtime 48 unix/signals.rs queries with (NULL, &old), then registers
+    // and disables with (&stack, NULL). BPF cannot read stack_t through a
+    // pointer. Admit only these one-way forms, checking both pointer halves;
+    // the kernel validates stack flags and size. Other providers keep EACCES.
+    code.extend([
+        jump(0x15, nr("sigaltstack"), 0, 16),
+        stmt(0x20, 16),
+        jump(0x15, 0, 0, 8),
+        stmt(0x20, 20),
+        jump(0x15, 0, 0, 6),
+        stmt(0x20, 24),
+        jump(0x15, 0, 0, 3),
+        stmt(0x20, 28),
+        jump(0x15, 0, 0, 1),
+        stmt(6, DENY),
+        stmt(6, ALLOW),
+        stmt(0x20, 24),
+        jump(0x15, 0, 0, 3),
+        stmt(0x20, 28),
+        jump(0x15, 0, 0, 1),
         stmt(6, ALLOW),
         stmt(6, DENY),
     ]);
@@ -451,6 +474,19 @@ mod tests {
             // Wasmtime publishes JIT code by changing RW pages to R+X.
             // Exercise both architecture filters with PROT_READ | PROT_EXEC.
             assert_eq!(check("mprotect", [0x10000, 0x1000, 5, 0, 0, 0]), ALLOW);
+            for args in [[0, 0x10000, 0, 0, 0, 0], [0, 1 << 32, 0, 0, 0, 0], [0x10000, 0, 0, 0, 0, 0], [1 << 32, 0, 0, 0, 0, 0]] {
+                assert_eq!(check("sigaltstack", args), ALLOW, "{arch:?} query or update {args:?}");
+            }
+            assert_eq!(check("sigaltstack", [0; 6]), DENY);
+            for stack in [0x10000, 1 << 32] {
+                for old in [0x20000, 1 << 32] {
+                    assert_eq!(check("sigaltstack", [stack, old, 0, 0, 0, 0]), DENY);
+                }
+            }
+            for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model, RuntimeProviderId::Localhost, RuntimeProviderId::Object, RuntimeProviderId::Chain] {
+                let other = program(provider, &admit_committed(provider), arch);
+                assert_eq!(interpret(&other, number("sigaltstack", arch).unwrap(), [0, 0x10000, 0, 0, 0, 0], audit), DENY);
+            }
             assert_eq!(check("prctl", [4, 0, 0, 0, 0, 0]), ALLOW);
             for args in [[1, 0, 0, 0, 0, 0], [4, 1, 0, 0, 0, 0], [4 | (1 << 32), 0, 0, 0, 0, 0], [4, 1 << 32, 0, 0, 0, 0]] {
                 assert_eq!(check("prctl", args), DENY);

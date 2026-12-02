@@ -127,7 +127,8 @@ pub(super) fn git_show(spec: &str) -> std::process::Output {
 #[rustfmt::skip]
 pub(super) fn admit_committed(provider: RuntimeProviderId) -> AdmittedRights {
     let name = match provider { RuntimeProviderId::Did => "did-provider", RuntimeProviderId::Wallet => "wallet-provider", RuntimeProviderId::Model => "model-provider", RuntimeProviderId::Localhost => "localhost-provider", RuntimeProviderId::Object => "object-provider", RuntimeProviderId::Chain => "chain-provider", RuntimeProviderId::Worker => return admit_runtime_grant(provider) };
-    let path = format!("{}/../../../capsules/{name}/capsule.json", env!("CARGO_MANIFEST_DIR"));
+    let root = if name == "localhost-provider" { "../../capsules" } else { "../../../capsules" }; // localhost-provider lives in elastos/capsules
+    let path = format!("{}/{root}/{name}/capsule.json", env!("CARGO_MANIFEST_DIR"));
     let json = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(&json).unwrap_or_else(|err| panic!("{path}: {err}"));
     let authority = manifest.authority.unwrap_or_else(|| panic!("{path}: provider authority is missing"));
