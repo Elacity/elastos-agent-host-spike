@@ -1,9 +1,13 @@
 //! Bus behavior that stays in Home: frames, grants, and the call table.
 
 mod codec;
+mod grants;
 
 pub use codec::{
     decode_body, decode_with, legal_activation, CodecError, FrameDecoder, Message, Op, PipeBudget,
     Session, ACTIVATION_QUEUE, CODE_CAP, CONTROL_RESERVE, HOME_QUEUE, MAX_CALLS, MAX_CHUNK_FRAME,
     MAX_ENCODED_FRAME, REPLY_CAP,
+};
+pub use grants::{
+    CompleteGrant, EventOutcome, GrantDeny, HiddenGrant, HomeGrants,
 };

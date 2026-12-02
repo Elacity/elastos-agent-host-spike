@@ -14,6 +14,7 @@
     "elastos/crates/elastos-server/src/worker_bus/codec/keys.rs",
     "elastos/crates/elastos-server/src/worker_bus/codec/decode.rs",
     "elastos/crates/elastos-server/src/worker_bus/codec/session.rs",
+    "elastos/crates/elastos-server/src/worker_bus/grants/mod.rs",
     "elastos/crates/elastos-server/src/provider_resource.rs",
     "elastos/crates/elastos-server/src/page_launch.rs",
     "elastos/crates/elastos-compute/src/providers/component.rs",
