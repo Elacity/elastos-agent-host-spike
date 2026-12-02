@@ -9,5 +9,6 @@ pub use codec::{
     MAX_ENCODED_FRAME, REPLY_CAP,
 };
 pub use grants::{
-    CompleteGrant, EventOutcome, GrantDeny, HiddenGrant, HomeGrants,
+    authority, session_holds_token, worker_capability_line, CompleteGrant, EventOutcome, GrantDeny,
+    HiddenGrant, HomeGrants,
 };

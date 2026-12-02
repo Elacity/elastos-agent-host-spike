@@ -2,8 +2,11 @@
 
 mod complete;
 mod pause;
+mod publish;
 mod query;
 mod revoke;
+
+pub use publish::{authority, session_holds_token, worker_capability_line};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
