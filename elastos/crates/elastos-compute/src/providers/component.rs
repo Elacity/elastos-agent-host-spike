@@ -150,7 +150,17 @@ impl TestGate {
     }
 }
 
+#[derive(Clone, Default)]
+struct LaunchContext {
+    cid: Option<String>,
+    session: String,
+    device: Option<String>,
+}
+
 struct ComponentActivation {
+    launch: LaunchContext,
+    #[cfg(test)]
+    observed_context: Option<(Option<String>, String, Option<String>)>,
     engine: Engine,
     component: Component,
     status: CapsuleStatus,
@@ -314,6 +324,7 @@ struct ComponentState {
     hostcall: Option<BridgeHostcall>,
     capsule_id: String,
     principal_id: Option<String>,
+    launch: LaunchContext,
     limits: StoreLimits,
     fuel: u64,
     run_deadline: Duration,
@@ -684,6 +695,30 @@ impl ComponentProvider {
             .insert(capsule_id.clone(), principal_id);
     }
 
+    /// Runtime binds the admitted launch before the activation can start.
+    pub async fn set_launch_context(
+        &self,
+        id: &CapsuleId,
+        cid: Option<String>,
+        device: Option<String>,
+    ) -> Result<()> {
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        if instance.status != CapsuleStatus::Loading || instance.starting {
+            return Err(ElastosError::Compute(
+                "launch context is already in use".into(),
+            ));
+        }
+        instance.launch = LaunchContext {
+            cid,
+            session: id.0.clone(),
+            device,
+        };
+        Ok(())
+    }
+
     pub async fn clear_bridge_principal(&self, capsule_id: &CapsuleId) {
         self.bridge_principals.write().await.remove(capsule_id);
     }
@@ -948,6 +983,12 @@ impl ComponentProvider {
         self.instances.write().await.insert(
             id.clone(),
             ComponentActivation {
+                launch: LaunchContext {
+                    session: id.0.clone(),
+                    ..LaunchContext::default()
+                },
+                #[cfg(test)]
+                observed_context: None,
                 engine,
                 component,
                 status: CapsuleStatus::Loading,
@@ -1045,6 +1086,7 @@ impl ComponentProvider {
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
         let state = ComponentState {
+            launch: instance.launch.clone(),
             sealed: instance.sealed,
             grants: instance.grants.clone(),
             frames,
@@ -1062,6 +1104,14 @@ impl ComponentProvider {
             #[cfg(test)]
             host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
             ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
+        };
+        #[cfg(test)]
+        let state = {
+            let mut state = state;
+            let info = v2::elastos::bus::runtime::Host::info(&mut state);
+            let identity = v2::elastos::bus::identity::Host::context(&mut state);
+            instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
+            state
         };
         let (engine, component) = (instance.engine.clone(), instance.component.clone());
         let control = V2RunControl {
@@ -2585,6 +2635,10 @@ impl ComponentState {
         Self {
             sealed: false,
             hostcall,
+            launch: LaunchContext {
+                session: capsule_id.clone(),
+                ..LaunchContext::default()
+            },
             capsule_id,
             principal_id,
             limits: ComponentProvider::store_limits(),
@@ -3158,7 +3212,7 @@ impl v2::elastos::bus::runtime::Host for ComponentState {
         v2::elastos::bus::runtime::RuntimeInfo {
             abi: ELASTOS_BUS_V2_CONTRACT.into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
-            capsule_cid: None,
+            capsule_cid: self.launch.cid.clone(),
         }
     }
 }
@@ -3168,8 +3222,8 @@ impl v2::elastos::bus::identity::Host for ComponentState {
         v2::elastos::bus::identity::IdentityContext {
             principal: self.principal_id.clone(),
             capsule: self.capsule_id.clone(),
-            session: self.capsule_id.clone(),
-            device: None,
+            session: self.launch.session.clone(),
+            device: self.launch.device.clone(),
         }
     }
 }
@@ -3729,6 +3783,51 @@ mod tests {
         drop(instances);
         provider.stop(&handle).await.unwrap();
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn v2_launch_context_is_isolated_and_detects_a_copied_identity() {
+        for copy_identity in [false, true] {
+            let provider = ComponentProvider::new();
+            let bytes = v2_variant(&[]);
+            let first = load_v2_fixture(&provider, bytes.clone()).await;
+            let second = load_v2_fixture(&provider, bytes).await;
+            let device = Some("did:key:existing-device".to_string());
+            let mut expected = Vec::new();
+            for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
+                provider
+                    .set_bridge_principal(&handle.id, Some("same-owner".into()))
+                    .await;
+                provider
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .await
+                    .unwrap();
+                expected.push((Some(cid.to_string()), handle.id.0.clone(), device.clone()));
+            }
+            assert_ne!(first.id, second.id);
+            if copy_identity {
+                let mut entries = provider.instances.write().await;
+                let copied = entries[&first.id].launch.clone();
+                entries.get_mut(&second.id).unwrap().launch = copied;
+            }
+            provider.start(&first).await.unwrap();
+            provider.start(&second).await.unwrap();
+            let observed = {
+                let entries = provider.instances.read().await;
+                [&first, &second]
+                    .map(|handle| entries[&handle.id].observed_context.clone().unwrap())
+            };
+            // The same equality check rejects CID/session state copied from A to B.
+            let isolation = std::panic::catch_unwind(|| assert_eq!(observed.as_slice(), expected));
+            assert_eq!(isolation.is_err(), copy_identity);
+            assert_eq!(observed[0], expected[0]);
+            assert!(provider
+                .set_launch_context(&first.id, None, None)
+                .await
+                .is_err());
+            provider.stop(&first).await.unwrap();
+            provider.stop(&second).await.unwrap();
+        }
     }
 
     #[tokio::test]

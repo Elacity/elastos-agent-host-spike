@@ -295,6 +295,14 @@ struct AgentModelCeiling {
     key: AgentKey,
 }
 
+struct AdmittedComponentStart {
+    manifest: CapsuleManifest,
+    entrypoint: Vec<u8>,
+    model_admission: AgentModelCeiling,
+    live_run: Option<AgentLiveRun>,
+    cid: String,
+}
+
 /// The start/stop gate for one Runtime: the plane generation and one
 /// generation per agent. Off bumps a generation while it holds the mutex.
 ///
@@ -3998,12 +4006,19 @@ impl Runtime {
                     ))
                 })?;
         }
+        let cid = admission.bundle_cid().to_string();
         let (manifest, entrypoint) = admission.into_parts();
         self.run_signer(
             path,
             args,
             (Some(actor), None),
-            Some((manifest, entrypoint, model_admission, live_run)),
+            Some(AdmittedComponentStart {
+                manifest,
+                entrypoint,
+                model_admission,
+                live_run,
+                cid,
+            }),
             mode,
             (|_| {}, |_| {}),
         )
@@ -4019,12 +4034,7 @@ impl Runtime {
         path: &Path,
         args: Vec<String>,
         launch: (Option<BridgePrincipal>, Option<&str>),
-        admitted: Option<(
-            CapsuleManifest,
-            Vec<u8>,
-            AgentModelCeiling,
-            Option<AgentLiveRun>,
-        )>,
+        admitted: Option<AdmittedComponentStart>,
         mode: LaunchMode,
         walk_hooks: (
             impl FnOnce(&Path) + Send,
@@ -4042,14 +4052,21 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
-        let (manifest, walked, admitted_model, live_run) = match admitted {
-            Some((manifest, entrypoint, model_admission, live_run)) => (
+        let (manifest, walked, admitted_model, live_run, admitted_cid) = match admitted {
+            Some(AdmittedComponentStart {
+                manifest,
+                entrypoint,
+                model_admission,
+                live_run,
+                cid,
+            }) => (
                 Some(manifest),
                 Some(entrypoint),
                 Some(model_admission),
                 live_run,
+                Some(cid),
             ),
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         };
         let mut manifest: CapsuleManifest = match manifest {
             Some(manifest) => {
@@ -4239,6 +4256,14 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
+        if handle.manifest.is_component_capsule() {
+            self.bind_component_context(
+                &handle,
+                admitted_cid.or_else(|| folder_cid.map(|cid| cid.to_string())),
+                folder_data_dir.as_deref(),
+            )
+            .await?;
+        }
         self.start_loaded(
             provider,
             &mut handle,
@@ -4644,12 +4669,16 @@ impl Runtime {
         if resident(&starts) {
             return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
         }
+        let launch_cid = starts.cid().to_string();
         let (manifest, bytes) = starts.into_component();
         let loaded = match manifest.asks.is_empty() {
             true => component.load_admitted_sealed(bytes, manifest).await,
             false => component.load_admitted(bytes, manifest).await,
         };
         let mut handle = loaded.map_err(failed)?;
+        self.bind_component_context(&handle, Some(launch_cid), Some(data_dir))
+            .await
+            .map_err(failed)?;
         // The launch's content is the program's to read from before it
         // starts until the start is over, kept under the program's own
         // capsule id. "Over" is when the start returns, and also when it is
@@ -4901,6 +4930,37 @@ impl Runtime {
             model_token_ceiling,
             stop,
         }
+    }
+
+    /// Use the existing device identity; a launch creates no identity state.
+    async fn bind_component_context(
+        &self,
+        handle: &CapsuleHandle,
+        cid: Option<String>,
+        data_dir: Option<&Path>,
+    ) -> Result<()> {
+        let home = self
+            .instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|authority| authority.data_dir.clone());
+        let device = data_dir
+            .or(home.as_deref())
+            .map(crate::collaboration_profile_authority::load_existing_device_did)
+            .transpose()
+            .map_err(|err| ElastosError::Compute(err.to_string()))
+            .map(|device| device.flatten());
+        if let Some(component) = &self.component_provider {
+            if let Err(err) = match device {
+                Ok(device) => component.set_launch_context(&handle.id, cid, device).await,
+                Err(err) => Err(err),
+            } {
+                component.stop(handle).await?;
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// The end of every start, and the one place in this file that fills a

@@ -78,6 +78,7 @@ pub(crate) fn require_home_runtime(data_dir: &Path, sign_in_store: &Path) -> any
 #[derive(Debug)]
 pub(crate) struct AdmissionContext {
     actor: String,
+    bundle_cid: String,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
     /// Model-token ceiling from the signed manifest this launch walked.
@@ -90,6 +91,10 @@ impl AdmissionContext {
     /// authority: the seal is that only `admit_launch` builds this type.
     pub(crate) fn actor(&self) -> &str {
         &self.actor
+    }
+
+    pub(crate) fn bundle_cid(&self) -> &str {
+        &self.bundle_cid
     }
 
     /// The model-token ceiling recorded from the signed manifest.
@@ -115,6 +120,7 @@ impl AdmissionContext {
         );
         Self {
             actor: actor.to_string(),
+            bundle_cid: "test-cid".to_string(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
             entrypoint: Vec::new(),
             model_token_ceiling: 0,
@@ -252,6 +258,7 @@ pub(crate) fn admit_launch(
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         actor: agent_id.to_string(),
+        bundle_cid,
         manifest,
         entrypoint,
         model_token_ceiling,
