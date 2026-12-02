@@ -467,7 +467,7 @@ async fn publisher_trust_consumed_proof_stays_spent_after_write_failure_and_acro
         post(&app, "approve", Some(&owner.home_token), body.clone())
             .await
             .0,
-        StatusCode::FORBIDDEN
+        StatusCode::INTERNAL_SERVER_ERROR
     );
     std::fs::remove_file(dir.path().join("config.toml")).unwrap();
     assert_eq!(
@@ -562,7 +562,7 @@ async fn publisher_trust_config_writer_refuses_a_competing_process_lock() {
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(crate::config_file::update(dir.path(), |config| {
         config.insert("developer_mode".into(), true.into());
@@ -604,13 +604,17 @@ async fn publisher_trust_waiting_refuses_malformed_or_oversize_config() {
         &" ".repeat(crate::config_file::MAX_CONFIG_BYTES as usize + 1),
     ] {
         std::fs::write(dir.path().join("config.toml"), text).unwrap();
-        assert_eq!(
-            post(&app, "waiting", Some(&owner.home_token), json!({}))
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
+        let (status, response) = post(&app, "waiting", Some(&owner.home_token), json!({})).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response["error"], "Home could not read or save publisher approvals. Check config.toml and its lock, then try again.");
     }
+    std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+    assert_eq!(
+        post(&app, "waiting", Some(&owner.home_token), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -642,7 +646,7 @@ async fn publisher_trust_config_writer_respects_installed_writer() {
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::INTERNAL_SERVER_ERROR
     );
     assert!(!dir.path().join("config.toml").exists());
     drop(held);
@@ -695,7 +699,7 @@ async fn publisher_trust_saved_rows_require_matching_fingerprint_and_positive_ti
             post(&app, "waiting", Some(&owner.home_token), json!({}))
                 .await
                 .0,
-            StatusCode::FORBIDDEN
+            StatusCode::INTERNAL_SERVER_ERROR
         );
     }
     std::fs::write(dir.path().join("config.toml"), valid).unwrap();

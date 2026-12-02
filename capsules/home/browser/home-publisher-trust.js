@@ -19,6 +19,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
   let previousFocus = null;
   const message = (text) => { status.textContent = text; status.hidden = !text; };
   const hide = () => {
+    message("");
     panel.hidden = true;
     panel.setAttribute("aria-hidden", "true");
     if (previousFocus?.isConnected) previousFocus.focus();
@@ -82,6 +83,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     try {
       const data = await post("waiting", {});
       if (current !== generation || busy) return;
+      if (shown.startsWith("error:")) message("");
       const requests = data.requests || [];
       const trusted = data.trusted_publishers || [];
       const key = JSON.stringify([requests, trusted]);
@@ -133,7 +135,20 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       } else hide();
     } catch (error) {
       if (current === generation && (error.status === 401 || error.status === 403)) { stop(); return; }
-      if (current === generation && !panel.hidden) message(`${error.message || "Home is unavailable."} Home will try again.`);
+      if (current === generation) {
+        const detail = `${error.message || "Home is unavailable."} Home will try again.`;
+        const key = `error:${detail}`;
+        if (manage) manage.hidden = false;
+        if (!open && dismissed === key) return;
+        shown = key;
+        message(detail);
+        if (panel.hidden) {
+          previousFocus = document.activeElement;
+          panel.hidden = false;
+          panel.setAttribute("aria-hidden", "false");
+          dismiss.focus();
+        }
+      }
     }
   }
   manage?.addEventListener("click", () => { if (!busy) refresh(true); });

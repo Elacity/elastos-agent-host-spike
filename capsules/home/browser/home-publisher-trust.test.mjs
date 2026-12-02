@@ -150,3 +150,46 @@ test("cancel after closing saved approvals restores only the saved Undo control"
   assert.match(h.nodes.status.textContent, /cancelled/);
   h.prompt.stop();
 });
+
+for (const close of ["Close", "Escape"]) {
+  test(`${close} clears the result before a new request or an empty refresh`, async () => {
+    const h = harness(); h.prompt.start(); await settle();
+    h.buttons()[0].click(); await settle();
+    assert.match(h.nodes.status.textContent, /approved/);
+    if (close === "Close") h.nodes.dismiss.click();
+    else h.nodes.prompt.listeners.keydown({ key: "Escape" });
+    assert.equal(h.nodes.status.hidden, true);
+    assert.equal(h.nodes.status.textContent, "");
+    h.data({ requests: [], trusted_publishers: [] }); await h.prompt.refresh();
+    assert.equal(h.nodes.prompt.hidden, true);
+    h.data({ requests: [{ ...row, request_id: "request-2" }], trusted_publishers: [] });
+    await h.prompt.refresh();
+    assert.equal(h.nodes.prompt.hidden, false);
+    assert.equal(h.nodes.status.hidden, true);
+    assert.equal(h.nodes.status.textContent, "");
+    h.prompt.stop();
+  });
+}
+
+test("a config error reaches the Admin, keeps polling and recovers after repair", async () => {
+  const h = harness();
+  h.error(Object.assign(new Error("Check config.toml and its lock."), { status: 500 }));
+  h.prompt.start(); await settle();
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.match(h.nodes.status.textContent, /Check config.toml.*Home will try again/);
+  assert.deepEqual(h.cleared, []);
+  h.nodes.dismiss.click(); await h.schedules[0]();
+  assert.equal(h.nodes.prompt.hidden, true);
+  assert.deepEqual(h.cleared, []);
+  h.nodes.manage.click(); await settle();
+  // Explicit reopen retries, including a persistent error.
+  assert.equal(h.nodes.manage.hidden, false);
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.match(h.nodes.status.textContent, /Check config.toml/);
+  h.error(null); h.data({ requests: [row], trusted_publishers: [] });
+  await h.schedules[0]();
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.equal(h.nodes.status.textContent, "");
+  assert.equal(h.buttons()[0].textContent, "Trust publisher");
+  h.prompt.stop();
+});

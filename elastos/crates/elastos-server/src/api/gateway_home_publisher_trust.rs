@@ -4,12 +4,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const OPERATION: &str = "home.publisher-trust.approve";
 const TTL: u64 = 300;
 const CAPACITY: usize = 8;
-type Tables = HashMap<PathBuf, HashMap<String, PublisherRequest>>;
+type HomeTable = Arc<Mutex<HashMap<String, PublisherRequest>>>;
+type Tables = HashMap<PathBuf, HomeTable>;
 static TABLES: OnceLock<Mutex<Tables>> = OnceLock::new();
 #[derive(Clone, Serialize)]
 struct PublisherRequest {
@@ -49,12 +50,22 @@ pub(super) struct RevokeBody {
     did: String,
 }
 
-fn table() -> anyhow::Result<std::sync::MutexGuard<'static, Tables>> {
-    TABLES
+// The registry lock only selects a Home. Each Home owns its decision ordering.
+fn table(data_dir: &Path) -> anyhow::Result<HomeTable> {
+    let mut tables = TABLES
         .get_or_init(Default::default)
         .lock()
-        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))
+        .map_err(|_| anyhow::anyhow!("publisher registry lock unavailable"))?;
+    Ok(tables.entry(data_dir.to_path_buf()).or_default().clone())
 }
+#[derive(Debug)]
+struct ConfigFailure;
+impl std::fmt::Display for ConfigFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Home could not read or save publisher approvals. Check config.toml and its lock, then try again.")
+    }
+}
+impl std::error::Error for ConfigFailure {}
 fn fingerprint(did: &str) -> anyhow::Result<String> {
     let key = crate::crypto::decode_did_key(did)?;
     let text = hex::encode(&Sha256::digest(key.as_bytes())[..8]);
@@ -79,7 +90,11 @@ fn reply(result: anyhow::Result<serde_json::Value>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
-            StatusCode::FORBIDDEN,
+            if error.is::<ConfigFailure>() {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::FORBIDDEN
+            },
             Json(json!({"error": error.to_string()})),
         )
             .into_response(),
@@ -107,8 +122,10 @@ pub(super) async fn request(
                 && !input.app_name.chars().any(char::is_control),
             "invalid publisher app name"
         );
-        let mut tables = table()?;
-        let records = tables.entry(state.data_dir).or_default();
+        let home = table(&state.data_dir)?;
+        let mut records = home
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
         records.retain(|_, record| record.expires_at > now_ts());
         anyhow::ensure!(records.len() < CAPACITY, "publisher request capacity");
         let record = PublisherRequest {
@@ -129,16 +146,14 @@ pub(super) async fn request(
 pub(super) async fn waiting(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     blocking(move || {
         gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
-        let tables = table()?;
-        let requests: Vec<_> = tables
-            .get(&state.data_dir)
-            .into_iter()
-            .flat_map(|records| records.values())
+        let home = table(&state.data_dir)?;
+        let records = home.lock().map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+        let requests: Vec<_> = records.values()
             .filter(|record| record.expires_at > now_ts() && record.state == "waiting")
             .cloned()
             .collect();
-        drop(tables);
-        let config = read_config(&state.data_dir)?;
+        drop(records);
+        let config = read_config(&state.data_dir).map_err(|e| e.context(ConfigFailure))?;
         Ok(
             json!({"requests": requests, "trusted_publishers": config.get("trusted_publishers").cloned().unwrap_or_else(|| toml::Value::Array(vec![]))}),
         )
@@ -152,10 +167,9 @@ pub(super) async fn claim(
     blocking(move || {
         request_origin(&headers)?;
         let hash = secret_hash(&input.requester_secret)?;
-        let tables = table()?;
-        let record = tables
-            .get(&state.data_dir)
-            .and_then(|records| records.get(&input.request_id))
+        let home = table(&state.data_dir)?;
+        let records = home.lock().map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+        let record = records.get(&input.request_id)
             .ok_or_else(|| anyhow::anyhow!("publisher request unavailable"))?;
         anyhow::ensure!(
             record.secret_hash == hash && record.expires_at > now_ts(),
@@ -181,10 +195,12 @@ fn approve_request(
     let context = gateway_home_cli_mint::home_admin_context(data_dir, headers)?;
     let launch = gateway_home_token::require_home_launch_grant(data_dir, headers, HOME_CAPSULE_ID)?;
     require_hosted_step_up_launch(&context, &launch)?;
-    let mut tables = table()?;
-    let record = tables
-        .get_mut(data_dir)
-        .and_then(|records| records.get_mut(&input.request_id))
+    let home = table(data_dir)?;
+    let mut records = home
+        .lock()
+        .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+    let record = records
+        .get_mut(&input.request_id)
         .ok_or_else(|| anyhow::anyhow!("publisher request unavailable"))?;
     anyhow::ensure!(
         record.expires_at > now_ts() && record.state == "waiting",
@@ -212,10 +228,12 @@ pub(super) async fn cancel(
 ) -> Response {
     blocking(move || {
         gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
-        let mut tables = table()?;
-        let record = tables
-            .get_mut(&state.data_dir)
-            .and_then(|records| records.get_mut(&input.request_id))
+        let home = table(&state.data_dir)?;
+        let mut records = home
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+        let record = records
+            .get_mut(&input.request_id)
             .ok_or_else(|| anyhow::anyhow!("publisher request unavailable"))?;
         anyhow::ensure!(
             record.expires_at > now_ts() && record.state == "waiting",
@@ -233,15 +251,16 @@ pub(super) async fn revoke(
 ) -> Response {
     blocking(move || {
         gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
-        let mut tables = table()?;
+        let home = table(&state.data_dir)?;
+        let mut records = home
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
         write_trust(&state.data_dir, &input.did, false)?;
-        if let Some(records) = tables.get_mut(&state.data_dir) {
-            for record in records
-                .values_mut()
-                .filter(|record| record.did == input.did)
-            {
-                record.state = "cancelled".into();
-            }
+        for record in records
+            .values_mut()
+            .filter(|record| record.did == input.did)
+        {
+            record.state = "cancelled".into();
         }
         Ok(json!({"revoked": input.did}))
     })
@@ -309,15 +328,42 @@ fn write_trust(data_dir: &Path, did: &str, approve: bool) -> anyhow::Result<()> 
         }
         Ok(())
     })
+    .map_err(|e| e.context(ConfigFailure))
 }
 
 #[cfg(test)]
 pub(super) fn expire_for_test(data_dir: &Path, request_id: &str) {
-    table()
+    table(data_dir)
         .unwrap()
-        .get_mut(data_dir)
+        .lock()
         .unwrap()
         .get_mut(request_id)
         .unwrap()
         .expires_at = now_ts() - 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publisher_trust_registry_releases_global_lock_before_home_work() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let home = table(first.path()).unwrap();
+        let held = home.lock().unwrap();
+        // Another Home can enter while this Home consumes a proof or writes disk.
+        let (send, receive) = std::sync::mpsc::channel();
+        let other_path = second.path().to_path_buf();
+        let worker = std::thread::spawn(move || send.send(table(&other_path)).unwrap());
+        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        let other = result
+            .expect("Home work must leave the registry available")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&home, &other));
+        assert!(other.try_lock().is_ok());
+        assert!(Arc::ptr_eq(&home, &table(first.path()).unwrap()));
+    }
 }

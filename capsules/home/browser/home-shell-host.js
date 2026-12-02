@@ -19,7 +19,7 @@ import {
   fetchJson,
   createHomeBackgroundImageReader,
   targetById,
-} from "./shell-core.js?v=home-publisher-trust-r2";
+} from "./shell-core.js?v=home-publisher-trust-r3";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -31,11 +31,11 @@ import {
   showHomeUnlock,
   signOutHome,
   startHomeCliMintWatch,
-} from "./shell-auth.js?v=home-publisher-trust-r2";
+} from "./shell-auth.js?v=home-publisher-trust-r3";
 import {
   handleHomeWalletConnectorEffect,
   WALLET_CONNECTOR_EFFECT_TYPE,
-} from "./home-wallet-connector-host.js?v=home-publisher-trust-r2";
+} from "./home-wallet-connector-host.js?v=home-publisher-trust-r3";
 import {
   createHomeClipboardFrameState,
   createHomeClipboardHost,
