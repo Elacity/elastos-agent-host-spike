@@ -64,6 +64,16 @@ impl ProviderBridge {
         Err(refuse_checked(binary_path))
     }
 
+    pub async fn spawn_path_allow(
+        _component_key: &str,
+        _authority: &ProviderAuthority,
+        binary_path: &CheckedExecutable,
+        _data_dir: &Path,
+        _config: ProviderConfig,
+    ) -> Result<Confined, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
     /// A test transport still has no provider execution path on Windows.
     pub fn from_io(
         _reader: impl tokio::io::AsyncBufRead + Unpin + Send + 'static,

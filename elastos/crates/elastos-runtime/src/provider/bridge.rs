@@ -1832,7 +1832,9 @@ impl ProviderBridge {
         // A symlinked data directory is the real directory it names. The fence
         // and the helper both use that directory, so a read matches the grant.
         let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
-        config.base_path = data_dir.to_string_lossy().into_owned();
+        if component_key != "elastos-component-worker" {
+            config.base_path = data_dir.to_string_lossy().into_owned();
+        }
         if component_key == "chain-provider" {
             Self::ensure_chain_provider_root(data_dir)?;
             // Closed list from this process. The helper applies it in Init.
@@ -1861,7 +1863,26 @@ impl ProviderBridge {
                 bridge.resolv_opened.get().copied(),
             ));
         }
-        bridge.init_provider(config, INIT_TIMEOUT).await?;
+        if component_key == "elastos-component-worker" {
+            let ready = tokio::time::timeout(INIT_TIMEOUT, async {
+                use tokio::io::AsyncReadExt;
+                let mut io = bridge.io.lock().await;
+                io.writer
+                    .write_all(b"{\"op\":\"launch_verified\"}\n")
+                    .await?;
+                io.writer.flush().await?;
+                let mut reply = [0; 15];
+                io.reader.read_exact(&mut reply).await?;
+                Ok::<_, std::io::Error>(reply == *b"{\"ready\":true}\n")
+            })
+            .await;
+            if !matches!(ready, Ok(Ok(true))) {
+                bridge.shutdown().await?;
+                return Err(BridgeError::InitFailed("worker Ready was refused".into()));
+            }
+        } else {
+            bridge.init_provider(config, INIT_TIMEOUT).await?;
+        }
         Ok(Confined {
             bridge: Arc::new(bridge),
         })
@@ -3508,16 +3529,41 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_for_file(path: &std::path::Path) {
-        // Generous real-time budget: the marker is written by a freshly
-        // spawned child process, which can be slow under machine load.
-        for _ in 0..250 {
+    async fn wait_for_file(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
             if path.is_file() {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            // Let the launch task progress beyond its first poll. Keep a task
+            // runnable: a Tokio sleep would let a paused clock auto-advance
+            // through the provider's Init timeout before its marker appears.
+            tokio::task::yield_now().await;
+            std::thread::sleep(
+                std::time::Duration::from_millis(20)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            );
         }
         panic!("expected test provider marker {} to exist", path.display());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn marker_wait_polls_writer_without_advancing_paused_time() {
+        let temp = TempDir::new().unwrap();
+        let marker = temp.path().join("delayed.marker");
+        let writer_marker = marker.clone();
+        let writer = tokio::spawn(async move {
+            // The marker needs multiple polls, as an async launch could.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            std::fs::write(writer_marker, b"ready").unwrap();
+        });
+        let paused = tokio::time::Instant::now();
+        tokio::task::yield_now().await;
+        wait_for_file(&marker).await;
+        writer.await.unwrap();
+        assert_eq!(tokio::time::Instant::now(), paused);
     }
 
     #[cfg(target_os = "macos")]
@@ -4461,8 +4507,8 @@ mod tests {
             .await
         });
         tokio::task::yield_now().await;
-        wait_for_file(&provider_pid_path);
-        wait_for_file(&grandchild_pid_path);
+        wait_for_file(&provider_pid_path).await;
+        wait_for_file(&grandchild_pid_path).await;
         let provider_pid = read_pid_when_written(&provider_pid_path);
         let grandchild_pid = read_pid_when_written(&grandchild_pid_path);
         assert_ne!(provider_pid, grandchild_pid);
@@ -4656,12 +4702,8 @@ mod tests {
                     if attempts >= 40 {
                         return Err(BridgeError::Spawn(error));
                     }
-                    // Blocking sleep on purpose: the spawn syscall fails
-                    // synchronously on the first poll, so the whole retry
-                    // loop resolves within a single poll and stays correct
-                    // under start_paused tests, where an async sleep could
-                    // never fire while the test body blocks the runtime
-                    // thread in wait_for_file.
+                    // Use real time for ETXTBSY retries. A Tokio sleep can
+                    // auto-advance a paused test clock through Init's deadline.
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 result => return result,
@@ -5382,7 +5424,7 @@ int main(void) {
             .await
         });
         tokio::task::yield_now().await;
-        wait_for_file(&pid_path);
+        wait_for_file(&pid_path).await;
         // Fire the init timeout deterministically, then resume real time so
         // the settle stages race real child events (SIGKILL + reap) instead
         // of the auto-advancing paused clock.

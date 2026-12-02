@@ -359,6 +359,7 @@ fn launch(
     };
     let stderr_fd = stderr_null.as_raw_fd();
     let armed_grandchild = armed_grandchild_bytes();
+    let expected_parent = unsafe { libc::getpid() };
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let error = std::io::Error::last_os_error();
@@ -377,6 +378,22 @@ fn launch(
                 libc::close(pipe[0]);
             }
             write_record_and_exit(pipe[1], &error_record(GROUP_TAG, errno));
+        }
+        if prepared.worker {
+            let core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0
+                || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
+                || unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0
+                || unsafe { libc::getppid() } != expected_parent
+            {
+                write_record_and_exit(
+                    pipe[1],
+                    &error_record(GROUP_TAG, unsafe { *libc::__errno_location() }),
+                );
+            }
         }
         spawn_armed_grandchild(&armed_grandchild);
 

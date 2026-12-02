@@ -20,7 +20,7 @@ const NUMBERS: &str = concat!(
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
     "renameat:-:38 renameat2:316:276 rmdir:84:- rseq:334:293 rt_sigaction:13:134 socketpair:53:199 statx:332:291 ",
     "sysinfo:99:179 uname:63:160 unlink:87:- unlinkat:263:35 write:1:64 writev:20:66 ",
-    "clone:56:220 clone3:435:435 ",
+    "clone:56:220 clone3:435:435 prctl:157:167 getcwd:79:17 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
     "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
@@ -93,7 +93,9 @@ pub(super) fn program(
     ) {
         code.extend(musl_open_rule(arch));
     }
-    if matches!(provider, RuntimeProviderId::Model) {
+    if matches!(provider, RuntimeProviderId::Worker) {
+        code.extend(worker_argument_rules(arch));
+    } else if matches!(provider, RuntimeProviderId::Model) {
         code.extend(measured_argument_rules(arch));
     } else if matches!(provider, RuntimeProviderId::Chain) {
         code.extend(chain_argument_rules(arch));
@@ -108,6 +110,40 @@ pub(super) fn program(
         }
         code.push(stmt(6, DENY));
     }
+    code
+}
+
+// Worker-only argument rules: full-width prctl fields, thread-only clone.
+// The flag mask covers glibc threads and musl threads with CLONE_DETACHED.
+fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
+    let nr = |name| number(name, arch).expect("worker syscall number");
+    let mut code = vec![jump(0x15, nr("clone3"), 0, 1), stmt(6, 0x0005_0026)];
+    code.extend([
+        jump(0x15, nr("clone"), 0, 9),
+        stmt(0x20, 20),
+        jump(0x15, 0, 0, 6),
+        stmt(0x20, 16),
+        jump(0x45, 0x10000, 0, 4),
+        stmt(0x54, !0x007d_0f00),
+        jump(0x15, 0, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+        stmt(6, DENY),
+    ]);
+    code.extend_from_slice(&measured_argument_rules(arch)[22..33]);
+    code.extend_from_slice(&measured_argument_rules(arch)[33..42]);
+    let mut prctl = Vec::new();
+    for word in 0..10 {
+        prctl.extend([
+            stmt(0x20, 16 + word * 4),
+            jump(0x15, if word == 0 { 4 } else { 0 }, 1, 0),
+            stmt(6, DENY),
+        ]);
+    }
+    prctl.push(stmt(6, ALLOW));
+    code.push(jump(0x15, nr("prctl"), 0, prctl.len() as u32));
+    code.extend(prctl);
+    code.push(stmt(6, DENY));
     code
 }
 
@@ -378,6 +414,53 @@ mod tests {
                 let want = if allow { super::ALLOW } else { super::DENY };
                 assert_eq!(got, want, "{arch:?} {label} returned {got:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn provider_worker_filter_preserves_death_and_thread_boundaries() {
+        use super::super::rights::admit_runtime_grant;
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let rights = admit_runtime_grant(RuntimeProviderId::Worker);
+            assert!(rights.rows().is_empty());
+            let code = program(RuntimeProviderId::Worker, &rights, arch);
+            assert!(code.len() <= 256, "{} instructions", code.len());
+            let check = |name, args| interpret(&code, number(name, arch).unwrap(), args, audit);
+            assert_eq!(check("prctl", [4, 0, 0, 0, 0, 0]), ALLOW);
+            for args in [[1, 0, 0, 0, 0, 0], [4, 1, 0, 0, 0, 0], [4 | (1 << 32), 0, 0, 0, 0, 0], [4, 1 << 32, 0, 0, 0, 0]] {
+                assert_eq!(check("prctl", args), DENY);
+            }
+            for index in 2..5 {
+                for value in [1, 1 << 32] {
+                    let mut args = [4, 0, 0, 0, 0, 0]; args[index] = value;
+                    assert_eq!(check("prctl", args), DENY);
+                }
+            }
+            assert_eq!(check("clone", [0x003d0f00, 0, 0, 0, 0, 0]), ALLOW);
+            assert_eq!(check("clone", [0x007d0f00, 0, 0, 0, 0, 0]), ALLOW);
+            for flags in [0, 17, 0x4111, 0x003d0f00 | (1 << 32), 0x003d0f00 | 0x800000] {
+                assert_eq!(check("clone", [flags, 0, 0, 0, 0, 0]), DENY);
+            }
+            assert_eq!(check("clone3", [0; 6]), 0x0005_0026);
+            // Real socket arguments, including the native worker plant's
+            // AF_INET/SOCK_STREAM call. Worker rules end in EACCES for every
+            // family rather than inheriting the model's AF_UNIX allowance.
+            for (label, args) in [
+                ("unix stream", [1, 1, 0, 0, 0, 0]),
+                ("inet stream", [2, 1, 0, 0, 0, 0]),
+                ("inet6 stream", [10, 1, 0, 0, 0, 0]),
+                ("inet datagram", [2, 2, 0, 0, 0, 0]),
+            ] {
+                assert_eq!(check("socket", args), DENY, "{arch:?} socket {label}");
+            }
+            for name in ["socket", "socketpair", "kill", "waitid"] {
+                assert_eq!(check(name, [0; 6]), DENY, "{name}");
+            }
+            let forbidden: &[u32] = match arch {
+                AuditArch::X86_64 => &[57, 58, 101, 310], // fork, vfork, ptrace, process_vm_readv
+                AuditArch::Aarch64 => &[117, 270], // ptrace, process_vm_readv
+            };
+            for nr in forbidden { assert_eq!(interpret(&code, *nr, [0; 6], audit), DENY); }
         }
     }
 

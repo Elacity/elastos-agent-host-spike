@@ -46,7 +46,8 @@ pub(super) fn declared_linux_names(
         .chain(provider.measured_syscalls().split_whitespace())
         .collect();
     match provider {
-        RuntimeProviderId::Did
+        RuntimeProviderId::Worker
+        | RuntimeProviderId::Did
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object
         | RuntimeProviderId::Chain => {}
@@ -171,7 +172,7 @@ mod tests {
     ];
 
     fn slug(provider: RuntimeProviderId) -> &'static str {
-        match provider { RuntimeProviderId::Did => "did", RuntimeProviderId::Wallet => "wallet", RuntimeProviderId::Model => "model", RuntimeProviderId::Localhost => "localhost", RuntimeProviderId::Object => "object", RuntimeProviderId::Chain => "chain" }
+        match provider { RuntimeProviderId::Did => "did", RuntimeProviderId::Wallet => "wallet", RuntimeProviderId::Model => "model", RuntimeProviderId::Localhost => "localhost", RuntimeProviderId::Object => "object", RuntimeProviderId::Chain => "chain", RuntimeProviderId::Worker => "worker" }
     }
     fn same_arch(left: AuditArch, right: AuditArch) -> bool {
         matches!((left, right), (AuditArch::X86_64, AuditArch::X86_64) | (AuditArch::Aarch64, AuditArch::Aarch64))

@@ -1549,6 +1549,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-component-worker"
+version = "2.0.1"
+dependencies = [
+ "elastos-runtime",
+ "hex",
+ "libc",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "elastos-compute"
 version = "2.0.1"
 dependencies = [

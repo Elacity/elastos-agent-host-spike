@@ -89,6 +89,7 @@ struct PathAttr {
 }
 
 pub(super) struct Prepared {
+    pub(super) worker: bool,
     plan: landlock_plan::Plan,
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
@@ -165,7 +166,12 @@ fn assemble(
     ))?;
     let mut fds: Vec<i32> = plan.held.iter().flatten().map(AsRawFd::as_raw_fd).collect();
     fds.sort_unstable();
-    Ok(Prepared { plan, filters, fds })
+    Ok(Prepared {
+        plan,
+        filters,
+        fds,
+        worker: matches!(provider, RuntimeProviderId::Worker),
+    })
 }
 
 pub(super) fn prepare(

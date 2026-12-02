@@ -1018,7 +1018,7 @@ pub(super) fn build_path_allow_plan(
             root_ino.push(root.ino);
         }
     }
-    if admitted.admits("bound-executable") {
+    if admitted.admits("bound-executable") || matches!(provider, RuntimeProviderId::Worker) {
         if !executable.is_absolute() {
             return Err(
                 "provider start is refused: the provider executable path is not absolute"
@@ -1207,6 +1207,7 @@ mod tests {
             Localhost => "LOCALHOST_PROVIDER",
             Object => "OBJECT_PROVIDER",
             Chain => "CHAIN_PROVIDER",
+            Worker => "COMPONENT_WORKER",
         };
         if users.contains(name) {
             result.extend(paths(lab_section(
@@ -1329,6 +1330,7 @@ mod tests {
                 Localhost => "localhost-provider",
                 Object => "object-provider",
                 Chain => "chain-provider",
+                Worker => "elastos-component-worker",
             };
             let fixture = format!(
                 "{}/../../../capsules/{name}/tests/fixtures/confine/declared-rights.json",

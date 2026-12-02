@@ -137,7 +137,9 @@ pub(crate) fn admit_path_allow(
         authority,
         rights_table::RIGHTS,
     )?;
-    require_grant(&admitted)?;
+    if !matches!(provider, RuntimeProviderId::Worker) {
+        require_grant(&admitted)?;
+    }
     Ok((provider, admitted))
 }
 
@@ -197,7 +199,7 @@ fn start_path_allow_os(
                 executable,
                 Some(stdio.stdin),
                 Some(stdio.stdout),
-                Some(&env),
+                (!matches!(provider, RuntimeProviderId::Worker)).then_some(env.as_c_str()),
             )
         })
         .map_err(|error| match error {
@@ -222,7 +224,14 @@ fn start_path_allow_os(
             executable.path(),
             5,
         )?;
-        launch_macos_path_allow(&confinement, &plan, executable, data_dir, stdio)
+        launch_macos_path_allow(
+            &confinement,
+            &plan,
+            executable,
+            data_dir,
+            stdio,
+            matches!(provider, RuntimeProviderId::Worker),
+        )
     }
     #[cfg(any(
         elastos_unsupported_os_check,
@@ -281,6 +290,7 @@ fn launch_macos_path_allow(
     executable: &super::CheckedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
+    worker: bool,
 ) -> Result<Launched, String> {
     let prepared = executable.verify_at_spawn()?;
     let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| {
@@ -324,7 +334,7 @@ fn launch_macos_path_allow(
         &confinement.seatbelt,
         &binary,
         &bound,
-        Some(data_dir),
+        (!worker).then_some(data_dir),
     )?;
     // localhost stats the working directory before it reads init. That directory
     // is the data directory. Localhost and object have a `file-read-metadata`
@@ -332,8 +342,8 @@ fn launch_macos_path_allow(
     // Chain has no metadata literal. `current_dir` adds no Seatbelt rule, and
     // this launch does not re-stat the directory: a same-user swap of it is
     // the root gap above, not a second grant.
-    command.current_dir(data_dir);
-    macos_launch(command, stdio, prepared, omitted_libraries)
+    command.current_dir(if worker { Path::new("/") } else { data_dir });
+    macos_launch(command, stdio, prepared, omitted_libraries, worker)
 }
 
 fn require_grant(admitted: &AdmittedRights) -> Result<(), String> {
@@ -464,7 +474,7 @@ fn macos_start(
         parent,
         &storage,
     )?;
-    macos_launch(command, stdio, prepared, Vec::new())
+    macos_launch(command, stdio, prepared, Vec::new(), false)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -473,6 +483,7 @@ fn macos_launch(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
     omitted_libraries: Vec<String>,
+    worker: bool,
 ) -> Result<Launched, String> {
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
@@ -508,6 +519,13 @@ fn macos_launch(
     // other open descriptor close-on-exec before sandbox-exec starts.
     unsafe {
         command.pre_exec(move || {
+            let core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if worker && libc::setrlimit(libc::RLIMIT_CORE, &core) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             for fd in 3..max_fd {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) != 0 {
@@ -548,7 +566,7 @@ pub(super) fn launch_test_provider_group(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
 ) -> Result<Launched, String> {
-    macos_launch(command, stdio, prepared, Vec::new())
+    macos_launch(command, stdio, prepared, Vec::new(), false)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -2239,6 +2257,7 @@ fn main() {
             &super::super::CheckedExecutable::for_test(&binary),
             &data,
             stdio,
+            false,
         );
         unsafe {
             libc::close(child_in);
@@ -2437,3 +2456,17 @@ fn main() {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[path = "worker_tests.rs"]
+mod worker_tests;

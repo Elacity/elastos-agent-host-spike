@@ -1,0 +1,227 @@
+use super::*;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+
+fn authority() -> ProviderAuthority {
+    serde_json::from_value(serde_json::json!({
+        "reason":"isolated worker fixture", "capabilities":[], "audit_events":[], "rights":[]
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd() {
+    const ISOLATED: &str = "ELASTOS_WORKER_PLANT_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        // The plant deliberately opens non-CLOEXEC descriptors. Give it its
+        // own process so parallel provider launches cannot inherit those
+        // descriptors, including the write ends that keep pipes alive.
+        let test = concat!(
+            "provider::os_entry::worker_tests::",
+            "provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd"
+        );
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "isolated worker plant: {}\n{}\n{}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("home");
+    std::fs::create_dir_all(data.join("identity")).unwrap();
+    std::fs::create_dir_all(data.join("Apps/other")).unwrap();
+    let key = data.join("identity/device.key");
+    let foreign = data.join("Apps/other/private.txt");
+    std::fs::write(&key, b"disposable-key-plant").unwrap();
+    std::fs::write(&foreign, b"foreign-app-plant").unwrap();
+    assert!(std::fs::read(&key).is_ok());
+    assert!(std::fs::read(&foreign).is_ok());
+    #[cfg(target_os = "macos")]
+    let (tcp_listener, _unix_listener, unix_path) = {
+        let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let path = temp.path().join("network.sock");
+        let unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Keep both endpoints listening until the confined probe has finished.
+        (tcp, unix, path)
+    };
+    let source = temp.path().join("worker.c");
+    let binary = temp.path().join("worker");
+    let program = r#"
+#include <unistd.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/ptrace.h>
+#include <sys/mman.h>
+#include <pthread.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#else
+#include <netinet/in.h>
+#include <sys/un.h>
+#endif
+extern char **environ;
+static void *thread(void *arg) { return arg; }
+int main(int argc, char **argv) {
+    char release;
+    if (read(0, &release, 1) != 1) return 90;
+    int key = open(KEY, O_RDONLY), other = open(OTHER, O_RDONLY);
+    int fds = 0;
+    struct stat st;
+    for (int i = 3; i < 1024; i++) if (fstat(i, &st) == 0) fds++;
+    struct rlimit core;
+    int limited = getrlimit(RLIMIT_CORE, &core) == 0 && core.rlim_cur == 0 && core.rlim_max == 0;
+    char cwd[1024];
+    int root = getcwd(cwd, sizeof(cwd)) && cwd[0] == '/' && cwd[1] == 0;
+#ifdef __linux__
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    int no_network = sock < 0;
+    int protected = prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0;
+    int keep_death = prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == -1;
+    int keep_dump = prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == -1;
+    int jitflags = MAP_PRIVATE | MAP_ANONYMOUS;
+#else
+    // On macOS 26 Seatbelt does not refuse socket creation, even with
+    // (deny system-socket). Field 8 proves connect/bind/listen refusal instead.
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    int local = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_in remote = {0}, address = {0};
+    remote.sin_len = sizeof(remote);
+    remote.sin_family = AF_INET;
+    remote.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    remote.sin_port = htons(TCP_PORT);
+    address.sin_len = sizeof(address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct sockaddr_un endpoint = {0};
+    endpoint.sun_len = sizeof(endpoint);
+    endpoint.sun_family = AF_UNIX;
+    int path_fits = snprintf(endpoint.sun_path, sizeof(endpoint.sun_path), "%s", UNIX_PATH)
+        < sizeof(endpoint.sun_path);
+    int connected = connect(tcp, (struct sockaddr *)&remote, sizeof(remote));
+    int bound = bind(server, (struct sockaddr *)&address, sizeof(address));
+    int listened = listen(server, 1);
+    int local_connected = connect(local, (struct sockaddr *)&endpoint, sizeof(endpoint));
+    int no_network = tcp >= 0 && server >= 0 && local >= 0 && path_fits
+        && connected == -1 && bound == -1 && listened == -1 && local_connected == -1;
+    close(tcp); close(server); close(local);
+    int protected = ptrace(PT_DENY_ATTACH, 0, 0, 0) == 0;
+    int keep_death = 1, keep_dump = 1;
+    int jitflags = MAP_PRIVATE | MAP_ANON | MAP_JIT;
+#endif
+    void *jit = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, jitflags, -1, 0);
+    pthread_t tid; void *answer = 0;
+    int threads = pthread_create(&tid, 0, thread, (void *)7) == 0 && pthread_join(tid, &answer) == 0 && answer == (void *)7;
+    printf("%d %d %d %d %d %d %d %d %d %d %d %d %d\n", key < 0, other < 0,
+        fds == 0, environ[0] == 0, argc == 1 && argv[1] == 0, limited, root,
+        no_network, protected, keep_death, keep_dump, jit != MAP_FAILED, threads);
+    return 0;
+}
+"#;
+    let program = program
+        .replace("KEY", &serde_json::to_string(&key).unwrap())
+        .replace("OTHER", &serde_json::to_string(&foreign).unwrap());
+    #[cfg(target_os = "macos")]
+    let program = program
+        .replace(
+            "TCP_PORT",
+            &tcp_listener.local_addr().unwrap().port().to_string(),
+        )
+        .replace("UNIX_PATH", &serde_json::to_string(&unix_path).unwrap());
+    std::fs::write(&source, program).unwrap();
+    let compiled = std::process::Command::new("cc")
+        .args(["-Wall", "-Werror", "-pthread", "-o"])
+        .arg(&binary)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let checked = super::super::CheckedExecutable::for_test(&binary);
+    let (id, rights) = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+    assert!(rights.rows().is_empty());
+    let (profile, plan) =
+        super::super::path_allow::render_with_plan(id, &rights, &data, &binary, 5).unwrap();
+    assert!(profile.metadata.is_empty());
+    assert!(plan.root_dev.is_empty());
+    assert!(!profile.seatbelt.contains("process-fork"));
+    assert!(!profile.seatbelt.contains(data.to_str().unwrap()));
+    // Deliberately leave a non-CLOEXEC Home key descriptor open during launch.
+    let fd = unsafe {
+        libc::open(
+            std::ffi::CString::new(key.to_str().unwrap())
+                .unwrap()
+                .as_ptr(),
+            libc::O_RDONLY,
+        )
+    };
+    assert!(fd >= 3);
+    let _key_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let pipes = || {
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    };
+    let (input, writer) = pipes();
+    let (reader, output) = pipes();
+    let launched = start_path_allow(
+        "elastos-component-worker",
+        &authority(),
+        &checked,
+        &data,
+        ChildStdio {
+            stdin: input.as_raw_fd(),
+            stdout: output.as_raw_fd(),
+            to_child: writer,
+            from_child: reader,
+        },
+    )
+    .unwrap();
+    drop((input, output));
+    let child = elastos_provider_fence::process_group::ForkChild::start(launched.pid).unwrap();
+    let mut writer = std::fs::File::from(launched.to_child);
+    writer.write_all(b"V").unwrap();
+    drop(writer);
+    let mut reader = std::fs::File::from(launched.from_child);
+    let mut report = String::new();
+    // Bounded native-probe read; settle the process before asserting its report.
+    let mut poll = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let readable = unsafe { libc::poll(&mut poll, 1, 5000) };
+    if readable == 1 {
+        Read::by_ref(&mut reader)
+            .take(4096)
+            .read_to_string(&mut report)
+            .unwrap();
+    }
+    child.force_kill();
+    assert_eq!(readable, 1, "worker report timed out");
+    assert_eq!(report.trim(), "1 1 1 1 1 1 1 1 1 1 1 1 1", "{report}");
+}
+
+#[test]
+fn provider_worker_refuses_application_rights() {
+    let mut declared = authority();
+    declared.rights = serde_json::from_value(serde_json::json!([{
+        "id":"storage", "rules":["(allow file-read* (subpath \"/\"))"]
+    }]))
+    .unwrap();
+    assert!(admit_path_allow("elastos-component-worker", &declared).is_err());
+}

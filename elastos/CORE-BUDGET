@@ -75,4 +75,5 @@
 # -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
 # against its baseline. Round 5 changes server policy and tests only.
 # -98: host process ownership, group signals and reaping move to the non-core elastos-provider-fence crate (rounds 1-6). Measured 1 Dec 2026 after merging main.
-13514
+# +118: S1 admits a zero-application-rights worker, sets launch isolation, and checks worker-only syscall arguments and Ready before provider Init.
+13632

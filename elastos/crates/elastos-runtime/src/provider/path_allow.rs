@@ -74,7 +74,10 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> 
             .collect(),
         RuntimeProviderId::Object => OBJECT_ROOTS.to_vec(),
         RuntimeProviderId::Chain => CHAIN_ROOTS.iter().map(|name| (*name, *name)).collect(),
-        RuntimeProviderId::Did | RuntimeProviderId::Wallet | RuntimeProviderId::Model => Vec::new(),
+        RuntimeProviderId::Did
+        | RuntimeProviderId::Wallet
+        | RuntimeProviderId::Model
+        | RuntimeProviderId::Worker => Vec::new(),
     }
 }
 
@@ -280,7 +283,8 @@ pub(super) fn render_with_plan(
     landlock_abi: u32,
 ) -> Result<(HelperConfinement, super::landlock_plan::Plan), String> {
     let storage = admitted.admits("storage");
-    let executable_right = admitted.admits("bound-executable");
+    let executable_right =
+        admitted.admits("bound-executable") || matches!(provider, RuntimeProviderId::Worker);
     let mut roots = if storage {
         resolve_roots(provider, data_dir)?
     } else {
@@ -320,6 +324,12 @@ pub(super) fn render_with_plan(
         storage,
         executable_right,
     )?;
+    if matches!(provider, RuntimeProviderId::Worker) {
+        // Keep system-socket denied as defence in depth for the Worker.
+        // macOS 26 still permits socket creation; the native row proves
+        // connect/bind/listen refusal through network* instead.
+        seatbelt.push_str("(allow dynamic-code-generation)\n(deny system-socket)\n");
+    }
     if storage && matches!(provider, RuntimeProviderId::Localhost) {
         // After the ElastOS allow. Last-match Seatbelt denies the wallet
         // directory. An exec-only grant has no file root, so it does not get
@@ -397,6 +407,29 @@ mod tests {
         }
         std::fs::create_dir(tmp.path().join("chain-provider")).expect("chain-provider");
         tmp
+    }
+
+    #[test]
+    fn worker_profile_explicitly_refuses_system_socket() {
+        let held = tempfile::tempdir().unwrap();
+        let profile = render("elastos-component-worker", held.path(), Path::new(EXE), 5)
+            .unwrap()
+            .seatbelt;
+        // Check the complete launch profile: an import, wildcard allow, or
+        // later system-socket allow must fail this sandbox-free regression.
+        assert_eq!(
+            profile,
+            concat!(
+                "(version 1)\n",
+                "(deny default)\n",
+                "(deny network*)\n",
+                "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))\n",
+                "(allow file-read* (literal \"/\"))\n",
+                "(allow sysctl-read)\n",
+                "(allow dynamic-code-generation)\n",
+                "(deny system-socket)\n",
+            )
+        );
     }
     const WALLET_PROFILE: &str = "\
 (version 1)

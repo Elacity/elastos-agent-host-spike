@@ -61,6 +61,7 @@ pub(super) enum RuntimeProviderId {
     Localhost,
     Object,
     Chain,
+    Worker,
 }
 
 impl RuntimeProviderId {
@@ -83,12 +84,14 @@ impl RuntimeProviderId {
             "localhost-provider" => Some(Self::Localhost),
             "object-provider" => Some(Self::Object),
             "chain-provider" => Some(Self::Chain),
+            "elastos-component-worker" => Some(Self::Worker),
             _ => None,
         }
     }
 
     pub(super) fn rights(self) -> &'static [&'static str] {
         match self {
+            Self::Worker => &[],
             Self::Did => DID_RIGHT_IDS,
             Self::Wallet => WALLET_RIGHT_IDS,
             Self::Model => MODEL_RIGHT_IDS,
@@ -136,6 +139,7 @@ impl RuntimeProviderId {
     /// and aarch64. Did, wallet, and model do not gain either name here.
     pub(super) fn measured_syscalls(self) -> &'static str {
         match self {
+            Self::Worker => "execve execveat exit getcwd munmap set_tid_address rseq rt_sigprocmask",
             Self::Localhost => "munmap readlink rmdir set_tid_address stat lstat",
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
