@@ -227,9 +227,9 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/carrier_service.rs",
             function: "send_raw_blocking",
             call: "spawn()",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
             evidence: ["self.s", "pawn()?"].concat(),
             os_path: "",
         },
@@ -237,20 +237,20 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/carrier_service.rs",
             function: "spawn",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&s", "elf.binary_path)"].concat(),
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new(prepared", ".exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/carrier_service.rs",
             function: "spawn",
             call: "spawn()",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&s", "elf.binary_path)"].concat(),
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new(prepared", ".exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1810,26 +1810,28 @@ fn trust_column_counts_and_chokepoint_queue() {
     // release-signature is only that exact root. The separate root
     // "release-signature or source Home dev-pinned image" stays one row
     // and is not added into this number.
+    // The three carrier-service rows are a signed installed component,
+    // checked at every start, so they leave none, never, other, and to_gate.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
     assert_eq!(columns.len(), 106);
     assert_eq!(classes.get("n/a"), Some(&56));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&35));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&5));
+    assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&49));
-        assert_eq!(roots.get("release-signature"), Some(&32));
+        assert_eq!(roots.get("none"), Some(&46));
+        assert_eq!(roots.get("release-signature"), Some(&35));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&54));
-        assert_eq!(roots.get("release-signature"), Some(&27));
+        assert_eq!(roots.get("none"), Some(&51));
+        assert_eq!(roots.get("release-signature"), Some(&30));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -1837,17 +1839,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&41));
+    assert_eq!(times.get("at-every-start"), Some(&44));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&36));
+        assert_eq!(times.get("at-every-start"), Some(&39));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&49));
-    assert_eq!(to_gate, 32);
+    assert_eq!(times.get("never"), Some(&46));
+    assert_eq!(to_gate, 29);
 }
 
 #[test]
@@ -1895,6 +1897,7 @@ fn installed_component_start_callers_keep_the_signed_gate() {
             "elastos-server/src/setup/browser_config.rs",
             "native_host_available",
         ),
+        ("elastos-server/src/carrier_service.rs", "spawn"),
     ] {
         let text = &sources[file];
         let code = source::code_only(text);
