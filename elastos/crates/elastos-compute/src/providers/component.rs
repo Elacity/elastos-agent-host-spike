@@ -3294,7 +3294,7 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
     }
 }
 
-// WIT returns a list without an error variant: cap requests at 64 KiB.
+// WIT returns a list without an error variant: trap above 64 KiB.
 const V2_RANDOM_MAX_BYTES: u32 = 64 * 1024;
 
 impl v2::elastos::bus::random::Host for ComponentState {}
@@ -3311,7 +3311,11 @@ fn random_fill(
     store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
     len: u32,
 ) -> wasmtime::Result<Vec<u8>> {
-    let len = len.min(V2_RANDOM_MAX_BYTES);
+    if len > V2_RANDOM_MAX_BYTES {
+        return Err(wasmtime::format_err!(
+            "random.fill request of {len} bytes exceeds the {V2_RANDOM_MAX_BYTES} byte limit"
+        ));
+    }
     // Output is outside Wasmtime's input-byte budget. Charge one instruction
     // per byte plus one per call, including empty calls, to the guest's loan.
     let remaining = store.as_context().get_fuel()?;
@@ -3598,13 +3602,13 @@ mod tests {
     }
 
     #[test]
-    fn v2_random_fill_caps_large_requests_and_traps_without_fuel() {
+    fn v2_random_fill_refuses_large_requests_and_traps_without_fuel() {
         let mut store = random_store(1_000_000);
         for len in [V2_RANDOM_MAX_BYTES + 1, u32::MAX] {
-            assert_random_fill(
-                &call_random_fill(&mut store, len).unwrap(),
-                V2_RANDOM_MAX_BYTES as usize,
-            );
+            let before = store.get_fuel().unwrap();
+            let err = call_random_fill(&mut store, len).unwrap_err();
+            assert!(err.to_string().contains("exceeds the 65536 byte limit"));
+            assert_eq!(store.get_fuel().unwrap(), before);
         }
         store.set_fuel(64).unwrap();
         let err = call_random_fill(&mut store, 64).unwrap_err();
@@ -3614,6 +3618,49 @@ mod tests {
             call_random_fill(&mut store, 0).is_err(),
             "empty calls also cost fuel"
         );
+    }
+
+    fn assert_no_uuid_metadata(bytes: &[u8]) {
+        for (offset, mask, fixed) in [(6, 0xf0, 0x40), (8, 0xc0, 0x80)] {
+            assert!(
+                bytes
+                    .chunks_exact(16)
+                    .any(|chunk| chunk[offset] & mask != fixed),
+                "random bytes retain UUID metadata at offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_discards_uuid_metadata() {
+        let mut store = random_store(100_000);
+        let bytes = call_random_fill(&mut store, V2_RANDOM_MAX_BYTES).unwrap();
+        assert_no_uuid_metadata(&bytes);
+        let raw: Vec<_> = (0..4096)
+            .flat_map(|_| uuid::Uuid::new_v4().into_bytes())
+            .collect();
+        assert!(std::panic::catch_unwind(|| assert_no_uuid_metadata(&raw)).is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_random_fill_guest_checks_bytes_refusal_and_execution_bound() {
+        let engine = quiet_v2_engine();
+        let source = include_str!("../../../../tests/fixtures/components/v2-random.wat");
+        for (len, fuel, expected) in [
+            (64, 10_000_000, "returned"),
+            (65_536, 10_000_000, "returned"),
+            (65_537, 100_000, "exceeds the 65536 byte limit"),
+            (131_072, 100_000, "exceeds the 65536 byte limit"),
+            (65_536, 10_000, ENDING_EXECUTION_BOUND),
+        ] {
+            let bytes = wat::parse_str(source.replace("$requested", &len.to_string())).unwrap();
+            let component = Component::new(&engine, bytes).unwrap();
+            let ending = drive_v2_guest(&engine, component, fuel, fuel, 100, false).await;
+            assert!(
+                ending.contains(expected),
+                "len={len}, fuel={fuel}: {ending}"
+            );
+        }
     }
 
     #[test]
