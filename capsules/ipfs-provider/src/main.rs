@@ -224,6 +224,7 @@ fn deserialize_metadata_max<'de, D: serde::Deserializer<'de>>(
 }
 
 const PROVIDER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const KUBO_NOT_FOUND_ERR: &str = "kubo not found. Run: elastos setup --with kubo";
 
 // ── Protocol types ──────────────────────────────────────────────────
 
@@ -907,28 +908,30 @@ impl IpfsProvider {
                 self.kubo_binary = Some(path);
             }
             None => {
-                eprintln!("ipfs-provider: kubo not found. Run: elastos setup --with kubo");
+                eprintln!("ipfs-provider: {KUBO_NOT_FOUND_ERR}");
             }
         }
 
         // Borrow a running offline Kubo. One an earlier release started online
         // is asked to stop through its API now, so an update ends its
         // public-network activity; the next operation starts the repo offline.
-        if let Ok(lock) = open_startup_lock(&self.data_dir) {
-            if try_flock_exclusive(&lock) {
-                if let Some(coord) = read_coord_file(&self.data_dir) {
-                    if !is_pid_alive(coord.kubo_pid) {
-                        remove_coord_file(&self.data_dir);
-                    } else if coord.offline && !coord.stopping {
-                        self.api_port = coord.api_port;
-                        self.gateway_port = coord.gateway_port;
-                        self.state = KuboState::Ready;
-                        update_coord_last_used_locked(&self.data_dir);
-                    } else if !coord.offline {
-                        if let Err(error) =
-                            retire_online_coord(&coord, &self.data_dir, &self.repo_dir)
-                        {
-                            eprintln!("ipfs-provider: {error}");
+        if coord_file_path(&self.data_dir).is_file() {
+            if let Ok(lock) = open_startup_lock(&self.data_dir) {
+                if try_flock_exclusive(&lock) {
+                    if let Some(coord) = read_coord_file(&self.data_dir) {
+                        if !is_pid_alive(coord.kubo_pid) {
+                            remove_coord_file(&self.data_dir);
+                        } else if coord.offline && !coord.stopping {
+                            self.api_port = coord.api_port;
+                            self.gateway_port = coord.gateway_port;
+                            self.state = KuboState::Ready;
+                            update_coord_last_used_locked(&self.data_dir);
+                        } else if !coord.offline {
+                            if let Err(error) =
+                                retire_online_coord(&coord, &self.data_dir, &self.repo_dir)
+                            {
+                                eprintln!("ipfs-provider: {error}");
+                            }
                         }
                     }
                 }
@@ -972,6 +975,10 @@ impl IpfsProvider {
     }
 
     fn start_kubo_with_lock(&mut self) -> Result<(), String> {
+        if self.kubo_binary.is_none() && borrowable_coord(&self.data_dir).is_none() {
+            self.state = KuboState::Cold;
+            return Err(KUBO_NOT_FOUND_ERR.to_string());
+        }
         let lockfile = open_startup_lock(&self.data_dir)?;
 
         // A lock owner may be stopping Kubo or may fail startup. Wait for
@@ -984,12 +991,16 @@ impl IpfsProvider {
             std::thread::sleep(LOCKFILE_POLL_INTERVAL);
         }
         if let Some(coord) = read_coord_file(&self.data_dir) {
-            if coord.offline && !coord.stopping && is_pid_alive(coord.kubo_pid) {
+            if coord_is_borrowable(&coord) {
                 self.api_port = coord.api_port;
                 self.gateway_port = coord.gateway_port;
                 self.state = KuboState::Ready;
                 update_coord_last_used_locked(&self.data_dir);
                 return Ok(());
+            }
+            if self.kubo_binary.is_none() {
+                self.state = KuboState::Cold;
+                return Err(KUBO_NOT_FOUND_ERR.to_string());
             }
             if coord.offline {
                 let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
@@ -1022,8 +1033,12 @@ impl IpfsProvider {
     }
 
     fn start_kubo(&mut self) -> Result<(), String> {
+        if self.kubo_binary.is_none() {
+            self.state = KuboState::Cold;
+            return Err(KUBO_NOT_FOUND_ERR.to_string());
+        }
         self.reap_previous_kubo()?;
-        let binary = self.kubo_binary.as_ref().ok_or("Kubo binary not found")?;
+        let binary = self.kubo_binary.as_ref().ok_or(KUBO_NOT_FOUND_ERR)?;
         self.state = KuboState::Starting;
 
         // Init IPFS repo if absent
@@ -1306,9 +1321,7 @@ impl IpfsProvider {
             if self.state != KuboState::Ready || self.api_port == 0 {
                 return Err("bounded read backend is not ready".into());
             }
-            let coord = read_coord_file(&self.data_dir)
-                .filter(|coord| coord.offline && !coord.stopping && is_pid_alive(coord.kubo_pid));
-            let Some(coord) = coord else {
+            let Some(coord) = borrowable_coord(&self.data_dir) else {
                 self.state = KuboState::Cold;
                 return Err("bounded read backend is not ready".into());
             };
@@ -1488,13 +1501,13 @@ impl IpfsProvider {
             return Response::error("invalid_dest", &e);
         }
 
-        let _ = fs::create_dir_all(dest_path);
-
         // List files first
         let files = match self.list_dir_files(cid) {
             Ok(f) => f,
             Err(e) => return Response::error("ls_failed", &e),
         };
+
+        let _ = fs::create_dir_all(dest_path);
 
         let mut downloaded = Vec::new();
         let mut errors = Vec::new();
@@ -1991,6 +2004,14 @@ fn parse_add_response(body: &str) -> Result<String, String> {
 
 // ── Coord file operations ───────────────────────────────────────────
 
+fn coord_is_borrowable(coord: &CoordFile) -> bool {
+    coord.offline && !coord.stopping && is_pid_alive(coord.kubo_pid)
+}
+
+fn borrowable_coord(data_dir: &Path) -> Option<CoordFile> {
+    read_coord_file(data_dir).filter(coord_is_borrowable)
+}
+
 fn coord_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("ipfs-coords.json")
 }
@@ -2017,6 +2038,9 @@ fn remove_coord_file(data_dir: &Path) {
 }
 
 fn update_coord_last_used(data_dir: &Path) {
+    if !coord_file_path(data_dir).is_file() {
+        return;
+    }
     let Ok(lock) = open_startup_lock(data_dir) else {
         return;
     };
@@ -2634,6 +2658,9 @@ fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRol
             }
             // The provider keeps startup and active reads ahead of an idle stop.
             let _activity = activity.lock().unwrap();
+            if !coord_file_path(&data_dir).is_file() {
+                continue;
+            }
             let Ok(lock) = open_startup_lock(&data_dir) else {
                 continue;
             };
@@ -3160,6 +3187,80 @@ mod tests {
         assert!(!provider.data_dir.exists());
         assert!(!provider.repo_dir.exists());
         assert_eq!(provider.state, KuboState::Cold);
+    }
+
+    #[test]
+    fn missing_kubo_refuses_without_creating_data_dir_or_lockfile() {
+        let root = tempfile::tempdir().unwrap();
+        let absent = root.path().join("absent");
+        let mut provider = IpfsProvider::new();
+        let init = provider.init(serde_json::json!({ "base_path": absent }));
+        assert!(matches!(init, Response::Ok { .. }));
+        assert!(!absent.exists());
+        // Init may find a Kubo on PATH; test the missing-binary path directly.
+        provider.kubo_binary = None;
+
+        assert_eq!(provider.ensure_kubo().unwrap_err(), KUBO_NOT_FOUND_ERR);
+        assert!(!absent.exists());
+        assert_eq!(provider.state, KuboState::Cold);
+
+        let dest = absent.join("out");
+        for request in [
+            serde_json::json!({"op":"add_bytes","data":"aGVsbG8=","filename":"a.txt","pin":true}),
+            serde_json::json!({"op":"pin","cid":"bafkreimissing"}),
+            serde_json::json!({"op":"cat","cid":"bafkreimissing"}),
+            serde_json::json!({"op":"ls","cid":"bafkreimissing"}),
+            serde_json::json!({"op":"download_directory","cid":"bafkreimissing","dest":dest}),
+        ] {
+            let response = provider.handle(parse_request(&request.to_string()).unwrap());
+            match &response {
+                Response::Error { message, .. } => assert_eq!(message, KUBO_NOT_FOUND_ERR),
+                Response::Ok { .. } => panic!("{request} unexpectedly succeeded: {response:?}"),
+            }
+            assert!(!absent.exists(), "{request} created data_dir");
+        }
+        let cat_dest = provider.cat_to_path("bafkreimissing", None, dest.to_str().unwrap());
+        assert!(matches!(cat_dest, Response::Error { .. }));
+        assert!(!absent.exists());
+        assert!(matches!(provider.shutdown(), Response::Ok { .. }));
+        assert!(!absent.exists());
+
+        // An existing data_dir without a borrowable daemon must not get a lock file.
+        let existing = tempfile::tempdir().unwrap();
+        let lock_path = existing.path().join("ipfs-startup.lock");
+        let mut provider = IpfsProvider {
+            host_role: HostRole::User,
+            initialized: true,
+            state: KuboState::Cold,
+            api_port: 0,
+            gateway_port: 0,
+            kubo_binary: None,
+            kubo_child: None,
+            data_dir: existing.path().to_path_buf(),
+            repo_dir: existing.path().join("ipfs-repo"),
+        };
+        assert_eq!(provider.ensure_kubo().unwrap_err(), KUBO_NOT_FOUND_ERR);
+        assert!(!lock_path.exists());
+        assert_eq!(provider.state, KuboState::Cold);
+
+        for (pid, stopping) in [(999999, false), (std::process::id(), true)] {
+            write_coord_file(
+                existing.path(),
+                &CoordFile {
+                    kubo_pid: pid,
+                    api_port: 1,
+                    gateway_port: 2,
+                    started_at: 1,
+                    last_used: 1,
+                    offline: true,
+                    stopping,
+                },
+            );
+            provider.state = KuboState::Ready;
+            assert_eq!(provider.ensure_kubo().unwrap_err(), KUBO_NOT_FOUND_ERR);
+            assert!(!lock_path.exists());
+            assert_eq!(provider.state, KuboState::Cold);
+        }
     }
 
     #[test]
