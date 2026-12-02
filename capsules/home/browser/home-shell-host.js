@@ -19,7 +19,7 @@ import {
   fetchJson,
   createHomeBackgroundImageReader,
   targetById,
-} from "./shell-core.js?v=home-publisher-trust-r3";
+} from "./shell-core.js?v=home-wallpaper-20261030b";
 import {
   addAccountPasskey,
   bindHomeUnlock,

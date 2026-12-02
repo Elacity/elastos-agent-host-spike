@@ -3,7 +3,7 @@ import {
   homeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
-} from "./shell-core.js?v=home-publisher-trust-r3";
+} from "./shell-core.js?v=home-wallpaper-20261030b";
 
 export { setHomeAuthorityToken };
 import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r3";
