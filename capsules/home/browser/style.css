@@ -967,3 +967,16 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
   cursor: not-allowed;
   opacity: 0.46;
 }
+
+.home-publisher-trust-card h1 { text-wrap: balance; }
+.home-publisher-trust-card p { text-wrap: pretty; }
+#home-publisher-trust-rows section { margin-block: 20px; }
+#home-publisher-trust-rows button { min-width: 40px; min-height: 40px; margin: 4px; }
+.home-publisher-fingerprint { font-variant-numeric: tabular-nums; }
+.home-publisher-fingerprint, .home-publisher-did { overflow-wrap: anywhere; }
+
+.home-publisher-manage { position: fixed; right: 16px; bottom: 72px; z-index: 195000; }
+
+.home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > .home-publisher-manage {
+  display: none;
+}

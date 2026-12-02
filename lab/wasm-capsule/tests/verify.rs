@@ -30,7 +30,6 @@ use common::build::{lane_dir, lane_paths, run_build, sha256_file, Receipt, TempD
 use common::grants::{grants_file, write_grants, IMPORTING_MODULE};
 use common::PINNED_ARTIFACT_SHA256;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,7 +67,7 @@ const MALFORMED_MODULE: &[u8] = b"not a module";
 const UNSIGNED: &str = "the bundle has no signature: an unsigned bundle is refused";
 
 fn fresh_key() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng))
 }
 
 /// The canonical `did:key` of `key`, from the Runtime's own encoder.

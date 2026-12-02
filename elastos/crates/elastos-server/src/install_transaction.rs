@@ -229,7 +229,34 @@ fn journal_layout(journal: &Journal) -> anyhow::Result<ReleaseLayout> {
     }
 }
 
+// An atomic journal replacement can unlink an already-open descriptor. Only
+// this specific refusal is retried; each attempt checks the newly opened file.
 fn read_journal_file(path: &Path) -> anyhow::Result<Option<Journal>> {
+    for attempt in 0..3 {
+        match read_journal_file_once(path) {
+            Err(error) if attempt < 2 && error.is::<UnlinkedInstallationFile>() => continue,
+            result => return result,
+        }
+    }
+    unreachable!("the final journal read returns its result")
+}
+
+#[derive(Debug)]
+struct UnlinkedInstallationFile(PathBuf);
+
+impl std::fmt::Display for UnlinkedInstallationFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "installation file is unsafe: {}",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for UnlinkedInstallationFile {}
+
+fn read_journal_file_once(path: &Path) -> anyhow::Result<Option<Journal>> {
     let file = match open_read(path) {
         Ok(file) => file,
         Err(error)
@@ -1532,6 +1559,9 @@ fn check_file(file: &File, path: &Path, owner_only: bool) -> anyhow::Result<()> 
         || metadata.nlink() != 1
         || metadata.mode() & 0o6000 != 0
     {
+        if metadata.nlink() == 0 {
+            return Err(UnlinkedInstallationFile(path.to_path_buf()).into());
+        }
         bail!("installation file is unsafe: {}", path.display());
     }
     let refused = if owner_only { 0o077 } else { 0o022 };
@@ -1563,6 +1593,13 @@ fn open_read(path: &Path) -> anyhow::Result<File> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    #[cfg(test)]
+    if path.file_name().is_some_and(|name| name == JOURNAL) {
+        let hook = JOURNAL_OPEN_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(path, &file);
+        }
+    }
     check_file(&file, path, false)?;
     Ok(file)
 }
@@ -2039,6 +2076,15 @@ fn text_file_busy(error: &std::io::Error) -> bool {
 #[cfg(windows)]
 fn text_file_busy(_error: &std::io::Error) -> bool {
     false
+}
+
+#[cfg(all(test, unix))]
+type JournalOpenHook = Box<dyn FnOnce(&Path, &File)>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    // One-shot, thread-local injection at the actual open/fstat boundary.
+    pub(crate) static JOURNAL_OPEN_HOOK: std::cell::RefCell<Option<JournalOpenHook>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, unix))]
