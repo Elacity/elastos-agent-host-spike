@@ -5985,7 +5985,7 @@ mod tests {
                         )
                         .unwrap();
                         if refusal == "expired" {
-                            grant.expires_at = now_ts();
+                            grant.expires_at = crate::auth::expired_test_timestamp();
                         } else {
                             grant.grant_id = "grant:replacement".into();
                         }
@@ -7441,7 +7441,7 @@ mod tests {
                 room_access_capabilities(),
                 now_ts(),
             );
-            expired.expires_at = now_ts();
+            expired.expires_at = crate::auth::expired_test_timestamp();
             state.sessions.push(expired);
             Ok(())
         })
@@ -8858,7 +8858,7 @@ mod tests {
                         .find(|item| item.token == session.token)
                         .unwrap();
                     if refusal == "expired" {
-                        stored.expires_at = now_ts();
+                        stored.expires_at = crate::auth::expired_test_timestamp();
                     } else {
                         stored.capabilities.clear();
                     }

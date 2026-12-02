@@ -151,7 +151,7 @@ fn submit_with_bounds(
     bounds: Option<Vec<elastos_common::AuthorityBound>>,
 ) -> serde_json::Value {
     // A fixture clock below a real unix time is a fresh plan. The expiry row
-    // passes an age of PLAN_DECISION_SECS, which stays above this floor.
+    // passes an age beyond PLAN_DECISION_SECS, which stays above this floor.
     let now = if now > 1_000_000_000 {
         now
     } else {
@@ -1866,8 +1866,8 @@ async fn approval_refuses_a_plan_past_its_decision_limit() {
             )
         };
     let token = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &owner);
-    let created_at =
-        crate::auth::now_ts().saturating_sub(super::gateway_inspect_actions::PLAN_DECISION_SECS);
+    let created_at = crate::auth::expired_test_timestamp()
+        .saturating_sub(super::gateway_inspect_actions::PLAN_DECISION_SECS);
     let created = submit(
         dir.path(),
         &owner.principal_id,

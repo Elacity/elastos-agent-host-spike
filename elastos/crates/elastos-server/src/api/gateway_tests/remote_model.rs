@@ -2687,7 +2687,7 @@ async fn shared_hosted_offer_denies_fresh_creates_and_recovers_without_losing_ol
             }
             "expired" => fx.write_request_record_with_expiry_and_offers(
                 "approved",
-                now_ts() - 1,
+                crate::auth::expired_test_timestamp(),
                 hosted_scope,
             ),
             "paused" => {

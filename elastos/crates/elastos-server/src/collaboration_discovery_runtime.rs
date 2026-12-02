@@ -10328,7 +10328,11 @@ pub(crate) mod tests {
                     profile.clone(),
                 );
                 let created_at = if index == 0 {
-                    now.saturating_sub(COLLABORATION_DISCOVERY_ADVERTISEMENT_TTL_SECS + 1)
+                    now.saturating_sub(
+                        COLLABORATION_DISCOVERY_ADVERTISEMENT_TTL_SECS
+                            + elastos_common::CLOCK_SKEW_TOLERANCE_SECS
+                            + 1,
+                    )
                 } else {
                     now.saturating_sub(1)
                 };

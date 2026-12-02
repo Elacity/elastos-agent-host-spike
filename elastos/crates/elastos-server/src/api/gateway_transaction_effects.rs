@@ -4197,7 +4197,7 @@ mod approved_request_resume_tests {
             "launch:resumed",
         );
         let (request, mut effect, _approval, _hash) = exact_resume_fixture(&original_authority);
-        effect.approval_expires_at = now_ts().saturating_sub(1);
+        effect.approval_expires_at = crate::auth::expired_test_timestamp();
         let wallet = Arc::new(MockApprovedWalletProvider::new(vec![]));
         let registry = Arc::new(ProviderRegistry::new());
         registry

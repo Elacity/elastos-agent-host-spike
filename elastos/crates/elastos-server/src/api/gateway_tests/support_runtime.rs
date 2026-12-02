@@ -681,7 +681,7 @@ fn stale_step_up_token_for_app_context(
         app,
         operation,
         request,
-        crate::auth::now_ts().saturating_sub(181),
+        crate::auth::expired_test_timestamp().saturating_sub(180),
     )
     .unwrap()
 }

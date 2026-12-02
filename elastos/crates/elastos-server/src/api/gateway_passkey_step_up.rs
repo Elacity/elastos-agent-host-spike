@@ -2074,19 +2074,16 @@ mod tests {
     fn token_rejects_expiry_mixed_schema_and_extra_envelope_fields() {
         let fixture = fixture();
         let request = serde_json::json!({ "request_id": "inspect-action-1" });
-        let now = now_ts();
+        let issued_at =
+            crate::auth::expired_test_timestamp().saturating_sub(PASSKEY_STEP_UP_TTL_SECS);
         let pending = pending_for(
             &fixture,
             format!("passkey:step-up:{}", gateway_home_token::uuid_like_token()),
-            now.saturating_sub(PASSKEY_STEP_UP_TTL_SECS + 1),
+            issued_at,
         );
-        let expired = issue_step_up_token(
-            fixture.data_dir.path(),
-            &pending,
-            now.saturating_sub(PASSKEY_STEP_UP_TTL_SECS + 1),
-        )
-        .unwrap()
-        .token;
+        let expired = issue_step_up_token(fixture.data_dir.path(), &pending, issued_at)
+            .unwrap()
+            .token;
         assert!(consume_passkey_step_up_token(
             fixture.data_dir.path(),
             &expired,

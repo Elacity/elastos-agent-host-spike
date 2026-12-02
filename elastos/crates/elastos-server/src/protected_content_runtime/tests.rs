@@ -12094,7 +12094,7 @@ async fn runtime_custody_viewer_expiry_reconciles_exact_cleanup_before_read() {
         "runtime-session:alpha",
         "grant:alpha",
         opaque_handle(0x21),
-        crate::auth::now_ts().saturating_sub(1),
+        crate::auth::expired_test_timestamp(),
     );
     let registry = Arc::new(ProviderRegistry::new());
     let close_request = DecryptProviderRequestV1::new_close_viewer_session(
@@ -12664,7 +12664,7 @@ async fn runtime_custody_viewer_expired_old_binding_allows_cleanup_before_fresh_
         "runtime-session:alpha",
         "grant:alpha",
         opaque_handle(0x35),
-        crate::auth::now_ts().saturating_sub(1),
+        crate::auth::expired_test_timestamp(),
     );
     let close_request = DecryptProviderRequestV1::new_close_viewer_session(
         RuntimeReleaseAuditIdV1::new(session.audit_request_id()).unwrap(),

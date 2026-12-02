@@ -1347,8 +1347,9 @@ async fn chat_online_expired_frame_is_refused_while_home_session_remains_valid()
     let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&codec.decode(&live).unwrap()).unwrap();
-    envelope["payload"]["iat"] = json!(crate::auth::now_ts() - HOME_LAUNCH_TOKEN_TTL_SECS - 1);
-    envelope["payload"]["exp"] = json!(crate::auth::now_ts() - 1);
+    let expired_at = crate::auth::expired_test_timestamp();
+    envelope["payload"]["iat"] = json!(expired_at - HOME_LAUNCH_TOKEN_TTL_SECS);
+    envelope["payload"]["exp"] = json!(expired_at);
     let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
     let (signature, signer) = crate::crypto::domain_separated_sign(
         &key,
@@ -1497,7 +1498,7 @@ async fn chat_online_configured_poll_does_not_renew_room_session() {
         after[0]["expires_at"], deadline,
         "polls leave the deadline unchanged"
     );
-    sessions[0]["expires_at"] = json!(crate::auth::now_ts().saturating_sub(1));
+    sessions[0]["expires_at"] = json!(crate::auth::expired_test_timestamp());
     std::fs::write(&path, serde_json::to_vec(&sessions).unwrap()).unwrap();
     let refused = app
         .clone()

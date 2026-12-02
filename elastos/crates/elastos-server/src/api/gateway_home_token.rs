@@ -908,7 +908,7 @@ pub(crate) fn issue_expired_home_launch_token_with_context(
         data_dir,
         &HomeLaunchContext::direct(app),
         context,
-        now_ts().saturating_sub(HOME_LAUNCH_TOKEN_TTL_SECS + 1),
+        crate::auth::expired_test_timestamp().saturating_sub(HOME_LAUNCH_TOKEN_TTL_SECS),
         LaunchExpiry::Grant,
     )
 }
@@ -924,7 +924,7 @@ pub(crate) fn issue_expired_home_projection_token_with_context(
         data_dir,
         &HomeLaunchContext::projection(app, app),
         context,
-        now_ts().saturating_sub(HOME_LAUNCH_TOKEN_TTL_SECS + 1),
+        crate::auth::expired_test_timestamp().saturating_sub(HOME_LAUNCH_TOKEN_TTL_SECS),
         LaunchExpiry::Grant,
     )
 }
@@ -2646,7 +2646,7 @@ mod tests {
             )
             .is_err());
         }
-        grant.expires_at = now;
+        grant.expires_at = crate::auth::expired_test_timestamp();
         crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
         assert!(renew().is_err(), "expired parent");
         grant.expires_at = now + 60;
@@ -4213,7 +4213,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decode_launch_token(&longer).payload.exp, capped);
-        grant.expires_at = now_ts();
+        grant.expires_at = crate::auth::expired_test_timestamp();
         write_device_launch_grant(&auth, &grant).unwrap();
         let expired = issue_home_launch_token_with_context(dir.path(), HOME_CAPSULE_ID, &context);
         assert!(

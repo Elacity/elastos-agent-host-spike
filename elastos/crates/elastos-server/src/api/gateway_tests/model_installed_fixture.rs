@@ -625,7 +625,7 @@ fn change_model_installed_fixture_authority() {
         _ => "approved",
     });
     request["grant_expires_at"] = json!(if action == "expire" {
-        now_ts() - 1
+        crate::auth::expired_test_timestamp()
     } else {
         private["grant_expires_at"].as_u64().unwrap()
     });

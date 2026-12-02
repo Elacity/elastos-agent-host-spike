@@ -2887,7 +2887,8 @@ async fn gateway_owned_env_refuses_a_revoked_or_expired_grant() {
         expires_at,
         apps: vec![HOME_CAPSULE_ID.to_string()],
     };
-    crate::auth::store_session_grant(dir.path(), grant(now)).unwrap();
+    crate::auth::store_session_grant(dir.path(), grant(crate::auth::expired_test_timestamp()))
+        .unwrap();
     let expired = issue_gateway_owned_home_cli_launch_token(dir.path(), "people")
         .unwrap_err()
         .to_string();
@@ -12736,7 +12737,7 @@ async fn test_inbox_projects_approved_model_grant_outside_pending_counts() {
                     "updated_at": now - 10,
                     "status": "approved",
                     "authenticated_request": true,
-                    "grant_expires_at": now - 1
+                    "grant_expires_at": crate::auth::expired_test_timestamp()
                 },
                 "approved-engine-1": {
                     "request_id": "approved-engine-1",

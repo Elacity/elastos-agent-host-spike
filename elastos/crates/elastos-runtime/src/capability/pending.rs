@@ -599,6 +599,17 @@ impl PendingRequestStore {
         }
     }
 
+    /// Sets fixture expiry without relying on two wall-clock readings.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn set_request_expiry_for_test(&self, request_id: &str, expires_at: SecureTimestamp) {
+        self.requests
+            .write()
+            .await
+            .get_mut(request_id)
+            .expect("fixture request exists")
+            .expires_at = expires_at;
+    }
+
     /// Holds the request-map write lock until `release` is notified.
     #[cfg(any(test, feature = "test-hooks"))]
     pub async fn hold_requests_write_for_test(
@@ -961,10 +972,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_expired_request() {
-        // Create store with very short timeout
-        let store = PendingRequestStore::with_timeout(Arc::new(AuditLog::new()), 0);
+        let store = PendingRequestStore::new(Arc::new(AuditLog::new()));
 
-        let request = store
+        let mut request = store
             .create_request(
                 SessionId::from_string("session-1"),
                 ResourceId::new("localhost://Users/self/Documents/test"),
@@ -972,7 +982,15 @@ mod tests {
             )
             .await;
 
-        // Should be immediately expired
+        request.expires_at = SecureTimestamp::at(
+            request
+                .requested_at
+                .unix_secs
+                .saturating_sub(elastos_common::CLOCK_SKEW_TOLERANCE_SECS + 1),
+        );
+        store
+            .set_request_expiry_for_test(&request.id.to_string(), request.expires_at)
+            .await;
         assert!(request.is_expired());
         assert!(!request.is_pending());
 
@@ -1062,18 +1080,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_capacity_limit_recovers_after_expiry() {
-        // Timeout=0 means requests expire immediately
-        let store = PendingRequestStore::with_timeout(Arc::new(AuditLog::new()), 0);
+        let store = PendingRequestStore::new(Arc::new(AuditLog::new()));
 
-        // Fill to capacity (all expire immediately)
+        // Fill to capacity, then expire every stored request explicitly.
         for i in 0..MAX_PENDING_REQUESTS {
-            store
+            let request = store
                 .create_request(
                     SessionId::from_string(format!("session-{}", i)),
                     ResourceId::new("localhost://Users/self/Documents/test"),
                     Action::Read,
                 )
                 .await;
+            let expired_at = SecureTimestamp::at(
+                request
+                    .requested_at
+                    .unix_secs
+                    .saturating_sub(elastos_common::CLOCK_SKEW_TOLERANCE_SECS + 1),
+            );
+            let mut requests = store.requests.write().await;
+            let stored = requests.get_mut(&request.id.to_string()).unwrap();
+            stored.expires_at = expired_at;
+            // cleanup_old also requires a completed record's age to exceed zero.
+            stored.requested_at = expired_at;
         }
 
         // Next request triggers cleanup of expired requests, so it should succeed
@@ -1084,10 +1112,8 @@ mod tests {
                 Action::Read,
             )
             .await;
-        // After cleanup of expired requests, new request should be accepted
-        // (cleanup_expired marks them expired, cleanup_old removes them)
         assert!(
-            recovered.is_pending() || recovered.is_expired(),
+            recovered.is_pending(),
             "should be accepted after expired cleanup"
         );
     }

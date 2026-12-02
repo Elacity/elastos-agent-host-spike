@@ -2257,7 +2257,7 @@ mod tests {
         );
 
         let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
-        let pending_store = Arc::new(PendingRequestStore::with_timeout(audit, 0));
+        let pending_store = Arc::new(PendingRequestStore::new(audit));
         let expiring = CapabilityState {
             pending_store,
             ..test_state()
@@ -2267,6 +2267,13 @@ mod tests {
             .pending_store
             .create_request(session, resource, Action::Write);
         let expired = request.await.id.to_string();
+        expiring
+            .pending_store
+            .set_request_expiry_for_test(
+                &expired,
+                elastos_common::SecureTimestamp::at(crate::auth::expired_test_timestamp()),
+            )
+            .await;
         assert_eq!(
             expiring.pending_store.cleanup_expired().await,
             1,
@@ -2332,7 +2339,7 @@ mod tests {
         use tower::ServiceExt;
         let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
         let state = CapabilityState {
-            pending_store: Arc::new(PendingRequestStore::with_timeout(audit.clone(), 0)),
+            pending_store: Arc::new(PendingRequestStore::new(audit.clone())),
             ..test_state()
         };
         let session = elastos_runtime::session::SessionId::from_string("session-d");
@@ -2340,6 +2347,12 @@ mod tests {
         let store = state.pending_store.clone();
         let request = store.create_request(session, resource.clone(), Action::Write);
         let id = request.await.id.to_string();
+        store
+            .set_request_expiry_for_test(
+                &id,
+                elastos_common::SecureTimestamp::at(crate::auth::expired_test_timestamp()),
+            )
+            .await;
         let session_registry = Arc::new(SessionRegistry::new(audit));
         let shell = session_registry.create_session(SessionType::Shell, None);
         let token = shell.await.token;

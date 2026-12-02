@@ -163,7 +163,7 @@ async fn test_browser_open_expired_token_reopens_from_home_without_engine_warnin
             let mut grant =
                 crate::auth::load_active_session_grant(dir.path(), &context.session_id, now)
                     .unwrap();
-            grant.expires_at = now;
+            grant.expires_at = crate::auth::expired_test_timestamp();
             crate::auth::store_session_grant(dir.path(), grant).unwrap();
         }
         let expected = if case == "already_expired" {
@@ -198,7 +198,7 @@ async fn test_browser_open_expired_token_reopens_from_home_without_engine_warnin
                     let mut grant =
                         crate::auth::load_active_session_grant(&data_dir, &context.session_id, now)
                             .unwrap();
-                    grant.expires_at = now;
+                    grant.expires_at = crate::auth::expired_test_timestamp();
                     crate::auth::store_session_grant(&data_dir, grant).unwrap();
                 }
                 Some((
@@ -312,7 +312,7 @@ async fn test_other_app_expired_and_inactive_tokens_stay_generic_on_browser_rout
             let mut grant =
                 crate::auth::load_active_session_grant(dir.path(), &context.session_id, now)
                     .unwrap();
-            grant.expires_at = now;
+            grant.expires_at = crate::auth::expired_test_timestamp();
             crate::auth::store_session_grant(dir.path(), grant).unwrap();
             token
         };
@@ -11156,9 +11156,9 @@ async fn browser_internet_end_accepts_only_its_home_launched_browser_frame() {
     // Age the real Home projection using this isolated fixture's signing key.
     let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let mut envelope: Value = serde_json::from_slice(&codec.decode(&browser).unwrap()).unwrap();
-    let now = now_ts();
-    envelope["payload"]["iat"] = json!(now - HOME_LAUNCH_TOKEN_TTL_SECS - 1);
-    envelope["payload"]["exp"] = json!(now - 1);
+    let expired_at = crate::auth::expired_test_timestamp();
+    envelope["payload"]["iat"] = json!(expired_at - HOME_LAUNCH_TOKEN_TTL_SECS);
+    envelope["payload"]["exp"] = json!(expired_at);
     let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
     let (signature, signer) = crate::crypto::domain_separated_sign(
         &key,

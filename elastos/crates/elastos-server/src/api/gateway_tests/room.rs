@@ -132,7 +132,7 @@ async fn room_session_bound_fixture(frame_lifetime: u64, outcome: &str, configur
     } else {
         let mut grant =
             crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now).unwrap();
-        grant.expires_at = now;
+        grant.expires_at = crate::auth::expired_test_timestamp();
         crate::auth::store_session_grant(dir.path(), grant).unwrap();
     }
     // Use only the room cookie: frame validation cannot mask a room-session gap.

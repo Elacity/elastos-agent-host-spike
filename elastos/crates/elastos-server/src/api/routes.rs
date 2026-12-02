@@ -8883,13 +8883,14 @@ pub(crate) mod tests {
             now + 61,
         )
         .unwrap();
+        let expired_at = crate::auth::expired_test_timestamp();
         let expired = gateway::issue_home_agent_launch_token_at_for_test(
             &home.data_dir,
             a,
             PROBE_HOST,
             &home.context,
-            now - 61,
-            now - 1,
+            expired_at - 60,
+            expired_at,
         )
         .unwrap();
         for (case, grant) in [

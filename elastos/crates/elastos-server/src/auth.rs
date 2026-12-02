@@ -2869,7 +2869,7 @@ mod guest_registration_tests {
                 .terminal
                 .as_mut()
                 .unwrap()
-                .expires_at = now_ts() - 1;
+                .expires_at = crate::auth::expired_test_timestamp();
             Ok(())
         })
         .unwrap();
@@ -3095,7 +3095,7 @@ mod guest_registration_tests {
                             .terminal
                             .as_mut()
                             .unwrap()
-                            .expires_at = now_ts() - 1;
+                            .expires_at = crate::auth::expired_test_timestamp();
                         state
                             .sessions
                             .iter_mut()
@@ -3315,7 +3315,8 @@ mod owner_recovery_tests {
             let _other_home;
             match case {
                 "expired" => mutate_auth_state(home.root.path(), |state| {
-                    state.owner_recovery.as_mut().unwrap().expires_at = now_ts() - 1;
+                    state.owner_recovery.as_mut().unwrap().expires_at =
+                        crate::auth::expired_test_timestamp();
                     Ok(())
                 })
                 .unwrap(),
@@ -3441,7 +3442,8 @@ mod owner_recovery_tests {
 
         let code = arm(&home);
         mutate_auth_state(home.root.path(), |state| {
-            state.owner_recovery.as_mut().unwrap().expires_at = now_ts() - 1;
+            state.owner_recovery.as_mut().unwrap().expires_at =
+                crate::auth::expired_test_timestamp();
             Ok(())
         })
         .unwrap();
@@ -3986,7 +3988,8 @@ mod owner_enrollment_tests {
             exact.origin,
         );
         mutate_auth_state(root.path(), |state| {
-            state.owner_enrollment.as_mut().unwrap().expires_at = now_ts() - 1;
+            state.owner_enrollment.as_mut().unwrap().expires_at =
+                crate::auth::expired_test_timestamp();
             Ok(())
         })
         .unwrap();
@@ -4201,7 +4204,8 @@ mod owner_enrollment_tests {
         .unwrap();
         assert!(first.1.is_some());
         mutate_auth_state(root.path(), |state| {
-            state.owner_enrollment.as_mut().unwrap().expires_at = now_ts() - 1;
+            state.owner_enrollment.as_mut().unwrap().expires_at =
+                crate::auth::expired_test_timestamp();
             Ok(())
         })
         .unwrap();
@@ -4352,7 +4356,8 @@ mod owner_enrollment_tests {
             .is_err());
             if fault != OwnerEnrollmentTestFault::AfterTerminal {
                 mutate_auth_state(root.path(), |state| {
-                    state.owner_enrollment.as_mut().unwrap().expires_at = now_ts() - 1;
+                    state.owner_enrollment.as_mut().unwrap().expires_at =
+                        crate::auth::expired_test_timestamp();
                     Ok(())
                 })
                 .unwrap();
@@ -4411,7 +4416,7 @@ mod owner_enrollment_tests {
                 OwnerEnrollmentPhase::Consumed { .. }
             ));
             mutate_auth_state(root.path(), |state| {
-                state.sessions[0].grant.expires_at = now_ts() - 1;
+                state.sessions[0].grant.expires_at = crate::auth::expired_test_timestamp();
                 Ok(())
             })
             .unwrap();
@@ -6411,6 +6416,13 @@ pub fn revoke_session_grant(
         stored.revoked_at = Some(revoked_at);
         Ok(())
     })
+}
+
+/// An expired fixture stays expired across a backward wall-clock step.
+/// This margin is test data, separate from the product's expiry policy.
+#[cfg(test)]
+pub(crate) fn expired_test_timestamp() -> u64 {
+    now_ts().saturating_sub(elastos_common::CLOCK_SKEW_TOLERANCE_SECS + 1)
 }
 
 pub fn load_active_session_grant(
@@ -12986,6 +12998,44 @@ mod scan_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn session_grant_expiry_boundary_uses_supplied_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        // Only fixture setup reads the wall clock; each check gets an explicit time.
+        let expires_at = now_ts() + 3600;
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.into(),
+            principal_id: "person:local:expiry".into(),
+            session_id: "auth:expiry".into(),
+            proof_binding_id: "proof:expiry".into(),
+            grant_id: "grant:expiry".into(),
+            issued_at: expires_at - 60,
+            expires_at,
+            apps: vec!["home".into()],
+        };
+        store_session_grant(dir.path(), grant.clone()).unwrap();
+        for (now, active) in [
+            (expires_at - 1, true),
+            (expires_at, false),
+            (expires_at + 1, false),
+        ] {
+            let result = load_active_session_grant(dir.path(), &grant.session_id, now);
+            if active {
+                assert_eq!(result.unwrap().expires_at, expires_at);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "auth session is not active"
+                );
+            }
+            assert_eq!(
+                is_auth_session_active(dir.path(), &grant.session_id, now).unwrap(),
+                active
+            );
+        }
+    }
 
     #[cfg(unix)]
     use crate::auth_state_files::AUTH_STATE_WRITE_HOOKS;

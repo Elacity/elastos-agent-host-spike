@@ -882,7 +882,7 @@ async fn grant_older_than_five_minutes_fails_the_existing_expiry_check() {
     let request_id = approved_request(&app, &owner.home_token).await;
     let _skew = super::super::gateway_home_cli_mint::set_cli_mint_signature_skew_for_test(
         dir.path(),
-        -((EXPORT_TTL_SECS + 1) as i64),
+        -((EXPORT_TTL_SECS + elastos_common::CLOCK_SKEW_TOLERANCE_SECS + 1) as i64),
     );
     let (status, body) = claim(&app, &request_id, SECRET).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1711,7 +1711,7 @@ async fn short_grant_is_refused_by_a_headless_route_after_five_minutes() {
     let request_id = approved_request(&app, &owner.home_token).await;
     let _skew = super::super::gateway_home_cli_mint::set_cli_mint_signature_skew_for_test(
         dir.path(),
-        -((EXPORT_TTL_SECS + 1) as i64),
+        -((EXPORT_TTL_SECS + elastos_common::CLOCK_SKEW_TOLERANCE_SECS + 1) as i64),
     );
     let (status, body) = claim(&app, &request_id, SECRET).await;
     assert_eq!(status, StatusCode::OK, "{body}");
