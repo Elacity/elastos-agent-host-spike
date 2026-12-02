@@ -1,5 +1,9 @@
 //! Length-prefixed worker frames. Home screens every body before it builds a JSON value.
 
+mod frame;
+
+pub use frame::FrameDecoder;
+
 use std::time::Duration;
 
 use elastos_compute::providers::{COMPONENT_MAX_BYTES, HOST_MAX_READ_BYTES};
