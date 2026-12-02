@@ -1389,6 +1389,8 @@ mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
 #[cfg(unix)]
+mod provider_install;
+#[cfg(unix)]
 mod public_ipfs;
 mod r3_stored_roots;
 mod r8c_child_rows;
@@ -1469,3 +1471,5 @@ fn a_new_home_has_minted_no_agent_launch_grant() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(agent_launch_grants_minted_for_test(dir.path()), 0);
 }
+
+mod publisher_trust;

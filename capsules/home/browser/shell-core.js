@@ -38,7 +38,7 @@ export const shellState = {
   homeGuiMounted: false,
 };
 
-let homeAuthorityToken = "";
+export let homeAuthorityToken = "";
 let homeAuthorityContext = null;
 
 export function setHomeAuthorityToken(value, session = {}) {
@@ -90,6 +90,8 @@ export function createHomeBackgroundImageReader() {
 
 export async function fetchJson(url, init) {
   const requiresHomeAuthority = url.startsWith("/api/apps/home/wallet-connector/")
+    || url.startsWith("/api/home/publisher-trust/")
+    || url.startsWith("/api/auth/passkey-step-up/")
     || url === "/api/apps/home/launch"
     || url === "/api/apps/home/active-shell"
     || url === "/api/apps/home/shared-content/get"

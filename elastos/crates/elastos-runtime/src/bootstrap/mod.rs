@@ -16,7 +16,9 @@ mod shell;
 
 #[cfg(test)]
 pub use runtime_builder::ElastosRuntime;
-pub use runtime_builder::{BuildError, ConfigFile, RuntimeConfig, StartError, StopError};
+pub use runtime_builder::{
+    BuildError, ConfigFile, RuntimeConfig, StartError, StopError, TrustedPublisher,
+};
 #[cfg(test)]
 pub use shell::ShellManager;
 pub use shell::{ShellConfig, ShellError};

@@ -281,6 +281,18 @@
       "label": ".provides"
     },
     {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "admit_bundle_manifest",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "provider_scheme",
+      "label": ".provides"
+    },
+    {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/custody_consent.rs",
       "function": "offer_for_contact",

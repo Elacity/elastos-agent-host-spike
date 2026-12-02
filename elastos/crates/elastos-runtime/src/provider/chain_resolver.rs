@@ -1029,44 +1029,140 @@ mod tests {
         struct Hits {
             port: u16,
             hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            stop: std::sync::mpsc::Sender<()>,
+            done: std::sync::mpsc::Receiver<std::io::Result<()>>,
+            worker: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for Hits {
+            fn drop(&mut self) {
+                let _ = self.stop.send(());
+                // A read and two writes each have a 2 s bound. Allow those
+                // operations plus a margin, then join only a finished thread.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+                let result = self.done.recv_timeout(std::time::Duration::from_secs(7));
+                let worker = self.worker.take().unwrap();
+                while !worker.is_finished() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let joined = worker.is_finished() && worker.join().is_ok();
+                if !std::thread::panicking() {
+                    assert!(joined, "chain stub worker failed to stop: {result:?}");
+                    result
+                        .unwrap()
+                        .expect("chain stub accept/read/write failed");
+                }
+            }
+        }
+
+        fn accept_before(
+            mut accept: impl FnMut() -> std::io::Result<std::net::TcpStream>,
+            stop: &std::sync::mpsc::Receiver<()>,
+            timeout: std::time::Duration,
+        ) -> std::io::Result<Option<std::net::TcpStream>> {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match stop.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    _ => return Ok(None),
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "chain stub client did not connect before accept deadline",
+                    ));
+                }
+                match accept() {
+                    Ok(socket) => return Ok(Some(socket)),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        match stop.recv_timeout(std::time::Duration::from_millis(10)) {
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            _ => return Ok(None),
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        #[test]
+        fn chain_stub_missing_client_has_a_deadline() {
+            let (_stop, receiver) = std::sync::mpsc::channel();
+            // A client that never connects leaves nonblocking accept at WouldBlock.
+            let error = accept_before(
+                || Err(std::io::ErrorKind::WouldBlock.into()),
+                &receiver,
+                std::time::Duration::from_millis(50),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(error.to_string().contains("client did not connect"));
+        }
+
+        #[test]
+        fn chain_stub_drop_cancels_idle_accept() {
+            drop(Hits::serve());
         }
 
         impl Hits {
             fn serve() -> Self {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
                 let port = listener.local_addr().unwrap().port();
+                let (stop, cancelled) = std::sync::mpsc::channel();
+                let (finished, done) = std::sync::mpsc::channel();
                 let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let record = std::sync::Arc::clone(&hits);
-                std::thread::spawn(move || {
-                    for _ in 0..64 {
-                        let Ok((mut sock, _)) = listener.accept() else {
-                            break;
-                        };
-                        let mut buf = [0u8; 2048];
-                        let n = std::io::Read::read(&mut sock, &mut buf).unwrap_or(0);
-                        let text = String::from_utf8_lossy(&buf[..n]);
-                        let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
-                        record.lock().unwrap().push(path.clone());
-                        let body: &[u8] = if text.contains("eth_chainId") {
-                            br#"{"jsonrpc":"2.0","id":1,"result":"0x2105"}"#
-                        } else if text.contains("eth_blockNumber") {
-                            br#"{"jsonrpc":"2.0","id":1,"result":"0x10"}"#
-                        } else if path.contains("tip/height") {
-                            b"800000"
-                        } else if path.contains("tip/hash") {
-                            b"0000000000000000000000000000000000000000000000000000000000000001"
-                        } else {
-                            b"{}"
-                        };
-                        let header = format!(
+                let worker = std::thread::spawn(move || {
+                    let result = (|| -> std::io::Result<()> {
+                        for _ in 0..64 {
+                            let Some(mut sock) = accept_before(
+                                || listener.accept().map(|(socket, _)| socket),
+                                &cancelled,
+                                std::time::Duration::from_secs(10),
+                            )?
+                            else {
+                                return Ok(());
+                            };
+                            // Accepted sockets can inherit nonblocking mode on BSD hosts.
+                            sock.set_nonblocking(false)?;
+                            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+                            sock.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
+                            let mut buf = [0u8; 2048];
+                            let n = std::io::Read::read(&mut sock, &mut buf)?;
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                            record.lock().unwrap().push(path.clone());
+                            let body: &[u8] = if text.contains("eth_chainId") {
+                                br#"{"jsonrpc":"2.0","id":1,"result":"0x2105"}"#
+                            } else if text.contains("eth_blockNumber") {
+                                br#"{"jsonrpc":"2.0","id":1,"result":"0x10"}"#
+                            } else if path.contains("tip/height") {
+                                b"800000"
+                            } else if path.contains("tip/hash") {
+                                b"0000000000000000000000000000000000000000000000000000000000000001"
+                            } else {
+                                b"{}"
+                            };
+                            let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
-                        let _ = std::io::Write::write_all(&mut sock, header.as_bytes());
-                        let _ = std::io::Write::write_all(&mut sock, body);
-                    }
+                            std::io::Write::write_all(&mut sock, header.as_bytes())?;
+                            std::io::Write::write_all(&mut sock, body)?;
+                        }
+                        Ok(())
+                    })();
+                    let _ = finished.send(result);
                 });
-                Self { port, hits }
+                Self {
+                    port,
+                    hits,
+                    stop,
+                    done,
+                    worker: Some(worker),
+                }
             }
 
             fn saw(&self, marker: &str) -> bool {

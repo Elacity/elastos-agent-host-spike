@@ -39,13 +39,13 @@ import {
   manageWalletSignin,
   signOutHome,
   startHomeCliMintWatch,
-} from "./shell-auth.js?v=wallet-signin-2";
+} from "./shell-auth.js?v=home-sync202-1";
 import {
   handleHomeWalletConnectorEffect,
   connectInventoryWallet,
   notifyOpenWallets,
   WALLET_CONNECTOR_EFFECT_TYPE,
-} from "./home-wallet-connector-host.js?v=home-wallpaper-20261030b";
+} from "./home-wallet-connector-host.js?v=home-sync202-1";
 import {
   createHomeClipboardFrameState,
   createHomeClipboardHost,

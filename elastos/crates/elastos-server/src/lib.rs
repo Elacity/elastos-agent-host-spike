@@ -55,6 +55,7 @@ pub(crate) mod component;
 mod confine_helper_tests;
 #[cfg(test)]
 mod loader_census_tests;
+pub(crate) mod provider_install;
 #[cfg(test)]
 mod start_census_tests;
 // The Runtime's component admission check and its import table, for callers
@@ -111,6 +112,7 @@ pub(crate) mod public_ipfs_store;
 pub(crate) mod public_metadata_car;
 pub(crate) mod public_metadata_consent;
 pub(crate) mod public_metadata_publisher;
+pub mod publisher_key;
 #[cfg(unix)]
 pub mod release_publication;
 #[cfg(windows)]
@@ -143,3 +145,5 @@ pub mod provider_claims;
 
 #[cfg(test)]
 pub mod provider_claims_tests;
+
+pub mod config_file;

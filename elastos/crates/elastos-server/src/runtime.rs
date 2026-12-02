@@ -2604,7 +2604,10 @@ impl Runtime {
     /// keys and `trusted_keys` verify signed capsules, and an unsigned capsule
     /// is admitted only when setup installed it from that release by CID. Other
     /// Homes admit unsigned capsules only with `dev_mode = true`, which source
-    /// and CI Homes set explicitly.
+    /// and CI Homes set explicitly. `[[trusted_publishers]]` in that Home's
+    /// `config.toml` is the other trust input: a bundle whose signature
+    /// verifies under one of those fingerprints is accepted. Anything else
+    /// keeps today's refusal.
     pub async fn configure_capsule_admission(
         &self,
         data_dir: &Path,
@@ -2621,6 +2624,14 @@ impl Runtime {
             let key = crate::crypto::decode_did_key(did)
                 .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
             verifier.add_trusted_key(key)?;
+        }
+        for publisher in
+            elastos_runtime::bootstrap::RuntimeConfig::read_trusted_publishers(data_dir)
+        {
+            verifier.add_approved_publisher(publisher);
+        }
+        if !verifier.approved_publishers().is_empty() {
+            tracing::info!("{}", crate::bundle_admission::TRUST_INPUT_LINE);
         }
         let trusted_key_count = verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {

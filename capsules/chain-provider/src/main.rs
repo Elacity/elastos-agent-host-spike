@@ -1347,29 +1347,41 @@ impl ChainProvider {
         // The evidence is as old as the chain read that produced it, so it is
         // stamped when that read ends. Stamped with the clock read before the
         // read, a slow read returned evidence that had already expired.
-        let acquired_at = (self.now_unix_seconds)().max(now);
-        let expires_at = match acquired_at
-            .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
-            .map(|expires_at| expires_at.min(operation_expires_at))
-        {
-            Some(expires_at) => expires_at,
-            None => {
-                return Response::error(
-                    "invalid_evidence_window",
-                    "rights evidence window is outside Runtime operation",
-                )
+        let read_ended_at = (self.now_unix_seconds)().max(now);
+        let operation_issued_at = match &authenticated {
+            AuthenticatedRuntimeReleaseOperationAnyV1::V1(operation) => {
+                operation.statement().issued_at()
+            }
+            AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => {
+                operation.statement().issued_at()
             }
         };
-        if expires_at < acquired_at.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS) {
+        if read_ended_at
+            .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
+            .is_none()
+        {
+            return Response::error(
+                "invalid_evidence_window",
+                "rights evidence window is outside Runtime operation",
+            );
+        }
+        let Some((acquired_at, expires_at)) = protected_content_rights_evidence_window(
+            operation_issued_at,
+            operation_expires_at,
+            read_ended_at,
+        )
+        .filter(|&(acquired_at, expires_at)| {
+            expires_at >= acquired_at.saturating_add(RIGHTS_EVIDENCE_MIN_REMAINING_SECS)
+        }) else {
             eprintln!(
                 "chain-provider: rights evidence expired during the read operation_left_secs={}",
-                operation_expires_at.saturating_sub(acquired_at),
+                operation_expires_at.saturating_sub(read_ended_at),
             );
             return Response::error(
                 "rights_evidence_expired",
                 "the Runtime operation expired while rights evidence was read",
             );
-        }
+        };
         let evidence = match RightsEvaluationEvidenceV1::new(
             authenticated.operation_hash(),
             authenticated.release_request_hash(),
@@ -5546,6 +5558,21 @@ struct ProtectedContentItemOffersObservation {
     /// The operative's `paymentProcessor()`, read once and only when some
     /// read offer's `pay_token` was non-zero.
     payment_processor: Option<String>,
+}
+
+fn protected_content_rights_evidence_window(
+    operation_issued_at: u64,
+    operation_expires_at: u64,
+    now: u64,
+) -> Option<(u64, u64)> {
+    // Authentication accepts a signed start within the existing skew. A
+    // backward reading must still stamp evidence inside that parent window.
+    // Keep expiry anchored to the actual reading, as before.
+    let acquired_at = now.max(operation_issued_at);
+    let expires_at = now
+        .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)?
+        .min(operation_expires_at);
+    (expires_at > acquired_at).then_some((acquired_at, expires_at))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

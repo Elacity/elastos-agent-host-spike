@@ -410,7 +410,7 @@ mod tests {
         command
             .args([
                 "-c",
-                "trap '' TERM; touch \"$1\"; while :; do :; done",
+                "trap '' TERM; touch \"$1\"; while kill -0 \"$PPID\" 2>/dev/null; do :; done",
                 "owned-child",
             ])
             .arg(&ready);
@@ -674,7 +674,7 @@ mod tests {
         helper_command
             .args([
                 "-c",
-                "trap '' TERM; touch \"$1\"; while :; do :; done",
+                "trap '' TERM; touch \"$1\"; while kill -0 \"$PPID\" 2>/dev/null; do :; done",
                 "parent-loss-helper",
             ])
             .arg(&helper_ready);

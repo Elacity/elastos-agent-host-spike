@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const moduleVersion = "wallet-signin-2";
+const moduleVersion = "home-sync202-1";
 const requests = [];
 const windowListeners = new Map();
 const documentListeners = new Map();

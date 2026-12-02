@@ -16,7 +16,7 @@
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
     <script src="./elastos-theme.js"></script>
     <link rel="stylesheet" href="./elastos-ui.css" />
-    <link rel="stylesheet" href="./style.css?v=home-20261021a" />
+    <link rel="stylesheet" href="./style.css?v=home-sync202-1" />
     <link rel="stylesheet" href="./wallet-signin.css?v=wallet-signin-2" />
     <link rel="stylesheet" href="./wallet-signin-connection.css" />
   </head>
@@ -137,6 +137,23 @@
         </div>
       </section>
 
+      <button id="home-publisher-trust-manage" class="home-publisher-manage home-prompt-button" type="button" hidden>Publisher approvals</button>
+      <section id="home-publisher-trust-prompt" class="home-prompt" role="dialog"
+        aria-modal="true" aria-labelledby="home-publisher-trust-title"
+        aria-describedby="home-publisher-trust-copy" aria-hidden="true" hidden>
+        <div class="home-prompt-card home-publisher-trust-card">
+          <p class="home-prompt-eyebrow">Publisher trust</p>
+          <h1 id="home-publisher-trust-title">Approve a publisher</h1>
+          <p id="home-publisher-trust-copy">A publisher requests your approval. Check its key before you approve.</p>
+          <p id="home-publisher-trust-instructions">Approve this publisher in Home with your passkey. Home will trust bundles signed by this key, including future bundles. Compare the fingerprint with your terminal. You can undo approval here.</p>
+          <div id="home-publisher-trust-rows"></div>
+          <p id="home-publisher-trust-status" role="status" hidden></p>
+          <div class="home-prompt-actions">
+            <button id="home-publisher-trust-dismiss" class="home-prompt-button home-prompt-button-secondary" type="button">Close</button>
+          </div>
+        </div>
+      </section>
+
       <section
         id="home-cli-mint-prompt"
         class="home-prompt"
@@ -239,6 +256,6 @@
       </section>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=wallet-signin-2"></script>
+    <script type="module" src="./home-shell-host.js?v=home-sync202-1"></script>
   </body>
 </html>

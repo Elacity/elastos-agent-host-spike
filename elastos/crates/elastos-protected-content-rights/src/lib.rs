@@ -17,8 +17,8 @@ pub use chain::{
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use elastos_protected_content_contracts::{
-    CanonicalContract, ContractError, KeyReleaseError, NodePublicKey,
-    NodeRightsDecisionStatementV1, RightsDecisionV1, RightsEvaluationEvidenceV1,
+    AuthenticatedRuntimeReleaseOperationAnyV1, CanonicalContract, ContractError, KeyReleaseError,
+    NodePublicKey, NodeRightsDecisionStatementV1, RightsDecisionV1, RightsEvaluationEvidenceV1,
     SignedNodeRightsDecisionV1, MAX_NODE_DECISION_LIFETIME_SECS,
 };
 use elastos_protected_content_provider_contracts::{
@@ -172,6 +172,20 @@ pub fn evaluate_validated_rights_with_evidence_at(
     } else {
         RightsDecisionV1::Denied
     };
+    // The request can be accepted while a backward step leaves its signed
+    // start ahead of this reading. Keep the decision inside that parent
+    // window; validation and the existing expiry still use the actual clock.
+    // V1: the release request's start; V2: the operation's start, the window
+    // its release context checks the decision against.
+    let decision_window_start = match authenticated {
+        AuthenticatedRuntimeReleaseOperationAnyV1::V1(operation) => {
+            operation.statement().release_request().issued_at()
+        }
+        AuthenticatedRuntimeReleaseOperationAnyV1::V2(operation) => {
+            operation.statement().issued_at()
+        }
+    };
+    let issued_at = now_unix_seconds.max(decision_window_start);
     let decision_statement = NodeRightsDecisionStatementV1::new(
         authenticated.release_request_hash(),
         authenticated.rights_request_hash(),
@@ -180,7 +194,7 @@ pub fn evaluate_validated_rights_with_evidence_at(
         node_public_key,
         decision,
         evidence.canonical_hash()?,
-        now_unix_seconds,
+        issued_at,
         expires_at,
     )?;
     let signed_decision = SignedNodeRightsDecisionV1::new(
@@ -654,6 +668,56 @@ mod tests {
                 "forbidden output marker {forbidden} in {text}"
             );
         }
+    }
+
+    #[test]
+    fn rights_decision_after_a_backward_clock_step_keeps_the_release_window() {
+        let operation = signed_operation(0x42);
+        let request = validated_request(&operation, 1);
+        let authenticated = request.authenticated_runtime_release_operation();
+        let node_set = authenticated.node_set().unwrap();
+        let release_start = authenticated
+            .as_v1()
+            .unwrap()
+            .statement()
+            .release_request()
+            .issued_at();
+        // Evidence is acquired at NOW + 4, then the node steps back five
+        // seconds. The signed release starts at NOW + 1.
+        let response_now = NOW + 4 - 5;
+        for has_access in [true, false] {
+            let evidence = evidence_for(&request, has_access);
+            evidence
+                .validate_against_runtime_release_any_at(authenticated, response_now)
+                .unwrap();
+            let response = evaluate_validated_rights_with_evidence_at(
+                &node_signing_key(1),
+                &request,
+                evidence,
+                response_now,
+            )
+            .unwrap();
+            let decision = response.signed_node_rights_decision().unwrap();
+            assert_eq!(decision.statement().issued_at(), release_start);
+            assert_eq!(decision.statement().expires_at(), NOW + 40);
+            authenticated
+                .verify_node_rights_decision(&decision, &node_set, response_now)
+                .unwrap();
+        }
+        assert!(evaluate_validated_rights_with_evidence_at(
+            &node_signing_key(1),
+            &request,
+            evidence_for(&request, true),
+            response_now - 1,
+        )
+        .is_err());
+        assert!(evaluate_validated_rights_with_evidence_at(
+            &node_signing_key(1),
+            &request,
+            evidence_for(&request, true),
+            NOW + 30,
+        )
+        .is_err());
     }
 
     #[test]

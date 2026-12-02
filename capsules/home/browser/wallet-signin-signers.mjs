@@ -1,4 +1,4 @@
-import { signinBrowserWallets } from './home-wallet-connector-host.js?v=home-wallpaper-20261030b';
+import { signinBrowserWallets } from './home-wallet-connector-host.js?v=home-sync202-1';
 const fault = code => Object.assign(new Error(code),{code});
 function abortable(promise,signal) {
   if(signal.aborted) {Promise.resolve(promise).catch(()=>{});return Promise.reject(fault('cancelled'));}

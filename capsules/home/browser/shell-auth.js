@@ -1,11 +1,33 @@
 import { createHomeWalletSignin } from "./wallet-signin-view.mjs?v=wallet-signin-2";
 import {
   clearHomeAuthorityToken,
+  homeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
 
 export { setHomeAuthorityToken };
+import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r3";
+// The passkey ceremony binds to the Home token presented at step-up begin. A
+// session refresh while the prompt is open rotates the current token, so the
+// card captures it before the ceremony and presents the captured token on the
+// approve request; Home accepts the prior same-session token there.
+let publisherTrustStepUpHomeToken = "";
+const publisherTrustPostJson = publisherTrustPost(fetchJson);
+const publisherTrustPrompt = createPublisherTrustPrompt({
+  document,
+  post: (action, body) => publisherTrustPostJson(action, body,
+    action === "approve" && publisherTrustStepUpHomeToken
+      ? { headers: { "x-elastos-home-token": publisherTrustStepUpHomeToken } }
+      : {}),
+  stepUp: (operation, request) => {
+    const homeToken = homeAuthorityToken;
+    publisherTrustStepUpHomeToken = homeToken;
+    return requestPasskeyStepUp(homeToken, operation, request);
+  },
+  schedule: (callback, delay) => window.setInterval(callback, delay),
+  unschedule: (timer) => window.clearInterval(timer),
+});
 import { ownerRecoveryCommand } from "./owner-recovery-command.js?v=home-update-20261003a";
 
 const unlockPanel = document.querySelector("#home-unlock");
@@ -524,12 +546,14 @@ function noteOtherWaitingRequests(bound, pending) {
 }
 
 export function stopHomeCliMintWatch() {
+  publisherTrustPrompt.stop();
   window.clearInterval(cliMintTimer);
   cliMintTimer = 0;
   hideHomeCliMintPrompt();
 }
 
 export function startHomeCliMintWatch() {
+  publisherTrustPrompt.start();
   if (cliMintTimer) return;
   refreshHomeCliMintPrompt().catch(() => {});
   cliMintTimer = window.setInterval(() => {

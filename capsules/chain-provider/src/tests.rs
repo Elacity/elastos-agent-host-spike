@@ -2410,6 +2410,54 @@ fn protected_content_rights_evidence_returns_canonical_evidence_at_finalized_blo
 }
 
 #[test]
+fn protected_content_rights_evidence_after_a_backward_clock_step_keeps_the_operation_window() {
+    let operation = protected_content_signed_operation();
+    let operation_start = operation.statement().issued_at();
+    let window = |now| {
+        protected_content_rights_evidence_window(
+            operation_start,
+            operation.statement().expires_at(),
+            now,
+        )
+    };
+    // Step back five seconds from the operation's signed reading. The
+    // existing authentication skew accepts this exact boundary.
+    let now = operation_start - 5;
+    let authenticated = operation.verify(runtime_issuer(0x42), now).unwrap();
+    assert!(operation.verify(runtime_issuer(0x42), now - 1).is_err());
+    let (acquired_at, expires_at) = window(now).unwrap();
+    let request = operation.statement().evidence_request();
+    let evidence = RightsEvaluationEvidenceV1::new(
+        authenticated.operation_hash(),
+        authenticated.release_request_hash(),
+        request.binding().clone(),
+        request.policy_identity().clone(),
+        request.binding().wallet(),
+        operation.statement().policy_body().chain_id(),
+        39,
+        digest(0xaa),
+        true,
+        acquired_at,
+        expires_at,
+    )
+    .unwrap();
+    evidence
+        .validate_against_runtime_release_at(&authenticated, now)
+        .unwrap();
+    assert_eq!(acquired_at, operation_start);
+    // Expiry keeps the actual reading's original lifetime, even when the
+    // start moves forward to the signed operation.
+    assert_eq!(expires_at, now + MAX_RIGHTS_EVIDENCE_LIFETIME_SECS);
+    assert!(evidence
+        .validate_against_runtime_release_at(&authenticated, expires_at)
+        .is_err());
+    let late = operation.statement().expires_at() - 1;
+    assert_eq!(window(late).unwrap().1, late + 1);
+    assert!(window(late + 1).is_none());
+    assert!(window(u64::MAX).is_none());
+}
+
+#[test]
 fn protected_content_rights_evidence_captures_denial_without_caller_supplied_result() {
     let operation = protected_content_signed_operation();
     let policy = operation.statement().policy_body();

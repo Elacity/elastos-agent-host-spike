@@ -2458,8 +2458,11 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
     let open_id = first_accepted["open_id"].as_str().unwrap();
-    let mut completed = None;
-    for _ in 0..20 {
+    // The mock launch alone waits 250 ms; under load, completing the launch
+    // can outlast 20 polls. Match the sibling async test's deadlock guard and
+    // wait for the job's state instead of limiting its scheduling window.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let completed = loop {
         let status_response = app
             .clone()
             .oneshot(
@@ -2471,18 +2474,22 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
             )
             .await
             .unwrap();
+        assert_eq!(status_response.status(), StatusCode::OK);
         let status_body = axum::body::to_bytes(status_response.into_body(), usize::MAX)
             .await
             .unwrap();
         let status: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status["schema"], "elastos.browser.open-status/v1");
         if status["status"] == "completed" {
-            completed = Some(status);
-            break;
+            break status;
         }
-        assert_eq!(status["status"], "pending");
+        assert_eq!(status["status"], "pending", "{status}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coalesced Browser open did not complete in time; last status: {status}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let completed = completed.expect("coalesced Browser open should complete");
+    };
     let page_id = completed["result"]["engine_page"]["page_id"]
         .as_str()
         .unwrap();

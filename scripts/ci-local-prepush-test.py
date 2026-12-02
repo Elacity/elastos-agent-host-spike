@@ -33,6 +33,37 @@ def fixture_environment(cwd):
     return environment
 
 
+def wait_for_pid(path):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            value = path.read_text().strip()
+        except FileNotFoundError:
+            value = ""
+        if value:
+            return int(value)
+        if time.monotonic() >= deadline:
+            raise AssertionError("Cargo descendant fixture did not publish its PID")
+        time.sleep(0.02)
+
+
+class FixturePidTests(unittest.TestCase):
+    def test_waits_for_contents_after_file_creation(self):
+        path = mock.Mock()
+        path.read_text.side_effect = [FileNotFoundError(), "", "123\n"]
+        with mock.patch.object(time, "monotonic", return_value=0), \
+                mock.patch.object(time, "sleep") as sleep:
+            self.assertEqual(wait_for_pid(path), 123)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_empty_file_wait_has_original_deadline(self):
+        path = mock.Mock()
+        path.read_text.return_value = ""
+        with mock.patch.object(time, "monotonic", side_effect=[0, 5]):
+            with self.assertRaisesRegex(AssertionError, "did not publish its PID"):
+                wait_for_pid(path)
+
+
 class PrepushTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -1203,11 +1234,8 @@ class PrepushTests(unittest.TestCase):
                                    env={**self.env, "PREPUSH_SLEEP": "1", "PREPUSH_CHILD": str(child_file)},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 5
-            while not child_file.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(child_file.exists(), "Cargo descendant fixture did not start")
-            child = int(child_file.read_text())
+            # File creation precedes write_text's write; contents signal readiness.
+            child = wait_for_pid(child_file)
             process.send_signal(signal.SIGTERM)
             _, error = process.communicate(timeout=7)
             self.assertNotEqual(process.returncode, 0)
