@@ -871,6 +871,142 @@ mod on {
         }
     }
 
+    #[tokio::test]
+    async fn owner_document_route_encrypts_task_and_fences_authority() {
+        let installed = installed_home();
+        let data = &installed.home.data;
+        let owner = &installed.owner;
+        let caller = crate::agents::Caller {
+            principal_id: &owner.principal_id,
+            proof_binding_id: &owner.proof_binding_id,
+            session_id: "document-test",
+        };
+        crate::agents::set_enabled(data, &caller, true, now_ts()).unwrap();
+        let (status, created) = call(
+            &installed.app,
+            CREATE,
+            &owner.system_token,
+            Some(create_body("document-agent")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = serde_json::from_str::<Value>(&created).unwrap()["agent_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let route = "/api/apps/system/agents/document";
+        let request =
+            json!({"agent_id": id, "path": "Documents/task.txt", "content": "booking task"});
+        let (status, body) = call(
+            &installed.app,
+            route,
+            &owner.system_token,
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["content"],
+            "booking task"
+        );
+        let agent = crate::agents::agent_record(data, &id).unwrap();
+        let uri = format!(
+            "{}/Documents/task.txt",
+            agent.record.localhost_root.trim_end_matches('/')
+        );
+        let path = elastos_common::localhost::rooted_localhost_fs_path(data, &uri).unwrap();
+        let disk = std::fs::read(&path).unwrap();
+        assert!(!disk
+            .windows(b"booking task".len())
+            .any(|bytes| bytes == b"booking task"));
+        let (status, body) = call(
+            &installed.app,
+            route,
+            &owner.system_token,
+            Some(json!({"agent_id": id, "path": "Documents/task.txt"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["content"],
+            "booking task"
+        );
+        let output_uri = format!(
+            "{}/Documents/session-summary.txt",
+            agent.record.localhost_root.trim_end_matches('/')
+        );
+        let output_path =
+            elastos_common::localhost::rooted_localhost_fs_path(data, &output_uri).unwrap();
+        crate::auth::write_protected_principal_root_object(
+            data,
+            &id,
+            &agent.record.localhost_root,
+            &output_uri,
+            &output_path,
+            b"approved answer",
+        )
+        .unwrap();
+        let (status, body) = call(
+            &installed.app,
+            route,
+            &owner.system_token,
+            Some(json!({"agent_id": id, "path": "Documents/session-summary.txt"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["content"],
+            "approved answer"
+        );
+        for bad in [
+            "Documents/../task.txt",
+            "Documents/%2e%2e",
+            ".AppData/journal",
+            "Documents/sub/task.txt",
+        ] {
+            let mut body = request.clone();
+            body["path"] = json!(bad);
+            assert_ne!(
+                call(&installed.app, route, &owner.system_token, Some(body))
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+        }
+        let mut output = request.clone();
+        output["path"] = json!("Documents/session-summary.txt");
+        assert_ne!(
+            call(&installed.app, route, &owner.system_token, Some(output))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let other = passkey_authority_with_name_role_credential(
+            data,
+            Some("Other"),
+            crate::auth::RuntimePrincipalRole::Admin,
+            "document-other-admin",
+        );
+        assert_ne!(
+            call(
+                &installed.app,
+                route,
+                &other.system_token,
+                Some(request.clone())
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_ne!(
+            call(&installed.app, route, "invalid", Some(request))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(std::fs::read(path).unwrap(), disk);
+    }
+
     fn create_body(request_id: &str) -> Value {
         json!({"display_name": "Helper", "agent_host": AGENT_HOST, "request_id": request_id})
     }

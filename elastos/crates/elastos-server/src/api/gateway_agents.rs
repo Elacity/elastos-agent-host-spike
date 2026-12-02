@@ -437,6 +437,90 @@ fn agents_request<T: serde::de::DeserializeOwned>(body: &Bytes) -> anyhow::Resul
         .map_err(|error| Refused(format!("agent request is invalid: {error}")).into())
 }
 
+/// Owner access to task input and approved document output. The gateway owns
+/// the agent selection; protected storage owns encryption and path validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentDocumentRequest {
+    agent_id: String,
+    path: String,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+pub(super) async fn agents_document(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    agents_response((|| -> anyhow::Result<serde_json::Value> {
+        let owner = agents_owner(&state, &headers)?;
+        let request: AgentDocumentRequest = agents_request(&body)?;
+        let agent = crate::agents::stored_agent(
+            &state.data_dir,
+            &owner.principal.principal_id,
+            &request.agent_id,
+        )?;
+        // A single direct document name excludes journals, private app state,
+        // traversal and alternative URI spellings before any filesystem access.
+        let name = request
+            .path
+            .strip_prefix("Documents/")
+            .filter(|name| {
+                !name.is_empty()
+                    && *name != "."
+                    && *name != ".."
+                    && !name.contains(['/', '\\', '%', ':', '\0'])
+            })
+            .ok_or_else(|| anyhow::anyhow!("agent document path required"))?;
+        anyhow::ensure!(name.len() <= 255, "agent document name too long");
+        if let Some(content) = &request.content {
+            anyhow::ensure!(
+                request.path == "Documents/task.txt",
+                "only the task input is writable"
+            );
+            anyhow::ensure!(content.len() <= 16 * 1024, "agent task too large");
+        }
+        let root = &agent.record.localhost_root;
+        let uri = format!("{}/{}", root.trim_end_matches('/'), request.path);
+        let path = rooted_localhost_fs_path(&state.data_dir, &uri)
+            .ok_or_else(|| anyhow::anyhow!("agent document URI is invalid"))?;
+        append_agent_lifecycle_audit(
+            &state.data_dir,
+            "agent.document.requested",
+            &owner,
+            AgentAuditIds {
+                challenge_id: None,
+                capsule_id: None,
+                session_id: None,
+            },
+            "requested",
+            serde_json::json!({"agent_id": request.agent_id,
+                "path": request.path, "operation": if request.content.is_some() { "write" } else { "read" }}),
+        )?;
+        if let Some(content) = &request.content {
+            crate::auth::write_protected_principal_root_object(
+                &state.data_dir,
+                &request.agent_id,
+                root,
+                &uri,
+                &path,
+                content.as_bytes(),
+            )?;
+        }
+        let bytes = crate::auth::read_protected_principal_root_object(
+            &state.data_dir,
+            &request.agent_id,
+            root,
+            &uri,
+            &path,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("protected agent document unavailable"))?;
+        anyhow::ensure!(bytes.len() <= 64 * 1024, "agent document too large");
+        Ok(serde_json::json!({"path": request.path, "content": String::from_utf8(bytes)?}))
+    })())
+}
+
 pub(super) async fn agents_enable(
     State(state): State<GatewayState>,
     headers: HeaderMap,

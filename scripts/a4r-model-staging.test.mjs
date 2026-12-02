@@ -31,7 +31,11 @@ with tempfile.TemporaryDirectory() as tmp:
     config_dir = args.data/'providers/model-provider'
     config = json.loads((config_dir/'config.json').read_text())
     assert config['offers'][0]['id'] == 'offer:sparks-deepseek'
-    assert config['offers'][0]['policy']['input_bytes_limit'] == 2048
+    policy = config['offers'][0]['policy']
+    assert policy['input_bytes_limit'] == 32768
+    assert policy['inline_output_bytes_limit'] == 65536
+    held = policy['input_bytes_limit'] + 1024 + policy['inline_output_bytes_limit'] // 4
+    assert held == 50176 and 2 * held <= 100352 < 3 * held
     assert config['offers'][0]['adapter']['model'] == 'deepseek-v4.1-flash'
     assert config['offers'][0]['adapter']['api_url'] == args.model_url
     assert 'secret' not in json.dumps(config) and 'bearer_token' not in json.dumps(config)

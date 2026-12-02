@@ -163,8 +163,8 @@ def stage(args):
         config = {"offers": [{
             "id": "offer:sparks-deepseek", "title": "Sparks DeepSeek", "operation": "text.generate",
             "input_modalities": ["text/plain"], "output_modalities": ["text/plain"], "enabled": True,
-            "policy": {"concurrency_limit": 1, "input_bytes_limit": 2048,
-                       "inline_output_bytes_limit": 16384, "event_bytes_limit": 32768,
+            "policy": {"concurrency_limit": 1, "input_bytes_limit": 32768,
+                       "inline_output_bytes_limit": 65536, "event_bytes_limit": 32768,
                        "runtime_ms_limit": 120000, "retention_secs": 3600,
                        "cancel_settlement_timeout_ms": 15000},
             "adapter": {"kind": "open_ai_compatible_text", "api_url": model_url,

@@ -3569,7 +3569,7 @@ fn grant_refusal_is(events: &[SurfaceNode], reason: &str, what: &str) -> bool {
 #[cfg(any(test, target_arch = "wasm32"))]
 fn grant_failure_reason(failure: BusFailure) -> &'static str {
     match failure {
-        BusFailure::Denied => "grant denied",
+        BusFailure::Denied | BusFailure::DeniedMessage(_) => "grant denied",
         BusFailure::Invalid => "grant invalid",
         BusFailure::Other => "grant outcome unknown",
     }
@@ -3969,9 +3969,10 @@ fn request_journal_grants(
 /// A Bus failure as the guest sees it. The Runtime refuses `denied` and
 /// `invalid` before storage. Any other failure leaves the result unknown.
 #[cfg(any(test, target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BusFailure {
     Denied,
+    DeniedMessage(String),
     Invalid,
     Other,
 }
@@ -4050,7 +4051,10 @@ fn model_invoke(
     let bytes = serde_json::to_vec(&body).map_err(|_| "model request invalid")?;
     let reply = bus
         .invoke(resource, operation, &bytes, grant)
-        .map_err(|_| "model invoke refused")?;
+        .map_err(|error| match error {
+            BusFailure::DeniedMessage(message) => message,
+            _ => "model invoke refused".to_string(),
+        })?;
     let reply: serde_json::Value =
         serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
     if reply["status"] != "ok" || !reply["data"].is_object() {
@@ -4203,9 +4207,12 @@ fn model_turn_after_offers(
             "request_id": "",
         }))
         .map_err(|_| "model request invalid")?;
-        let reply = bus
-            .invoke(&resource, "runs_get", &bytes, &grant)
-            .map_err(|_| "model invoke refused")?;
+        let reply =
+            bus.invoke(&resource, "runs_get", &bytes, &grant)
+                .map_err(|error| match error {
+                    BusFailure::DeniedMessage(message) => message,
+                    _ => "model invoke refused".to_string(),
+                })?;
         let reply: serde_json::Value =
             serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
         if reply["status"] == "ok" && reply["data"].is_object() {
@@ -4747,7 +4754,7 @@ fn append_journal(
         cursor.pending = None;
     };
     match reply.as_deref().map(provider_reply) {
-        Err(BusFailure::Denied | BusFailure::Invalid) => {
+        Err(BusFailure::Denied | BusFailure::DeniedMessage(_) | BusFailure::Invalid) => {
             refused(journal, cursor, "refused");
             AppendOutcome::Refused
         }
@@ -4858,6 +4865,34 @@ fn reread_journal(
     Ok(stored)
 }
 
+/// A new process resumes the stored format-2 journal before retrying its
+/// activation append. The next write names the revision just read.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn append_activation_journal(
+    bus: &mut impl ResourceBus,
+    journal: &mut Journal,
+    cursor: &mut JournalCursor,
+    grants: &JournalGrants,
+) -> Result<AppendOutcome, &'static str> {
+    let mut outcome = append_journal(bus, journal, cursor, grants.write.as_ref());
+    if matches!(outcome, AppendOutcome::Conflict) && grants.write.is_some() {
+        *journal = reread_journal(bus, cursor, grants.read.as_ref())?;
+        // The stored version contains its own dispatched append before the
+        // caller received the write reply. Reading that version proves this
+        // one append landed; other unresolved steps retain their state.
+        if let Some(step) = journal.steps.last().filter(|step| {
+            step.kind == ProposalKind::JournalAppend
+                && step.resource == cursor.resource
+                && step.state == StepState::Dispatched
+                && !step.has_result
+        }) {
+            close_journal_append(journal, step.id, "written");
+        }
+        outcome = append_journal(bus, journal, cursor, grants.write.as_ref());
+    }
+    Ok(outcome)
+}
+
 /// The refusal a task shows the person after its append met a stored
 /// journal: `FORMAT_1_REASON` when that journal is format 1, otherwise
 /// nothing. It only reads; it never writes or changes the stored object.
@@ -4915,7 +4950,7 @@ impl ResourceBus for WasmBus {
         };
         match elastos::bus::providers::invoke(&request) {
             Ok(response) => Ok(response.body),
-            Err(BusError::Denied(_)) => Err(BusFailure::Denied),
+            Err(BusError::Denied(message)) => Err(BusFailure::DeniedMessage(message)),
             Err(BusError::Invalid(_)) => Err(BusFailure::Invalid),
             Err(_) => Err(BusFailure::Other),
         }
@@ -8784,12 +8819,8 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
             elastos::bus::types::BusError::Invalid("the journal id was refused".to_string())
         })?;
         let grants = request_journal_grants(&mut WasmBus, &mut journal, &cursor);
-        let appended = append_journal(
-            &mut WasmBus,
-            &mut journal,
-            &mut cursor,
-            grants.write.as_ref(),
-        );
+        let appended = append_activation_journal(&mut WasmBus, &mut journal, &mut cursor, &grants)
+            .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
         let journal_written = matches!(appended, AppendOutcome::Written);
         let followed = match (&grants.write, appended) {
             (None, AppendOutcome::Denied) => {
@@ -9201,6 +9232,9 @@ fn manifest_resource_refusal(resource: &str) -> Option<&'static str> {
     else {
         return ask_resource_refusal(path).or(Some("asks users path"));
     };
+    if rest == "Documents/task.txt" {
+        return None;
+    }
     if rest.is_empty() || rest == "*" {
         return None;
     }
@@ -10467,15 +10501,71 @@ mod tests {
     }
 
     #[test]
+    fn model_invoke_keeps_the_runtime_budget_sentence() {
+        struct Refused;
+        impl ResourceBus for Refused {
+            fn request_grant(&mut self, _: &str, _: &str, _: &str) -> Result<String, BusFailure> {
+                Ok("grant".into())
+            }
+            fn invoke(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &str,
+            ) -> Result<Vec<u8>, BusFailure> {
+                Err(BusFailure::DeniedMessage(
+                    "model_budget_exceeded: run needs 50176 tokens; 100352 of 100352 held".into(),
+                ))
+            }
+        }
+        assert_eq!(
+            model_call(
+                &mut Refused,
+                "model",
+                "execute",
+                "runs_create",
+                serde_json::json!({})
+            ),
+            Err("model_budget_exceeded: run needs 50176 tokens; 100352 of 100352 held".into())
+        );
+    }
+
+    #[test]
+    fn a_new_process_resumes_the_stored_activation_journal() {
+        let (mut bus, mut first) = fake_runtime();
+        let mut journal = one_turn();
+        let grants = request_journal_grants(&mut bus, &mut journal, &first);
+        assert_eq!(
+            append_activation_journal(&mut bus, &mut journal, &mut first, &grants),
+            Ok(AppendOutcome::Written)
+        );
+        let mut restarted = journal_cursor("demo-agent", "task-1").unwrap();
+        let mut scratch = empty_journal();
+        assert_eq!(
+            append_activation_journal(&mut bus, &mut scratch, &mut restarted, &grants),
+            Ok(AppendOutcome::Written)
+        );
+        assert_ne!(restarted.revision, first.revision);
+        assert_eq!(system_head(&scratch.events), Some(SYSTEM_HEAD));
+        assert_eq!(
+            reread_journal(&mut bus, &mut restarted, grants.read.as_ref())
+                .unwrap()
+                .events,
+            scratch.events
+        );
+    }
+
+    #[test]
     fn a4r_manifest_has_model_authority_and_two_run_ceiling() {
         let mut bus = model_bus(vec![model_run("running"), model_answer("A useful note.")]);
         assert!(model_document_plan(&mut bus, &mut empty_journal())
             .unwrap()
             .is_some());
-        assert_eq!(bus.manifest["resources"]["model_tokens"], 16000);
+        assert_eq!(bus.manifest["resources"]["model_tokens"], 100352);
         let ceiling = bus.manifest["resources"]["model_tokens"].as_u64().unwrap();
-        assert!(2 * (2048 + 1024 + 16384 / 4) <= ceiling);
-        assert!(3 * (2048 + 1024 + 16384 / 4) > ceiling);
+        assert!(2 * (32768 + 1024 + 65536 / 4) <= ceiling);
+        assert!(3 * (32768 + 1024 + 65536 / 4) > ceiling);
         assert_eq!(
             bus.grants
                 .iter()
@@ -10662,7 +10752,7 @@ mod tests {
 
     #[test]
     fn a4r_model_denied_grants_stop_before_the_protected_operation() {
-        for (index, calls) in [(3, 0), (4, 1), (5, 2)] {
+        for (index, calls) in [(4, 0), (5, 1), (6, 2)] {
             let mut bus = model_bus(vec![model_run("running"), model_answer("answer")]);
             bus.manifest["asks"].as_array_mut().unwrap().remove(index);
             let mut journal = one_turn();
@@ -22357,25 +22447,30 @@ mod tests {
             .unwrap_or_else(|reason| panic!("the manifest asks are refused: {reason}"));
         assert_eq!(
             asks.len(),
-            7,
-            "the manifest lists journal, submit, document and four model asks"
+            8,
+            "the manifest lists journal, submit, document write, exact task read and four model asks"
         );
         assert_eq!(asks[1].resource, "elastos://inspect/submit_agent_plan");
         assert_eq!(asks[1].actions, ["write"]);
         assert_eq!(asks[2].resource, "localhost://UsersAI/self/Documents/*");
-        assert_eq!(asks[2].actions, ["write", "read"]);
-        assert_eq!(asks[3].resource, "elastos://model/offers");
-        assert_eq!(asks[3].actions, ["read"]);
+        assert_eq!(asks[2].actions, ["write"]);
         assert_eq!(
-            asks[4].resource,
+            asks[3].resource,
+            "localhost://UsersAI/self/Documents/task.txt"
+        );
+        assert_eq!(asks[3].actions, ["read"]);
+        assert_eq!(asks[4].resource, "elastos://model/offers");
+        assert_eq!(asks[4].actions, ["read"]);
+        assert_eq!(
+            asks[5].resource,
             format!(
                 "elastos://model/offers/sha256/{}/runs",
                 hex_digest(&sha256(b"model:openrouter"))
             )
         );
-        assert_eq!(asks[4].actions, ["execute"]);
-        assert_eq!(asks[5].resource, "elastos://model/runs/sha256/*");
-        assert_eq!(asks[5].actions, ["read"]);
+        assert_eq!(asks[5].actions, ["execute"]);
+        assert_eq!(asks[6].resource, "elastos://model/runs/sha256/*");
+        assert_eq!(asks[6].actions, ["read"]);
         let ask = &asks[0];
         (ask.resource.clone(), ask.actions.clone())
     }
