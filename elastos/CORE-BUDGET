@@ -85,4 +85,6 @@
 # +87: S1 review fixes retain Ready causes through owned reap, settle worker EOF,
 # name worker isolation/parent loss, admit Linux Worker, and give its limit/futex
 # argument rules independent definitions.
-13719
+# +8: round 8 passes all four variadic prctl arguments at c_ulong width before worker exec.
+# +72: round 10 captures bounded worker stderr through an owned pipe and includes it in Ready failures.
+13799

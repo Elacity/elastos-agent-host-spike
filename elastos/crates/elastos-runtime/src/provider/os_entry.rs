@@ -39,6 +39,47 @@ pub(super) struct ChildStdio {
     pub from_child: OwnedFd,
 }
 
+/// Keep diagnostics separate from the worker protocol and inherited descriptors.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+fn worker_stderr(
+    provider: RuntimeProviderId,
+) -> Result<(Option<OwnedFd>, Option<OwnedFd>), String> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    if !matches!(provider, RuntimeProviderId::Worker) {
+        return Ok((None, None));
+    }
+    let (read, write) = std::io::pipe().map_err(|error| error.to_string())?;
+    let hold = |fd| {
+        super::landlock_plan::owned_fd_above_stdio(fd).map_err(|errno| {
+            format!(
+                "worker stderr pipe setup failed: {}",
+                std::io::Error::from_raw_os_error(errno)
+            )
+        })
+    };
+    let read = hold(read.into_raw_fd())?;
+    let write = hold(write.into_raw_fd())?;
+    let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(format!(
+            "worker stderr pipe setup failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok((Some(read), Some(write)))
+}
+
 /// A provider process the OS arm started. `pid` is the launcher's, and the two
 /// parent ends are the protocol pipes. The successful pid belongs to the
 /// caller, which owns its reap.
@@ -50,6 +91,8 @@ pub(super) struct Launched {
     /// Optional libraries the plan left out. The bridge names them when the
     /// helper exits before it answers.
     pub omitted_libraries: Vec<String>,
+    /// Worker-only stderr pipe; the parent reads a bounded prefix on Ready failure.
+    pub stderr: Option<OwnedFd>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -193,6 +236,7 @@ fn start_path_allow_os(
         let env = std::ffi::CString::new(format!("ELASTOS_DATA_DIR={data}")).map_err(|_| {
             "provider start is refused: the data directory path contains NUL".to_string()
         })?;
+        let (stderr, stderr_write) = worker_stderr(provider)?;
         let pid = failure_record::with_launch_fd(verified.fd(), || {
             failure_record::start_prepared(
                 &prepared,
@@ -200,6 +244,7 @@ fn start_path_allow_os(
                 Some(stdio.stdin),
                 Some(stdio.stdout),
                 (!matches!(provider, RuntimeProviderId::Worker)).then_some(env.as_c_str()),
+                stderr_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
             )
         })
         .map_err(|error| match error {
@@ -213,6 +258,7 @@ fn start_path_allow_os(
             to_child: stdio.to_child,
             from_child: stdio.from_child,
             omitted_libraries,
+            stderr,
         })
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -390,6 +436,7 @@ fn dispatch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+        stderr: None,
     })
 }
 
@@ -504,6 +551,11 @@ fn macos_launch(
     };
     let input = duplicate(stdio.stdin)?;
     let output = duplicate(stdio.stdout)?;
+    let (stderr, stderr_write) = worker_stderr(if worker {
+        RuntimeProviderId::Worker
+    } else {
+        RuntimeProviderId::Did
+    })?;
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
         return Err(format!(
@@ -539,7 +591,7 @@ fn macos_launch(
     let mut child = command
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
-        .stderr(Stdio::null())
+        .stderr(stderr_write.map(Stdio::from).unwrap_or_else(Stdio::null))
         .spawn()
         .map_err(|error| {
             format!("provider start is refused: cannot start sandbox-exec: {error}")
@@ -555,6 +607,7 @@ fn macos_launch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries,
+        stderr,
         prepared,
     })
 }
@@ -1314,6 +1367,36 @@ mod tests {
             "provider start is refused: this operating system has no confinement, so the provider binary does not start"
         );
         assert!(!marker.exists(), "the provider binary never runs");
+    }
+
+    #[cfg(any(
+        elastos_unsupported_os_check,
+        not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    ))]
+    #[test]
+    fn unsupported_os_worker_start_path_allow_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, marker) = marker_program(dir.path());
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"unsupported worker refusal", "capabilities":[], "audit_events":[], "rights":[]
+        }))
+        .unwrap();
+        let error = start_path_allow(
+            "elastos-component-worker",
+            &authority,
+            &super::super::CheckedExecutable::for_test(&binary),
+            dir.path(),
+            stdio(),
+        )
+        .unwrap_err();
+        assert_eq!(error, UNSUPPORTED_OS);
+        assert!(!marker.exists(), "refused worker stays unexecuted");
     }
 
     #[test]

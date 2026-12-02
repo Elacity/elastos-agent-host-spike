@@ -118,16 +118,23 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // Command construction moved to a shared helper; both source calls
-        // belong to it. Its caller retains the checked executable.
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "command_for_provider",
+            "spawn_with_owned_helpers",
             "command",
             "host process",
-            "none",
+            "CID+DID",
             "P2-8",
-            2,
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_with_timeouts",
+            "command",
+            "host process",
+            "CID+DID",
+            "P2-8",
+            1,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
@@ -1173,7 +1180,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
-            "Self::command_for_provider(prepared.exec_path())",
+            "Command::new(prepared.exec_path())",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1188,7 +1195,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_timeouts",
-            "Self::command_for_provider(prepared.exec_path())",
+            "Command::new(prepared.exec_path())",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1223,7 +1230,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_path_allow_with",
-            "            binary_path,",
+            "super::os_entry::start_path_allow(component_key,authority,binary_path,data_dir,stdio,)",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
@@ -1295,9 +1302,15 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
     ] {
         let text = &sources[file];
         let code = source::code_only(text);
+        // Match the complete call across rustfmt changes, then use the original
+        // byte offset to bind the call to its owning production function.
+        let offsets: Vec<_> = text.bytes().enumerate()
+            .filter_map(|(at, byte)| (!byte.is_ascii_whitespace()).then_some(at)).collect();
+        let compact = String::from_utf8(offsets.iter().map(|&at| text.as_bytes()[at]).collect()).unwrap();
+        let needle: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            text.match_indices(needle)
-                .any(|(at, _)| source::enclosing_fn(&code, at) == function),
+            compact.match_indices(&needle)
+                .any(|(at, _)| source::enclosing_fn(&code, offsets[at]) == function),
             "checked executable route missing: {file}::{function} -> {needle}"
         );
     }

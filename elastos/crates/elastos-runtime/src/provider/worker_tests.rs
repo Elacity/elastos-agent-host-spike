@@ -23,11 +23,12 @@ async fn provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd(
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .env(ISOLATED, "1")
+            .env("RUST_BACKTRACE", "1")
             .output()
             .unwrap();
         assert!(
             result.status.success(),
-            "isolated worker plant: {}\n{}\n{}",
+            "isolated worker plant: {}\n--- plant stdout ---\n{}\n--- plant stderr ---\n{}",
             result.status,
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
@@ -41,9 +42,36 @@ async fn provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd(
     let key = data.join("identity/device.key");
     let foreign = data.join("Apps/other/private.txt");
     std::fs::write(&key, b"disposable-key-plant").unwrap();
-    std::fs::write(&foreign, b"foreign-app-plant").unwrap();
+    // A copied macOS system executable can be killed by code-signing policy
+    // before main. Build our own foreign app so its unfenced control proves
+    // the later exec refusal comes from the worker fence.
+    let foreign_source = temp.path().join("foreign.c");
+    std::fs::write(&foreign_source, "int main(void) { return 0; }\n").unwrap();
+    let foreign_compiled = std::process::Command::new("cc")
+        .args(["-Wall", "-Werror", "-o"])
+        .arg(&foreign)
+        .arg(&foreign_source)
+        .output()
+        .expect("compile foreign app control");
+    assert!(
+        foreign_compiled.status.success(),
+        "foreign app compilation: {}\nstdout: {}\nstderr: {}",
+        foreign_compiled.status,
+        String::from_utf8_lossy(&foreign_compiled.stdout),
+        String::from_utf8_lossy(&foreign_compiled.stderr)
+    );
     assert!(std::fs::read(&key).is_ok());
     assert!(std::fs::read(&foreign).is_ok());
+    let foreign_control = std::process::Command::new(&foreign)
+        .output()
+        .expect("run foreign app outside worker fence");
+    assert!(
+        foreign_control.status.success(),
+        "foreign app outside worker fence: {}\nstdout: {}\nstderr: {}",
+        foreign_control.status,
+        String::from_utf8_lossy(&foreign_control.stdout),
+        String::from_utf8_lossy(&foreign_control.stderr)
+    );
     #[cfg(target_os = "macos")]
     let (tcp_listener, _unix_listener, unix_path) = {
         let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -66,6 +94,8 @@ async fn provider_worker_plant_cannot_read_home_key_foreign_app_or_inherited_fd(
 #include <pthread.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <errno.h>
 #else
 #include <netinet/in.h>
 #include <sys/un.h>
@@ -89,6 +119,17 @@ int main(int argc, char **argv) {
     int protected = prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0;
     int keep_death = prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) == -1;
     int keep_dump = prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == -1;
+    errno = 0;
+    pid_t forked = fork();
+    if (forked == 0) _exit(91);
+    int no_fork = forked == -1 && errno == EACCES;
+    errno = 0;
+    long cloned = syscall(SYS_clone, 0x4111UL, 0UL, 0UL, 0UL, 0UL);
+    if (cloned == 0) _exit(92);
+    int no_process_clone = cloned == -1 && errno == EACCES;
+    struct rlimit raised = {1, 1};
+    errno = 0;
+    int no_setrlimit = setrlimit(RLIMIT_CORE, &raised) == -1 && errno == EACCES;
     int jitflags = MAP_PRIVATE | MAP_ANONYMOUS;
 #else
     // On macOS 26 Seatbelt does not refuse socket creation, even with
@@ -118,14 +159,17 @@ int main(int argc, char **argv) {
     close(tcp); close(server); close(local);
     int protected = ptrace(PT_DENY_ATTACH, 0, 0, 0) == 0;
     int keep_death = 1, keep_dump = 1;
+    int no_fork = 1, no_process_clone = 1, no_setrlimit = 1;
     int jitflags = MAP_PRIVATE | MAP_ANON | MAP_JIT;
 #endif
     void *jit = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, jitflags, -1, 0);
     pthread_t tid; void *answer = 0;
     int threads = pthread_create(&tid, 0, thread, (void *)7) == 0 && pthread_join(tid, &answer) == 0 && answer == (void *)7;
-    printf("%d %d %d %d %d %d %d %d %d %d %d %d %d\n", key < 0, other < 0,
+    char *foreign_argv[] = {OTHER, 0};
+    int no_foreign_exec = execve(OTHER, foreign_argv, environ) == -1;
+    printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", key < 0, other < 0,
         fds == 0, environ[0] == 0, argc == 1 && argv[1] == 0, limited, root,
-        no_network, protected, keep_death, keep_dump, jit != MAP_FAILED, threads);
+        no_network, protected, keep_death, keep_dump, jit != MAP_FAILED, threads, no_fork, no_process_clone, no_setrlimit, no_foreign_exec);
     return 0;
 }
 "#;
@@ -212,8 +256,24 @@ int main(int argc, char **argv) {
             .unwrap();
     }
     child.force_kill();
-    assert_eq!(readable, 1, "worker report timed out");
-    assert_eq!(report.trim(), "1 1 1 1 1 1 1 1 1 1 1 1 1", "{report}");
+    // The transport is nonblocking. Read a bounded prefix after settling the
+    // worker so a sandbox-exec or probe failure reaches the outer test report.
+    let mut stderr = Vec::new();
+    if let Some(fd) = launched.stderr {
+        let _ = std::fs::File::from(fd)
+            .take(16 * 1024)
+            .read_to_end(&mut stderr);
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert_eq!(
+        readable, 1,
+        "worker report timed out; stdout: {report}; stderr: {stderr}"
+    );
+    assert_eq!(
+        report.trim(),
+        "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1",
+        "worker stdout: {report}; worker stderr: {stderr}"
+    );
 }
 
 #[test]

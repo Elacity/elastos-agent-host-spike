@@ -448,6 +448,9 @@ mod tests {
             let code = program(RuntimeProviderId::Worker, &rights, arch);
             assert!(code.len() <= 256, "{} instructions", code.len());
             let check = |name, args| interpret(&code, number(name, arch).unwrap(), args, audit);
+            // Wasmtime publishes JIT code by changing RW pages to R+X.
+            // Exercise both architecture filters with PROT_READ | PROT_EXEC.
+            assert_eq!(check("mprotect", [0x10000, 0x1000, 5, 0, 0, 0]), ALLOW);
             assert_eq!(check("prctl", [4, 0, 0, 0, 0, 0]), ALLOW);
             for args in [[1, 0, 0, 0, 0, 0], [4, 1, 0, 0, 0, 0], [4 | (1 << 32), 0, 0, 0, 0, 0], [4, 1 << 32, 0, 0, 0, 0]] {
                 assert_eq!(check("prctl", args), DENY);

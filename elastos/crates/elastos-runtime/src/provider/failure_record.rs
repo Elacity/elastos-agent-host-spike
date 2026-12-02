@@ -134,6 +134,7 @@ pub(super) fn start(
             stdin_read,
             stdout_write,
             None,
+            None,
         )
     })
 }
@@ -147,6 +148,7 @@ pub(super) fn start_prepared(
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
     data_dir: Option<&CStr>,
+    stderr_write: Option<i32>,
 ) -> Result<libc::pid_t, LaunchError> {
     launch(
         prepared,
@@ -156,6 +158,7 @@ pub(super) fn start_prepared(
         stdin_read,
         stdout_write,
         data_dir,
+        stderr_write,
     )
 }
 
@@ -292,6 +295,7 @@ fn launch_parent(_: TestHook) -> libc::pid_t {
     unsafe { libc::getpid() }
 }
 
+#[allow(clippy::too_many_arguments)] // Fixed pre-fork inputs, including the worker stderr pipe.
 fn launch(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
@@ -300,6 +304,7 @@ fn launch(
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
     data_dir: Option<&CStr>,
+    stderr_write: Option<i32>,
 ) -> Result<libc::pid_t, LaunchError> {
     // One verify: with_launch_fd already checked a staged descriptor.
     let staged = LAUNCH_FD.with(|slot| slot.replace(-1));
@@ -370,7 +375,7 @@ fn launch(
             return Err(LaunchError::BeforeFork(reason));
         }
     };
-    let stderr_fd = stderr_null.as_raw_fd();
+    let stderr_fd = stderr_write.unwrap_or_else(|| stderr_null.as_raw_fd());
     let armed_grandchild = armed_grandchild_bytes();
     let expected_parent = launch_parent(test_hook);
     let pid = unsafe { libc::fork() };
@@ -399,7 +404,15 @@ fn launch(
             };
             if unsafe { libc::chdir(c"/".as_ptr()) } != 0
                 || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
-                || unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0
+                || unsafe {
+                    libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    )
+                } != 0
             {
                 write_record_and_exit(
                     pipe[1],
@@ -869,6 +882,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
             other => panic!("parent mismatch must refuse: {other:?}"),
@@ -1001,6 +1015,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
             Ok(pid) => {
@@ -1101,6 +1116,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(matches!(result, Err(LaunchError::BeforeFork(reason))
             if reason == "provider executable differs from verified release checksum"));
@@ -1121,6 +1137,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::NoRecordAfterDelay,
+            None,
             None,
             None,
             None,
@@ -1164,6 +1181,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::ShortRecord,
+            None,
             None,
             None,
             None,
@@ -1218,6 +1236,7 @@ mod tests {
             TestReport::Normal,
             Some(input[0]),
             Some(output[1]),
+            None,
             None,
         )
         .unwrap_or_else(|err| panic!("exec must succeed: {err:?}"));

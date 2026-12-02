@@ -152,6 +152,31 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn windows_worker_path_allow_refuses_before_spawn() {
+        let checked = CheckedExecutable::pinned(
+            Path::new("missing-worker.exe"),
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"Windows worker refusal", "capabilities":[], "audit_events":[], "rights":[]
+        }))
+        .unwrap();
+        let error = ProviderBridge::spawn_path_allow(
+            "elastos-component-worker",
+            &authority,
+            &checked,
+            Path::new("."),
+            ProviderConfig::default(),
+        )
+        .await
+        .err()
+        .expect("Windows refuses worker launch");
+        assert!(matches!(error, BridgeError::Refused(reason)
+            if reason == super::super::checked_executable::WINDOWS_CHECKED_PROVIDER));
+    }
+
+    #[tokio::test]
     async fn windows_provider_start_refuses_before_spawn() {
         let checked = CheckedExecutable::pinned(
             Path::new("missing-provider.exe"),

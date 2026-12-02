@@ -486,6 +486,7 @@ pub struct BridgeTail {
     shutdown_timeout: std::time::Duration,
     /// The S1 worker settles on pipe EOF and accepts no provider requests.
     worker: bool,
+    worker_stderr: std::sync::Mutex<Option<std::fs::File>>,
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
     omitted_libraries: std::sync::Mutex<Vec<String>>,
@@ -1613,6 +1614,7 @@ impl ProviderBridge {
                 None
             }
         };
+        let worker_stderr = launched.stderr.map(std::fs::File::from);
         let fork = ForkChild::start(launched.pid).map_err(|error| refused(&error.to_string()))?;
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
@@ -1641,6 +1643,7 @@ impl ProviderBridge {
         if let Some(opened) = elastos_common::resolv::take_opened_resolv() {
             bridge.resolv_opened.set(opened).ok();
         }
+        *bridge.worker_stderr.lock().unwrap() = worker_stderr;
         #[cfg(target_os = "macos")]
         bridge.watch_confined_executable_copy();
         Ok(bridge)
@@ -1894,7 +1897,7 @@ impl ProviderBridge {
             Ok((reply, reply.len()))
         })
         .await;
-        let detail = match ready {
+        let mut detail = match ready {
             Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => return Ok(()),
             Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":false}\n" => {
                 "worker Ready was refused".into()
@@ -1928,6 +1931,21 @@ impl ProviderBridge {
             }
         };
         self.abandon_child_for_restart().await;
+        if let Some(stderr) = self.worker_stderr.lock().unwrap().take() {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            // Nonblocking and bounded even if a descendant holds the pipe open.
+            let result = stderr.take(16 * 1024).read_to_end(&mut bytes);
+            if !bytes.is_empty() {
+                detail.push_str("; worker stderr (up to 16 KiB): ");
+                detail.push_str(String::from_utf8_lossy(&bytes).trim());
+            }
+            if let Err(error) = result {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    detail.push_str(&format!("; stderr read failed: {error}"));
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         self.executable_copy.lock().await.take();
         Err(BridgeError::InitFailed(format!(
