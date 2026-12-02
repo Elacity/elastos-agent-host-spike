@@ -311,6 +311,9 @@ pub fn init_content_capsule(name: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Use the bounded entry point for fixtures, as the other bundle tests do.
+    // The production walk census counts the server's walks separately.
+    use elastos_bundle_identity::checked_bundle_within as walk;
     use elastos_common::CapsuleManifest;
 
     #[test]
@@ -380,7 +383,7 @@ mod tests {
             b"\0asm\x0d\0\x01\0",
         )
         .unwrap();
-        let bundle = elastos_bundle_identity::checked_bundle(temp.path()).unwrap();
+        let bundle = walk(temp.path(), crate::bundle_admission::BUNDLE_WALK_BUDGET).unwrap();
         crate::bundle_admission::admit_bundle_manifest(&bundle).unwrap();
         // Admission validates the same manifest before accepting the contract name.
         let mut changed = wit;
@@ -578,7 +581,7 @@ mod tests {
             .join("target/wasm32-unknown-unknown/release/hello.wasm")
             .is_file());
         let bytes = std::fs::read(temp.path().join("hello.component.wasm")).unwrap();
-        let bundle = elastos_bundle_identity::checked_bundle(temp.path()).unwrap();
+        let bundle = walk(temp.path(), crate::bundle_admission::BUNDLE_WALK_BUDGET).unwrap();
         let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle).unwrap();
         crate::component::validate_component_imports_for_contract(
             &bytes,
