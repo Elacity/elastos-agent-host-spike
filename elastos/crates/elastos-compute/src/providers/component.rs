@@ -157,6 +157,7 @@ struct ComponentActivation {
     manifest: CapsuleManifest,
     /// Loaded with no bridge: see [`ComponentProvider::load_admitted_sealed`].
     sealed: bool,
+    exit_order: Option<Arc<ActivationOrder>>,
     /// Set by [`ComputeProvider::stop`] for a running v1 activation and read
     /// by the guest's epoch callback, which traps the guest as `stopped`.
     stop_requested: Arc<AtomicBool>,
@@ -238,15 +239,86 @@ pub enum ActivationOutcome {
     Returned,
     /// The guest trapped; the message leads with its cause.
     Trapped(String),
+    /// Wasmtime enforced a fuel or epoch limit.
+    Limited(String),
     /// A stop request trapped the guest in its epoch callback.
     Stopped,
+}
+
+/// One sequence orders Runtime stop intents and the worker's observed exit.
+/// The worker records the exit before publishing its result or removing its slot.
+#[derive(Default)]
+pub struct ActivationOrder(Mutex<ActivationSequence>);
+
+#[derive(Default)]
+struct ActivationSequence {
+    next: u64,
+    exit: Option<u64>,
+    runtime_limit: bool,
+}
+
+impl ActivationOrder {
+    /// Record a stop intent before the provider can end the guest.
+    pub fn stop_intent(&self) -> u64 {
+        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let sequence = order.next;
+        order.next = order
+            .next
+            .checked_add(1)
+            .expect("activation sequence exhausted");
+        sequence
+    }
+
+    /// Record the first observed exit, including a failed start.
+    pub fn observe_exit(&self) {
+        self.observe_outcome(None);
+    }
+
+    fn observe_outcome(&self, outcome: Option<&ActivationOutcome>) {
+        self.observe_end(outcome.is_some_and(ActivationOutcome::is_runtime_limit));
+    }
+
+    fn observe_end(&self, runtime_limit: bool) {
+        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if order.exit.is_none() {
+            order.exit = Some(order.next);
+            order.next = order
+                .next
+                .checked_add(1)
+                .expect("activation sequence exhausted");
+            order.runtime_limit = runtime_limit;
+        }
+    }
+
+    /// Retain typed engine provenance when instantiation fails before `run`.
+    pub fn ended_by_runtime_limit(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .runtime_limit
+    }
+
+    /// A late stop answers the outcome that the worker already recorded.
+    pub fn precedes_exit(&self, intent: u64) -> bool {
+        let order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        order.exit.is_none_or(|exit| intent < exit)
+    }
+}
+
+impl ActivationOutcome {
+    /// Only engine traps create this variant; guest text carries no authority.
+    pub fn is_runtime_limit(&self) -> bool {
+        matches!(self, Self::Limited(_))
+    }
 }
 
 impl std::fmt::Display for ActivationOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Returned => write!(f, "returned"),
-            Self::Trapped(message) => write!(f, "Compute error: {message}"),
+            Self::Trapped(message) | Self::Limited(message) => {
+                write!(f, "Compute error: {message}")
+            }
             Self::Stopped => write!(f, "Compute error: stopped by request"),
         }
     }
@@ -283,6 +355,8 @@ impl ResidentActivation {
 }
 
 struct V2RunControl {
+    exit_order: Option<Arc<ActivationOrder>>,
+    runtime_limit: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
     max_ticks: u64,
@@ -742,6 +816,13 @@ impl ComponentProvider {
         }
     }
 
+    /// Attach the Runtime's ordering record before the activation starts.
+    pub async fn set_activation_order(&self, id: &CapsuleId, order: Arc<ActivationOrder>) {
+        if let Some(instance) = self.instances.write().await.get_mut(id) {
+            instance.exit_order = Some(order);
+        }
+    }
+
     /// A long fuel budget, and when `v2` the stop path that removes a running
     /// v2 entry. Server tests reach this through the `test-hooks` feature.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -953,6 +1034,7 @@ impl ComponentProvider {
                 status: CapsuleStatus::Loading,
                 manifest: manifest.clone(),
                 sealed,
+                exit_order: None,
                 stop_requested: Arc::new(AtomicBool::new(false)),
                 fuel: COMPONENT_FUEL,
                 v2_fuel: super::fuel_bucket::V2_BUCKET_CAPACITY,
@@ -1065,6 +1147,8 @@ impl ComponentProvider {
         };
         let (engine, component) = (instance.engine.clone(), instance.component.clone());
         let control = V2RunControl {
+            exit_order: instance.exit_order.clone(),
+            runtime_limit: Arc::new(AtomicBool::new(false)),
             stop_requested: instance.stop_requested.clone(),
             cancel_requested: instance.cancel_requested.clone(),
             #[cfg(test)]
@@ -1080,7 +1164,9 @@ impl ComponentProvider {
             #[cfg(test)]
             delivered_ticks: None,
         };
+        let ending_limit = control.runtime_limit.clone();
         let ending_cancel = control.cancel_requested.clone();
+        let exit_order = instance.exit_order.clone();
         #[cfg(any(test, feature = "test-fixtures"))]
         let panic_now = self.panic_next_v2.swap(false, Ordering::AcqRel);
         #[cfg(not(any(test, feature = "test-fixtures")))]
@@ -1132,7 +1218,16 @@ impl ComponentProvider {
                     Err(error) if error.is_cancelled() => "cancelled".to_string(),
                     Err(error) => format!("panicked: {error}"),
                 };
-                let _ = done_tx.send(ending);
+                let limited = ending_limit.load(Ordering::Acquire);
+                if let Some(order) = exit_order {
+                    let outcome = if limited {
+                        ActivationOutcome::Limited(ending.clone())
+                    } else {
+                        ActivationOutcome::Trapped(ending.clone())
+                    };
+                    order.observe_outcome(Some(&outcome));
+                }
+                let _ = done_tx.send((ending, limited));
                 // The natural-exit task joins this thread before it frees the slot.
                 #[cfg(test)]
                 if let Some(gate) = exit_gate {
@@ -1223,13 +1318,14 @@ impl ComponentProvider {
         let id_for_end = handle.id.clone();
         let frames_for_end = self.frames.clone();
         tokio::spawn(async move {
-            let ending = done_rx
+            let (ending, limited) = done_rx
                 .await
-                .unwrap_or_else(|_| "v2 guest thread ended".to_string());
+                .unwrap_or_else(|_| ("v2 guest thread ended".to_string(), false));
             tracing::info!(capsule_id = %id_for_end, %ending, "component v2 run ended");
             let outcome = match ending.as_str() {
                 "returned" => ActivationOutcome::Returned,
                 "stopped" | "cancelled" => ActivationOutcome::Stopped,
+                _ if limited => ActivationOutcome::Limited(ending.clone()),
                 _ => ActivationOutcome::Trapped(ending.clone()),
             };
             let _ = outcome_tx.send(Some(outcome));
@@ -1352,7 +1448,7 @@ impl ComponentProvider {
             .get(&handle.id)
             .cloned()
             .flatten();
-        let (engine, component, sealed, stop_requested, fuel, run_deadline) = {
+        let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
             let mut instances = self.instances.write().await;
             let instance = instances
                 .get_mut(&handle.id)
@@ -1371,6 +1467,7 @@ impl ComponentProvider {
                 instance.stop_requested.clone(),
                 instance.fuel,
                 instance.run_deadline,
+                instance.exit_order.clone(),
             )
         };
 
@@ -1398,6 +1495,9 @@ impl ComponentProvider {
                     Ok(()) => ActivationOutcome::Returned,
                     Err(outcome) => outcome,
                 };
+            if let Some(order) = exit_order {
+                order.observe_outcome(Some(&outcome));
+            }
             drop(entry);
             let _ = outcome_tx.send(Some(outcome));
         });
@@ -1417,9 +1517,10 @@ impl ComponentProvider {
                         "Component task join error: {err}"
                     ))),
                     Ok(()) => match outcome {
-                        Some(ActivationOutcome::Trapped(message)) => {
-                            Err(ElastosError::Compute(message))
-                        }
+                        Some(
+                            ActivationOutcome::Trapped(message)
+                            | ActivationOutcome::Limited(message),
+                        ) => Err(ElastosError::Compute(message)),
                         Some(ActivationOutcome::Stopped) => {
                             Err(ElastosError::Compute(STOPPED_BEFORE_RUN.into()))
                         }
@@ -1479,16 +1580,11 @@ impl ComponentProvider {
         )?;
         let bindings =
             ProductCapsuleV1::instantiate(&mut store, component, &linker).map_err(|err| {
-                let stopped = store.data().ended_by_stop;
-                if stopped && matches!(err.downcast_ref::<Trap>(), Some(Trap::Interrupt)) {
-                    ActivationOutcome::Stopped
-                } else {
-                    ActivationOutcome::Trapped(run_ending(
-                        "Failed to instantiate component capsule",
-                        err,
-                        stopped,
-                    ))
-                }
+                activation_trap(
+                    "Failed to instantiate component capsule",
+                    err,
+                    store.data().ended_by_stop,
+                )
             })?;
         if let Some(started) = started {
             let _ = started.send(());
@@ -1497,16 +1593,11 @@ impl ComponentProvider {
             .elastos_bus_lifecycle()
             .call_run(&mut store)
             .map_err(|err| {
-                let stopped = store.data().ended_by_stop;
-                if stopped && matches!(err.downcast_ref::<Trap>(), Some(Trap::Interrupt)) {
-                    ActivationOutcome::Stopped
-                } else {
-                    ActivationOutcome::Trapped(run_ending(
-                        "Component lifecycle run failed",
-                        err,
-                        stopped,
-                    ))
-                }
+                activation_trap(
+                    "Component lifecycle run failed",
+                    err,
+                    store.data().ended_by_stop,
+                )
             })?
             .map_err(|err| {
                 ActivationOutcome::Trapped(format!("Component capsule denied: {err:?}"))
@@ -1587,6 +1678,12 @@ impl ComponentProvider {
             match v2::ProductCapsuleV2::instantiate_async(&mut store, &component, &linker).await {
                 Ok(bindings) => bindings,
                 Err(err) => {
+                    if let Some(order) = &control.exit_order {
+                        order.observe_end(engine_limit(&err));
+                    }
+                    control
+                        .runtime_limit
+                        .store(engine_limit(&err), Ordering::Release);
                     let error = run_error("Failed to instantiate v2 component", err);
                     let _ = ready.send(Err(ElastosError::Compute(error.to_string())));
                     return Err(error);
@@ -1622,6 +1719,9 @@ impl ComponentProvider {
             .as_ref()
             .and_then(|bucket| bucket.lock().expect("fuel").fault);
         ran.map_err(|err| {
+            control
+                .runtime_limit
+                .store(fault.is_some() || engine_limit(&err), Ordering::Release);
             if let Some(name) = fault {
                 return ElastosError::Compute(format!("V2 lifecycle run failed: (ending: {name})"));
             }
@@ -1633,7 +1733,12 @@ impl ComponentProvider {
                 run_error("V2 lifecycle run failed", err)
             }
         })?
-        .map_err(|err| run_error("V2 lifecycle run failed", err))?
+        .map_err(|err| {
+            control
+                .runtime_limit
+                .store(engine_limit(&err), Ordering::Release);
+            run_error("V2 lifecycle run failed", err)
+        })?
         .map_err(|err| ElastosError::Compute(format!("V2 lifecycle denied: {err:?}")))?;
         Ok(if control.stop_requested.load(Ordering::Acquire) {
             "stopped"
@@ -1736,6 +1841,23 @@ fn run_ending(stage: &str, err: wasmtime::Error, stopped: bool) -> String {
     let cause = chain.pop().unwrap_or_default();
     let context: String = chain.iter().map(|outer| format!("\n{outer}")).collect();
     format!("{stage}: {cause}{ending}{context}")
+}
+
+fn engine_limit(err: &wasmtime::Error) -> bool {
+    matches!(
+        err.downcast_ref::<Trap>(),
+        Some(Trap::Interrupt | Trap::OutOfFuel)
+    )
+}
+
+fn activation_trap(stage: &str, err: wasmtime::Error, stopped: bool) -> ActivationOutcome {
+    match err.downcast_ref::<Trap>() {
+        Some(Trap::Interrupt) if stopped => ActivationOutcome::Stopped,
+        Some(Trap::Interrupt | Trap::OutOfFuel) => {
+            ActivationOutcome::Limited(run_ending(stage, err, stopped))
+        }
+        _ => ActivationOutcome::Trapped(run_ending(stage, err, stopped)),
+    }
 }
 
 fn run_error(stage: &str, err: wasmtime::Error) -> ElastosError {
@@ -2310,7 +2432,9 @@ impl ComputeProvider for ComponentProvider {
             return Ok(());
         }
         match resident.ended().await {
-            ActivationOutcome::Trapped(message) => Err(ElastosError::Compute(message)),
+            ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message) => {
+                Err(ElastosError::Compute(message))
+            }
             // A natural return and an intentional stop both end well.
             ActivationOutcome::Returned | ActivationOutcome::Stopped => Ok(()),
         }
@@ -4562,6 +4686,8 @@ mod tests {
         drop(sender);
         let delivered_ticks = Arc::new(Mutex::new(Vec::new()));
         let control = V2RunControl {
+            exit_order: None,
+            runtime_limit: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             max_ticks: 32,
@@ -5526,6 +5652,8 @@ mod tests {
         let _open = (!close).then_some(sender);
         let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel();
         let control = V2RunControl {
+            exit_order: None,
+            runtime_limit: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(close)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             max_ticks,
@@ -7324,6 +7452,11 @@ mod tests {
             .get_mut(&handle.id)
             .unwrap()
             .fuel = 1;
+        let order = Arc::new(ActivationOrder::default());
+        provider
+            .set_activation_order(&handle.id, order.clone())
+            .await;
+        let before = order.stop_intent();
         let error = match provider.start_resident(&handle).await {
             Ok(_) => panic!("a failed start function returned a resident handle"),
             Err(error) => error,
@@ -7335,6 +7468,38 @@ mod tests {
             "{error}"
         );
         assert!(provider.instances.read().await.get(&handle.id).is_none());
+        assert!(order.ended_by_runtime_limit());
+        assert!(order.precedes_exit(before));
+        let late = order.stop_intent();
+        assert!(
+            !order.precedes_exit(late),
+            "worker records the limit before publishing failed start"
+        );
+    }
+
+    #[test]
+    fn runtime_limit_classification_uses_engine_traps_only() {
+        for label in [
+            ENDING_FUEL_EXHAUSTED,
+            ENDING_EPOCH_DEADLINE,
+            ENDING_EXECUTION_BOUND,
+        ] {
+            let guest_text = format!("guest denied (ending: {label})");
+            assert!(!ActivationOutcome::Trapped(guest_text.clone()).is_runtime_limit());
+            assert!(
+                !activation_trap("guest", wasmtime::Error::msg(guest_text.clone()), false)
+                    .is_runtime_limit()
+            );
+            let trap = wasmtime::Error::new(Trap::UnreachableCodeReached).context(guest_text);
+            assert!(!activation_trap("guest symbol", trap, false).is_runtime_limit());
+        }
+        for trap in [Trap::OutOfFuel, Trap::Interrupt] {
+            assert!(activation_trap("engine", wasmtime::Error::new(trap), false).is_runtime_limit());
+        }
+        assert_eq!(
+            activation_trap("engine", wasmtime::Error::new(Trap::Interrupt), true),
+            ActivationOutcome::Stopped
+        );
     }
 
     fn state_with_deadline(run_deadline: Duration) -> ComponentState {
