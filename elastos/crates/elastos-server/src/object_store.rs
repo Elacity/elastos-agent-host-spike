@@ -381,6 +381,42 @@ pub(crate) struct ObjectStore<'a> {
     pub path: &'a Path,
 }
 
+/// Read an owned agent document under the existing object mutation lock.
+/// Bound the opened envelope before decrypting and the returned plaintext.
+pub(crate) fn read_protected_agent_document(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    object_uri: &str,
+    path: &Path,
+) -> anyhow::Result<Vec<u8>> {
+    let _guard = auth::PrincipalRootObjectMutation::acquire(data_dir)?;
+    let resolved = auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?;
+    anyhow::ensure!(
+        resolved.kind() == Some(auth::PrincipalKind::Agent)
+            && resolved.localhost_root() == localhost_root,
+        "agent document requires its stored agent root"
+    );
+    auth::validate_principal_root_object_path(data_dir, object_uri, path)?;
+    let protection = auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?
+        .ok_or_else(|| anyhow!("protected agent document unavailable"))?;
+    let store = ObjectStore {
+        data_dir,
+        path,
+        expected: PrincipalRootObjectExpectation {
+            principal_id,
+            localhost_root,
+            object_uri,
+            data_key_id: Some(&protection.data_key_id),
+        },
+    };
+    let opened = store.open_protected_bounded(128 * 1024)?;
+    let key = auth::principal_root_data_key_from_protection(data_dir, &protection)?;
+    let bytes = opened.read(&key)?;
+    anyhow::ensure!(bytes.len() <= 64 * 1024, "agent document too large");
+    Ok(bytes)
+}
+
 /// A checked head keeps the existing open descriptor across key acquisition.
 pub(crate) struct ProtectedRead<'a> {
     store: &'a ObjectStore<'a>,
@@ -456,7 +492,7 @@ impl ObjectStore<'_> {
         self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
-        anyhow::ensure!(len <= max_bytes, "agent document too large");
+        anyhow::ensure!(len <= max_bytes, "protected object exceeds size limit");
         let mut whole_read_budget = auth::MAX_MIGRATION_OBJECT_BYTES;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -611,7 +647,7 @@ impl ProtectedRead<'_> {
                 .with_context(|| format!("failed to read {path:?}"))?;
             anyhow::ensure!(
                 bytes.len() as u64 <= self.max_bytes,
-                "agent document too large"
+                "protected object exceeds size limit"
             );
             bytes
         };

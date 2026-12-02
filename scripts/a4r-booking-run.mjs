@@ -271,6 +271,10 @@ export function bookingRoutes(api) {
     action_id: card.action_ref.action_id, request_binding: card.request_binding || null,
   });
   return {
+    ownerProbe: () => api('/api/provider/model/runs_create', {
+      offer_id: OFFER, operation: 'text.generate', request_id: `model-v1:${Date.now()}:${crypto.randomBytes(16).toString('hex')}`,
+      input: { schema: 'elastos.model.input.text/v1', prompt: 'Request owner egress approval.' },
+    }),
     summary: () => api('/api/apps/inbox/summary'),
     deny: card => action({ ...card, action_ref: { ...card.action_ref,
       action_id: card.action_ref.action_id.replace('capability-approve-request:', 'capability-deny-request:') } }),
@@ -299,6 +303,17 @@ export async function dryAdapter(modelUrl, out, { relayFactory = startRelay, req
   let denied = false;
   const routes = bookingRoutes(async (route, body) => {
     routeCalls.push({ route, body });
+    if (route === '/api/provider/model/runs_create') {
+      assert.equal(approved, false);
+      assert.equal(body.offer_id, OFFER);
+      assert.equal(body.operation, 'text.generate');
+      assert.match(body.request_id, /^model-v1:\d+:[a-f0-9]{32}$/);
+      assert.deepEqual(body.input, { schema: 'elastos.model.input.text/v1', prompt: 'Request owner egress approval.' });
+      const run = { run_id: `run:sha256:${hash(body.request_id)}`, status: 'failed',
+        error: { code: 'hosted_access_pending' }, runtime_binding: { principal_id: 'person:dry-owner' } };
+      runs.push(run);
+      return { data: { run_id: run.run_id } };
+    }
     if (route === '/api/apps/system/agents/document') {
       const agent = Object.values(agents).find(a => a.agent_id === body.agent_id);
       assert.ok(agent && !agent.retired, 'owned non-retired agent required');
@@ -359,10 +374,9 @@ export async function dryAdapter(modelUrl, out, { relayFactory = startRelay, req
         assert.equal(approved, false);
         r.negative[name] = { ...negative('hosted_agent_run_refused', HOSTED_REFUSAL, 0, false),
           model_tokens_spent_before: 0, model_tokens_spent_after: 0 };
-        const run = { status: 'failed', error: { code: 'hosted_access_pending' },
-          runtime_binding: { principal_id: 'person:dry-owner' } };
-        runs.push(run);
-        r.owner_egress_probe = run;
+        const probe = await routes.ownerProbe();
+        r.owner_egress_probe = runs.find(run => run.run_id === probe.data.run_id);
+        assert.ok(r.owner_egress_probe);
       } else if (name === 'approve_egress') {
         await routes.approveEgress((await routes.summary()).hosted_routes[0]);
         r.egress_grants_before_success = grants;
@@ -493,7 +507,7 @@ async function installedAdapter(options) {
     assert.equal(reply.status, 200, `${route}: ${reply.status}`);
     return reply.json();
   };
-  const routes = bookingRoutes((route, body) => api(route, body, route.includes('/inbox/') ? inbox : system));
+  const routes = bookingRoutes((route, body) => api(route, body, route.startsWith('/api/provider/') ? assistant : route.includes('/inbox/') ? inbox : system));
   const summary = routes.summary;
   const cards = async () => (await summary()).notifications.entries;
   const action = async card => {
@@ -636,10 +650,7 @@ async function installedAdapter(options) {
         assert.equal(spent, 0);
         // A separate owner request stages the real broker decision. It cannot
         // pass the broker before Inbox approval and must send zero relay POSTs.
-        const probe = await api('/api/provider/model/runs_create', {
-          offer_id: OFFER, operation: 'text.generate', request_id: `model-v1:${Date.now()}:${crypto.randomBytes(16).toString('hex')}`,
-          input: { schema: 'elastos.model.input.text/v1', prompt: 'Request owner egress approval.' },
-        }, assistant);
+        const probe = await routes.ownerProbe();
         const runId = probe.data?.run_id;
         assert.ok(nonempty(runId), 'owner probe run id');
         const failed = await waitFor(() => runs().find(row => row.value.run_id === runId

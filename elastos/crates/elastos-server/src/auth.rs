@@ -6919,43 +6919,6 @@ pub(crate) fn read_protected_principal_root_object(
     .map(Some)
 }
 
-/// Owner document reads admit at most 128 KiB of envelope before decrypting.
-/// The descriptor read remains capped if another writer grows the file.
-pub(crate) fn read_protected_agent_document(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    path: &Path,
-) -> anyhow::Result<Vec<u8>> {
-    validate_principal_root_object_binding_in_state(
-        data_dir,
-        principal_id,
-        localhost_root,
-        object_uri,
-    )?;
-    let _guard = principal_root_object_mutation_lock(data_dir)
-        .lock()
-        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
-    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?
-        .ok_or_else(|| anyhow!("protected agent document unavailable"))?;
-    let store = crate::object_store::ObjectStore {
-        data_dir,
-        path,
-        expected: PrincipalRootObjectExpectation {
-            principal_id,
-            localhost_root,
-            object_uri,
-            data_key_id: Some(&protection.data_key_id),
-        },
-    };
-    let opened = store.open_protected_bounded(128 * 1024)?;
-    let key = principal_root_data_key_from_protection(data_dir, &protection)?;
-    let bytes = opened.read(&key)?;
-    anyhow::ensure!(bytes.len() <= 64 * 1024, "agent document too large");
-    Ok(bytes)
-}
-
 /// A file whose canonical label names another format, Home, place or key is
 /// refused without reading past the label (#450 L9). It can never open: the
 /// full parse (`deny_unknown_fields`, which also refuses a repeated field)

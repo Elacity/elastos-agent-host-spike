@@ -919,6 +919,23 @@ mod on {
             agent.record.localhost_root.trim_end_matches('/')
         );
         let path = elastos_common::localhost::rooted_localhost_fs_path(data, &uri).unwrap();
+        // The moved reader resolves stored authority before opening bytes.
+        assert!(crate::object_store::read_protected_agent_document(
+            data,
+            &id,
+            &owner.localhost_root,
+            &uri,
+            &path,
+        )
+        .is_err());
+        assert!(crate::object_store::read_protected_agent_document(
+            data,
+            &owner.principal_id,
+            &agent.record.localhost_root,
+            &uri,
+            &path,
+        )
+        .is_err());
         let disk = std::fs::read(&path).unwrap();
         assert!(!disk
             .windows(b"booking task".len())

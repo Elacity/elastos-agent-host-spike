@@ -583,7 +583,7 @@ fn bounded_protected_read_caps_before_decrypt_and_after_growth() {
         .err()
         .unwrap()
         .to_string()
-        .contains("too large"));
+        .contains("protected object exceeds size limit"));
     assert_eq!(
         store
             .open_protected_bounded(cap)
@@ -603,6 +603,6 @@ fn bounded_protected_read_caps_before_decrypt_and_after_growth() {
         .read(&fixture.key)
         .unwrap_err()
         .to_string()
-        .contains("too large"));
+        .contains("protected object exceeds size limit"));
     fixture.assert_auth_blocked();
 }

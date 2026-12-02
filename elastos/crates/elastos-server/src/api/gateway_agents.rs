@@ -516,7 +516,7 @@ pub(super) async fn agents_document(
                 )
                 .map_err(|_| Refused("agent document write refused".into()))?;
             }
-            let bytes = crate::auth::read_protected_agent_document(
+            let bytes = crate::object_store::read_protected_agent_document(
                 &state.data_dir,
                 &request.agent_id,
                 root,

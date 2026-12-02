@@ -143,7 +143,7 @@ function sleep(ms) {
 }
 
 async function call(method, urlPath, token, body) {
-  const capsule = urlPath.startsWith("/api/apps/system/") || urlPath.startsWith("/api/apps/inbox/");
+  const capsule = urlPath.startsWith("/api/apps/system/") || urlPath.startsWith("/api/apps/inbox/") || urlPath.startsWith("/api/provider/");
   const headers = capsule
     ? { origin: "null" }
     : {

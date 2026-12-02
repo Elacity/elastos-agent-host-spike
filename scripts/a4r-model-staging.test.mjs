@@ -70,3 +70,67 @@ with tempfile.TemporaryDirectory() as tmp:
 `], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
+
+test('installed request helper uses opaque capsule origins for provider, System and Inbox calls', () => {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    process.env.A15R_GATEWAY = 'http://localhost:19191';
+    const { call } = await import('./scripts/a15r-installed-journey.mjs');
+    const requests = [];
+    globalThis.fetch = async (url, options) => {
+      requests.push({ url, ...options });
+      return { status: 200, text: async () => '{"data":{"run_id":"fixture-run"}}' };
+    };
+    for (const route of ['/api/provider/model/runs_create', '/api/apps/system/agents/document', '/api/apps/inbox/actions']) {
+      const body = { fixture: route };
+      const reply = await call('POST', route, 'capsule-token', body);
+      assert.equal(reply.status, 200);
+      const req = requests.at(-1);
+      assert.equal(req.url, process.env.A15R_GATEWAY + route);
+      assert.equal(req.headers.origin, 'null');
+      assert.equal(req.headers['x-elastos-home-token'], 'capsule-token');
+      assert.deepEqual(JSON.parse(req.body), body);
+    }
+    await call('POST', '/api/apps/home/launch', 'home-token', { app: 'assistant' });
+    assert.equal(requests.at(-1).headers.origin, process.env.A15R_GATEWAY);
+    assert.equal(requests.at(-1).headers['sec-fetch-site'], 'same-origin');
+  `], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
+test('installed shell stages Assistant only for the A4-R model journey', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const source = fs.readFileSync('scripts/a15r-installed-journey.sh', 'utf8');
+  // Execute the production page-copy block against an isolated committed tree.
+  const start = source.includes('PAGES=(home system inbox home-gui)')
+    ? source.indexOf('PAGES=(home system inbox home-gui)') : source.indexOf('for name in home system inbox home-gui; do');
+  assert.ok(start >= 0);
+  const block = source.slice(start, source.indexOf('# Free loopback port.', start));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'a4r-pages-'));
+  const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const run = (cmd, args, env = {}) => {
+    const r = spawnSync(cmd, args, { cwd: tmp, env: { ...fixtureEnv, ...env }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+  };
+  try {
+    for (const app of ['home', 'system', 'inbox', 'home-gui', 'assistant']) {
+      fs.mkdirSync(path.join(tmp, 'capsules', app), { recursive: true });
+      fs.writeFileSync(path.join(tmp, 'capsules', app, 'capsule.json'), JSON.stringify({ id: app }));
+    }
+    run('git', ['init', '-q']);
+    run('git', ['add', 'capsules']);
+    run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']);
+    for (const model of ['', 'http://127.0.0.1:18091/v1/chat/completions']) {
+      const data = path.join(tmp, model ? 'model-data' : 'default-data');
+      run('bash', ['-euo', 'pipefail', '-c', 'fail() { echo "$*" >&2; exit 1; };\n' + block], {
+        ROOT: tmp, DATA: data, ELASTOS_A4R_MODEL_URL: model,
+      });
+      for (const app of ['home', 'system', 'inbox', 'home-gui', ...(model ? ['assistant'] : [])]) {
+        assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, 'capsules', app, 'capsule.json'))), { id: app });
+      }
+      assert.equal(fs.existsSync(path.join(data, 'capsules/assistant/capsule.json')), Boolean(model));
+    }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

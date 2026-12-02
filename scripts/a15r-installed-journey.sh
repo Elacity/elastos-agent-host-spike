@@ -148,7 +148,11 @@ python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --out "$OUT/install.json" || fail release_signed "disposable release staging failed"
 [[ ! -e "$DATA/.a15r-publisher.key" ]] || fail signing_key_deleted "disposable signing key still exists"
 
-for name in home system inbox home-gui; do
+PAGES=(home system inbox home-gui)
+if [[ -n "${ELASTOS_A4R_MODEL_URL:-}" ]]; then
+  PAGES+=(assistant)
+fi
+for name in "${PAGES[@]}"; do
   mkdir -p "$DATA/capsules/$name"
   git -C "$ROOT" archive --format=tar "HEAD:capsules/$name" | tar -x -C "$DATA/capsules/$name" \
     || fail installed_identity_recorded "could not copy the committed $name page folder"

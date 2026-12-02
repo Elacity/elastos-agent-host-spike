@@ -147,6 +147,11 @@ test('dry controller exercises all rows with an injected HTTP transport', async 
   assert.ok(adapter.routeCalls.some(call => call.body?.action_id === 'capability-deny-request:agent:dry-model'));
   assert.ok(adapter.routeCalls.some(call => call.body?.action_id === 'model-egress-approve:dry-decision'));
   assert.equal(adapter.routeCalls.filter(call => call.route === '/api/apps/system/agents/document').length, 4);
+  const probes = adapter.routeCalls.filter(call => call.route === '/api/provider/model/runs_create');
+  assert.equal(probes.length, 1);
+  assert.equal(probes[0].body.offer_id, OFFER);
+  assert.equal(probes[0].body.operation, 'text.generate');
+  assert.equal(r.owner_egress_probe.error.code, 'hosted_access_pending');
   assert.deepEqual(requests.map(request => request.body.messages[0].content), Object.values(TASKS));
   assert.throws(() => checkReceipt(r));
 });
