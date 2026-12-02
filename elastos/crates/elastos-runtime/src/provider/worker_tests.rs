@@ -159,7 +159,10 @@ int main(int argc, char **argv) {
     close(tcp); close(server); close(local);
     int protected = ptrace(PT_DENY_ATTACH, 0, 0, 0) == 0;
     int keep_death = 1, keep_dump = 1;
-    int no_fork = 1, no_process_clone = 1, no_setrlimit = 1;
+    pid_t forked = fork();
+    if (forked == 0) _exit(91);
+    int no_fork = forked == -1;
+    int no_process_clone = 1, no_setrlimit = 1;
     int jitflags = MAP_PRIVATE | MAP_ANON | MAP_JIT;
 #endif
     void *jit = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, jitflags, -1, 0);
@@ -256,15 +259,15 @@ int main(int argc, char **argv) {
             .unwrap();
     }
     child.force_kill();
-    // The transport is nonblocking. Read a bounded prefix after settling the
-    // worker so a sandbox-exec or probe failure reaches the outer test report.
-    let mut stderr = Vec::new();
-    if let Some(fd) = launched.stderr {
-        let _ = std::fs::File::from(fd)
-            .take(16 * 1024)
-            .read_to_end(&mut stderr);
-    }
-    let stderr = String::from_utf8_lossy(&stderr);
+    // Wait briefly for EOF after settling the worker so a sandbox-exec or
+    // probe failure reaches the outer test report.
+    let stderr = launched
+        .stderr
+        .map(|stderr| {
+            let (bytes, _) = stderr.take_bounded(std::time::Duration::from_millis(250));
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+        .unwrap_or_default();
     assert_eq!(
         readable, 1,
         "worker report timed out; stdout: {report}; stderr: {stderr}"

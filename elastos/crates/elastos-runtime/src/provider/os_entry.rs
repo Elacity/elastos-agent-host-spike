@@ -39,6 +39,94 @@ pub(super) struct ChildStdio {
     pub from_child: OwnedFd,
 }
 
+const WORKER_STDERR_LIMIT: usize = 16 * 1024;
+
+#[derive(Debug, Default)]
+struct WorkerStderrCapture {
+    bytes: Vec<u8>,
+    error: Option<String>,
+}
+
+/// Drains a worker's stderr pipe until EOF, retaining at most the first
+/// 16 KiB. Dropping the capture leaves the drainer running.
+#[derive(Debug)]
+pub(super) struct WorkerStderr {
+    captured: std::sync::Arc<std::sync::Mutex<Option<WorkerStderrCapture>>>,
+    settled: std::sync::mpsc::Receiver<()>,
+}
+
+impl WorkerStderr {
+    #[cfg(any(
+        test,
+        all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )
+    ))]
+    pub(super) fn spawn(fd: OwnedFd) -> Result<Self, String> {
+        let captured =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(WorkerStderrCapture::default())));
+        let shared = std::sync::Arc::clone(&captured);
+        let (sender, settled) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("worker-stderr".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut reader = std::fs::File::from(fd);
+                let mut chunk = [0u8; 4096];
+                let mut sender = Some(sender);
+                let error = loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break None,
+                        Ok(count) => {
+                            if sender.is_some() {
+                                let mut capture = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(capture) = capture.as_mut() else {
+                                    sender.take();
+                                    continue;
+                                };
+                                let bytes = &mut capture.bytes;
+                                let room = WORKER_STDERR_LIMIT - bytes.len();
+                                bytes.extend_from_slice(&chunk[..count.min(room)]);
+                                if bytes.len() == WORKER_STDERR_LIMIT {
+                                    // One notification into a one-slot channel cannot block.
+                                    let _ = sender.take().unwrap().send(());
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Some(error.to_string()),
+                    }
+                };
+                if let Some(capture) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    capture.error = error;
+                }
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                }
+            })
+            .map_err(|error| format!("worker stderr drainer failed to start: {error}"))?;
+        Ok(Self { captured, settled })
+    }
+
+    pub(super) fn take_bounded(self, timeout: std::time::Duration) -> (Vec<u8>, Option<String>) {
+        let _ = self.settled.recv_timeout(timeout);
+        let capture = self
+            .captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        (capture.bytes, capture.error)
+    }
+}
+
 /// Keep diagnostics separate from the worker protocol and inherited descriptors.
 #[cfg(all(
     not(elastos_unsupported_os_check),
@@ -52,8 +140,8 @@ pub(super) struct ChildStdio {
 ))]
 fn worker_stderr(
     provider: RuntimeProviderId,
-) -> Result<(Option<OwnedFd>, Option<OwnedFd>), String> {
-    use std::os::fd::{AsRawFd, IntoRawFd};
+) -> Result<(Option<WorkerStderr>, Option<OwnedFd>), String> {
+    use std::os::fd::IntoRawFd;
     if !matches!(provider, RuntimeProviderId::Worker) {
         return Ok((None, None));
     }
@@ -68,16 +156,7 @@ fn worker_stderr(
     };
     let read = hold(read.into_raw_fd())?;
     let write = hold(write.into_raw_fd())?;
-    let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
-        return Err(format!(
-            "worker stderr pipe setup failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok((Some(read), Some(write)))
+    Ok((Some(WorkerStderr::spawn(read)?), Some(write)))
 }
 
 /// A provider process the OS arm started. `pid` is the launcher's, and the two
@@ -91,8 +170,8 @@ pub(super) struct Launched {
     /// Optional libraries the plan left out. The bridge names them when the
     /// helper exits before it answers.
     pub omitted_libraries: Vec<String>,
-    /// Worker-only stderr pipe; the parent reads a bounded prefix on Ready failure.
-    pub stderr: Option<OwnedFd>,
+    /// Worker-only stderr drainer; keeps at most 16 KiB for Ready failures.
+    pub stderr: Option<WorkerStderr>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -241,10 +320,12 @@ fn start_path_allow_os(
             failure_record::start_prepared(
                 &prepared,
                 executable,
-                Some(stdio.stdin),
-                Some(stdio.stdout),
+                failure_record::LaunchStdio {
+                    stdin: Some(stdio.stdin),
+                    stdout: Some(stdio.stdout),
+                    stderr: stderr_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+                },
                 (!matches!(provider, RuntimeProviderId::Worker)).then_some(env.as_c_str()),
-                stderr_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
             )
         })
         .map_err(|error| match error {

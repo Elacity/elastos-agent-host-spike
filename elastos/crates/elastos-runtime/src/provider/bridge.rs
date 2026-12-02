@@ -486,7 +486,7 @@ pub struct BridgeTail {
     shutdown_timeout: std::time::Duration,
     /// The S1 worker settles on pipe EOF and accepts no provider requests.
     worker: bool,
-    worker_stderr: std::sync::Mutex<Option<std::fs::File>>,
+    worker_stderr: std::sync::Mutex<Option<super::os_entry::WorkerStderr>>,
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
     omitted_libraries: std::sync::Mutex<Vec<String>>,
@@ -1614,7 +1614,7 @@ impl ProviderBridge {
                 None
             }
         };
-        let worker_stderr = launched.stderr.map(std::fs::File::from);
+        let worker_stderr = launched.stderr;
         let fork = ForkChild::start(launched.pid).map_err(|error| refused(&error.to_string()))?;
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
@@ -1898,7 +1898,13 @@ impl ProviderBridge {
         })
         .await;
         let mut detail = match ready {
-            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => return Ok(()),
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => {
+                self.worker_stderr
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take();
+                return Ok(());
+            }
             Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":false}\n" => {
                 "worker Ready was refused".into()
             }
@@ -1931,19 +1937,23 @@ impl ProviderBridge {
             }
         };
         self.abandon_child_for_restart().await;
-        if let Some(stderr) = self.worker_stderr.lock().unwrap().take() {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            // Nonblocking and bounded even if a descendant holds the pipe open.
-            let result = stderr.take(16 * 1024).read_to_end(&mut bytes);
+        let worker_stderr = self
+            .worker_stderr
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(stderr) = worker_stderr {
+            let (bytes, read_error) = tokio::task::spawn_blocking(move || {
+                stderr.take_bounded(std::time::Duration::from_millis(250))
+            })
+            .await
+            .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())));
             if !bytes.is_empty() {
                 detail.push_str("; worker stderr (up to 16 KiB): ");
                 detail.push_str(String::from_utf8_lossy(&bytes).trim());
             }
-            if let Err(error) = result {
-                if error.kind() != std::io::ErrorKind::WouldBlock {
-                    detail.push_str(&format!("; stderr read failed: {error}"));
-                }
+            if let Some(error) = read_error {
+                detail.push_str(&format!("; stderr read failed: {error}"));
             }
         }
         #[cfg(target_os = "macos")]
