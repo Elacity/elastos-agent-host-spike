@@ -88,8 +88,12 @@ pub fn init_bus2_capsule(name: &str) -> anyhow::Result<()> {
 }
 
 fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
+    init_component_capsule_in(Path::new("."), name, bus2)
+}
+
+fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
     validate_capsule_name(name)?;
-    let dir = PathBuf::from(name);
+    let dir = parent.join(name);
     if dir.exists() {
         anyhow::bail!("Directory '{}' already exists", name);
     }
@@ -107,7 +111,13 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok());
-        if let Some(line) = wasm_target_hint(sysroot.as_deref()) {
+        let rustup_present = std::process::Command::new("rustup")
+            .arg("--version")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if let Some(line) = wasm_target_hint(sysroot.as_deref(), rustup_present) {
             println!("{line}");
         }
         println!("The first Cargo build fetches crates unless they are cached locally.");
@@ -124,8 +134,8 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
         );
         println!("then runs this componentize step inside the script (shown for reference):");
         println!(
-            "  # cargo run --quiet --locked --manifest-path \"$ELASTOS_SOURCE/elastos/tools/componentize/Cargo.toml\" -- \"$CORE_WASM\" {}.component.wasm elastos:bus@2.0.0",
-            name
+            "  # cargo run --quiet --locked --manifest-path \"$ELASTOS_SOURCE/elastos/tools/componentize/Cargo.toml\" -- \"$CORE_WASM\" {}.component.wasm {}",
+            name, elastos_common::ELASTOS_BUS_V2_CONTRACT
         );
         println!("{}", bus2_launch_instructions());
     } else {
@@ -155,13 +165,13 @@ fn bus2_launch_instructions() -> String {
     )
 }
 
-fn wasm_target_hint(sysroot: Option<&str>) -> Option<&'static str> {
+fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'static str> {
     let present = sysroot
         .map(str::trim)
         .filter(|root| !root.is_empty())
         .map(Path::new)
         .is_some_and(|root| root.join("lib/rustlib/wasm32-unknown-unknown").is_dir());
-    (!present).then_some("rustup target add wasm32-unknown-unknown")
+    (rustup_present && !present).then_some("rustup target add wasm32-unknown-unknown")
 }
 
 fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
@@ -230,7 +240,7 @@ export!(Capsule);
     let lib_rs = if bus2 {
         r##"wit_bindgen::generate!({
     path: "wit",
-    world: "product-capsule-v2",
+    world: "$BUS_V2_WORLD",
 });
 
 use elastos::bus::types::{BusError, Event};
@@ -254,8 +264,9 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
 
 export!(Capsule);
 "##
+        .replace("$BUS_V2_WORLD", elastos_common::ELASTOS_BUS_V2_WORLD)
     } else {
-        lib_rs
+        lib_rs.to_string()
     };
     std::fs::write(dir.join("src/lib.rs"), lib_rs)?;
 
@@ -439,42 +450,39 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         for sysroot in [None, Some(""), Some(" \n\t"), temp.path().to_str()] {
             assert_eq!(
-                wasm_target_hint(sysroot),
+                wasm_target_hint(sysroot, true),
                 Some("rustup target add wasm32-unknown-unknown")
             );
         }
+        for sysroot in [None, Some(""), temp.path().to_str()] {
+            assert_eq!(wasm_target_hint(sysroot, false), None);
+        }
         std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-wasip1")).unwrap();
         assert_eq!(
-            wasm_target_hint(temp.path().to_str()),
+            wasm_target_hint(temp.path().to_str(), true),
             Some("rustup target add wasm32-unknown-unknown")
         );
         std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-unknown-unknown")).unwrap();
-        assert_eq!(wasm_target_hint(temp.path().to_str()), None);
+        assert_eq!(wasm_target_hint(temp.path().to_str(), true), None);
     }
 
     #[test]
     fn bus2_refuses_existing_directory_and_preserves_its_contents() {
-        let prefix = format!("bus2-existing-{}-", std::process::id());
-        // A numeric suffix keeps the temporary directory a valid capsule name.
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let temp = tempfile::Builder::new()
-            .prefix(&format!("{prefix}{unique}"))
-            .rand_bytes(0)
-            .tempdir_in(".")
-            .unwrap();
-        let name = temp.path().file_name().unwrap().to_str().unwrap();
-        let sentinel = temp.path().join("capsule.json");
+        let temp = tempfile::tempdir().unwrap();
+        let name = "existing-capsule";
+        let dir = temp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let sentinel = dir.join("capsule.json");
         std::fs::write(&sentinel, b"keep these exact bytes\n").unwrap();
-        let error = init_bus2_capsule(name).unwrap_err().to_string();
+        let error = init_component_capsule_in(temp.path(), name, true)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("already exists"), "{error}");
         assert_eq!(
             std::fs::read(&sentinel).unwrap(),
             b"keep these exact bytes\n"
         );
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
@@ -508,13 +516,46 @@ mod tests {
         let build = tempfile::tempdir().unwrap();
         write_component_capsule(temp.path(), "hello", true).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let status = std::process::Command::new("cargo")
-            .args(["generate-lockfile", "--offline"])
+        // Preserve all fetched dependency pins; only the local root package differs.
+        let fixture_lock = include_str!("../../../tests/fixtures/components/bus-v2/Cargo.lock");
+        let fixture_root = "\nname = \"elastos-bus-v2-conformance\"\n";
+        assert_eq!(fixture_lock.matches(fixture_root).count(), 1);
+        let guest_lock = fixture_lock.replace(fixture_root, "\nname = \"hello\"\n");
+        let lock_path = temp.path().join("Cargo.lock");
+        std::fs::write(&lock_path, &guest_lock).unwrap();
+        let metadata = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
             .env("RUSTUP_AUTO_INSTALL", "0")
             .current_dir(temp.path())
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "generated Bus v2 guest lock failed");
+        assert!(
+            metadata.status.success(),
+            "locked guest resolution failed: {}",
+            String::from_utf8_lossy(&metadata.stderr)
+        );
+        let resolved: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+        let locked: toml::Value = toml::from_str(fixture_lock).unwrap();
+        let pins = |packages: &[serde_json::Value]| {
+            packages
+                .iter()
+                .filter(|p| p["source"].is_string())
+                .map(|p| {
+                    (
+                        p["name"].as_str().unwrap().to_owned(),
+                        p["version"].as_str().unwrap().to_owned(),
+                        p["source"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let locked_packages = serde_json::to_value(&locked["package"]).unwrap();
+        assert_eq!(
+            pins(resolved["packages"].as_array().unwrap()),
+            pins(locked_packages.as_array().unwrap()),
+            "guest must use exactly the fetched fixture packages"
+        );
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), guest_lock);
         // Exercise the production builder, including its explicit v2 contract
         // argument, path remaps, locked guest build, and component world check.
         let status = std::process::Command::new("bash")
@@ -531,6 +572,7 @@ mod tests {
             status.success(),
             "generated Bus v2 guest failed to build and componentize"
         );
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), guest_lock);
         assert!(build
             .path()
             .join("target/wasm32-unknown-unknown/release/hello.wasm")
