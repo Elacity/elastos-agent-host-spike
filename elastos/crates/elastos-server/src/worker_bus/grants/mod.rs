@@ -2,6 +2,7 @@
 
 mod complete;
 mod pause;
+mod revoke;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
