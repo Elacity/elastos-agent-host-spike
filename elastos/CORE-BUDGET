@@ -74,4 +74,6 @@
 # +4: P2-10 S1 round 3 refuses whitespace-padded schemes before the atomic claim.
 # -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
 # against its baseline. Round 5 changes server policy and tests only.
-13612
+# +9: X61 test hook PendingRequestStore::set_request_expiry_for_test; the counter does not treat
+# cfg(any(test, feature = "test-hooks")) as test-only. Measured 2 Dec 2026.
+13621
