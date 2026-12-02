@@ -860,6 +860,7 @@ async fn test_oversized_http_artifact_retains_admitted_publication() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
+    assert_eq!(default_gate.full_check_count(), 0);
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -1601,4 +1602,198 @@ async fn an_ordinary_home_serves_its_local_store_over_http_only_to_its_own_sessi
         .await
         .unwrap();
     assert_eq!(&body[..], b"a file Bob shared");
+}
+
+#[cfg(unix)]
+fn edit_publication_with_restored_mtime(fixture: &SignedGatewayPublication, name: &str) {
+    use std::os::unix::fs::FileExt;
+    let path = fixture.root.join(name);
+    let before = std::fs::metadata(&path).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    if name == "publish-state.json" {
+        // Equal-length valid JSON with a changed committed version.
+        let offset = bytes.windows(5).position(|part| part == b"0.7.1").unwrap();
+        bytes[offset + 4] = b'2';
+    } else {
+        bytes[0] ^= 1;
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(&bytes, 0).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    file.sync_all().unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cached_publication_refuses_same_size_same_mtime_before_serving() {
+    use super::super::gateway_site::ReleaseReadGate;
+    for (name, route) in [
+        ("publish-state.json", "/release-head.json"),
+        ("release-head.json", "/release-head.json"),
+        ("release.json", "/release.json"),
+        ("install.sh", "/install.sh"),
+        (
+            "artifacts/elastos-aarch64-darwin",
+            "/artifacts/elastos-aarch64-darwin",
+        ),
+        (
+            "artifacts/components-aarch64-darwin.json",
+            "/artifacts/components-aarch64-darwin.json",
+        ),
+        ("artifacts/home.tar.gz", "/artifacts/home.tar.gz"),
+    ] {
+        let fixture = SignedGatewayPublication::new();
+        let gate = ReleaseReadGate::new();
+        let app = publication_test_router(&fixture, gate.clone());
+        let request = || Request::builder().uri(route).body(Body::empty()).unwrap();
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        edit_publication_with_restored_mtime(&fixture, name);
+        // Model only OS-owned coarse ctime; real mtime was restored above.
+        gate.model_coarse_ctime(name);
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{name}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"Release publication unavailable", "{name}");
+        if name != "publish-state.json" {
+            assert_eq!(
+                gate.full_check_count(),
+                0,
+                "served-file verification: {name}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cached_publication_scans_only_on_interval_and_refuses_unrequested_tamper() {
+    use super::super::gateway_site::ReleaseReadGate;
+    let fixture = SignedGatewayPublication::new();
+    let gate = ReleaseReadGate::new();
+    let app = publication_test_router(&fixture, gate.clone());
+    for (route, status) in [
+        ("/release-head.json", StatusCode::OK),
+        ("/release.json", StatusCode::OK),
+        ("/install.sh", StatusCode::OK),
+        ("/artifacts/home.tar.gz", StatusCode::OK),
+        ("/artifacts/absent", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+        assert_eq!(gate.full_check_count(), 0);
+    }
+    gate.expire_content_check();
+    let request = || {
+        Request::builder()
+            .uri("/release-head.json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    edit_publication_with_restored_mtime(&fixture, "artifacts/home.tar.gz");
+    gate.model_coarse_ctime("artifacts/home.tar.gz");
+    // Until the interval expires, an unrelated stealth edit does not change
+    // these independently verified head bytes. Requesting the edited file is
+    // covered by the before-serving refusal row above.
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        fixture.head.as_slice()
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    gate.expire_content_check();
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(gate.full_check_count(), 2);
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(gate.full_check_count(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_concurrent_cached_publication_reserves_one_interval_scan() {
+    use super::super::gateway_site::ReleaseReadGate;
+    let fixture = SignedGatewayPublication::new();
+    let gate = ReleaseReadGate::new();
+    let app = publication_test_router(&fixture, gate.clone());
+    let request = || {
+        Request::builder()
+            .uri("/release-head.json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    gate.expire_content_check();
+    // A busy artifact buffer leaves metadata and the interval scan available.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let buffer_gate = gate.clone();
+    let buffer = std::thread::spawn(move || {
+        let _held = buffer_gate.hold_artifact_buffer();
+        held_tx.send(()).unwrap();
+        // Disconnect also releases the guard if the test fails.
+        let _released = release_rx.recv();
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let mut requests = Vec::new();
+    for _ in 0..8 {
+        requests.push(tokio::spawn(app.clone().oneshot(request())));
+    }
+    for request in requests {
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        gate.admissions.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    assert_eq!(gate.permit.available_permits(), 1);
+    release_tx.send(()).unwrap();
+    buffer.join().unwrap();
 }

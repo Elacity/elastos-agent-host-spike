@@ -46,6 +46,8 @@ struct AdmittedMetadata {
 /// Open files retain the admitted directory and inode identities. Artifact
 /// reads and snapshots also verify the signed bytes before publication/use.
 pub struct Publication {
+    #[cfg(test)]
+    full_checks: std::sync::atomic::AtomicUsize,
     root_path: PathBuf,
     _root: File,
     _artifact_directory: File,
@@ -262,6 +264,8 @@ impl Publication {
         }
         let descriptors = artifacts.values().map(|a| a.descriptor.clone()).collect();
         let publication = Self {
+            #[cfg(test)]
+            full_checks: std::sync::atomic::AtomicUsize::new(0),
             root_path: path.to_owned(),
             _root: root,
             _artifact_directory: artifact_directory,
@@ -322,7 +326,56 @@ impl Publication {
         self.unchanged()
     }
 
+    /// Cheap per-request namespace and identity check. Content is checked at
+    /// admission, on the gateway's bounded interval, and for each served file.
+    pub(crate) fn check_published_identity(&self) -> Result<()> {
+        ensure!(self.published, "published layout required");
+        self.unchanged()
+    }
+
+    /// Hash the held metadata file before returning the admitted memory bytes.
+    /// Same-size writes inside a coarse timestamp tick still fail this check.
+    pub(crate) fn verify_published_metadata(&self, name: &str) -> Result<()> {
+        ensure!(self.published, "published layout required");
+        let index = METADATA
+            .iter()
+            .position(|candidate| *candidate == name)
+            .context("metadata outside current signed set")?;
+        let metadata = &self.metadata_files[index];
+        ensure!(
+            stream_file(&metadata.file, metadata.admitted.size, |_| Ok(()))? == metadata.sha256,
+            "publication metadata hash differs"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_check_count(&self) -> usize {
+        self.full_checks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_coarse_ctime(&mut self, name: &str) {
+        let (file, admitted) = if let Some(index) = METADATA.iter().position(|item| *item == name) {
+            let metadata = &mut self.metadata_files[index];
+            (&metadata.file, &mut metadata.admitted)
+        } else {
+            let artifact = self
+                .artifacts
+                .get_mut(name.strip_prefix("artifacts/").unwrap())
+                .unwrap();
+            (&artifact.file, &mut artifact.admitted)
+        };
+        let actual = stamp(file).unwrap();
+        admitted.ctime = actual.ctime;
+        admitted.ctime_nsec = actual.ctime_nsec;
+        self.check_published_identity().unwrap();
+    }
+
     fn contents_unchanged(&self) -> Result<()> {
+        #[cfg(test)]
+        self.full_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for metadata in &self.metadata_files {
             ensure!(
                 stream_file(&metadata.file, metadata.admitted.size, |_| Ok(()))? == metadata.sha256,

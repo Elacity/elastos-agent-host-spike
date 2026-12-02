@@ -19,13 +19,18 @@ struct PublicationReceipt {
     last_version: String,
 }
 
-// A receipt and final head admit one verified snapshot. Later reads check identities
-// and hash only the requested artifact. Concurrent requests wait their turn.
+// Admission verifies the signed set once, outside the cache lock. Every request
+// checks receipt content and file identities; response bytes are digest-verified
+// before delivery. Full-set content checks recur at most once per 60 seconds.
+// The permit protects cache selection only. Artifact buffering has its own
+// budget gate; metadata responses and full scans run outside that gate.
 #[derive(Clone)]
 pub(super) struct ReleaseReadGate {
     pub(super) permit: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)]
-    cache: Arc<std::sync::Mutex<Option<CachedPublication>>>,
+    cache: Arc<std::sync::Mutex<Option<Arc<CachedPublication>>>>,
+    #[cfg(unix)]
+    artifact_buffer: Arc<std::sync::Mutex<()>>,
     pub(super) max_http_artifact_bytes: u64,
     #[cfg(test)]
     pub(super) admissions: Arc<std::sync::atomic::AtomicUsize>,
@@ -37,6 +42,8 @@ impl ReleaseReadGate {
             permit: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(unix)]
             cache: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(unix)]
+            artifact_buffer: Arc::new(std::sync::Mutex::new(())),
             max_http_artifact_bytes: 200 * 1024 * 1024,
             #[cfg(test)]
             admissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -67,6 +74,7 @@ fn receipt_stamp(metadata: &std::fs::Metadata) -> ReceiptStamp {
 struct PublicationKey {
     root_path: std::path::PathBuf,
     receipt_stamp: ReceiptStamp,
+    receipt_sha256: [u8; 32],
     head_stamp: ReceiptStamp,
 }
 
@@ -84,8 +92,81 @@ struct CachedPublication {
     // Retaining the receipt descriptor prevents inode reuse for this cache key.
     _receipt_file: File,
     _head_file: File,
-    // A changed snapshot stays refused until the receipt or final head changes.
-    publication: Option<Publication>,
+    // OnceLock shares cold admission without holding the cache or request gate.
+    publication: std::sync::OnceLock<Option<Publication>>,
+    refused: std::sync::atomic::AtomicBool,
+    last_scan: std::sync::Mutex<std::time::Instant>,
+}
+
+#[cfg(unix)]
+const PUBLICATION_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(unix)]
+impl CachedPublication {
+    fn scan_due(&self) -> Result<bool, StatusCode> {
+        let mut last = self
+            .last_scan
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if last.elapsed() < PUBLICATION_SCAN_INTERVAL {
+            return Ok(false);
+        }
+        // Reserve this interval before releasing the short scheduling lock.
+        // Other responses still verify their own bytes while this scan runs.
+        *last = std::time::Instant::now();
+        Ok(true)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ReleaseReadGate {
+    pub(super) fn model_coarse_ctime(&self, name: &str) {
+        let mut cache = self.cache.lock().unwrap();
+        let saved = Arc::get_mut(cache.as_mut().unwrap()).unwrap();
+        if name == "publish-state.json" {
+            let actual = receipt_stamp(&saved._receipt_file.metadata().unwrap());
+            saved.key.receipt_stamp.5 = actual.5;
+            saved.key.receipt_stamp.6 = actual.6;
+            assert_eq!(saved.key.receipt_stamp, actual);
+        } else {
+            if name == "release-head.json" {
+                let actual = receipt_stamp(&saved._head_file.metadata().unwrap());
+                saved.key.head_stamp.5 = actual.5;
+                saved.key.head_stamp.6 = actual.6;
+                assert_eq!(saved.key.head_stamp, actual);
+            }
+            saved
+                .publication
+                .get_mut()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .model_coarse_ctime(name);
+        }
+    }
+
+    pub(super) fn full_check_count(&self) -> usize {
+        let cache = self.cache.lock().unwrap();
+        cache
+            .as_ref()
+            .unwrap()
+            .publication
+            .get()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .full_check_count()
+    }
+
+    pub(super) fn hold_artifact_buffer(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.artifact_buffer.lock().unwrap()
+    }
+
+    pub(super) fn expire_content_check(&self) {
+        let cache = self.cache.lock().unwrap();
+        *cache.as_ref().unwrap().last_scan.lock().unwrap() =
+            std::time::Instant::now() - PUBLICATION_SCAN_INTERVAL;
+    }
 }
 
 #[cfg(unix)]
@@ -126,7 +207,7 @@ fn publication_directory(path: &std::path::Path) -> std::io::Result<File> {
 #[cfg(unix)]
 fn read_publication_receipt(
     root: &File,
-) -> anyhow::Result<(PublicationReceipt, File, ReceiptStamp)> {
+) -> anyhow::Result<(PublicationReceipt, File, ReceiptStamp, [u8; 32])> {
     let file = publication_open_at(root, "publish-state.json", false)?;
     let before = file.metadata()?;
     anyhow::ensure!(
@@ -145,7 +226,8 @@ fn read_publication_receipt(
         stamp == receipt_stamp(&file.metadata()?),
         "publisher receipt changed"
     );
-    Ok((serde_json::from_slice(&bytes)?, file, stamp))
+    let sha256 = Sha256::digest(&bytes).into();
+    Ok((serde_json::from_slice(&bytes)?, file, stamp, sha256))
 }
 
 #[cfg(unix)]
@@ -173,7 +255,7 @@ fn publication_context(data_dir: &std::path::Path) -> Result<PublicationContext,
             metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
             "unsafe publisher root"
         );
-        let (receipt, receipt_file, stamp) = read_publication_receipt(&root)?;
+        let (receipt, receipt_file, stamp, sha256) = read_publication_receipt(&root)?;
         // Receipt promotion precedes the head. Its final identity activates the
         // new set even when a request refused the intermediate mixed snapshot.
         let head_file = publication_open_at(&root, "release-head.json", false)?;
@@ -186,6 +268,7 @@ fn publication_context(data_dir: &std::path::Path) -> Result<PublicationContext,
             key: PublicationKey {
                 root_path,
                 receipt_stamp: stamp,
+                receipt_sha256: sha256,
                 head_stamp: receipt_stamp(&head),
             },
             receipt,
@@ -233,34 +316,71 @@ async fn signed_release_response(
     };
     let data_dir = state.data_dir;
     let result = tokio::task::spawn_blocking(move || {
-        // Cancellation keeps the worker's permit until it finishes its checks.
-        let _permit = permit;
         let context = publication_context(&data_dir)?;
-        let mut cache = gate
-            .cache
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if cache.as_ref().is_none_or(|saved| saved.key != context.key) {
+        let saved = {
+            let mut cache = gate
+                .cache
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if cache.as_ref().is_none_or(|saved| saved.key != context.key) {
+                *cache = Some(Arc::new(CachedPublication {
+                    key: context.key,
+                    _receipt_file: context.receipt_file,
+                    _head_file: context.head_file,
+                    publication: std::sync::OnceLock::new(),
+                    refused: std::sync::atomic::AtomicBool::new(false),
+                    last_scan: std::sync::Mutex::new(std::time::Instant::now()),
+                }));
+            }
+            cache
+                .as_ref()
+                .cloned()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        };
+        drop(permit);
+        let mut admitted = false;
+        let publication = saved.publication.get_or_init(|| {
+            admitted = true;
             #[cfg(test)]
             gate.admissions
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let publication = load_release_publication(&context).ok();
-            *cache = Some(CachedPublication {
-                key: context.key,
-                _receipt_file: context.receipt_file,
-                _head_file: context.head_file,
-                publication,
-            });
-        }
-        let saved = cache.as_mut().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            // open_published already hashes every admitted artifact and verifies
+            // the exact metadata bytes retained for responses: one admission.
+            let context = publication_context(&data_dir).ok()?;
+            if context.key != saved.key {
+                return None;
+            }
+            let publication = load_release_publication(&context).ok()?;
+            *saved.last_scan.lock().ok()? = std::time::Instant::now();
+            Some(publication)
+        });
         let checked = (|| {
-            let publication = saved
-                .publication
+            use std::sync::atomic::Ordering;
+            if saved.refused.load(Ordering::Acquire) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let publication = publication
                 .as_ref()
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if !admitted && saved.scan_due()? {
+                publication
+                    .unchanged_published()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            }
             publication
-                .unchanged_published()
+                .check_published_identity()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let metadata_name = match &file {
+                ReleaseFile::Head => Some("release-head.json"),
+                ReleaseFile::Release => Some("release.json"),
+                ReleaseFile::Installer => Some("install.sh"),
+                ReleaseFile::Artifact(_) => None,
+            };
+            if let Some(name) = metadata_name {
+                publication
+                    .verify_published_metadata(name)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            }
             let response = match file {
                 ReleaseFile::Head => Ok(publication.head_bytes().to_vec()),
                 ReleaseFile::Release => Ok(publication.release_bytes().to_vec()),
@@ -274,27 +394,36 @@ async fn signed_release_response(
                         Some(record) if record.size > gate.max_http_artifact_bytes => {
                             Err(StatusCode::PAYLOAD_TOO_LARGE)
                         }
-                        Some(_) => publication
-                            // Keep HTTP bootstrap allocation bounded. Size-policy
-                            // refusal retains the admitted publication cache.
-                            .read_verified_artifact_bounded(&name, gate.max_http_artifact_bytes)
-                            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
+                        Some(_) => {
+                            // Keep one active HTTP artifact buffer, as before.
+                            // This budget gate covers only the requested read;
+                            // admission and full-set scans run outside it.
+                            let _buffer = gate
+                                .artifact_buffer
+                                .lock()
+                                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                            publication
+                                .read_verified_artifact_bounded(&name, gate.max_http_artifact_bytes)
+                                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                        }
                         None => Err(StatusCode::NOT_FOUND),
                     }
                 }
             };
             publication
-                .unchanged_published()
+                .check_published_identity()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let after =
                 publication_context(&data_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if after.key != saved.key {
+            if after.key != saved.key || saved.refused.load(Ordering::Acquire) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
             response
         })();
         if matches!(checked, Err(StatusCode::SERVICE_UNAVAILABLE)) {
-            saved.publication = None;
+            saved
+                .refused
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         checked
     })
