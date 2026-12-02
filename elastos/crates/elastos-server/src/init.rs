@@ -509,9 +509,7 @@ mod tests {
     // CI lab-standin runs this exact row after fetching the fixture dependencies.
     #[ignore = "builds a component; run explicitly in CI lab-standin with cached crates and wasm32-unknown-unknown"]
     async fn bus2_generated_guest_builds_admits_and_presents() {
-        use elastos_compute::providers::{
-            bus2_ui::FrameNode, ActivationOutcome, ComponentProvider,
-        };
+        use elastos_compute::providers::{bus2_ui::Block, ActivationOutcome, ComponentProvider};
         use elastos_compute::ComputeProvider;
         use std::time::Duration;
 
@@ -613,7 +611,7 @@ mod tests {
             .expect("generated resident stops");
         assert_eq!(
             frame.expect("generated guest presents").nodes,
-            vec![FrameNode::Text("Hello from Bus v2".into())]
+            vec![Block::text("Hello from Bus v2")]
         );
         assert!(
             matches!(
