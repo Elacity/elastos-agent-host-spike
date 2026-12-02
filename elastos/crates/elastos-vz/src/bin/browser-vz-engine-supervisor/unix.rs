@@ -5131,7 +5131,13 @@ fn forward_pair(
     let shutdown_to_right = Arc::clone(&shutdown);
     let done = Arc::new(AtomicBool::new(false));
     let done_to_right = Arc::clone(&done);
+    #[cfg(test)]
+    let worker_start = tests::BRIDGE_WORKER_START.with(|start| start.borrow_mut().take());
     let to_right = thread::spawn(move || {
+        #[cfg(test)]
+        if let Some(start) = worker_start {
+            start.recv().expect("release the guest copy worker");
+        }
         let result = copy_stream_until_done(
             &mut left_to_right_in,
             &mut left_to_right_out,
@@ -5160,7 +5166,10 @@ fn forward_pair(
         right_to_left_in.shutdown_both();
     }
     done.store(true, Ordering::Relaxed);
-    right_to_left_out.shutdown_both();
+    // Send guest EOF while its copy worker still owns the read half. On macOS,
+    // SHUT_RD clears SO_RCVTIMEO and can strand a racing read without a timeout.
+    // Keep that read bounded until it observes `done` and joins below.
+    right_to_left_out.shutdown_write();
     let to_right = to_right
         .join()
         .map_err(|_| "Browser VM bridge worker panicked".to_string())??;
@@ -7592,6 +7601,55 @@ mod tests {
         let started = Instant::now();
         assert!(proxy_http_control_request(host_proxy, guest, Duration::from_millis(50)).is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    thread_local! {
+        pub(super) static BRIDGE_WORKER_START: std::cell::RefCell<Option<mpsc::Receiver<()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn bridge_runtime_eof_preserves_guest_read_timeout_until_worker_exits() {
+        for guest_is_file in [false, true] {
+            let event_timeout = Duration::from_secs(60);
+            let (mut guest_client, guest_bridge) = UnixStream::pair().unwrap();
+            let guest_read_probe = guest_bridge.try_clone().unwrap();
+            let guest_bridge = if guest_is_file {
+                DuplexStream::File(File::from(OwnedFd::from(guest_bridge)))
+            } else {
+                DuplexStream::Unix(guest_bridge)
+            };
+            let (runtime_bridge, runtime_client) = UnixStream::pair().unwrap();
+            guest_client.set_read_timeout(Some(event_timeout)).unwrap();
+            let (start_tx, start_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let bridge = thread::spawn(move || {
+                BRIDGE_WORKER_START.with(|start| *start.borrow_mut() = Some(start_rx));
+                let result = forward_pair(
+                    guest_bridge,
+                    DuplexStream::Unix(runtime_bridge),
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                );
+                done_tx.send(()).unwrap();
+                result
+            });
+
+            runtime_client.shutdown(Shutdown::Write).unwrap();
+            let mut eof = [0];
+            assert_eq!(guest_client.read(&mut eof).unwrap(), 0);
+            // Guest EOF proves the shutdown ran. Keep its copy worker parked
+            // until the shared socket's receive timeout has been inspected.
+            let timeout = guest_read_probe.read_timeout().unwrap();
+            start_tx.send(()).unwrap();
+            done_rx.recv_timeout(event_timeout).unwrap();
+            assert_eq!(bridge.join().unwrap().unwrap(), (0, 0));
+            assert_eq!(
+                timeout,
+                Some(Duration::from_millis(250)),
+                "guest EOF must preserve the copy worker's bounded read (file={guest_is_file})"
+            );
+        }
     }
 
     #[test]
