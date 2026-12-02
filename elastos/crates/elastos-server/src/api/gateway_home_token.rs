@@ -1054,7 +1054,11 @@ pub(crate) fn require_internal_shell_resident_principal(
         {
             anyhow::bail!("home_shell_resident_grant_mismatch");
         }
-        require_resident_owner(data_dir, &required.context)
+        require_resident_owner(data_dir, &required.context)?;
+        if required.expires_at.saturating_sub(required.issued_at) > 60 {
+            anyhow::bail!("home_shell_resident_grant_mismatch");
+        }
+        Ok(())
     })
 }
 

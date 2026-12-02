@@ -949,6 +949,242 @@ async fn stop_collected_agent_rows(
         .into_response()
 }
 
+/// A resident launch carries only a canonical CID; the signed grant owns identity.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentLaunchRequest {
+    cid: String,
+}
+
+pub async fn resident_launch(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(audit_log): Extension<Arc<AuditLog>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    headers: HeaderMap,
+    Json(req): Json<ResidentLaunchRequest>,
+) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
+    let data_dir = data_dir.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no data folder for launches".to_string(),
+    ))?;
+    let principal =
+        super::gateway::require_internal_shell_resident_principal(&data_dir, &headers, &req.cid)
+            .map_err(|err| (StatusCode::FORBIDDEN, err.to_string()))?;
+    let owner = principal.principal_str().to_string();
+    let (handle, accepted) = runtime
+        .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
+        .await
+        .map_err(|err| match err {
+            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
+                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+            }
+            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
+                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
+            }
+            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
+        })?;
+    audit_log.emit(AuditEvent::CapsuleLaunch {
+        timestamp: SecureTimestamp::now(),
+        capsule_id: handle.id.0.clone(),
+        capsule_name: handle.manifest.name.clone(),
+        cid: Some(req.cid),
+        trust_level: TrustLevel::Untrusted,
+        signer_did: Some(accepted.signer_did),
+        agent_id: None,
+        owner: Some(owner),
+        launch_id: None,
+        session_id: Some(handle.id.0.clone()),
+    });
+    Ok(Json(LaunchResponse {
+        id: handle.id.0.clone(),
+        name: handle.manifest.name,
+        status: crate::runtime::CAPSULE_STARTING.into(),
+        session_id: handle.id.0,
+    }))
+}
+
+/// `POST /api/launch/open` (shell only), `{cid}`: start the content at `cid`
+/// for the person whose Home launch grant the shell carries, and keep its launch
+/// for the page it pins (`page_launch.rs`). Answers the launch's id and the
+/// page's name; a refusal names its reason.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenLaunchRequest {
+    cid: String,
+}
+
+#[derive(Serialize)]
+pub struct OpenLaunchResponse {
+    id: String,
+    page: String,
+    entrypoint: String,
+    content_name: String,
+    binding: String,
+}
+
+pub async fn open_launch(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    headers: HeaderMap,
+    Json(req): Json<OpenLaunchRequest>,
+) -> Result<Json<OpenLaunchResponse>, (StatusCode, String)> {
+    use crate::page_launch::OpenRefusal;
+    let data_dir = data_dir.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no data folder for launches".to_string(),
+    ))?;
+    let person = super::gateway::require_internal_shell_content_open_context(&data_dir, &headers)
+        .map_err(|err| (StatusCode::UNAUTHORIZED, err.to_string()))?;
+    match runtime
+        .open_for_page(&data_dir, &req.cid, person.principal_id())
+        .await
+    {
+        Ok(opened) => Ok(Json(OpenLaunchResponse {
+            id: opened.id,
+            page: opened.page,
+            entrypoint: opened.entrypoint,
+            content_name: opened.content_name,
+            binding: opened.binding,
+        })),
+        Err(OpenRefusal::Start(refusal)) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("{}: {refusal}", refusal.code()),
+        )),
+        Err(OpenRefusal::NotContent) => Err((StatusCode::BAD_REQUEST, "not_content".into())),
+        Err(OpenRefusal::PageEntrypointNotPlain) => {
+            Err((StatusCode::BAD_REQUEST, "page_entrypoint_not_plain".into()))
+        }
+        Err(OpenRefusal::TooManyOpen) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_open_launches".into(),
+        )),
+        Err(OpenRefusal::NoPrincipal) => Err((StatusCode::UNAUTHORIZED, "no_principal".into())),
+        Err(OpenRefusal::TooManyInFlight) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many_opens_in_flight".into(),
+        )),
+        Err(OpenRefusal::OpenFailed) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "kept_launch_open_failed".into(),
+        )),
+        Err(OpenRefusal::PlaceLost) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "kept_launch_place_lost".into(),
+        )),
+        Err(OpenRefusal::TooManyInAll) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many_kept_launches".into(),
+        )),
+    }
+}
+
+/// Who reads a kept launch: the page's own launch token, bound to
+/// `elastos://launch/<id>/<content>/<binding>` with the page the launch was kept for as its
+/// executable, gives the person. Nothing else does.
+fn kept_launch_reader(
+    runtime: &Runtime,
+    data_dir: Option<&std::path::Path>,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<Option<(String, String)>, &'static str> {
+    let Some(page) = runtime.kept_launch_page(id) else {
+        return Ok(None);
+    };
+    let Some(content_name) = runtime.kept_launch_content_name(id) else {
+        return Ok(None);
+    };
+    let Some(binding) = runtime.kept_launch_binding(id) else {
+        return Ok(None);
+    };
+    let bound = format!("elastos://launch/{id}/{content_name}/{binding}");
+    let token = super::gateway::require_internal_shell_projection_context(
+        data_dir.ok_or("not_found")?,
+        headers,
+        &bound,
+        &page,
+    )
+    .map_err(|err| {
+        if err.to_string().contains("kept_launch_grant_mismatch") {
+            "kept_launch_grant_mismatch"
+        } else {
+            "not_found"
+        }
+    })?;
+    Ok(Some((token.principal_id().to_string(), page)))
+}
+
+/// The answer to a read of a kept launch: its bytes, never stored by the
+/// reader, or `not_found` for anything else alike.
+fn kept_launch_answer(bytes: Option<Vec<u8>>) -> axum::response::Response {
+    match bytes {
+        Some(bytes) => (
+            StatusCode::OK,
+            [
+                ("content-type", "application/octet-stream"),
+                ("cache-control", "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "not_found").into_response(),
+    }
+}
+
+/// `GET /api/launch/:id/output/:name` (shell only, with the page's token):
+/// what the program of a kept launch wrote under that one name.
+pub async fn kept_launch_output(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    axum::extract::Path((id, name)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
+        Ok(reader) => reader,
+        Err("kept_launch_grant_mismatch") => {
+            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
+        }
+        Err(_) => None,
+    };
+    let read = reader.and_then(|(person, page)| {
+        let what = crate::page_launch::KeptRead::Output(&name);
+        runtime.read_kept_launch(&id, &person, &page, what)
+    });
+    kept_launch_answer(read)
+}
+
+/// `GET /api/launch/:id/content/*path` (shell only, with the page's token):
+/// the content's file at exactly that path, under the path rule of
+/// `page_launch.rs`.
+pub async fn kept_launch_content(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
+        Ok(reader) => reader,
+        Err("kept_launch_grant_mismatch") => {
+            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
+        }
+        Err(_) => None,
+    };
+    let read = reader.and_then(|(person, page)| {
+        let what = crate::page_launch::KeptRead::Content(&path);
+        runtime.read_kept_launch(&id, &person, &page, what)
+    });
+    kept_launch_answer(read)
+}
+
+/// `GET /api/launch/:id/page/*path` (shell only): one file of the page a kept
+/// launch was opened for, at exactly that plain path. No page token: the
+/// page's files are not secret; the launch's id says which page.
+pub async fn kept_launch_page_file(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
+) -> axum::response::Response {
+    kept_launch_answer(runtime.read_kept_page_file(&id, &path))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -10713,242 +10949,6 @@ pub(crate) mod tests {
         let landing_answer: serde_json::Value = serde_json::from_slice(&landing_bytes).unwrap();
         assert_eq!(landing_answer["status"], "stopping");
     }
-}
-
-/// A resident launch carries only a canonical CID; the signed grant owns identity.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResidentLaunchRequest {
-    cid: String,
-}
-
-pub async fn resident_launch(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(audit_log): Extension<Arc<AuditLog>>,
-    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
-    headers: HeaderMap,
-    Json(req): Json<ResidentLaunchRequest>,
-) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
-    let data_dir = data_dir.ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "no data folder for launches".to_string(),
-    ))?;
-    let principal =
-        super::gateway::require_internal_shell_resident_principal(&data_dir, &headers, &req.cid)
-            .map_err(|err| (StatusCode::FORBIDDEN, err.to_string()))?;
-    let owner = principal.principal_str().to_string();
-    let (handle, accepted) = runtime
-        .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
-        .await
-        .map_err(|err| match err {
-            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
-                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
-            }
-            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
-                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
-            }
-            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
-        })?;
-    audit_log.emit(AuditEvent::CapsuleLaunch {
-        timestamp: SecureTimestamp::now(),
-        capsule_id: handle.id.0.clone(),
-        capsule_name: handle.manifest.name.clone(),
-        cid: Some(req.cid),
-        trust_level: TrustLevel::Untrusted,
-        signer_did: Some(accepted.signer_did),
-        agent_id: None,
-        owner: Some(owner),
-        launch_id: None,
-        session_id: Some(handle.id.0.clone()),
-    });
-    Ok(Json(LaunchResponse {
-        id: handle.id.0.clone(),
-        name: handle.manifest.name,
-        status: crate::runtime::CAPSULE_STARTING.into(),
-        session_id: handle.id.0,
-    }))
-}
-
-/// `POST /api/launch/open` (shell only), `{cid}`: start the content at `cid`
-/// for the person whose Home launch grant the shell carries, and keep its launch
-/// for the page it pins (`page_launch.rs`). Answers the launch's id and the
-/// page's name; a refusal names its reason.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenLaunchRequest {
-    cid: String,
-}
-
-#[derive(Serialize)]
-pub struct OpenLaunchResponse {
-    id: String,
-    page: String,
-    entrypoint: String,
-    content_name: String,
-    binding: String,
-}
-
-pub async fn open_launch(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
-    headers: HeaderMap,
-    Json(req): Json<OpenLaunchRequest>,
-) -> Result<Json<OpenLaunchResponse>, (StatusCode, String)> {
-    use crate::page_launch::OpenRefusal;
-    let data_dir = data_dir.ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "no data folder for launches".to_string(),
-    ))?;
-    let person = super::gateway::require_internal_shell_content_open_context(&data_dir, &headers)
-        .map_err(|err| (StatusCode::UNAUTHORIZED, err.to_string()))?;
-    match runtime
-        .open_for_page(&data_dir, &req.cid, person.principal_id())
-        .await
-    {
-        Ok(opened) => Ok(Json(OpenLaunchResponse {
-            id: opened.id,
-            page: opened.page,
-            entrypoint: opened.entrypoint,
-            content_name: opened.content_name,
-            binding: opened.binding,
-        })),
-        Err(OpenRefusal::Start(refusal)) => Err((
-            StatusCode::BAD_REQUEST,
-            format!("{}: {refusal}", refusal.code()),
-        )),
-        Err(OpenRefusal::NotContent) => Err((StatusCode::BAD_REQUEST, "not_content".into())),
-        Err(OpenRefusal::PageEntrypointNotPlain) => {
-            Err((StatusCode::BAD_REQUEST, "page_entrypoint_not_plain".into()))
-        }
-        Err(OpenRefusal::TooManyOpen) => Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_open_launches".into(),
-        )),
-        Err(OpenRefusal::NoPrincipal) => Err((StatusCode::UNAUTHORIZED, "no_principal".into())),
-        Err(OpenRefusal::TooManyInFlight) => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_opens_in_flight".into(),
-        )),
-        Err(OpenRefusal::OpenFailed) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "kept_launch_open_failed".into(),
-        )),
-        Err(OpenRefusal::PlaceLost) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "kept_launch_place_lost".into(),
-        )),
-        Err(OpenRefusal::TooManyInAll) => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_kept_launches".into(),
-        )),
-    }
-}
-
-/// Who reads a kept launch: the page's own launch token, bound to
-/// `elastos://launch/<id>/<content>/<binding>` with the page the launch was kept for as its
-/// executable, gives the person. Nothing else does.
-fn kept_launch_reader(
-    runtime: &Runtime,
-    data_dir: Option<&std::path::Path>,
-    headers: &HeaderMap,
-    id: &str,
-) -> Result<Option<(String, String)>, &'static str> {
-    let Some(page) = runtime.kept_launch_page(id) else {
-        return Ok(None);
-    };
-    let Some(content_name) = runtime.kept_launch_content_name(id) else {
-        return Ok(None);
-    };
-    let Some(binding) = runtime.kept_launch_binding(id) else {
-        return Ok(None);
-    };
-    let bound = format!("elastos://launch/{id}/{content_name}/{binding}");
-    let token = super::gateway::require_internal_shell_projection_context(
-        data_dir.ok_or("not_found")?,
-        headers,
-        &bound,
-        &page,
-    )
-    .map_err(|err| {
-        if err.to_string().contains("kept_launch_grant_mismatch") {
-            "kept_launch_grant_mismatch"
-        } else {
-            "not_found"
-        }
-    })?;
-    Ok(Some((token.principal_id().to_string(), page)))
-}
-
-/// The answer to a read of a kept launch: its bytes, never stored by the
-/// reader, or `not_found` for anything else alike.
-fn kept_launch_answer(bytes: Option<Vec<u8>>) -> axum::response::Response {
-    match bytes {
-        Some(bytes) => (
-            StatusCode::OK,
-            [
-                ("content-type", "application/octet-stream"),
-                ("cache-control", "no-store"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        None => (StatusCode::NOT_FOUND, "not_found").into_response(),
-    }
-}
-
-/// `GET /api/launch/:id/output/:name` (shell only, with the page's token):
-/// what the program of a kept launch wrote under that one name.
-pub async fn kept_launch_output(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
-    axum::extract::Path((id, name)): axum::extract::Path<(String, String)>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
-        Ok(reader) => reader,
-        Err("kept_launch_grant_mismatch") => {
-            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
-        }
-        Err(_) => None,
-    };
-    let read = reader.and_then(|(person, page)| {
-        let what = crate::page_launch::KeptRead::Output(&name);
-        runtime.read_kept_launch(&id, &person, &page, what)
-    });
-    kept_launch_answer(read)
-}
-
-/// `GET /api/launch/:id/content/*path` (shell only, with the page's token):
-/// the content's file at exactly that path, under the path rule of
-/// `page_launch.rs`.
-pub async fn kept_launch_content(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
-    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    let reader = match kept_launch_reader(&runtime, data_dir.as_deref(), &headers, &id) {
-        Ok(reader) => reader,
-        Err("kept_launch_grant_mismatch") => {
-            return (StatusCode::FORBIDDEN, "kept_launch_grant_mismatch").into_response()
-        }
-        Err(_) => None,
-    };
-    let read = reader.and_then(|(person, page)| {
-        let what = crate::page_launch::KeptRead::Content(&path);
-        runtime.read_kept_launch(&id, &person, &page, what)
-    });
-    kept_launch_answer(read)
-}
-
-/// `GET /api/launch/:id/page/*path` (shell only): one file of the page a kept
-/// launch was opened for, at exactly that plain path. No page token: the
-/// page's files are not secret; the launch's id says which page.
-pub async fn kept_launch_page_file(
-    Extension(runtime): Extension<Arc<Runtime>>,
-    axum::extract::Path((id, path)): axum::extract::Path<(String, String)>,
-) -> axum::response::Response {
-    kept_launch_answer(runtime.read_kept_page_file(&id, &path))
 }
 
 /// Tokens for the kept-launch tests, minted as the gateway mints them.
