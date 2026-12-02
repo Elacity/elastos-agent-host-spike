@@ -168,13 +168,16 @@ class NativeSourceHomeTest(unittest.TestCase):
         write(self.repo / 'components.json', json.dumps(self.manifest))
 
     def run_setup(self, overrides=None):
-        # Image verification alone has a 120-second budget in the real installer.
-        # The whole-setup bound must also cover native fixture builds and capsule
-        # staging: concurrent lib-suite load can exhaust 60 seconds before the
-        # installer reports the image rejection this harness needs to inspect.
+        # setup-source-home-browser-artifacts.sh returns the image result
+        # within its own 120-second verification budget. Staging the source
+        # Home runs before that check: about half a minute when quiet, and
+        # still under 75 seconds with six browser_vm_image suites at once.
+        # One native run on this machine was still inside setup at 180
+        # seconds, which hid the installer's pass or rejection. Allow 240
+        # seconds of staging plus the installer's 120-second check.
         return subprocess.run(['bash', str(self.repo / 'scripts/setup-source-home.sh')],
                               env={**self.env, **(overrides or {})},
-                              capture_output=True, text=True, timeout=180)
+                              capture_output=True, text=True, timeout=360)
 
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
