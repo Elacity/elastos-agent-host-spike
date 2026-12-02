@@ -47,7 +47,7 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
         }
         KeysCommand::Publisher => {
             elastos_server::publisher_key::print_publisher_key(
-                &elastos_server::sources::default_data_dir(),
+                &elastos_server::publisher_key::publisher_key_data_dir()?,
             )?;
         }
     }
@@ -56,11 +56,8 @@ pub fn run_keys(keys_cmd: KeysCommand) -> anyhow::Result<()> {
 }
 
 pub fn run_sign_bundle(folder: PathBuf, out: Option<PathBuf>) -> anyhow::Result<()> {
-    let signed = elastos_server::publisher_key::sign_bundle(
-        &elastos_server::sources::default_data_dir(),
-        &folder,
-        out.as_deref(),
-    )?;
+    let data_dir = elastos_server::publisher_key::publisher_key_data_dir()?;
+    let signed = elastos_server::publisher_key::sign_bundle(&data_dir, &folder, out.as_deref())?;
     println!(
         "{}",
         elastos_server::publisher_key::sign_bundle_json(&signed)?
