@@ -166,6 +166,20 @@ pub fn publisher_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join("publisher").join("signing.key")
 }
 
+fn publisher_key_dir_from(data_dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let Some(data_dir) = data_dir else {
+        anyhow::bail!("the publisher key stays out of the temporary data folder");
+    };
+    Ok(data_dir.join("elastos"))
+}
+
+/// The ElastOS data folder for the publisher key.
+///
+/// A computer with no data folder has nowhere private to keep this key.
+pub fn publisher_key_data_dir() -> anyhow::Result<PathBuf> {
+    publisher_key_dir_from(dirs::data_dir())
+}
+
 /// Lower-case hex of the first eight bytes of SHA-256 over the Ed25519
 /// public key, in groups of four. The same key always prints the same text.
 pub fn fingerprint(verifying_key: &ed25519_dalek::VerifyingKey) -> String {
@@ -1719,6 +1733,89 @@ mod tests {
                 .contains("unsupported on this operating system"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn publisher_key_custody_refuses_the_temporary_data_folder() {
+        let missing = publisher_key_dir_from(None).unwrap_err();
+        assert!(
+            missing.to_string().contains("temporary data folder"),
+            "{missing}"
+        );
+        let home = tempfile::tempdir().unwrap();
+        let chosen = publisher_key_dir_from(Some(home.path().to_path_buf())).unwrap();
+        assert_eq!(chosen, home.path().join("elastos"));
+        assert_ne!(chosen, PathBuf::from("/tmp/elastos"));
+        if let Some(located) = dirs::data_dir() {
+            let folder = publisher_key_data_dir().unwrap();
+            assert_eq!(folder, located.join("elastos"));
+            assert_eq!(folder, crate::sources::default_data_dir());
+        }
+
+        let decision = function_source("publisher_key_dir_from");
+        assert!(!decision.contains("/tmp"), "{decision}");
+        assert!(!decision.contains("default_data_dir"), "{decision}");
+        assert!(!decision.contains("create_dir"), "{decision}");
+        let selected = function_source("publisher_key_data_dir");
+        assert!(selected.contains("dirs::data_dir"), "{selected}");
+        assert!(selected.contains("publisher_key_dir_from"), "{selected}");
+        assert!(!selected.contains("default_data_dir"), "{selected}");
+        assert!(!selected.contains("/tmp"), "{selected}");
+
+        let sources = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sources.rs"),
+        )
+        .unwrap();
+        let start = sources
+            .find("pub fn default_data_dir")
+            .expect("missing default_data_dir");
+        let rest = &sources[start..];
+        let end = rest[1..]
+            .find("\npub ")
+            .map(|offset| offset + 1)
+            .unwrap_or(rest.len());
+        let fallback = &rest[..end];
+        assert!(fallback.contains("unwrap_or_else"), "{fallback}");
+        assert!(fallback.contains("\"/tmp\""), "{fallback}");
+        assert!(fallback.contains("join(\"elastos\")"), "{fallback}");
+
+        let trust = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/trust_cmd.rs"),
+        )
+        .unwrap();
+        let publisher = command_arm(&trust, "KeysCommand::Publisher =>");
+        assert!(publisher.contains("publisher_key_data_dir"), "{publisher}");
+        assert!(!publisher.contains("default_data_dir"), "{publisher}");
+        let node = command_arm(&trust, "KeysCommand::NodeId =>");
+        assert!(node.contains("default_data_dir"), "{node}");
+        let sign = command_fn(&trust, "run_sign_bundle");
+        assert!(sign.contains("publisher_key_data_dir"), "{sign}");
+        assert!(!sign.contains("default_data_dir"), "{sign}");
+    }
+
+    fn command_arm(source: &str, marker: &str) -> String {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing {marker}"));
+        let rest = &source[start + marker.len()..];
+        let end = rest
+            .find("KeysCommand::")
+            .or_else(|| rest.find("\n    }\n"))
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    }
+
+    fn command_fn(source: &str, name: &str) -> String {
+        let marker = format!("fn {name}(");
+        let start = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &source[start..];
+        let end = rest[marker.len()..]
+            .find("\npub fn ")
+            .map(|offset| marker.len() + offset)
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
     }
 
     fn plant_key_bytes(data: &Path, bytes: &[u8]) -> PathBuf {
