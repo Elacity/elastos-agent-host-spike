@@ -6108,13 +6108,17 @@ fn publish_checked_dir(
     budget: elastos_bundle_identity::Budget,
 ) -> anyhow::Result<()> {
     let pins = installed_release_pins(data_dir)?;
+    let trust = match pins.as_deref() {
+        Some(pins) => pins.trust()?,
+        None => release_trust(data_dir)?,
+    };
     futures_lite::future::block_on(publish_release_dir(
         data_dir,
         data_dir,
         folder,
         dest,
         budget,
-        pins.as_deref(),
+        (pins.as_deref(), trust),
         None,
     ))
 }
@@ -6126,9 +6130,13 @@ async fn publish_release_dir(
     folder: &Path,
     dest: &Path,
     budget: elastos_bundle_identity::Budget,
-    pins: Option<&crate::capsule_record::ReleasePins>,
+    authority: (
+        Option<&crate::capsule_record::ReleasePins>,
+        elastos_runtime::signature::SignatureVerifier,
+    ),
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
+    let (pins, trust) = authority;
     let records_absent = pins.is_none() && !crate::capsule_record::REQUIRED;
     let pins = pins.filter(|pins| pins.member(data_dir, dest));
     match fs::symlink_metadata(folder.join("capsule.json")) {
@@ -6142,10 +6150,6 @@ async fn publish_release_dir(
         }
         Err(error) => anyhow::bail!("capsule.json is unreadable: {error}"),
         Ok(_) => {
-            let trust = match pins {
-                Some(pins) => pins.trust()?,
-                None => release_trust(store)?,
-            };
             let release =
                 crate::bundle_admission::RequirementRelease::from_pins(pins, records_absent);
             verify_release_folder(data_dir, store, folder, budget, &trust, release, fetch).await?;
@@ -6205,7 +6209,10 @@ async fn extract_release_tarball(
                 .filter(|pins| pins.member(data_dir, dest));
             let trust = match pins {
                 Some(pins) => pins.trust()?,
-                None => release_trust(store)?,
+                None => match row.release_trust()? {
+                    Some(trust) => trust,
+                    None => release_trust(store)?,
+                },
             };
             // The root walk's report reduces the same budget used by every
             // dependency. Publication follows only the complete closure check.
@@ -6229,13 +6236,17 @@ async fn extract_release_tarball(
                 crate::bundle_admission::BUNDLE_WALK_BUDGET,
             )?;
         } else {
+            let trust = match row.release_trust()? {
+                Some(trust) => trust,
+                None => release_trust(store)?,
+            };
             publish_release_dir(
                 data_dir,
                 store,
                 &extracted,
                 dest,
                 crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                row.pins.as_deref(),
+                (row.pins.as_deref(), trust),
                 fetch,
             )
             .await?;

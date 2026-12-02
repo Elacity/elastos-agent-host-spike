@@ -191,6 +191,8 @@ fn verify(envelope: &serde_json::Value, publisher_dids: &[String]) -> Result<Cap
 /// it is checked here, and only rows of the admitted manifest are admitted.
 /// Only this module constructs an `Admission`.
 pub(crate) struct Admission {
+    #[cfg(unix)]
+    publisher: Option<String>,
     records: Option<CapsuleRecords>,
     signed: bool,
     /// The admitted manifest's fetchable rows; tests of planning may leave it unbound.
@@ -243,6 +245,8 @@ impl ManifestRows {
 /// so no acquisition path can skip admission.
 #[derive(Clone)]
 pub(crate) struct AdmittedRow {
+    #[cfg(unix)]
+    publisher: Option<String>,
     name: String,
     info: PlatformInfo,
     #[cfg(unix)]
@@ -258,6 +262,22 @@ impl AdmittedRow {
         &self.info
     }
 
+    /// Archive closure checks use the signer admitted with this row, even while
+    /// its update owns a pending journal. Installed readers keep their own gate.
+    #[cfg(unix)]
+    pub(crate) fn release_trust(
+        &self,
+    ) -> Result<Option<elastos_runtime::signature::SignatureVerifier>> {
+        self.publisher
+            .as_ref()
+            .map(|publisher| {
+                let mut trust = elastos_runtime::signature::SignatureVerifier::new();
+                trust.add_trusted_key(crate::crypto::decode_did_key(publisher)?)?;
+                Ok(trust)
+            })
+            .transpose()
+    }
+
     /// A row for transport tests that exercise the fetch path itself.
     #[cfg(test)]
     pub(crate) fn for_test(name: &str, info: &PlatformInfo) -> Self {
@@ -266,6 +286,8 @@ impl AdmittedRow {
             info: info.clone(),
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            publisher: None,
         }
     }
 }
@@ -288,6 +310,8 @@ impl Admission {
             rows: Some(ManifestRows::of(manifest)?),
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            publisher: None,
         })
     }
 
@@ -301,6 +325,8 @@ impl Admission {
             rows: None,
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            publisher: None,
         }
     }
 
@@ -332,6 +358,8 @@ impl Admission {
             info: info.clone(),
             #[cfg(unix)]
             pins: self.pins.clone(),
+            #[cfg(unix)]
+            publisher: self.publisher.clone(),
         })
     }
 
@@ -371,6 +399,8 @@ impl Admission {
             info,
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            publisher: None,
         })
     }
 }
@@ -426,6 +456,8 @@ fn admit_components(
         None => {}
     }
     Ok(Admission {
+        #[cfg(unix)]
+        publisher: Some(publisher.to_owned()),
         #[cfg(unix)]
         pins: records.as_ref().map(|records| {
             std::sync::Arc::new(ReleasePins {
@@ -498,6 +530,8 @@ impl ReleasePins {
             info,
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            publisher: Some(self.publisher.clone()),
         })
     }
 

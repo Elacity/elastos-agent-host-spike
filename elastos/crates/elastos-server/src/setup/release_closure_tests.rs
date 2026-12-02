@@ -2529,11 +2529,11 @@ async fn a_relative_path_and_a_symlinked_data_dir_reach_an_installed_release_cap
 
 // Only transport is replaced. All setup metadata, row, archive and closure
 // admission remains on the production path, including its byte bounds.
-pub(super) mod transport {
+pub(crate) mod transport {
     use crate::sources::TrustedSource;
     use std::{collections::HashMap, net::SocketAddr};
     tokio::task_local! {
-        pub(super) static FILES: HashMap<String, Vec<u8>>;
+        pub(crate) static FILES: HashMap<String, Vec<u8>>;
     }
     fn bytes(cid: &str, maximum: usize) -> anyhow::Result<Vec<u8>> {
         let bytes = FILES

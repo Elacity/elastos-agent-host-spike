@@ -3861,6 +3861,103 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn explicit_undo_restores_admitted_archive_while_its_journal_is_pending() {
+        use sha2::Digest as _;
+        // Both releases predate capsule records, as does the CI Undo target.
+        // Only Carrier transport is replaced; the transaction, archive and
+        // closure checks all run through the normal update path.
+        let archive = |payload: &[u8]| {
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.capsule/v1", "name":"system", "version":"0.1.0",
+                "role":"content", "type":"data", "entrypoint":"payload.bin",
+                "projections":["content"], "requires":[]
+            }))
+            .unwrap();
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut tar = tar::Builder::new(encoder);
+            for (name, bytes) in [
+                ("pkg/capsule.json", manifest.as_slice()),
+                ("pkg/payload.bin", payload),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, name, bytes).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+        let old = archive(b"previous release support");
+        let components = |bytes: &[u8]| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.components/v1", "external":{"system":{
+                    "type":"data", "install_path":"capsules/system", "platforms":{(crate::setup::detect_platform()):{
+                        "release_path":"system.tar.gz", "install_path":"capsules/system",
+                        "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
+                        "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes)))
+                    }}
+                }}, "capsules":{}, "profiles":{"home":{"components":["system"]}}
+            }))
+            .unwrap()
+        };
+        let previous_components = components(&old);
+        let (_fixture, data, binary, _) = default_apply_fixture(&previous_components);
+        let previous_binary = std::fs::read(&binary).unwrap();
+        std::fs::write(data.join("owner-data"), b"keep owner data").unwrap();
+        let served = std::collections::HashMap::from([(raw_cid(&old), old)]);
+        crate::setup::release_closure_tests::transport::FILES
+            .scope(served, async {
+                apply_signed_fixture_serving(
+                    &data,
+                    NEXT_EXECUTABLE,
+                    EMPTY_COMPONENTS,
+                    ApplyMode::Normal,
+                    "0.7.1",
+                    false,
+                    false,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(std::fs::read(&binary).unwrap(), NEXT_EXECUTABLE);
+                assert_eq!(
+                    std::fs::read(data.join("components.json")).unwrap(),
+                    EMPTY_COMPONENTS
+                );
+                // The explicit rollback flag follows `update --rollback-to`.
+                apply_signed_fixture_serving(
+                    &data,
+                    &previous_binary,
+                    &previous_components,
+                    ApplyMode::Normal,
+                    "0.7.0",
+                    false,
+                    true,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+        assert_eq!(std::fs::read(&binary).unwrap(), previous_binary);
+        assert_eq!(
+            std::fs::read(data.join("components.json")).unwrap(),
+            previous_components
+        );
+        assert_eq!(
+            std::fs::read(data.join("capsules/system/payload.bin")).unwrap(),
+            b"previous release support"
+        );
+        assert_eq!(
+            std::fs::read(data.join("owner-data")).unwrap(),
+            b"keep owner data"
+        );
+        assert!(!InstallTransaction::has_pending_recovery(&binary));
+        admit_installed(&data, &binary);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn terminal_update_installs_the_target_catalogue_and_undo_restores_the_previous_one() {
         let (a_cid, a_trust, a) = signed_catalogue(1);
         let (b_cid, b_trust, b) = signed_catalogue(2);
