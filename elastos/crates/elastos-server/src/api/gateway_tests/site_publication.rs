@@ -1797,3 +1797,157 @@ async fn test_concurrent_cached_publication_reserves_one_interval_scan() {
     release_tx.send(()).unwrap();
     buffer.join().unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_concurrent_artifact_requests_bound_blocking_tasks_and_artifact_buffer() {
+    use super::super::gateway_site::{ReleaseReadGate, MAX_CONCURRENT_RELEASE_BLOCKING_READS};
+    let fixture = SignedGatewayPublication::new();
+    let mut gate = ReleaseReadGate::new();
+    gate.blocking_read_delay = std::time::Duration::from_millis(15);
+    let app = publication_test_router(&fixture, gate.clone());
+
+    let mut requests = Vec::new();
+    for index in 0..12 {
+        let artifact_router = app.clone();
+        requests.push((
+            tokio::spawn(async move {
+                artifact_router
+                    .oneshot(
+                        Request::builder()
+                            .uri("/artifacts/elastos-aarch64-darwin")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            fixture.binary.as_slice(),
+        ));
+        let (meta_path, meta_expected) = match index % 3 {
+            0 => ("/release-head.json", fixture.head.as_slice()),
+            1 => ("/release.json", fixture.release.as_slice()),
+            _ => ("/install.sh", fixture.installer.as_slice()),
+        };
+        let meta_router = app.clone();
+        requests.push((
+            tokio::spawn(async move {
+                meta_router
+                    .oneshot(
+                        Request::builder()
+                            .uri(meta_path)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            meta_expected,
+        ));
+    }
+
+    for (request, expected) in requests {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected);
+    }
+
+    assert_eq!(
+        gate.admissions.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(gate.peak_artifact_reads(), 1);
+    assert!(
+        gate.peak_blocking_tasks() >= 2
+            && gate.peak_blocking_tasks() <= MAX_CONCURRENT_RELEASE_BLOCKING_READS,
+        "peak blocking tasks {} must stay in 2..={}",
+        gate.peak_blocking_tasks(),
+        MAX_CONCURRENT_RELEASE_BLOCKING_READS
+    );
+    assert_eq!(gate.active_blocking_tasks(), 0);
+    assert_eq!(gate.active_artifact_reads(), 0);
+    assert_eq!(gate.permit.available_permits(), 1);
+    assert_eq!(
+        gate.blocking_reads.available_permits(),
+        MAX_CONCURRENT_RELEASE_BLOCKING_READS
+    );
+    assert_eq!(gate.artifact_buffer.available_permits(), 1);
+
+    // Waiting artifact requests must suspend asynchronously without occupying
+    // Tokio blocking threads, leaving metadata routes responsive.
+    let held = gate.hold_artifact_buffer();
+    let mut queued_requests = Vec::new();
+    for _ in 0..12 {
+        let router = app.clone();
+        queued_requests.push(tokio::spawn(async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri("/artifacts/elastos-aarch64-darwin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }));
+    }
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while gate.artifact_waiters() < 12 || gate.active_blocking_tasks() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        queued.is_ok(),
+        "queued artifact requests should wait asynchronously without holding blocking threads"
+    );
+    assert!(queued_requests.iter().all(|request| !request.is_finished()));
+    let head = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.clone().oneshot(
+            Request::builder()
+                .uri("/release-head.json")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    let head_body = axum::body::to_bytes(head.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(head_body.as_ref(), fixture.head.as_slice());
+
+    drop(held);
+    for request in queued_requests {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), fixture.binary.as_slice());
+    }
+
+    assert_eq!(gate.peak_artifact_reads(), 1);
+    assert!(gate.peak_blocking_tasks() <= MAX_CONCURRENT_RELEASE_BLOCKING_READS);
+    assert_eq!(gate.active_blocking_tasks(), 0);
+    assert_eq!(gate.active_artifact_reads(), 0);
+    assert_eq!(gate.artifact_waiters(), 0);
+    assert_eq!(gate.permit.available_permits(), 1);
+    assert_eq!(
+        gate.blocking_reads.available_permits(),
+        MAX_CONCURRENT_RELEASE_BLOCKING_READS
+    );
+    assert_eq!(gate.artifact_buffer.available_permits(), 1);
+}

@@ -19,21 +19,71 @@ struct PublicationReceipt {
     last_version: String,
 }
 
-// Admission verifies the signed set once, outside the cache lock. Every request
-// checks receipt content and file identities; response bytes are digest-verified
-// before delivery. Full-set content checks recur at most once per 60 seconds.
-// The permit protects cache selection only. Artifact buffering has its own
-// budget gate; metadata responses and full scans run outside that gate.
+// Admission verifies the signed set once, outside the cache lock, while other
+// requests wait asynchronously for its result. Every request checks receipt
+// content and file identities; response bytes are digest-verified before
+// delivery. Full-set content checks recur at most once per 60 seconds.
+// The permit protects cache selection only. Blocking disk work is capped by an
+// async semaphore, and artifact buffering has its own async budget gate held
+// through the blocking read and post-read checks; metadata responses and full
+// scans run outside the artifact buffer gate.
+#[cfg(unix)]
+pub(super) const MAX_CONCURRENT_RELEASE_BLOCKING_READS: usize = 4;
+
+#[cfg(all(test, unix))]
+struct ActiveCounterGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(all(test, unix))]
+impl ActiveCounterGuard {
+    fn enter(
+        active: &Arc<std::sync::atomic::AtomicUsize>,
+        peak: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
+        use std::sync::atomic::Ordering;
+        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(peak) = peak {
+            peak.fetch_max(current, Ordering::SeqCst);
+        }
+        Self {
+            active: active.clone(),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ActiveCounterGuard {
+    fn drop(&mut self) {
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ReleaseReadGate {
     pub(super) permit: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)]
+    pub(super) blocking_reads: Arc<tokio::sync::Semaphore>,
+    #[cfg(unix)]
     cache: Arc<std::sync::Mutex<Option<Arc<CachedPublication>>>>,
     #[cfg(unix)]
-    artifact_buffer: Arc<std::sync::Mutex<()>>,
+    pub(super) artifact_buffer: Arc<tokio::sync::Semaphore>,
     pub(super) max_http_artifact_bytes: u64,
     #[cfg(test)]
     pub(super) admissions: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    pub(super) blocking_read_delay: std::time::Duration,
+    #[cfg(all(test, unix))]
+    active_blocking_tasks: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    peak_blocking_tasks: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    active_artifact_reads: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    peak_artifact_reads: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    artifact_waiters: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ReleaseReadGate {
@@ -41,12 +91,28 @@ impl ReleaseReadGate {
         Self {
             permit: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(unix)]
+            blocking_reads: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_RELEASE_BLOCKING_READS,
+            )),
+            #[cfg(unix)]
             cache: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(unix)]
-            artifact_buffer: Arc::new(std::sync::Mutex::new(())),
+            artifact_buffer: Arc::new(tokio::sync::Semaphore::new(1)),
             max_http_artifact_bytes: 200 * 1024 * 1024,
             #[cfg(test)]
             admissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            blocking_read_delay: std::time::Duration::ZERO,
+            #[cfg(all(test, unix))]
+            active_blocking_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            peak_blocking_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            active_artifact_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            peak_artifact_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            artifact_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 }
@@ -92,10 +158,10 @@ struct CachedPublication {
     // Retaining the receipt descriptor prevents inode reuse for this cache key.
     _receipt_file: File,
     _head_file: File,
-    // OnceLock shares cold admission without holding the cache or request gate.
-    publication: std::sync::OnceLock<Option<Publication>>,
+    // OnceCell shares cold admission asynchronously without parking blocking threads.
+    publication: tokio::sync::OnceCell<Option<Publication>>,
     refused: std::sync::atomic::AtomicBool,
-    last_scan: std::sync::Mutex<std::time::Instant>,
+    last_scan: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 #[cfg(unix)]
@@ -108,12 +174,12 @@ impl CachedPublication {
             .last_scan
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if last.elapsed() < PUBLICATION_SCAN_INTERVAL {
+        if last.is_some_and(|instant| instant.elapsed() < PUBLICATION_SCAN_INTERVAL) {
             return Ok(false);
         }
         // Reserve this interval before releasing the short scheduling lock.
         // Other responses still verify their own bytes while this scan runs.
-        *last = std::time::Instant::now();
+        *last = Some(std::time::Instant::now());
         Ok(true)
     }
 }
@@ -158,14 +224,38 @@ impl ReleaseReadGate {
             .full_check_count()
     }
 
-    pub(super) fn hold_artifact_buffer(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.artifact_buffer.lock().unwrap()
+    pub(super) fn hold_artifact_buffer(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.artifact_buffer.clone().try_acquire_owned().unwrap()
     }
 
     pub(super) fn expire_content_check(&self) {
         let cache = self.cache.lock().unwrap();
-        *cache.as_ref().unwrap().last_scan.lock().unwrap() =
-            std::time::Instant::now() - PUBLICATION_SCAN_INTERVAL;
+        *cache.as_ref().unwrap().last_scan.lock().unwrap() = None;
+    }
+
+    pub(super) fn active_blocking_tasks(&self) -> usize {
+        self.active_blocking_tasks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn peak_blocking_tasks(&self) -> usize {
+        self.peak_blocking_tasks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn active_artifact_reads(&self) -> usize {
+        self.active_artifact_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn peak_artifact_reads(&self) -> usize {
+        self.peak_artifact_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn artifact_waiters(&self) -> usize {
+        self.artifact_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -301,149 +391,269 @@ enum ReleaseFile {
 }
 
 #[cfg(unix)]
+fn release_error_response(status: StatusCode) -> Response {
+    match status {
+        StatusCode::NOT_FOUND => (StatusCode::NOT_FOUND, "Release file not found").into_response(),
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Release artifact requires bounded Carrier delivery",
+        )
+            .into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Release publication unavailable",
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(unix)]
 async fn signed_release_response(
     state: GatewayState,
     gate: ReleaseReadGate,
     file: ReleaseFile,
     media_type: &'static str,
 ) -> Response {
-    let Ok(permit) = gate.permit.clone().acquire_owned().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Release publication unavailable",
-        )
-            .into_response();
-    };
     let data_dir = state.data_dir;
-    let result = tokio::task::spawn_blocking(move || {
-        let context = publication_context(&data_dir)?;
-        let saved = {
-            let mut cache = gate
-                .cache
-                .lock()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if cache.as_ref().is_none_or(|saved| saved.key != context.key) {
-                *cache = Some(Arc::new(CachedPublication {
-                    key: context.key,
-                    _receipt_file: context.receipt_file,
-                    _head_file: context.head_file,
-                    publication: std::sync::OnceLock::new(),
-                    refused: std::sync::atomic::AtomicBool::new(false),
-                    last_scan: std::sync::Mutex::new(std::time::Instant::now()),
-                }));
-            }
-            cache
-                .as_ref()
-                .cloned()
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+    let saved = {
+        let Ok(permit) = gate.permit.clone().acquire_owned().await else {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
         };
-        drop(permit);
-        let mut admitted = false;
-        let publication = saved.publication.get_or_init(|| {
-            admitted = true;
-            #[cfg(test)]
-            gate.admissions
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // open_published already hashes every admitted artifact and verifies
-            // the exact metadata bytes retained for responses: one admission.
-            let context = publication_context(&data_dir).ok()?;
-            if context.key != saved.key {
-                return None;
-            }
-            let publication = load_release_publication(&context).ok()?;
-            *saved.last_scan.lock().ok()? = std::time::Instant::now();
-            Some(publication)
-        });
-        let checked = (|| {
-            use std::sync::atomic::Ordering;
-            if saved.refused.load(Ordering::Acquire) {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            let publication = publication
-                .as_ref()
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            if !admitted && saved.scan_due()? {
-                publication
-                    .unchanged_published()
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            }
-            publication
-                .check_published_identity()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let metadata_name = match &file {
-                ReleaseFile::Head => Some("release-head.json"),
-                ReleaseFile::Release => Some("release.json"),
-                ReleaseFile::Installer => Some("install.sh"),
-                ReleaseFile::Artifact(_) => None,
-            };
-            if let Some(name) = metadata_name {
-                publication
-                    .verify_published_metadata(name)
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            }
-            let response = match file {
-                ReleaseFile::Head => Ok(publication.head_bytes().to_vec()),
-                ReleaseFile::Release => Ok(publication.release_bytes().to_vec()),
-                ReleaseFile::Installer => Ok(publication.installer_bytes().to_vec()),
-                ReleaseFile::Artifact(name) => {
-                    match publication
-                        .artifacts()
-                        .iter()
-                        .find(|record| record.name == name)
-                    {
-                        Some(record) if record.size > gate.max_http_artifact_bytes => {
-                            Err(StatusCode::PAYLOAD_TOO_LARGE)
-                        }
-                        Some(_) => {
-                            // Keep one active HTTP artifact buffer, as before.
-                            // This budget gate covers only the requested read;
-                            // admission and full-set scans run outside it.
-                            let _buffer = gate
-                                .artifact_buffer
-                                .lock()
-                                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                            publication
-                                .read_verified_artifact_bounded(&name, gate.max_http_artifact_bytes)
-                                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-                        }
-                        None => Err(StatusCode::NOT_FOUND),
-                    }
+        let Ok(blocking) = gate.blocking_reads.clone().acquire_owned().await else {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let cache = gate.cache.clone();
+        let data_dir = data_dir.clone();
+        #[cfg(test)]
+        let active_blocking = gate.active_blocking_tasks.clone();
+        #[cfg(test)]
+        let peak_blocking = gate.peak_blocking_tasks.clone();
+        let selected = tokio::task::spawn_blocking(move || {
+            let selected = {
+                #[cfg(test)]
+                let _blocking_guard =
+                    ActiveCounterGuard::enter(&active_blocking, Some(&peak_blocking));
+                let context = publication_context(&data_dir)?;
+                let mut cache = cache.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if cache.as_ref().is_none_or(|saved| saved.key != context.key) {
+                    *cache = Some(Arc::new(CachedPublication {
+                        key: context.key,
+                        _receipt_file: context.receipt_file,
+                        _head_file: context.head_file,
+                        publication: tokio::sync::OnceCell::new(),
+                        refused: std::sync::atomic::AtomicBool::new(false),
+                        last_scan: std::sync::Mutex::new(Some(std::time::Instant::now())),
+                    }));
                 }
+                cache
+                    .as_ref()
+                    .cloned()
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
             };
-            publication
-                .check_published_identity()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let after =
-                publication_context(&data_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if after.key != saved.key || saved.refused.load(Ordering::Acquire) {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            response
-        })();
-        if matches!(checked, Err(StatusCode::SERVICE_UNAVAILABLE)) {
+            drop(blocking);
+            drop(permit);
+            selected
+        })
+        .await
+        .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE));
+        match selected {
+            Ok(saved) => saved,
+            Err(status) => return release_error_response(status),
+        }
+    };
+
+    let mut admitted = false;
+    let needs_artifact_buffer = {
+        let admitted_ref = &mut admitted;
+        let saved_ref = &saved;
+        let gate_ref = &gate;
+        let data_dir_ref = &data_dir;
+        let publication = saved
+            .publication
+            .get_or_init(move || async move {
+                let Ok(blocking) = gate_ref.blocking_reads.clone().acquire_owned().await else {
+                    return None;
+                };
+                *admitted_ref = true;
+                let saved = saved_ref.clone();
+                let data_dir = data_dir_ref.clone();
+                #[cfg(test)]
+                let admissions = gate_ref.admissions.clone();
+                #[cfg(test)]
+                let active_blocking = gate_ref.active_blocking_tasks.clone();
+                #[cfg(test)]
+                let peak_blocking = gate_ref.peak_blocking_tasks.clone();
+                #[cfg(test)]
+                let delay = gate_ref.blocking_read_delay;
+                tokio::task::spawn_blocking(move || {
+                    let result = {
+                        #[cfg(test)]
+                        let _blocking_guard =
+                            ActiveCounterGuard::enter(&active_blocking, Some(&peak_blocking));
+                        #[cfg(test)]
+                        admissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        #[cfg(test)]
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        (|| {
+                            // open_published already hashes every admitted artifact and verifies
+                            // the exact metadata bytes retained for responses: one admission.
+                            let context = publication_context(&data_dir).ok()?;
+                            if context.key != saved.key {
+                                return None;
+                            }
+                            let publication = load_release_publication(&context).ok()?;
+                            *saved.last_scan.lock().ok()? = Some(std::time::Instant::now());
+                            Some(publication)
+                        })()
+                    };
+                    drop(blocking);
+                    result
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+            .await;
+        if saved.refused.load(std::sync::atomic::Ordering::Acquire) {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let Some(publication) = publication.as_ref() else {
             saved
                 .refused
                 .store(true, std::sync::atomic::Ordering::Release);
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        match &file {
+            ReleaseFile::Artifact(name) => publication
+                .artifacts()
+                .iter()
+                .find(|record| record.name == *name)
+                .is_some_and(|record| record.size <= gate.max_http_artifact_bytes),
+            _ => false,
         }
+    };
+
+    // Keep one active HTTP artifact buffer, acquired asynchronously before
+    // entering the blocking pool and held through all post-read checks.
+    let artifact_permit = if needs_artifact_buffer {
+        #[cfg(test)]
+        let _waiter = ActiveCounterGuard::enter(&gate.artifact_waiters, None);
+        let Ok(buffer) = gate.artifact_buffer.clone().acquire_owned().await else {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        Some(buffer)
+    } else {
+        None
+    };
+
+    let Ok(blocking) = gate.blocking_reads.clone().acquire_owned().await else {
+        return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let max_http_artifact_bytes = gate.max_http_artifact_bytes;
+    #[cfg(test)]
+    let active_blocking = gate.active_blocking_tasks.clone();
+    #[cfg(test)]
+    let peak_blocking = gate.peak_blocking_tasks.clone();
+    #[cfg(test)]
+    let active_artifacts = gate.active_artifact_reads.clone();
+    #[cfg(test)]
+    let peak_artifacts = gate.peak_artifact_reads.clone();
+    #[cfg(test)]
+    let delay = gate.blocking_read_delay;
+    let result = tokio::task::spawn_blocking(move || {
+        let checked = {
+            #[cfg(test)]
+            let _blocking_guard = ActiveCounterGuard::enter(&active_blocking, Some(&peak_blocking));
+            #[cfg(test)]
+            let _artifact_guard = artifact_permit
+                .as_ref()
+                .map(|_| ActiveCounterGuard::enter(&active_artifacts, Some(&peak_artifacts)));
+            let checked = (|| {
+                use std::sync::atomic::Ordering;
+                if saved.refused.load(Ordering::Acquire) {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                let publication = saved
+                    .publication
+                    .get()
+                    .and_then(Option::as_ref)
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                if !admitted && saved.scan_due()? {
+                    publication
+                        .unchanged_published()
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                }
+                publication
+                    .check_published_identity()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                let metadata_name = match &file {
+                    ReleaseFile::Head => Some("release-head.json"),
+                    ReleaseFile::Release => Some("release.json"),
+                    ReleaseFile::Installer => Some("install.sh"),
+                    ReleaseFile::Artifact(_) => None,
+                };
+                if let Some(name) = metadata_name {
+                    publication
+                        .verify_published_metadata(name)
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                }
+                let response = match file {
+                    ReleaseFile::Head => Ok(publication.head_bytes().to_vec()),
+                    ReleaseFile::Release => Ok(publication.release_bytes().to_vec()),
+                    ReleaseFile::Installer => Ok(publication.installer_bytes().to_vec()),
+                    ReleaseFile::Artifact(name) => {
+                        match publication
+                            .artifacts()
+                            .iter()
+                            .find(|record| record.name == name)
+                        {
+                            Some(record) if record.size > max_http_artifact_bytes => {
+                                Err(StatusCode::PAYLOAD_TOO_LARGE)
+                            }
+                            Some(_) => {
+                                if artifact_permit.is_none() {
+                                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                                }
+                                publication
+                                    .read_verified_artifact_bounded(&name, max_http_artifact_bytes)
+                                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                            }
+                            None => Err(StatusCode::NOT_FOUND),
+                        }
+                    }
+                };
+                #[cfg(test)]
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                publication
+                    .check_published_identity()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                let after =
+                    publication_context(&data_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if after.key != saved.key || saved.refused.load(Ordering::Acquire) {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                response
+            })();
+            if matches!(checked, Err(StatusCode::SERVICE_UNAVAILABLE)) {
+                saved
+                    .refused
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            checked
+        };
+        drop(blocking);
+        drop(artifact_permit);
         checked
     })
     .await
     .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE));
     match result {
         Ok(bytes) => (StatusCode::OK, [("content-type", media_type)], bytes).into_response(),
-        Err(StatusCode::NOT_FOUND) => {
-            (StatusCode::NOT_FOUND, "Release file not found").into_response()
-        }
-        Err(StatusCode::PAYLOAD_TOO_LARGE) => (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Release artifact requires bounded Carrier delivery",
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Release publication unavailable",
-        )
-            .into_response(),
+        Err(status) => release_error_response(status),
     }
 }
 
