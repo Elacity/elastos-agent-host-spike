@@ -5159,16 +5159,28 @@ mod tests {
                     }
                     request.extend_from_slice(&chunk[..count]);
                 }
+                // Capture the request head (the assertion target) before any
+                // reply write: the client may hang up as soon as it has sent
+                // the request, and a BrokenPipe or ConnectionReset on the
+                // reply is then expected, not a failure.
                 captured_tx.send(String::from_utf8_lossy(&request).into_owned()).unwrap();
                 let body = sse_body(&[], true);
-                write!(
-                    stream,
+                let mut reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n",
                     body.len()
                 )
-                .unwrap();
-                stream.write_all(&body).unwrap();
-                stream.write_all(b"\r\n0\r\n\r\n").unwrap();
+                .into_bytes();
+                reply.extend_from_slice(&body);
+                reply.extend_from_slice(b"\r\n0\r\n\r\n");
+                if let Err(error) = stream.write_all(&reply) {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ),
+                        "{error}"
+                    );
+                }
             });
             let (update_tx, _update_rx) = mpsc::channel(1);
             let (_cancel_tx, cancel_rx) = watch::channel(false);
