@@ -262,6 +262,37 @@ test("a picture read names the app that presented the frame", () => {
   assert.equal(panel.children[1].children[0].textContent, "a cat");
 });
 
+test("the poll and its deadline use the injected timers", async () => {
+  let hidden = true;
+  let tick;
+  let reads = 0;
+  const calls = [];
+  const poll = startHomeFrame(root(), async () => {
+    reads += 1;
+    return { nodes: [] };
+  }, 2000, {
+    hidden: () => hidden,
+    setInterval(callback, delay) {
+      tick = callback;
+      calls.push(["interval", delay]);
+      return 0;
+    },
+    setTimeout(callback, delay) {
+      calls.push(["timeout", delay]);
+      return 42;
+    },
+    clearTimeout(timer) {
+      calls.push(["clear", timer]);
+    },
+  });
+  assert.equal(poll, 0);
+  assert.equal(reads, 0);
+  hidden = false;
+  await tick();
+  assert.equal(reads, 1);
+  assert.deepEqual(calls, [["interval", 2000], ["timeout", 1500], ["clear", 42]]);
+});
+
 test("a slow read does not overlap the next poll", async () => {
   const panel = root();
   let open = 0;

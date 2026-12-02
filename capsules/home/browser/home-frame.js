@@ -149,6 +149,9 @@ function box(el) {
 }
 
 export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {}) {
+  const schedulePoll = options.setInterval || setInterval;
+  const scheduleDeadline = options.setTimeout || setTimeout;
+  const clearDeadline = options.clearTimeout || clearTimeout;
   const deadlineMs = options.deadlineMs == null ? 1500 : options.deadlineMs;
   let failures = 0;
   let busy = false;
@@ -169,7 +172,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
         new Promise((_, reject) => {
-          timer = setTimeout(() => {
+          timer = scheduleDeadline(() => {
             if (controller) controller.abort();
             reject(new Error("deadline"));
           }, deadlineMs);
@@ -183,12 +186,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures += 1;
       if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
     } finally {
-      clearTimeout(timer);
+      clearDeadline(timer);
       busy = false;
     }
   };
   tick();
-  const poll = setInterval(tick, intervalMs);
+  const poll = schedulePoll(tick, intervalMs);
   if (typeof document !== "undefined" && typeof options.hidden !== "function") {
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) tick();

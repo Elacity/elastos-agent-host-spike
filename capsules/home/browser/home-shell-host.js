@@ -20,7 +20,7 @@ import {
   createHomeBackgroundImageReader,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-20261130a";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-20261202a";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -2962,6 +2962,10 @@ if (homeV2Frame) {
     const app = homeV2Frame.dataset.app || "";
     if (!app) return Promise.resolve({ nodes: [] });
     return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
+  }, 2000, {
+    setInterval: (callback, delay) => window.setInterval(callback, delay),
+    setTimeout: (callback, delay) => window.setTimeout(callback, delay),
+    clearTimeout: (timer) => window.clearTimeout(timer),
   });
 }
 
