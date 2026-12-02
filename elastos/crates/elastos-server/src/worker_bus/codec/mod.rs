@@ -1,6 +1,7 @@
 //! Length-prefixed worker frames. Home screens every body before it builds a JSON value.
 
 mod frame;
+mod keys;
 
 pub use frame::FrameDecoder;
 
