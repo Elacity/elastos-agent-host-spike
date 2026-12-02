@@ -42,7 +42,11 @@ bindgen!({
 });
 
 mod v2 {
-    wasmtime::component::bindgen!({ path: "../../wit-bus-v2", world: "product-capsule-v2" });
+    wasmtime::component::bindgen!({
+        path: "../../wit-bus-v2",
+        world: "product-capsule-v2",
+        imports: { "elastos:bus/random.fill": store | trappable },
+    });
 }
 
 type V2BusError = v2::elastos::bus::types::BusError;
@@ -3290,10 +3294,50 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
     }
 }
 
-impl v2::elastos::bus::random::Host for ComponentState {
-    fn fill(&mut self, _: u32) -> Vec<u8> {
-        Vec::new()
+// WIT returns a list without an error variant: cap requests at 64 KiB.
+const V2_RANDOM_MAX_BYTES: u32 = 64 * 1024;
+
+impl v2::elastos::bus::random::Host for ComponentState {}
+impl v2::elastos::bus::random::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    fn fill(
+        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        len: u32,
+    ) -> wasmtime::Result<Vec<u8>> {
+        random_fill(&mut host, len)
     }
+}
+
+fn random_fill(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    len: u32,
+) -> wasmtime::Result<Vec<u8>> {
+    let len = len.min(V2_RANDOM_MAX_BYTES);
+    // Output is outside Wasmtime's input-byte budget. Charge one instruction
+    // per byte plus one per call, including empty calls, to the guest's loan.
+    let remaining = store.as_context().get_fuel()?;
+    let Some(left) = remaining.checked_sub(u64::from(len) + 1) else {
+        store.as_context_mut().set_fuel(0)?;
+        return Err(Trap::OutOfFuel.into());
+    };
+    store.as_context_mut().set_fuel(left)?;
+    if let Some(bucket) = store.as_context().data().fuel_bucket.clone() {
+        settle_guest_burn(&bucket, store);
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    while bytes.len() < len as usize {
+        // uuid's existing v4 dependency uses getrandom (the OS CSPRNG).
+        // Discard both bytes with UUID version/variant bits; every retained
+        // byte is unmodified OS randomness. RNG failure propagates as a panic.
+        let random = uuid::Uuid::new_v4().into_bytes();
+        bytes.extend(
+            random
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, byte)| (i != 6 && i != 8).then_some(byte))
+                .take(len as usize - bytes.len()),
+        );
+    }
+    Ok(bytes)
 }
 
 impl v2::elastos::bus::credentials::Host for ComponentState {
@@ -3510,6 +3554,94 @@ fn drop_frame_naming(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    fn random_store(fuel: u64) -> Store<ComponentState> {
+        let mut store = Store::new(
+            &quiet_v2_engine(),
+            ComponentState::new(None, "random-test".into(), None),
+        );
+        store.set_fuel(fuel).unwrap();
+        store
+    }
+
+    fn call_random_fill(store: &mut Store<ComponentState>, len: u32) -> wasmtime::Result<Vec<u8>> {
+        use v2::elastos::bus::random::HostWithStore;
+        use wasmtime::AsContextMut;
+        HasSelf::<ComponentState>::fill(
+            wasmtime::component::Access::new(store.as_context_mut(), |state| state),
+            len,
+        )
+    }
+
+    fn assert_random_fill(bytes: &[u8], len: usize) {
+        assert_eq!(bytes.len(), len, "permitted fill is exact");
+        if len >= 32 {
+            assert!(
+                bytes.iter().any(|&byte| byte != 0),
+                "zero-filled placeholder"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_is_exact_and_distinct() {
+        let mut store = random_store(1_000_000);
+        for len in [0, 1, 13, 14, 15, 32, 257, V2_RANDOM_MAX_BYTES] {
+            let before = store.get_fuel().unwrap();
+            let bytes = call_random_fill(&mut store, len).unwrap();
+            assert_random_fill(&bytes, len as usize);
+            assert_eq!(store.get_fuel().unwrap(), before - u64::from(len) - 1);
+        }
+        let first = call_random_fill(&mut store, 64).unwrap();
+        let second = call_random_fill(&mut store, 64).unwrap();
+        assert_ne!(first, second, "each call draws fresh OS randomness");
+    }
+
+    #[test]
+    fn v2_random_fill_caps_large_requests_and_traps_without_fuel() {
+        let mut store = random_store(1_000_000);
+        for len in [V2_RANDOM_MAX_BYTES + 1, u32::MAX] {
+            assert_random_fill(
+                &call_random_fill(&mut store, len).unwrap(),
+                V2_RANDOM_MAX_BYTES as usize,
+            );
+        }
+        store.set_fuel(64).unwrap();
+        let err = call_random_fill(&mut store, 64).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert_eq!(store.get_fuel().unwrap(), 0);
+        assert!(
+            call_random_fill(&mut store, 0).is_err(),
+            "empty calls also cost fuel"
+        );
+    }
+
+    #[test]
+    fn v2_random_fill_settles_the_guest_bucket_without_parking() {
+        let mut store = random_store(100_000);
+        // Keep refill at zero for this settlement, independent of test scheduling.
+        let mut bucket = super::super::fuel_bucket::FuelBucket::full(
+            100_000,
+            Instant::now() + Duration::from_secs(60),
+        );
+        bucket.window_ticks = 17;
+        let bucket = Arc::new(Mutex::new(bucket));
+        store.data_mut().fuel_bucket = Some(bucket.clone());
+        assert_random_fill(&call_random_fill(&mut store, 64).unwrap(), 64);
+        assert_eq!(store.get_fuel().unwrap(), 100_000 - 65);
+        let bucket = bucket.lock().unwrap();
+        assert_eq!(bucket.lent, 100_000 - 65);
+        assert_eq!(bucket.window_ticks, 17, "a sync call keeps the tick budget");
+        assert!(!bucket.open);
+        assert!(!bucket.parked);
+    }
+
+    #[test]
+    fn v2_random_fill_falsifier_rejects_zero_and_short_results() {
+        for bad in [vec![], vec![0; 64], vec![1; 63]] {
+            assert!(std::panic::catch_unwind(|| assert_random_fill(&bad, 64)).is_err());
+        }
+    }
 
     /// Linux counts the tasks in this directory. A missing directory is the
     /// macOS path, which uses `ps -M` instead.
