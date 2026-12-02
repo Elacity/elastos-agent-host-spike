@@ -82,7 +82,8 @@ pub use registry::{
     ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError,
     ProviderInvocation, ProviderInvocationTransport, ProviderProgress, ProviderRegistration,
     ProviderRegistry, ProviderStreamOptions, ProviderStreamRead, ProviderStreamSession,
-    ProviderTransfer, ResourceAction, ResourceResponse,
+    ProviderTransfer, ResourceAction, ResourceResponse, RESERVED_RUNTIME_PROVIDER_TARGETS,
+    RESERVED_SUB_NAMES,
 };
 
 // Re-export for use by external provider implementations

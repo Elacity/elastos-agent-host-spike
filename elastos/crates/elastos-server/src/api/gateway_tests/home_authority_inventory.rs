@@ -87,6 +87,10 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
             (false, "Opaque origin check only"),
         ),
         (
+            "require_grant_proof_binding_owner",
+            (false, "Mint-side grant binding ownership check"),
+        ),
+        (
             "require_exact_home_browser_origin",
             (false, "Same-origin check only"),
         ),
@@ -1367,7 +1371,9 @@ async fn home_session_cannot_invoke_an_app_only_documents_operation() {
     let mut state = test_state(dir.path());
     let registry = Arc::new(ProviderRegistry::new());
     let provider = Arc::new(CountedDocumentsProvider::default());
-    registry.register(provider.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+        .await
+        .expect("test provider claim");
     state.provider_registry = Some(registry);
     let app = gateway_router(state);
     let token = issue_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();

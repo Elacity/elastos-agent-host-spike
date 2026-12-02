@@ -4,14 +4,14 @@
 //! These rows compile only when the crate is built with `prototype-agents`.
 //! A Studio receipt of
 //! `cargo test --locked -p elastos-server --lib --features prototype-agents`
-//! on a Mac runs the seven rows. The default Studio receipt builds the
+//! on a Mac runs the eight rows. The default Studio receipt builds the
 //! featureless library, so cargo lists `hosted_agent_rows_are_not_compiled`
-//! as ignored and the seven rows are absent. CI job `test-elastos`
+//! as ignored and the eight rows are absent. CI job `test-elastos`
 //! (ubuntu-24.04), step "cargo test with prototype-agents", runs
 //! `hosted_agent_rows_stay_in_the_agents_build` and does not contain the
-//! seven rows, because each row is `target_os = "macos"`. Job
-//! `source-home-macos`, step "hosted agent rows", runs these seven after
-//! merge and requires 7 passed.
+//! eight rows, because each row is `target_os = "macos"`. Job
+//! `source-home-macos`, step "hosted agent rows", runs these eight after
+//! merge and requires 8 passed.
 //!
 //! A row that reaches the egress broker takes its provider identity from
 //! `ProviderBridge::spawn_confined_model`. That spawn starts the existing
@@ -576,6 +576,33 @@ async fn agent_hosted_run_over_its_ceiling_is_refused_before_dispatch() {
     let (_owner, spent) =
         crate::agents::model_spend(home.ctx.data_dir.as_deref().unwrap(), &home.agent_id).unwrap();
     assert_eq!(spent, 0);
+    home.sink.abort();
+}
+
+/// The capsule signs a ceiling sized for two hosted runs: two creates fit and
+/// a third is refused before dispatch. The refused create does not name a
+/// provider process.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third() {
+    let home = hosted_agent_home(2 * hosted_offer_tokens()).await;
+    let listed = model_invoke(
+        &home.ctx,
+        "offers_list",
+        Action::Read,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(listed["response"]["result"]["status"], "ok", "{listed}");
+    let first = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8").await;
+    assert_eq!(first["response"]["result"]["status"], "ok", "{first}");
+    let second = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8b").await;
+    assert_eq!(second["response"]["result"]["status"], "ok", "{second}");
+    assert_eq!(home.creates.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let third = hosted_runs_create(&home.ctx, "model-v1:1700000000000:s8c").await;
+    let message = third["response"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("model_budget_exceeded"), "{third}");
+    assert_eq!(home.creates.load(std::sync::atomic::Ordering::SeqCst), 2);
     home.sink.abort();
 }
 

@@ -202,10 +202,16 @@ pub struct LaunchResponse {
     session_id: String,
 }
 
+/// Set by the router that serves [`launch_capsule`]. The agent plane's
+/// router sets it. A Home router leaves it clear.
+#[derive(Clone, Copy)]
+pub struct AgentsOnly(pub bool);
+
 pub async fn launch_capsule(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(audit_log): Extension<Arc<AuditLog>>,
     Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    agents_only: Option<Extension<AgentsOnly>>,
     Json(req): Json<LaunchRequest>,
 ) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
     if let Some(agent_id) = req.agent_id.as_deref() {
@@ -218,8 +224,15 @@ pub async fn launch_capsule(
     }
     let path = std::path::Path::new(&req.path);
     reject_raw_launch_principal_id(req.principal_id.as_deref())?;
+    let agents_only = agents_only.is_some_and(|Extension(AgentsOnly(enabled))| enabled);
     let (launcher, admission, grant_name, agent_audit) = match req.agent_id.as_deref() {
         None => {
+            if agents_only {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "this runtime launches a stored agent".to_string(),
+                ));
+            }
             let (launcher, grant_name) = principal_from_launch_request(
                 data_dir.as_deref(),
                 path,
@@ -283,6 +296,9 @@ pub async fn launch_capsule(
                         host_cid,
                         launch_id,
                         expires_at: *expires_at,
+                        data_dir: data_dir
+                            .as_deref()
+                            .expect("an admitted agent launch has this Home's data directory"),
                     },
                 )
                 .await
@@ -336,7 +352,8 @@ pub async fn launch_capsule(
         }
         Err(elastos_common::ElastosError::InvalidManifest(message))
             if message == crate::runtime::Runtime::AGENT_STOPPING
-                || message == crate::runtime::Runtime::AGENT_ALREADY_RUNNING =>
+                || message == crate::runtime::Runtime::AGENT_ALREADY_RUNNING
+                || message == crate::resource_bridge::PLAN_WAIT_FULL =>
         {
             Err((StatusCode::CONFLICT, message))
         }
@@ -566,19 +583,26 @@ pub async fn stop_capsule(
     }
 }
 
-/// Body of `POST /api/capsules/stop-agent`. The only selector is the agent
-/// id, which is the principal on the Runtime row. A capsule name is not a
-/// field: an unknown field is refused and nothing is stopped.
+/// Body of `POST /api/capsules/stop-agent`. The agent id is the principal
+/// on the Runtime rows. A settle path that must end only the session its
+/// own Start made also names that `session_id`; without it every live row
+/// of the agent is stopped. A capsule name is not a field: an unknown field
+/// is refused and nothing is stopped.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StopAgentRequest {
     agent_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Serialize)]
 struct StoppedAgentBody {
     session_id: String,
     status: String,
+    /// Whether this stop left `ended_at` set. The gateway's signed row says
+    /// `ok` only when this is true and `status` is an ended status.
+    ended: bool,
 }
 
 #[derive(Serialize)]
@@ -668,6 +692,7 @@ fn stopped_rows_for_unknown(unknown: &[UnknownPlanStepBody]) -> Vec<StoppedAgent
         .map(|session_id| StoppedAgentBody {
             session_id,
             status: "stopped".to_string(),
+            ended: true,
         })
         .collect()
 }
@@ -700,6 +725,10 @@ pub async fn stop_agent_session(
             .into_response();
     }
     // This Stop's guard clears only its own token, including cancellation and panic.
+    // Lock order, shared with retire and one live run: `begin_agent_stop`
+    // takes `agent_launches`, then `stop_marks`. The live-run mutex is not
+    // taken here. A Start admits `live_runs` only while it already holds
+    // `agent_launches`.
     let _stop = runtime.begin_agent_stop(&agent_id).await;
     #[cfg(test)]
     {
@@ -708,7 +737,7 @@ pub async fn stop_agent_session(
             panic!("stop panicked after its mark");
         }
     }
-    stop_collected_agent_rows(&runtime, &agent_id).await
+    stop_collected_agent_rows(&runtime, &agent_id, request.session_id.as_deref()).await
 }
 
 /// `stopping` (202) while a plan effect of this agent can still land.
@@ -749,6 +778,7 @@ fn plan_write_still_open(runtime: &Runtime, agent_id: &str) -> Option<axum::resp
                     .map(|session_id| StoppedAgentBody {
                         session_id,
                         status: "stopping".to_string(),
+                        ended: false,
                     })
                     .collect(),
                 unknown,
@@ -760,8 +790,20 @@ fn plan_write_still_open(runtime: &Runtime, agent_id: &str) -> Option<axum::resp
 }
 
 /// Reads and stops rows after the per-agent stopping flag is set.
-async fn stop_collected_agent_rows(runtime: &Runtime, agent_id: &str) -> axum::response::Response {
-    let ids = runtime.live_sessions_for_agent(agent_id).await;
+/// `only_session` is the settle path of a Start: keep only that row, so an
+/// earlier session of the same agent, which already has its own completion
+/// row, stays up. `None` stops every live row of the agent.
+async fn stop_collected_agent_rows(
+    runtime: &Runtime,
+    agent_id: &str,
+    only_session: Option<&str>,
+) -> axum::response::Response {
+    let mut ids = runtime.live_sessions_for_agent(agent_id).await;
+    if let Some(session_id) = only_session {
+        ids.retain(|id| id == session_id);
+    }
+    #[cfg(test)]
+    runtime.pause_before_stop_rows(agent_id).await;
     if ids.is_empty() {
         if let Some(response) = plan_write_still_open(runtime, agent_id) {
             return response;
@@ -823,6 +865,7 @@ async fn stop_collected_agent_rows(runtime: &Runtime, agent_id: &str) -> axum::r
                 stopped.push(StoppedAgentBody {
                     session_id: info.session_id,
                     status: info.status,
+                    ended: info.ended_at.is_some(),
                 });
             }
             continue;
@@ -845,11 +888,13 @@ async fn stop_collected_agent_rows(runtime: &Runtime, agent_id: &str) -> axum::r
             stopping.push(StoppedAgentBody {
                 session_id: info.session_id,
                 status: "stopping".to_string(),
+                ended: false,
             });
         } else {
             stopped.push(StoppedAgentBody {
                 session_id: info.session_id,
                 status: info.status,
+                ended: true,
             });
         }
     }
@@ -866,6 +911,7 @@ async fn stop_collected_agent_rows(runtime: &Runtime, agent_id: &str) -> axum::r
         stopping.push(StoppedAgentBody {
             session_id,
             status: "stopping".to_string(),
+            ended: false,
         });
     }
     // A session named in stopping is not also named in stopped.
@@ -1098,6 +1144,7 @@ pub(crate) mod tests {
             Extension(std::sync::Arc::new(runtime)),
             Extension(audit_log.clone()),
             Extension(None::<std::path::PathBuf>),
+            None,
             Json(LaunchRequest {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -1154,6 +1201,7 @@ pub(crate) mod tests {
             Extension(runtime),
             Extension(audit_log.clone()),
             Extension(None::<std::path::PathBuf>),
+            None,
             Json(LaunchRequest {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -1492,6 +1540,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// How long a probe wait polls for its event before it calls the event
+    /// missing. It only bounds a hang: every wait returns as soon as its event
+    /// is seen. A loaded host (the whole suite at 32 threads, or a busy Mac)
+    /// takes many times longer than an idle one to compile and run a guest.
+    const PROBE_HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
     /// A Home whose stored agents are the probe package: the probe's manifest
     /// name and the CID its capsule directory records, signed by a key the
     /// runtime trusts. Two agents, or as many as asked for, share the Home.
@@ -1801,7 +1855,9 @@ pub(crate) mod tests {
             );
             let provider = Arc::new(CapturingLocalhostProvider::default());
             let registry = Arc::new(ProviderRegistry::new());
-            registry.register(provider.clone()).await;
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
             runtime
                 .set_provider_registry(
                     registry.clone(),
@@ -2074,7 +2130,7 @@ pub(crate) mod tests {
         /// the entry: its status and cause are where a launch's outcome is
         /// now observable (`runtime.rs:start_loaded`).
         pub(crate) async fn wait_ended(&self, id: &str) -> crate::runtime::RunningCapsuleInfo {
-            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(info) = self.runtime.get_capsule(id).await {
                         if info.ended_at.is_some() {
@@ -2091,7 +2147,7 @@ pub(crate) mod tests {
         /// Wait for the watcher's state change after the guest's first call.
         #[cfg(unix)]
         pub(crate) async fn wait_running(&self, id: &str) -> crate::runtime::RunningCapsuleInfo {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(info) = self.runtime.get_capsule(id).await {
                         if info.status == "running" {
@@ -2112,7 +2168,7 @@ pub(crate) mod tests {
             session: &str,
         ) -> elastos_runtime::capability::pending::PendingCapabilityRequest {
             let wanted = session.to_string();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(request) = self
                         .pending_store
@@ -2276,6 +2332,7 @@ pub(crate) mod tests {
                     Extension(runtime),
                     Extension(audit_log),
                     Extension(data_dir),
+                    None,
                     Json(LaunchRequest {
                         path,
                         principal_id: None,
@@ -2771,7 +2828,7 @@ pub(crate) mod tests {
         let a_home = home.clone();
         let a_name = a.clone();
         let a_task = tokio::spawn(async move { a_home.launch(&a_name).await });
-        let a_pending = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let a_pending = tokio::time::timeout(PROBE_HANG_BOUND, async {
             loop {
                 if let Some(request) = home.pending_store.list_pending().await.into_iter().next() {
                     break request;
@@ -2787,13 +2844,33 @@ pub(crate) mod tests {
         let b_home = home.clone();
         let b_name = b.clone();
         let b_task = tokio::spawn(async move { b_home.launch(&b_name).await });
-        let b_launch = tokio::time::timeout(std::time::Duration::from_secs(5), b_task)
+        let b_launch = tokio::time::timeout(PROBE_HANG_BOUND, b_task)
             .await
             .expect("the second launch returns while the first runs")
             .expect("B's route task stays alive")
             .unwrap()
             .0;
-        let a_launch = tokio::time::timeout(std::time::Duration::from_secs(5), a_task)
+        // B's launch returned while A still runs: A is registered, has not
+        // recorded an end, and its first bridge call is still pending.
+        let b_returned = std::time::Instant::now();
+        let a_at_b_return = home
+            .runtime
+            .get_capsule(&a_id)
+            .await
+            .expect("A is registered when B's launch returns");
+        assert!(
+            a_at_b_return.ended_at.is_none(),
+            "B's launch must return before A ends: {a_at_b_return:?}"
+        );
+        assert!(
+            home.pending_store
+                .list_pending()
+                .await
+                .iter()
+                .any(|request| request.id.as_str() == a_pending.id.as_str()),
+            "A must still be held in its first bridge call when B's launch returns"
+        );
+        let a_launch = tokio::time::timeout(PROBE_HANG_BOUND, a_task)
             .await
             .expect("A's launch returns while its guest runs")
             .expect("A's route task stays alive")
@@ -2838,12 +2915,71 @@ pub(crate) mod tests {
         assert_eq!(a_now.principal.as_deref(), Some(a.as_str()));
         assert_eq!(b_now.principal.as_deref(), Some(b.as_str()));
         assert_ne!(a_now.principal, b_now.principal, "two principals");
+        let grant_a = gateway::issue_home_agent_launch_token_with_context(
+            &home.data_dir,
+            a,
+            PROBE_HOST,
+            &home.context,
+        )
+        .expect("A's launch grant");
+        let grant_b = gateway::issue_home_agent_launch_token_with_context(
+            &home.data_dir,
+            b,
+            PROBE_HOST,
+            &home.context,
+        )
+        .expect("B's launch grant");
+        assert_ne!(grant_a, grant_b, "one host mints two launch grants");
+        assert!(
+            agent_launch_grant(&home.data_dir, PROBE_HOST, b, Some(grant_a.clone())).is_err(),
+            "A's grant is refused as B's launch"
+        );
+        assert!(
+            agent_launch_grant(&home.data_dir, PROBE_HOST, a, Some(grant_b.clone())).is_err(),
+            "B's grant is refused as A's launch"
+        );
+        assert!(agent_launch_grant(&home.data_dir, PROBE_HOST, a, Some(grant_a)).is_ok());
+        assert!(
+            crate::agents::stored_agent_for_root(&home.data_dir, a, &home.root(b))
+                .unwrap()
+                .is_none(),
+            "A is refused on B's storage"
+        );
+        assert!(
+            crate::agents::stored_agent_for_root(&home.data_dir, b, &home.root(a))
+                .unwrap()
+                .is_none(),
+            "B is refused on A's storage"
+        );
+        let spent_on_a = home.runtime.other_agent_model_spend(&a_launch.id, b);
+        let spent_on_b = home.runtime.other_agent_model_spend(&b_launch.id, a);
+        assert!(
+            matches!(
+                spent_on_a,
+                Err(crate::model_budget::Refusal::UnknownAgent)
+                    | Err(crate::model_budget::Refusal::RunForOtherAgent)
+            ),
+            "B is refused on A's model account: {spent_on_a:?}"
+        );
+        assert!(
+            matches!(
+                spent_on_b,
+                Err(crate::model_budget::Refusal::UnknownAgent)
+                    | Err(crate::model_budget::Refusal::RunForOtherAgent)
+            ),
+            "A is refused on B's model account: {spent_on_b:?}"
+        );
 
         // Release both guests: each is granted its own call, and both run to
         // an end with a cause.
         let grants =
             grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
         let a_end = home.wait_ended(&a_launch.id).await;
+        let a_ended_at = a_end.ended_at.expect("A recorded an end instant");
+        assert!(
+            b_returned <= a_ended_at,
+            "B's launch returned after A ended"
+        );
         let b_end = home.wait_ended(&b_launch.id).await;
         grants.abort();
         for end in [&a_end, &b_end] {
@@ -3032,6 +3168,7 @@ pub(crate) mod tests {
             Extension(home.runtime.clone()),
             Extension(home.audit_log.clone()),
             Extension(Some(home.data_dir.clone())),
+            None,
             Json(LaunchRequest {
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -7039,6 +7176,7 @@ pub(crate) mod tests {
             Extension(runtime),
             Extension(audit_log.clone()),
             Extension(Some(data_dir.clone())),
+            None,
             Json(LaunchRequest {
                 path: forged_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -7092,6 +7230,7 @@ pub(crate) mod tests {
             Extension(home.runtime.clone()),
             Extension(home.audit_log.clone()),
             Extension(Some(home.data_dir.clone())),
+            None,
             Json(LaunchRequest {
                 path: home.capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -7247,6 +7386,7 @@ pub(crate) mod tests {
                 Extension(runtime.clone()),
                 Extension(audit_log.clone()),
                 Extension(Some(data_dir.clone())),
+                None,
                 Json(LaunchRequest {
                     path: folder.to_string_lossy().into_owned(),
                     principal_id: None,
@@ -7494,6 +7634,7 @@ pub(crate) mod tests {
                 Extension(home.runtime.clone()),
                 Extension(home.audit_log.clone()),
                 Extension(Some(home.data_dir.clone())),
+                None,
                 Json(LaunchRequest {
                     path: home.capsule_dir.to_string_lossy().into_owned(),
                     principal_id: None,
@@ -7745,8 +7886,12 @@ pub(crate) mod tests {
         let agent = home.create_agent_for_host("model", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -8228,8 +8373,12 @@ pub(crate) mod tests {
         let b = home.create_agent_for_host("model-b", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -8451,8 +8600,12 @@ pub(crate) mod tests {
         let b = home.create_agent_for_host("model-b", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -8583,7 +8736,9 @@ pub(crate) mod tests {
         let model = Arc::new(CapturingModelProvider::default());
         model.watch(runtime.clone());
         let registry = Arc::new(ProviderRegistry::new());
-        registry.register(model.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -8847,6 +9002,7 @@ pub(crate) mod tests {
                     host_cid: "cid",
                     launch_id: &launch_id,
                     expires_at: verified_exp,
+                    data_dir: &home.data_dir,
                 },
             )
             .await
@@ -9245,6 +9401,7 @@ pub(crate) mod tests {
             Extension(runtime.clone()),
             Extension(Arc::new(AuditLog::new())),
             Extension(Some(std::path::PathBuf::from("unused-home"))),
+            None,
             Json(LaunchRequest {
                 path: "unused".to_string(),
                 principal_id: None,
@@ -9343,10 +9500,30 @@ pub(crate) mod tests {
         );
     }
 
+    /// Agents are turned on for this Home, and one active agent is stored, the
+    /// way the product writes the agent file. Start reads that file first and
+    /// refuses a Home whose agents are off, before it says stopping or
+    /// already running.
+    #[cfg(unix)]
+    fn agents_on_with_one_agent(data_dir: &std::path::Path, owner: &str) -> String {
+        crate::auth::store_test_human_principal(data_dir, owner);
+        let agent = crate::agents::tests::plant_for_dispatch(data_dir, owner, owner);
+        assert!(
+            crate::agents::refuse_start(data_dir, &agent).is_none(),
+            "the planted agent cannot start"
+        );
+        agent
+    }
+
     /// What `start_agent_once` answers. The launch route returns this sentence
     /// once admission has passed, and System paints Running or Stopping from it.
     #[cfg(unix)]
-    async fn start_sentence(runtime: &Arc<Runtime>, agent: &str, launch_id: &str) -> String {
+    async fn start_sentence(
+        runtime: &Arc<Runtime>,
+        data_dir: &std::path::Path,
+        agent: &str,
+        launch_id: &str,
+    ) -> String {
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -9362,6 +9539,7 @@ pub(crate) mod tests {
                     host_cid: "cid",
                     launch_id,
                     expires_at: expires,
+                    data_dir,
                 },
             )
             .await
@@ -9381,6 +9559,7 @@ pub(crate) mod tests {
             Extension(runtime.clone()),
             Extension(Arc::new(AuditLog::new())),
             Extension(Some(std::path::PathBuf::from("unused-home"))),
+            None,
             Json(LaunchRequest {
                 path: "unused".to_string(),
                 principal_id: None,
@@ -9400,9 +9579,9 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_live_run_with_a_held_step_says_already_running() {
-        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let (runtime, dir) = crate::runtime::tests::test_runtime().await;
         let runtime = Arc::new(runtime);
-        let agent = "agent:r10-live";
+        let agent = &agents_on_with_one_agent(dir.path(), "person:local:r10-live-owner");
         let session = "session-r10-live";
         runtime.plant_open_agent_stop_for_test(agent, session).await;
         let guard =
@@ -9413,7 +9592,7 @@ pub(crate) mod tests {
             "a live step made the agent stopping"
         );
         assert_eq!(
-            start_sentence(&runtime, agent, "launch:r10-live").await,
+            start_sentence(&runtime, dir.path(), agent, "launch:r10-live").await,
             Runtime::AGENT_ALREADY_RUNNING
         );
         let (status, body) = launch_route_body(&runtime, agent).await;
@@ -9429,9 +9608,9 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_stopped_run_with_a_landing_step_says_stopping() {
-        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let (runtime, dir) = crate::runtime::tests::test_runtime().await;
         let runtime = Arc::new(runtime);
-        let agent = "agent:r10-land";
+        let agent = &agents_on_with_one_agent(dir.path(), "person:local:r10-land-owner");
         let session = "session-r10-land";
         runtime.plant_open_agent_stop_for_test(agent, session).await;
         let guard =
@@ -9440,7 +9619,7 @@ pub(crate) mod tests {
         runtime.note_plan_instance_ended(session);
         assert!(runtime.agent_is_stopping(agent).await);
         assert_eq!(
-            start_sentence(&runtime, agent, "launch:r10-land").await,
+            start_sentence(&runtime, dir.path(), agent, "launch:r10-land").await,
             Runtime::AGENT_STOPPING
         );
         let (status, body) = launch_route_body(&runtime, agent).await;
@@ -9630,6 +9809,7 @@ pub(crate) mod tests {
             Extension(home.runtime.clone()),
             Extension(home.audit_log.clone()),
             Extension(Some(home.data_dir.clone())),
+            None,
             Json(LaunchRequest {
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,

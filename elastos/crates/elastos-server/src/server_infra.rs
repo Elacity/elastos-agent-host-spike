@@ -1,4 +1,6 @@
 use elastos_server::binaries::{checked_native_provider, checked_native_provider_with_data_dir};
+use elastos_server::local_apps::RefusingLocalhostProvider;
+use elastos_server::provider_claims::{self as claims, ClaimOwner};
 #[cfg(all(test, unix))]
 use std::fs;
 #[cfg(all(unix, test))]
@@ -783,11 +785,13 @@ async fn refuse_localhost(
         tracing::error!(target: "elastos", "{sentence}");
     }
     elastos_server::local_apps::set_local_apps_refusal(data_dir, Some(sentence.clone()));
-    registry
-        .register(Arc::new(
-            elastos_server::local_apps::RefusingLocalhostProvider::new(sentence),
-        ))
-        .await;
+    claims::register_builtin(
+        registry,
+        "localhost",
+        Arc::new(RefusingLocalhostProvider::new(sentence)),
+    )
+    .await
+    .expect("built-in provider claim");
     if !checking {
         return;
     }
@@ -800,11 +804,13 @@ async fn refuse_localhost(
             sentence: String,
         ) {
             elastos_server::local_apps::set_local_apps_refusal(data_dir, Some(sentence.clone()));
-            registry
-                .register(Arc::new(
-                    elastos_server::local_apps::RefusingLocalhostProvider::new(sentence.clone()),
-                ))
-                .await;
+            claims::replace_builtin(
+                registry,
+                "localhost",
+                Arc::new(RefusingLocalhostProvider::new(sentence.clone())),
+            )
+            .await
+            .expect("built-in provider claim");
             tracing::error!(target: "elastos", "{sentence}");
             println!(
                 "{}",
@@ -820,7 +826,9 @@ async fn refuse_localhost(
         ) {
             let sentence = match (bringup, helper) {
                 (Bringup::Start(_), None) => {
-                    registry.unregister("localhost").await;
+                    claims::unregister(registry, &ClaimOwner::Builtin("localhost"), "localhost")
+                        .await
+                        .expect("localhost claim withdrawal");
                     elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
                     tracing::info!(target: "elastos", "local apps on");
                     return;
@@ -869,9 +877,13 @@ async fn refuse_localhost(
                             .await;
                     match started {
                         Ok(bridge) => {
-                            registry
-                                .register(Arc::new(provider::CapsuleProvider::new(bridge)))
-                                .await;
+                            claims::replace_builtin(
+                                registry,
+                                "localhost",
+                                Arc::new(provider::CapsuleProvider::new(bridge)),
+                            )
+                            .await
+                            .expect("built-in provider claim");
                             elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
                             tracing::info!(target: "elastos", "local apps on");
                             return;
@@ -984,7 +996,7 @@ pub(crate) async fn register_content_plane(
         data_dir.to_path_buf(),
         Arc::downgrade(provider_registry),
     ));
-    provider_registry.register(content_provider.clone()).await;
+    claims::register_builtin(provider_registry, "content", content_provider.clone()).await?;
     provider_registry
         .register_sub_provider("content", content_provider.clone())
         .await
@@ -1384,12 +1396,16 @@ async fn setup_server_infrastructure_impl(
             None
         }
     };
-    provider_registry
-        .register(Arc::new(DocumentsProvider::new(
+    claims::register_builtin(
+        &provider_registry,
+        "documents",
+        Arc::new(DocumentsProvider::new(
             data_dir.clone(),
             Arc::downgrade(&provider_registry),
-        )))
-        .await;
+        )),
+    )
+    .await
+    .expect("built-in provider claim");
     let inspect_source: Arc<dyn elastos_server::inspect_provider::InspectSource> = Arc::new(
         elastos_server::inspect_provider::AggregateInspectSource::new(vec![
             Arc::new(elastos_server::inspect_provider::CatalogInspectSource::new(
@@ -1411,7 +1427,9 @@ async fn setup_server_infrastructure_impl(
             Arc::downgrade(&provider_registry),
         ),
     );
-    provider_registry.register(inspect_provider.clone()).await;
+    claims::register_builtin(&provider_registry, "inspect", inspect_provider.clone())
+        .await
+        .expect("built-in provider claim");
     if let Err(err) = provider_registry
         .register_sub_provider("inspect", inspect_provider)
         .await
@@ -1594,7 +1612,9 @@ async fn setup_server_infrastructure_impl(
                     let provider: Arc<dyn provider::Provider> = Arc::new(
                         provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),
                     );
-                    provider_registry.register(provider).await;
+                    claims::register_builtin(&provider_registry, "webspace", provider)
+                        .await
+                        .expect("built-in provider claim");
                     tracing::info!("webspace-provider capsule from {}", path.display());
                 }
                 Err(e) => tracing::warn!("Failed to spawn webspace-provider: {}", e),
@@ -3942,6 +3962,8 @@ fn main() {
                 ready_tx: Some(ready_tx),
                 attach_secret: Some(secret.clone()),
                 host_helpers: Vec::new(),
+                agents_only: false,
+                listener: None,
             },
         ));
         ready_rx
@@ -8275,8 +8297,7 @@ fn main() {
         runtime.block_on(async {
             let body = elastos_server::api::routes::health().await;
             assert_eq!(serde_json::to_value(body.0).unwrap()["status"], "ok");
-            let provider =
-                elastos_server::local_apps::RefusingLocalhostProvider::new(sentence.to_string());
+            let provider = RefusingLocalhostProvider::new(sentence.to_string());
             match elastos_runtime::provider::Provider::send_raw(&provider, &serde_json::json!({}))
                 .await
                 .unwrap_err()
@@ -14462,7 +14483,7 @@ fn main() {
         let settled = settle::settle_and_revoke(
             &pending,
             &manager,
-            data_dir.path(),
+            Some(data_dir.path()),
             "ended-capsule",
             "trapped",
         )
@@ -14804,11 +14825,13 @@ fn main() {
             .unwrap_or_else(|error| panic!("localhost-provider did not start: {error}")),
         );
         let registry = Arc::new(provider::ProviderRegistry::new());
-        registry
-            .register(Arc::new(provider::CapsuleProvider::new(Arc::clone(
-                &bridge,
-            ))))
-            .await;
+        claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(provider::CapsuleProvider::new(Arc::clone(&bridge))),
+        )
+        .await
+        .expect("test provider claim");
         let state = elastos_server::api::handlers::provider::ProviderProxyState {
             registry,
             capability_manager: None,

@@ -34,10 +34,13 @@
 //!   A file that fails any rule makes agents unavailable, with a named
 //!   reason; it is never rewritten or deleted, and the owner's own sign-in
 //!   file is read exactly as before.
-//! - A write holds the agent lock, raises `sequence` by exactly one, and
-//!   replaces the file in one step at mode 0600. It then appends one audit
-//!   event. A heal of the signed spend floor does not: that total is already
-//!   a signed spend event.
+//! - A write holds the agent lock and raises `sequence` by exactly one. It
+//!   stores the file at mode 0600 with the confirmation clear, appends one
+//!   audit event of that write, then stores the same sequence again with the
+//!   confirmation set. The second store does not raise the sequence. A charge
+//!   appends its signed spend event before the file, and names the spent
+//!   total. A heal of the signed spend floor does not append: that total is
+//!   already a signed spend event.
 //! - A root-key change takes the writer before it loads the stored
 //!   protection, decides under that writer, and holds it until the key is
 //!   stored. An agent created in between waits, and then wraps under the
@@ -57,8 +60,8 @@ use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
-use std::sync::Condvar;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex};
+use std::sync::{MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -84,6 +87,8 @@ pub(crate) mod tests;
 
 pub(crate) const AGENT_RECORDS_SCHEMA: &str = "elastos.agent.records/v1";
 const AGENT_RECORDS_FILE: &str = "agent-records.json";
+/// Owed stop rows kept beside the agent file while the sign-in file cannot be read.
+const OWED_ASIDE_FILE: &str = "agent-stops-owed.json";
 
 /// The refusal every operation gives in a build without the feature.
 pub(crate) const FEATURE_OFF: &str = "agents are not built into this Runtime";
@@ -133,6 +138,75 @@ const BAD_PROTECTION: &str = "agent storage protection is invalid";
 /// feature is read.
 pub(crate) fn build_allows() -> bool {
     cfg!(feature = "prototype-agents")
+}
+
+/// Agents are on when the file says so. A missing file is not turned on.
+/// A file that cannot be read stays an error, so the caller can say the
+/// agents are unavailable.
+pub(crate) fn require_agents_on(data_dir: &Path) -> anyhow::Result<()> {
+    let opened = open(data_dir, false)?;
+    if opened.file.enabled.is_none() {
+        return refused(NOT_ENABLED);
+    }
+    Ok(())
+}
+
+/// A Start names the agent it refuses. A file that cannot be read is
+/// unavailable. A missing file, and a file with agents off, say they are
+/// not turned on.
+pub(crate) fn refuse_start(data_dir: &Path, agent_id: &str) -> Option<String> {
+    let opened = match open(data_dir, false) {
+        Ok(opened) => opened,
+        Err(error) => return Some(format!("agent '{agent_id}' cannot start: {error}")),
+    };
+    if opened.file.enabled.is_none() {
+        return Some(format!("agent '{agent_id}' cannot start: {NOT_ENABLED}"));
+    }
+    let Some(agent) = opened
+        .file
+        .agents
+        .iter()
+        .find(|agent| agent.record.principal_id == agent_id)
+    else {
+        return Some(format!("agent '{agent_id}' cannot start: {NO_SUCH_AGENT}"));
+    };
+    if agent.record.retired_at.is_some() {
+        return Some(format!(
+            "agent '{agent_id}' cannot start: {ALREADY_RETIRED}"
+        ));
+    }
+    if !agent.active {
+        return Some(format!("agent '{agent_id}' cannot start: {NOT_ACTIVE}"));
+    }
+    // An Off, a Retire or a plane stop of this Home is under way. Its flag or
+    // tombstone is not written yet, and this read is under the start gate.
+    if crate::api::agent_plane::starts_closed(data_dir, agent_id) {
+        return Some(format!("agent '{agent_id}' cannot start: {BEING_STOPPED}"));
+    }
+    // Admission already required an admin owner. Registration reads it again,
+    // under the start gate, so a demotion or last-passkey revocation that
+    // landed while this Start was loading is refused here.
+    let owner_id = agent.record.owner.as_deref().unwrap_or("");
+    if owner_id.is_empty() {
+        return Some(format!(
+            "agent '{agent_id}' cannot start: {OWNER_NOT_ADMIN}"
+        ));
+    }
+    match owner_is_admin_now(data_dir, owner_id) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "agent '{agent_id}' cannot start: {OWNER_NOT_ADMIN}"
+        )),
+        Err(error) => Some(format!("agent '{agent_id}' cannot start: {error}")),
+    }
+}
+
+/// Whether the owner has allowed agents on this Home. A missing or unreadable
+/// file is off. This reads the record; it does not start the agent Runtime.
+pub(crate) fn home_enabled(data_dir: &Path) -> bool {
+    open(data_dir, false)
+        .map(|opened| opened.file.enabled.is_some())
+        .unwrap_or(false)
 }
 
 fn build_allows_for_home(data_dir: &Path) -> bool {
@@ -210,6 +284,28 @@ pub(crate) struct AgentRecordsFile {
     /// Who turned agents on for this Home, and when. Null while they are off.
     enabled: Option<Enabled>,
     agents: Vec<StoredAgent>,
+    /// The operation this sequence wrote, and whether its audit row landed.
+    /// Absent on a file written before this field. A lost append repairs this
+    /// operation once; it does not pick another agent.
+    /// This field is one-way: an older build refuses a file that carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_audit: Option<LastAudit>,
+    /// Signed `stopping` and `failed` stop rows not yet settled, one per run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owed_stops: Vec<RuntimeAuditEventV1>,
+}
+
+/// The audit row a sequence promised. `confirmed` stays false until that row
+/// is in the chain, including after the chain has dropped older rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LastAudit {
+    pub(crate) sequence: u64,
+    pub(crate) operation: String,
+    pub(crate) subject: String,
+    pub(crate) proof_binding_id: String,
+    pub(crate) session_id: String,
+    pub(crate) at: u64,
+    pub(crate) confirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +349,8 @@ impl AgentRecordsFile {
             sequence: 0,
             enabled: None,
             agents: Vec::new(),
+            last_audit: None,
+            owed_stops: Vec::new(),
         }
     }
 }
@@ -265,7 +363,7 @@ pub(crate) fn agent_file_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
 #[derive(Debug)]
 enum AgentFile {
     Missing,
-    Loaded(AgentRecordsFile),
+    Loaded(Box<AgentRecordsFile>),
     Unavailable(&'static str),
 }
 
@@ -279,7 +377,7 @@ fn load(data_dir: &Path, owner_file: &[PrincipalRecord]) -> anyhow::Result<Agent
     };
     Ok(
         match parse_strict(&bytes).and_then(|file| check(&file, owner_file).map(|()| file)) {
-            Ok(file) => AgentFile::Loaded(file),
+            Ok(file) => AgentFile::Loaded(Box::new(file)),
             Err(reason) => AgentFile::Unavailable(reason),
         },
     )
@@ -482,7 +580,10 @@ fn protection_is_sound(agent: &StoredAgent) -> bool {
         && envelope.salt == OWNER_ROOT_ENVELOPE_SALT
 }
 
-static AGENT_WRITE: Mutex<()> = Mutex::new(());
+/// One agent writer mutex per Home in this process, keyed like the auth
+/// mutexes. A writer held in one Home does not use up another Home's bounded
+/// lock wait. Each mutex is leaked so a held guard can be `'static`.
+static AGENT_WRITE: crate::auth_state_files::HomeMutexes = OnceLock::new();
 
 thread_local! {
     static AGENT_FILE_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
@@ -520,8 +621,8 @@ impl Drop for AgentFileLockFlag {
 /// The agent file lock is already held on this thread.
 pub(crate) const LOCK_ORDER: &str = "agent file lock before the budget mutex";
 
-/// The agent lock: one writer in this process, and on Unix one across
-/// processes.
+/// The agent lock: one writer per Home in this process, and on Unix one
+/// across processes.
 ///
 /// The in-process mutex is not enough when `agent-records.json` is absent.
 /// Another process can create that file and the first agent while this
@@ -680,8 +781,8 @@ fn lock_the_agents_file(path: &Path, wait: Option<Duration>) -> anyhow::Result<F
     }
 }
 
-fn agent_process_mutex() -> MutexGuard<'static, ()> {
-    AGENT_WRITE
+fn agent_process_mutex(data_dir: &Path) -> MutexGuard<'static, ()> {
+    crate::auth_state_files::home_mutex(&AGENT_WRITE, data_dir)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -701,7 +802,7 @@ fn acquire_agent_lock_for(
     if absent && !create_when_absent {
         return Ok(WriteLock {
             _file: None,
-            _process: agent_process_mutex(),
+            _process: agent_process_mutex(data_dir),
             _order: AgentFileLockFlag::idle(),
             temporary_lock: None,
         });
@@ -723,7 +824,7 @@ fn acquire_agent_lock_for(
     };
     Ok(WriteLock {
         _file: Some(file),
-        _process: agent_process_mutex(),
+        _process: agent_process_mutex(data_dir),
         _order: AgentFileLockFlag::take(),
         temporary_lock,
     })
@@ -820,13 +921,16 @@ impl Operation {
 /// - retire: one agent's `retired_at`, set once, and its `updated_at`;
 /// - set active: one agent's `active`, and its `updated_at`;
 /// - charge: one active agent's `model_tokens_spent`, raised by one block;
-/// - heal: any non-retired agent's `model_tokens_spent`, raised, nothing else.
+/// - heal: any non-retired agent's `model_tokens_spent`, raised, or else `owed_stops` alone.
 fn permits(operation: Operation, before: &AgentRecordsFile, after: &AgentRecordsFile) -> bool {
     if after.schema != before.schema || before.sequence.checked_add(1) != Some(after.sequence) {
         return false;
     }
     let same_agents = after.agents == before.agents;
     let same_enabled = after.enabled == before.enabled;
+    if after.owed_stops != before.owed_stops {
+        return operation == Operation::Heal && same_agents && same_enabled;
+    }
     match operation {
         Operation::Enable => same_agents && before.enabled.is_none() && after.enabled.is_some(),
         Operation::Disable => same_agents && before.enabled.is_some() && after.enabled.is_none(),
@@ -921,6 +1025,7 @@ fn sets_active(old: &StoredAgent, new: &StoredAgent) -> bool {
 }
 
 /// Who asked for a write: a stored person, on their proof-bound session.
+#[derive(Default)]
 pub(crate) struct Caller<'a> {
     pub(crate) principal_id: &'a str,
     pub(crate) proof_binding_id: &'a str,
@@ -939,11 +1044,23 @@ struct Opened {
 
 /// Loads both files, under the agent lock when the operation will write.
 /// Refuses when the agent file fails a rule.
+/// Test seam: the next write of this Home stores the bytes and returns before
+/// the audit row. The following open under the agent lock appends that row.
 fn open(data_dir: &Path, for_write: bool) -> anyhow::Result<Opened> {
     open_for(data_dir, for_write, None)
 }
 
 fn open_for(data_dir: &Path, for_write: bool, wait: Option<Duration>) -> anyhow::Result<Opened> {
+    open_or_unreadable(data_dir, for_write, wait)?.map_err(|reason| Named(reason).into())
+}
+
+/// As `open_for`, but a sign-in file or agent file that cannot be read, or
+/// that fails a rule, is `Ok(Err(reason))`. Any other failure is an error.
+fn open_or_unreadable(
+    data_dir: &Path,
+    for_write: bool,
+    wait: Option<Duration>,
+) -> anyhow::Result<Result<Opened, &'static str>> {
     let lock = match for_write {
         true => Some(lock_for_write(data_dir, wait)?),
         false => None,
@@ -951,24 +1068,49 @@ fn open_for(data_dir: &Path, for_write: bool, wait: Option<Duration>) -> anyhow:
     // The sign-in loader hands agents through too. The sign-in file itself
     // holds none, and every rule below compares this file with the records
     // that file holds, so agent records are left out here.
-    let owner_file: Vec<PrincipalRecord> = crate::auth::load_owner_principals(data_dir)
-        .map_err(|_| Named(SIGN_IN_CANNOT_READ))?
+    let Ok(owner_file) = crate::auth::load_owner_principals(data_dir) else {
+        return Ok(Err(SIGN_IN_CANNOT_READ));
+    };
+    let owner_file: Vec<PrincipalRecord> = owner_file
         .into_iter()
         .filter(|record| {
             record.kind != PrincipalKind::Agent
                 && record.proof_binding.kind != ProofBindingKind::AgentAdmission
         })
         .collect();
-    let file = match load(data_dir, &owner_file)? {
+    let mut file = match load(data_dir, &owner_file)? {
         AgentFile::Missing => AgentRecordsFile::unwritten(),
-        AgentFile::Loaded(file) => file,
-        AgentFile::Unavailable(reason) => return Err(Named(reason).into()),
+        AgentFile::Loaded(file) => *file,
+        AgentFile::Unavailable(reason) => return Ok(Err(reason)),
     };
-    Ok(Opened {
+    if for_write {
+        if let Some(pending) = file.last_audit.clone().filter(|audit| {
+            !audit.confirmed && audit.sequence == file.sequence && audit.sequence != 0
+        }) {
+            let held = owner_file
+                .iter()
+                .any(|record| record.proof_binding_id == pending.proof_binding_id);
+            if !held {
+                anyhow::bail!("retired agent's owner is not in the sign-in file");
+            }
+            let bytes = std::fs::read(agent_file_path(data_dir)?)?;
+            crate::agent_record_audit::repair_recorded_audit(data_dir, &pending, &bytes)?;
+            if let Some(audit) = file.last_audit.as_mut() {
+                audit.confirmed = true;
+            }
+            let updated = serde_json::to_vec_pretty(&file)?;
+            #[cfg(test)]
+            if crate::api::gateway::seams::persistent_record_fault(data_dir) == Some("confirm") {
+                anyhow::bail!("injected persistent agent record confirmation failure");
+            }
+            crate::auth::atomic_write(&agent_file_path(data_dir)?, &updated)?;
+        }
+    }
+    Ok(Ok(Opened {
         lock,
         owner_file,
         file,
-    })
+    }))
 }
 
 #[derive(Debug)]
@@ -1255,50 +1397,42 @@ fn write(
     if let Err(reason) = check(after, &opened.owner_file) {
         anyhow::bail!("agent file change refused: {reason}");
     }
-    let bytes = serde_json::to_vec_pretty(after)?;
     if operation == Operation::Heal {
         #[cfg(all(test, unix))]
         if tests::spend_file_write_fails() {
             return Err(Named(CANNOT_WRITE).into());
         }
+        let bytes = serde_json::to_vec_pretty(after)?;
         crate::auth::atomic_write(&agent_file_path(data_dir)?, &bytes)?;
         return Ok(());
     }
-    let digest = hex::encode(Sha256::digest(&bytes));
-    // Spend names the agent. append_audit_event needs no proof binding.
-    // The owner is only `owner=` in the reason. A charge appends that
-    // signed event, then writes the agent file.
-    let spend = operation == Operation::Charge;
-    let reason = if spend {
+    if operation == Operation::Charge {
+        let bytes = serde_json::to_vec_pretty(after)?;
+        let digest = hex::encode(Sha256::digest(&bytes));
         let total = after
             .agents
             .iter()
             .find(|agent| agent.record.principal_id == subject)
             .map(|agent| agent.model_tokens_spent)
             .unwrap_or(0);
-        format!(
-            "owner={} seq={} spent={total} sha256={digest}",
-            caller.principal_id, after.sequence
-        )
-    } else {
-        format!("seq={} sha256={digest}", after.sequence)
-    };
-    let event = RuntimeAuditEventV1 {
-        schema: RuntimeAuditEventV1::SCHEMA.to_string(),
-        event_id: format!("audit:agent-records:{}:{}", after.sequence, &digest[..16]),
-        event_type: operation.event_type().to_string(),
-        principal_id: Some(subject.to_string()),
-        proof_binding_id: (!spend).then(|| caller.proof_binding_id.to_string()),
-        session_id: (!spend).then(|| caller.session_id.to_string()),
-        challenge_id: None,
-        capsule_id: None,
-        result: "ok".to_string(),
-        reason,
-        occurred_at: now,
-        signer_did: None,
-        signature: None,
-    };
-    if spend {
+        let event = RuntimeAuditEventV1 {
+            schema: RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: format!("audit:agent-records:{}:{}", after.sequence, &digest[..16]),
+            event_type: operation.event_type().to_string(),
+            principal_id: Some(subject.to_string()),
+            proof_binding_id: None,
+            session_id: None,
+            challenge_id: None,
+            capsule_id: None,
+            result: "ok".to_string(),
+            reason: format!(
+                "owner={} seq={} spent={total} sha256={digest}",
+                caller.principal_id, after.sequence
+            ),
+            occurred_at: now,
+            signer_did: None,
+            signature: None,
+        };
         #[cfg(all(test, unix))]
         if tests::spend_append_fails() {
             anyhow::bail!("spend event was not appended");
@@ -1315,8 +1449,98 @@ fn write(
         crate::auth::atomic_write(&agent_file_path(data_dir)?, &bytes)?;
         return Ok(());
     }
+    let mut recorded = after.clone();
+    recorded.last_audit = Some(LastAudit {
+        sequence: after.sequence,
+        operation: operation.event_type().to_string(),
+        subject: subject.to_string(),
+        proof_binding_id: caller.proof_binding_id.to_string(),
+        session_id: caller.session_id.to_string(),
+        at: now,
+        confirmed: false,
+    });
+    let bytes = serde_json::to_vec_pretty(&recorded)?;
     crate::auth::atomic_write(&agent_file_path(data_dir)?, &bytes)?;
-    crate::auth::append_audit_event(data_dir, event)
+    #[cfg(test)]
+    if crate::api::gateway::seams::take_record_audit(data_dir) {
+        anyhow::bail!("injected agent record audit failure");
+    }
+    #[cfg(test)]
+    if crate::api::gateway::seams::persistent_record_fault(data_dir) == Some("audit") {
+        anyhow::bail!("injected persistent agent record audit failure");
+    }
+    let digest = hex::encode(Sha256::digest(&bytes));
+    crate::auth::append_audit_event(
+        data_dir,
+        RuntimeAuditEventV1 {
+            schema: RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: format!("audit:agent-records:{}:{}", after.sequence, &digest[..16]),
+            event_type: operation.event_type().to_string(),
+            principal_id: Some(subject.to_string()),
+            proof_binding_id: Some(caller.proof_binding_id.to_string()),
+            session_id: Some(caller.session_id.to_string()),
+            challenge_id: None,
+            capsule_id: None,
+            result: "ok".to_string(),
+            reason: format!("seq={} sha256={digest}", after.sequence),
+            occurred_at: now,
+            signer_did: None,
+            signature: None,
+        },
+    )?;
+    if let Some(audit) = recorded.last_audit.as_mut() {
+        audit.confirmed = true;
+    }
+    // Same sequence as the audited write. The hash in the row is the first file.
+    #[cfg(test)]
+    if crate::api::gateway::seams::persistent_record_fault(data_dir) == Some("confirm") {
+        anyhow::bail!("injected persistent agent record confirmation failure");
+    }
+    let confirmed = serde_json::to_vec_pretty(&recorded)?;
+    crate::auth::atomic_write(&agent_file_path(data_dir)?, &confirmed)?;
+    Ok(())
+}
+
+/// An agent that is off, retired, or on a Home with agents off cannot ask,
+/// be granted, or use its storage. A principal that is not an agent is left
+/// alone, so a person's capsule is unchanged. A data directory with no agent
+/// file is that case: opening it would refuse the ask when the Home's sign-in
+/// file is absent, and a person's capsule would change.
+pub(crate) fn refuse_inactive_agent(data_dir: &Path, principal_id: &str) -> anyhow::Result<()> {
+    if principal_id.is_empty()
+        || !build_allows_for_home(data_dir)
+        || crate::auth::validate_agent_id(principal_id).is_err()
+    {
+        return Ok(());
+    }
+    let path = match agent_file_path(data_dir) {
+        Ok(path) => path,
+        Err(_) => return Ok(()),
+    };
+    match read_agent_file(data_dir, &path) {
+        Ok(None) => return Ok(()),
+        Ok(Some(_)) => {}
+        Err(reason) => return refused(format!("agents are unavailable: {reason}")),
+    }
+    let opened = open(data_dir, false)?;
+    let Some(agent) = opened
+        .file
+        .agents
+        .iter()
+        .find(|agent| agent.record.principal_id == principal_id)
+    else {
+        return Ok(());
+    };
+    if opened.file.enabled.is_none() {
+        return refused(NOT_ENABLED);
+    }
+    if agent.record.retired_at.is_some() {
+        return refused(ALREADY_RETIRED);
+    }
+    if !agent.active {
+        return refused(NOT_ACTIVE);
+    }
+    Ok(())
 }
 
 /// Wraps an agent's data key under the key `auth` derived for it. The nonce
@@ -1394,6 +1618,8 @@ pub(crate) const NOT_ENABLED: &str = "agents are not turned on for this Home";
 pub(crate) const NOT_A_PERSON: &str = "only a stored person may use agents";
 /// The refusal for a person who may not turn agents on or off.
 pub(crate) const NOT_AN_ADMIN: &str = "only an admin of this Home turns agents on or off";
+/// The refusal when the agent's owner is a Guest, or their last passkey is revoked.
+pub(crate) const OWNER_NOT_ADMIN: &str = "the agent's owner is not an admin";
 
 /// Refuses by name in a build without the feature. Every operation below
 /// starts here.
@@ -1966,6 +2192,7 @@ fn pause_agent_writer(data_dir: &Path, point: &str) {
 const NO_SUCH_AGENT: &str = "the caller owns no agent with that id";
 pub(crate) const ALREADY_RETIRED: &str = "agent is already retired";
 pub(crate) const NOT_ACTIVE: &str = "agent is off until its owner turns it on";
+const BEING_STOPPED: &str = "agent is being turned off, retired or stopped";
 
 /// Renames one of the caller's agents. The display name and `updated_at`
 /// are the only fields that change. The same name writes nothing. A retired
@@ -2126,8 +2353,9 @@ pub(crate) fn set_active(
 
 /// One stored agent of `owner_id`, for a launch. Every gate applies before a
 /// record leaves this module: the build, the Home's stored choice, a stored
-/// person as the owner, the agent's own owner, its retirement, and whether
-/// its owner has turned this agent on.
+/// person as the owner, that the owner is an admin with a live passkey now,
+/// the agent's own owner, its retirement, and whether its owner has turned
+/// this agent on.
 pub(crate) fn stored_agent(
     data_dir: &Path,
     owner_id: &str,
@@ -2155,6 +2383,9 @@ pub(crate) fn stored_agent(
     else {
         return refused(NO_SUCH_AGENT);
     };
+    if !owner_is_admin_now(data_dir, owner_id)? {
+        return refused(OWNER_NOT_ADMIN);
+    }
     if agent.record.retired_at.is_some() {
         return refused(NO_SUCH_AGENT);
     }
@@ -2162,6 +2393,303 @@ pub(crate) fn stored_agent(
         return refused(NOT_ACTIVE);
     }
     Ok(agent.clone())
+}
+
+/// One Home whose next owner-role read fails. A failed read is not "not an admin".
+#[cfg(test)]
+static OWNER_ADMIN_READ_FAILS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// The next `owner_is_admin_now` for this Home fails closed.
+#[cfg(all(test, unix))]
+pub(crate) fn fail_owner_admin_read(data_dir: &Path) {
+    OWNER_ADMIN_READ_FAILS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(data_dir.to_path_buf());
+}
+
+/// What a test runs, per Home, when its planted owner-role read fails.
+#[cfg(test)]
+type AfterFailedAdminRead = std::collections::HashMap<std::path::PathBuf, fn(&Path)>;
+
+#[cfg(test)]
+static AFTER_FAILED_ADMIN_READ: std::sync::LazyLock<std::sync::Mutex<AfterFailedAdminRead>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// The owner is an admin now: Admin role, and a live passkey when they have one.
+/// A Guest, and an admin whose every passkey is revoked, is not. A failed read
+/// is an error. It is not a Guest.
+pub(crate) fn owner_is_admin_now(data_dir: &Path, owner_id: &str) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    if OWNER_ADMIN_READ_FAILS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(data_dir)
+    {
+        let then = AFTER_FAILED_ADMIN_READ
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(data_dir);
+        if let Some(then) = then {
+            then(data_dir);
+        }
+        anyhow::bail!("the owner's role could not be read");
+    }
+    let records = match crate::auth::load_owner_principals(data_dir) {
+        Ok(records) => records,
+        Err(error) => {
+            tracing::warn!("owner admin check was not read: {error:#}");
+            anyhow::bail!("the owner's role could not be read");
+        }
+    };
+    let mut admin = false;
+    let mut passkey = false;
+    let mut live_passkey = false;
+    for record in &records {
+        if record.principal_id != owner_id || !is_person(record) {
+            continue;
+        }
+        admin |= crate::auth::is_admin(record);
+        if let Some(key) = record.proof_binding.passkey.as_ref() {
+            passkey = true;
+            live_passkey |= key.revoked_at.is_none();
+        }
+    }
+    Ok(admin && (!passkey || live_passkey))
+}
+
+type OwnerDemotedHook = fn(&Path, &str);
+static OWNER_DEMOTED_HOOK: std::sync::LazyLock<std::sync::Mutex<Option<OwnerDemotedHook>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+thread_local! {
+    static SUPPRESS_OWNER_DEMOTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Holds the direct-demote stop off for the HTTP route, which stops itself.
+pub(crate) struct OwnerDemotedHold;
+
+impl OwnerDemotedHold {
+    pub(crate) fn suppress() -> Self {
+        SUPPRESS_OWNER_DEMOTED.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for OwnerDemotedHold {
+    fn drop(&mut self) {
+        SUPPRESS_OWNER_DEMOTED.with(|flag| flag.set(false));
+    }
+}
+
+/// The gateway registers the stop that a direct demote runs.
+pub(crate) fn set_owner_demoted_hook(hook: fn(&Path, &str)) {
+    *OWNER_DEMOTED_HOOK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some(hook);
+}
+
+/// Demote one admin passkey, then stop that owner's agents when this call
+/// is not the HTTP route. The route holds `OwnerDemotedHold` and stops them
+/// itself, so this notification stays quiet there.
+pub(crate) fn demote_passkey_and_stop_owner(
+    data_dir: &Path,
+    proof_binding_id: &str,
+    updated_at: u64,
+) -> anyhow::Result<crate::auth::PrincipalRecord> {
+    let demoted = crate::auth::demote_passkey_to_guest(data_dir, proof_binding_id, updated_at)?;
+    notify_owner_demoted(data_dir, &demoted.principal_id);
+    Ok(demoted)
+}
+
+/// After a direct demote outside the HTTP route, run the registered stop.
+pub(crate) fn notify_owner_demoted(data_dir: &Path, owner_id: &str) {
+    if SUPPRESS_OWNER_DEMOTED.with(|flag| flag.get()) {
+        return;
+    }
+    if ids_owned_by(data_dir, owner_id).is_some_and(|ids| ids.is_empty()) {
+        return;
+    }
+    let hook = OWNER_DEMOTED_HOOK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .copied();
+    if let Some(hook) = hook {
+        hook(data_dir, owner_id);
+    }
+}
+
+/// Agent ids this person owns, retired records included, so their open plans close.
+/// `None` when the sign-in file or the agent file cannot be read: no owner
+/// can be looked up, so the stop after an owner loses admin ends every live
+/// agent on the Home.
+pub(crate) fn ids_owned_by(data_dir: &Path, owner_id: &str) -> Option<Vec<String>> {
+    let opened = open(data_dir, false).ok()?;
+    let owned = opened
+        .file
+        .agents
+        .into_iter()
+        .filter(|agent| agent.record.owner.as_deref() == Some(owner_id))
+        .map(|agent| agent.record.principal_id)
+        .collect();
+    Some(owned)
+}
+
+/// The stored owner of one agent, when the file holds that id.
+pub(crate) fn owner_of(data_dir: &Path, agent_id: &str) -> Option<String> {
+    let opened = open(data_dir, false).ok()?;
+    opened
+        .file
+        .agents
+        .into_iter()
+        .find(|agent| agent.record.principal_id == agent_id)
+        .and_then(|agent| agent.record.owner)
+}
+
+fn row_agent(event: &RuntimeAuditEventV1) -> Option<String> {
+    let reason: serde_json::Value = serde_json::from_str(&event.reason).ok()?;
+    reason.get("agent_id")?.as_str().map(str::to_string)
+}
+
+fn is_stop_row(event: &RuntimeAuditEventV1) -> bool {
+    event.event_type == "agent.stopped"
+        || (event.event_type == "agent.start.completed" && event.result == "ok")
+}
+
+/// A row settles the owed row of its session, and of its agent if failed.
+fn fold_stop_row(owed: &mut Vec<RuntimeAuditEventV1>, event: &RuntimeAuditEventV1) {
+    if !is_stop_row(event) {
+        return;
+    }
+    let (agent, session) = (row_agent(event), event.session_id.as_deref());
+    owed.retain(|owed| {
+        let run = owed.session_id.is_some() && owed.session_id.as_deref() == session;
+        !run && (owed.result != "failed" || agent.is_none() || row_agent(owed) != agent)
+    });
+    let owes = event.event_type == "agent.stopped"
+        && matches!(event.result.as_str(), "stopping" | "failed");
+    if owes && (session.is_some() || agent.is_some()) {
+        owed.push(event.clone());
+    }
+}
+
+/// Folds `rows`, in order, over the owed stops under the agent lock.
+pub(crate) fn note_stop_rows(data_dir: &Path, rows: &[RuntimeAuditEventV1]) -> anyhow::Result<()> {
+    if !rows.iter().any(is_stop_row) {
+        return Ok(());
+    }
+    let Ok(opened) = open_or_unreadable(data_dir, true, None)? else {
+        return keep_owed_aside(data_dir, rows);
+    };
+    let aside = owed_aside(data_dir)?;
+    let mut after = opened.file.clone();
+    for row in aside.iter().flatten().chain(rows) {
+        fold_stop_row(&mut after.owed_stops, row);
+    }
+    if after.owed_stops != opened.file.owed_stops {
+        after.sequence += 1;
+        let caller = Caller::default();
+        write(data_dir, &opened, Operation::Heal, &after, &caller, "", 0)?;
+    }
+    if aside.is_some() {
+        std::fs::remove_file(owed_aside_path(data_dir)?)?;
+    }
+    Ok(())
+}
+
+/// The agent file is the owed stops' home, and its write needs both files.
+/// While the sign-in file or the agent file cannot be read, the rows fold
+/// over the rows already kept aside, under the agent lock. The next fold that
+/// can write the agent file moves them in, so a stop is not lost meanwhile.
+/// A side file that cannot be read is refused by name and left as it is.
+fn keep_owed_aside(data_dir: &Path, rows: &[RuntimeAuditEventV1]) -> anyhow::Result<()> {
+    let _lock = lock_for_write(data_dir, None)?;
+    let before = owed_aside(data_dir)?;
+    let mut owed = before.clone().unwrap_or_default();
+    for row in rows {
+        fold_stop_row(&mut owed, row);
+    }
+    let path = owed_aside_path(data_dir)?;
+    if owed.is_empty() {
+        if before.is_some() {
+            std::fs::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    if before.as_ref() == Some(&owed) {
+        return Ok(());
+    }
+    crate::auth::atomic_write(&path, &serde_json::to_vec_pretty(&owed)?)
+}
+
+fn owed_aside_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
+    Ok(agent_file_path(data_dir)?.with_file_name(OWED_ASIDE_FILE))
+}
+
+/// The rows kept aside, read as the agent file is read: a regular file only
+/// its owner may read or write, at most `MAX_AGENT_FILE_BYTES`. Only open
+/// stops are kept. `None` is no side file. A side file that cannot be read,
+/// or does not parse, is refused by name.
+fn owed_aside(data_dir: &Path) -> anyhow::Result<Option<Vec<RuntimeAuditEventV1>>> {
+    let path = owed_aside_path(data_dir)?;
+    let bytes = match read_agent_file_capped(data_dir, &path, Some(MAX_AGENT_FILE_BYTES)) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(reason) => return Err(Named(reason).into()),
+    };
+    let rows: Vec<RuntimeAuditEventV1> =
+        serde_json::from_slice(&bytes).map_err(|_| Named(DOES_NOT_PARSE))?;
+    let mut owed = Vec::new();
+    for row in &rows {
+        fold_stop_row(&mut owed, row);
+    }
+    Ok(Some(owed))
+}
+
+/// The owed stops: the agent file's, then the rows kept aside folded over
+/// them. A side file that cannot be read adds nothing to this view. The
+/// folds that write refuse it by name, and so does `owed_stop_rows_or_refusal`.
+pub(crate) fn owed_stop_rows(data_dir: &Path) -> Vec<RuntimeAuditEventV1> {
+    owed_over_agent_file(data_dir, owed_aside(data_dir).ok().flatten())
+}
+
+/// The owed stops, refused by name when the side file cannot be read.
+pub(crate) fn owed_stop_rows_or_refusal(
+    data_dir: &Path,
+) -> anyhow::Result<Vec<RuntimeAuditEventV1>> {
+    Ok(owed_over_agent_file(data_dir, owed_aside(data_dir)?))
+}
+
+fn owed_over_agent_file(
+    data_dir: &Path,
+    aside: Option<Vec<RuntimeAuditEventV1>>,
+) -> Vec<RuntimeAuditEventV1> {
+    let mut owed = open(data_dir, false).map_or(vec![], |f| f.file.owed_stops);
+    for row in aside.into_iter().flatten() {
+        fold_stop_row(&mut owed, &row);
+    }
+    owed
+}
+
+/// The stored agent, without the owner check. Stop uses this after it has
+/// already allowed another admin to end an agent whose owner is not an admin.
+pub(crate) fn agent_record(data_dir: &Path, agent_id: &str) -> anyhow::Result<StoredAgent> {
+    if !build_allows_for_home(data_dir) {
+        return refused(FEATURE_OFF);
+    }
+    let opened = open(data_dir, false)?;
+    match opened
+        .file
+        .agents
+        .into_iter()
+        .find(|agent| agent.record.principal_id == agent_id)
+    {
+        Some(agent) => Ok(agent),
+        None => refused(NO_SUCH_AGENT),
+    }
 }
 
 /// One stored agent of `owner_id`, for a Stop. The owner must own the record.
@@ -2197,7 +2725,10 @@ pub(crate) fn stored_agent_for_stop(
 
 /// The agent file's record for one principal and root, while agents are on for
 /// this Home. `None` in a build without the feature, while they are off, and
-/// for any id or root the file does not hold.
+/// for any id or root the file does not hold. Production asks go through
+/// `stored_agent_for_protection` and `refuse_inactive_agent`. This lookup is
+/// what the tests hold the filtered rule against.
+#[cfg(test)]
 pub(crate) fn stored_agent_for_root(
     data_dir: &Path,
     principal_id: &str,
@@ -2217,20 +2748,42 @@ pub(crate) fn stored_agent_for_root(
         .find(|agent| {
             agent.record.principal_id == principal_id
                 && agent.record.localhost_root == localhost_root
+                && agent.active
+                && agent.record.retired_at.is_none()
         })
         .cloned())
 }
 
+/// The agent file's record for one principal and root, including an agent
+/// that is off or retired and a Home that has turned agents off. The key
+/// stays with the record, so a write does not fall through to plaintext.
+/// A grant still uses [`stored_agent_for_root`], which returns none unless
+/// the agent is on.
+fn stored_agent_for_protection(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> anyhow::Result<Option<StoredAgent>> {
+    if !build_allows_for_home(data_dir) {
+        return Ok(None);
+    }
+    let opened = open(data_dir, false)?;
+    Ok(opened.file.agents.into_iter().find(|agent| {
+        agent.record.principal_id == principal_id && agent.record.localhost_root == localhost_root
+    }))
+}
+
 /// The agent file's stored protection for one principal and root, or `None`.
 /// The sign-in file holds none for an agent, so this is where the bridge's
-/// protection reader finds one.
+/// protection reader finds one. An agent that is off still has its key: the
+/// bytes stay sealed, and the ask is refused separately.
 pub(crate) fn stored_protection(
     data_dir: &Path,
     principal_id: &str,
     localhost_root: &str,
 ) -> anyhow::Result<Option<PrincipalRootProtectionV1>> {
     Ok(
-        stored_agent_for_root(data_dir, principal_id, localhost_root)?
+        stored_agent_for_protection(data_dir, principal_id, localhost_root)?
             .map(|agent| agent.protection),
     )
 }

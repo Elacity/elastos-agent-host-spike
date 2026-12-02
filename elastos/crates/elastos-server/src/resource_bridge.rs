@@ -8,9 +8,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::RwLock as StdRwLock;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
@@ -495,9 +496,873 @@ pub(crate) fn retained_plan_instance_is_open(
     )
 }
 
-pub(crate) fn forget_agent_plan_dispatch_authority(capsule_id: &str) {
+pub(crate) fn forget_agent_plan_dispatch_authority(data_dir: Option<&Path>, capsule_id: &str) {
     if let Ok(mut authorities) = plan_authorities().lock() {
-        authorities.retain(|_, held| held.context.capsule_id != capsule_id);
+        authorities.retain(|_, held| {
+            if held.context.capsule_id != capsule_id {
+                return true;
+            }
+            match (data_dir, held.context.data_dir.as_deref()) {
+                (Some(dir), Some(held_dir)) => held_dir != dir,
+                _ => true,
+            }
+        });
+    }
+}
+
+pub(crate) fn forget_one_agent_plan_authority(request_id: &str) {
+    if let Ok(mut authorities) = plan_authorities().lock() {
+        authorities.remove(request_id);
+    }
+}
+
+/// Drop authorities for plans that are no longer open on this Home.
+pub(crate) fn drop_closed_plan_authorities(data_dir: &Path, open_ids: &[&str]) {
+    if let Ok(mut authorities) = plan_authorities().lock() {
+        authorities.retain(|id, held| {
+            let Some(held_dir) = held.context.data_dir.as_deref() else {
+                return true;
+            };
+            held_dir != data_dir || open_ids.contains(&id.as_str())
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn agent_plan_authority_is_held(request_id: &str) -> bool {
+    plan_authorities()
+        .lock()
+        .map(|authorities| authorities.contains_key(request_id))
+        .unwrap_or(false)
+}
+
+/// How many guests on one Home may sit in the host waiting for a plan
+/// decision at once. A third Start on that Home is refused while two waits
+/// are held. Another Home counts its own waits.
+pub(crate) const MAX_CONCURRENT_PLAN_WAITS: usize = 2;
+/// One park of the status read. The guest repeats it until the plan's own
+/// 300s life, measured from `created_at`, runs out.
+pub(crate) const PLAN_PARK_SECS: u64 = 30;
+pub(crate) const PLAN_WAIT_FULL: &str = "too many agents are waiting for a plan decision";
+
+/// One Home's parked plan waits: how many waits are held and how many
+/// notifies this Home has seen. The state and its condition variable are
+/// per Home, so a notify for another Home cannot wake this one.
+struct HomePlanWaitState {
+    held: usize,
+    generation: u64,
+}
+
+struct HomePlanWait {
+    state: Mutex<HomePlanWaitState>,
+    cv: Condvar,
+}
+
+/// Live plan waits per Home. Entries hold `Weak` refs, so a Home with no
+/// parked wait leaves no entry behind. A notify that outlives the last
+/// permit can still leave a dead entry; every acquire prunes dead entries,
+/// so a long Runtime that served many Homes keeps none. The map lock is
+/// never held while a `HomePlanWait` state lock is taken.
+static PLAN_WAITS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<HomePlanWait>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PlanUseKey {
+    data_dir: PathBuf,
+    capsule_id: String,
+}
+
+static PLAN_ONE_USE: OnceLock<
+    Mutex<HashMap<PlanUseKey, Vec<elastos_runtime::capability::token::TokenId>>>,
+> = OnceLock::new();
+
+fn plan_one_use(
+) -> &'static Mutex<HashMap<PlanUseKey, Vec<elastos_runtime::capability::token::TokenId>>> {
+    PLAN_ONE_USE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plan_waits() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Weak<HomePlanWait>>> {
+    PLAN_WAITS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+pub(crate) fn plan_waits_block_another_start(home: &Path) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let map = plan_waits();
+        map.get(&key).and_then(|weak| weak.upgrade())
+    };
+    let Some(wait) = wait else {
+        return false;
+    };
+    let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+    state.held >= MAX_CONCURRENT_PLAN_WAITS
+}
+
+/// Wake the parked plan waits of one Home. `None` wakes every Home's waits,
+/// for a caller that cannot name its Home.
+pub(crate) fn notify_plan_waiters(home: Option<&Path>) {
+    match home {
+        Some(home) => {
+            let key = crate::auth_state_files::home_key(home);
+            let wait = {
+                let map = plan_waits();
+                map.get(&key).and_then(|weak| weak.upgrade())
+            };
+            if let Some(wait) = wait {
+                wake_plan_wait(&wait);
+            }
+        }
+        None => {
+            let waits: Vec<Arc<HomePlanWait>> = {
+                let map = plan_waits();
+                map.values().filter_map(|weak| weak.upgrade()).collect()
+            };
+            for wait in &waits {
+                wake_plan_wait(wait);
+            }
+        }
+    }
+}
+
+fn wake_plan_wait(wait: &Arc<HomePlanWait>) {
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+    }
+    wait.cv.notify_all();
+}
+
+struct PlanWaitPermit {
+    key: PathBuf,
+    wait: Arc<HomePlanWait>,
+}
+
+impl Drop for PlanWaitPermit {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .wait
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            state.held = state.held.saturating_sub(1);
+        }
+        let mut map = plan_waits();
+        // Holding the table lock keeps a concurrent try_acquire_plan_wait
+        // from upgrading the entry while this drop decides. The wait Arc is
+        // still alive here, so its strong count is at least one: a count of
+        // one means this permit holds the last strong reference and the entry
+        // dies with this drop.
+        if map.contains_key(&self.key) && Arc::strong_count(&self.wait) == 1 {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn try_acquire_plan_wait(home: &Path) -> Option<PlanWaitPermit> {
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let mut map = plan_waits();
+        // A notify that outlives the last permit defers that entry's
+        // removal, so the table can hold dead entries. Prune them here,
+        // under the table lock, or a long Runtime that served many Homes
+        // keeps one dead entry per Home until that same Home re-acquires.
+        map.retain(|_, weak| weak.strong_count() > 0);
+        match map.get(&key).and_then(|weak| weak.upgrade()) {
+            Some(wait) => wait,
+            None => {
+                let wait = Arc::new(HomePlanWait {
+                    state: Mutex::new(HomePlanWaitState {
+                        held: 0,
+                        generation: 0,
+                    }),
+                    cv: Condvar::new(),
+                });
+                map.insert(key.clone(), Arc::downgrade(&wait));
+                wait
+            }
+        }
+    };
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.held >= MAX_CONCURRENT_PLAN_WAITS {
+            return None;
+        }
+        state.held += 1;
+    }
+    Some(PlanWaitPermit { key, wait })
+}
+
+#[cfg(test)]
+pub(crate) struct PlanWaitHold {
+    _permit: PlanWaitPermit,
+}
+
+#[cfg(test)]
+pub(crate) fn hold_plan_wait_for_test(home: &Path) -> Option<PlanWaitHold> {
+    try_acquire_plan_wait(home).map(|permit| PlanWaitHold { _permit: permit })
+}
+
+#[cfg(test)]
+fn plan_park_waiting_homes() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static WAITING: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    WAITING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+static PLAN_PARK_WAITING_CV: Condvar = Condvar::new();
+
+/// Wait until the park loop is inside its condition wait for this Home. The
+/// limit only bounds a hang; the wait ends on the park itself.
+#[cfg(all(test, unix))]
+pub(crate) fn wait_for_plan_park(home: &Path, limit: Duration) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    let deadline = Instant::now() + limit;
+    let mut homes = plan_park_waiting_homes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    while homes.get(&key).copied().unwrap_or(0) == 0 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        homes = PLAN_PARK_WAITING_CV
+            .wait_timeout(homes, remaining)
+            .unwrap_or_else(|err| err.into_inner())
+            .0;
+    }
+    true
+}
+
+#[cfg(test)]
+fn set_plan_park_waiting(home: &Path, waiting: bool) {
+    let key = crate::auth_state_files::home_key(home);
+    let mut homes = plan_park_waiting_homes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if waiting {
+        *homes.entry(key).or_insert(0) += 1;
+        PLAN_PARK_WAITING_CV.notify_all();
+        return;
+    }
+    let left = homes.get(&key).copied().unwrap_or(0).saturating_sub(1);
+    if left == 0 {
+        homes.remove(&key);
+    } else {
+        homes.insert(key, left);
+    }
+}
+
+fn plan_park_limit(data_dir: &Path) -> Duration {
+    #[cfg(not(test))]
+    let _ = data_dir;
+    #[cfg(test)]
+    if let Some(ms) = crate::api::gateway::seams::plan_park_ms(data_dir) {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(PLAN_PARK_SECS)
+}
+
+#[cfg(test)]
+pub(crate) fn plan_one_use_count(data_dir: &Path, capsule_id: &str) -> usize {
+    let key = PlanUseKey {
+        data_dir: data_dir.to_path_buf(),
+        capsule_id: capsule_id.to_string(),
+    };
+    plan_one_use()
+        .lock()
+        .ok()
+        .and_then(|tokens| tokens.get(&key).map(|ids| ids.len()))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn note_plan_one_use(data_dir: &Path, capsule_id: &str, token: &CapabilityToken) {
+    let key = PlanUseKey {
+        data_dir: data_dir.to_path_buf(),
+        capsule_id: capsule_id.to_string(),
+    };
+    if let Ok(mut tokens) = plan_one_use().lock() {
+        tokens.entry(key).or_default().push(*token.id());
+    }
+}
+
+/// The instance end revokes the one-use token minted for a plan step on this
+/// Home. A token whose effect has already run stays recorded; this only
+/// stops a later use. Another Home's token for the same capsule id stays.
+pub(crate) async fn revoke_plan_one_use_tokens(
+    manager: &CapabilityManager,
+    data_dir: &Path,
+    capsule_id: &str,
+) {
+    let key = PlanUseKey {
+        data_dir: data_dir.to_path_buf(),
+        capsule_id: capsule_id.to_string(),
+    };
+    let ids = plan_one_use()
+        .lock()
+        .ok()
+        .and_then(|mut tokens| tokens.remove(&key))
+        .unwrap_or_default();
+    for id in ids {
+        let _ = manager.revoke(id, "instance ended").await;
+    }
+}
+
+fn instance_has_ended(ctx: &BridgeContext) -> bool {
+    ctx.stop
+        .as_ref()
+        .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
+}
+
+fn stopped_before_send() -> serde_json::Value {
+    resource_error_response("stopped", "the agent was stopped before this step was sent")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_ended_instance_revokes_its_one_use_plan_token() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let manager = std::sync::Arc::new(elastos_runtime::capability::CapabilityManager::new(
+        std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new()),
+        std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new()),
+        std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+    ));
+    let capsule = "capsule:one-use";
+    let token = manager.grant(
+        capsule,
+        ResourceId::new("localhost://UsersAI/notes/journal"),
+        elastos_runtime::capability::Action::Write,
+        elastos_runtime::capability::TokenConstraints::new(0, false, None, Some(1)),
+        None,
+    );
+    note_plan_one_use(dir.path(), capsule, &token);
+    assert_eq!(plan_one_use_count(dir.path(), capsule), 1);
+    revoke_plan_one_use_tokens(&manager, dir.path(), capsule).await;
+    assert_eq!(plan_one_use_count(dir.path(), capsule), 0);
+    assert!(!manager.can_still_validate(&token).await);
+}
+
+/// Two waits on one Home fill the cap. A third wait on that Home is refused.
+/// Another Home still takes a wait. Dropping the first two frees the cap.
+#[cfg(test)]
+#[test]
+fn two_plan_waits_refuse_a_third_start() {
+    let home = std::path::Path::new("/two-plan-waits");
+    let other = std::path::Path::new("/another-home");
+    let first = hold_plan_wait_for_test(home).expect("first wait");
+    let second = hold_plan_wait_for_test(home).expect("second wait");
+    assert!(plan_waits_block_another_start(home));
+    assert!(hold_plan_wait_for_test(home).is_none());
+    assert!(
+        hold_plan_wait_for_test(other).is_some(),
+        "another Home's Start is not this Home's wait"
+    );
+    drop(first);
+    drop(second);
+    assert!(!plan_waits_block_another_start(home));
+}
+
+/// The notify generation this Home's parked waits sit behind. The helper
+/// follows the `PLAN_WAITS` invariant above: the map lock is never held
+/// while a `HomePlanWait` state lock is taken, so it releases the table
+/// lock before it touches the wait state.
+#[cfg(test)]
+fn plan_wait_generation_for_test(home: &Path) -> u64 {
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let map = plan_waits();
+        map.get(&key).and_then(|weak| weak.upgrade())
+    };
+    wait.map(|wait| {
+        wait.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation
+    })
+    .unwrap_or(0)
+}
+
+/// Whether the plan-wait table still holds an entry for this Home, live or
+/// not. A concurrent Home-less notify can transiently hold a strong
+/// reference while the last permit drops, which defers the entry's removal;
+/// apart from that window the table must be empty once the last permit is
+/// gone.
+#[cfg(test)]
+fn plan_wait_entry_present_for_test(home: &Path) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    plan_waits().contains_key(&key)
+}
+
+/// Homes that acquired and dropped their waits leave no dead entries in the
+/// table. A Home-less notify holds a strong reference while the last permit
+/// drops, which defers that entry's removal; the next acquire prunes the
+/// dead entry instead of keeping it until the same Home re-acquires. A
+/// parallel acquire may prune earlier, so only the state after this test's
+/// own acquire is asserted. The test serializes against the notify tests
+/// with the plan-wait serial lock, and a foreign Home-less notify that
+/// lands in a trial is detected by the burst watch and retried; only a
+/// clean trial decides.
+#[cfg(test)]
+#[test]
+fn dropped_plan_waits_leave_no_dead_entries() {
+    let _serial = plan_wait_notify_all_test_lock();
+    const HOMES: [&str; 3] = [
+        "/plan-wait-dead-entry-prune-a",
+        "/plan-wait-dead-entry-prune-b",
+        "/plan-wait-dead-entry-prune-c",
+    ];
+    let watch_home = std::path::Path::new("/plan-wait-dead-entry-prune-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        for home in HOMES {
+            let home = std::path::Path::new(home);
+            let permit = hold_plan_wait_for_test(home).expect("wait acquired");
+            // Hold the strong reference a Home-less notify would hold across
+            // the last permit's drop.
+            let transient = {
+                let map = plan_waits();
+                map.get(&crate::auth_state_files::home_key(home))
+                    .and_then(|weak| weak.upgrade())
+                    .expect("live entry")
+            };
+            drop(permit);
+            drop(transient);
+        }
+        // These Homes never re-acquire; any later acquire prunes their dead
+        // entries.
+        let trigger = std::path::Path::new("/plan-wait-dead-entry-prune-trigger");
+        let _trigger = hold_plan_wait_for_test(trigger).expect("trigger acquire");
+        if watch.burst_fired() {
+            drop(watch);
+            continue; // a foreign burst may have deferred a prune
+        }
+        for home in HOMES {
+            assert!(
+                !plan_wait_entry_present_for_test(std::path::Path::new(home)),
+                "a dead entry stayed in the table for {home}"
+            );
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every dead-entry trial was burst-tainted");
+}
+
+/// The generation helper releases the table lock before it waits for the
+/// wait state, per the `PLAN_WAITS` invariant that the map lock is never
+/// held while a `HomePlanWait` state lock is taken. This test holds the
+/// state lock and checks the table stays reachable while the helper waits
+/// on it.
+#[cfg(test)]
+#[test]
+fn plan_wait_generation_helper_releases_the_map_lock() {
+    // This test holds a live entry's wait state lock, so it serializes
+    // against the notify tests with the lock they take: a concurrent trial
+    // would block on this state lock for the whole probe window.
+    let _serial = plan_wait_notify_all_test_lock();
+    const MAP_PROBE_WINDOW: Duration = Duration::from_secs(2);
+    const MAP_STUCK_LIMIT: Duration = Duration::from_millis(500);
+    const READER_PROBE_WINDOW: Duration = Duration::from_millis(750);
+    const CHANNEL_LIMIT: Duration = Duration::from_secs(30);
+    let home = std::path::Path::new("/plan-wait-generation-lock-order");
+    let _permit = hold_plan_wait_for_test(home).expect("permit holds the entry");
+    let key = crate::auth_state_files::home_key(home);
+    let (state_held_tx, state_held_rx) = std::sync::mpsc::channel();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let (generation_tx, generation_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    // Hold the wait state lock while the reader waits on it: if the helper
+    // held the table lock across that wait, the table would stay locked
+    // for the whole wait.
+    let holder = std::thread::spawn(move || {
+        let wait = {
+            let map = plan_waits();
+            map.get(&key)
+                .and_then(|weak| weak.upgrade())
+                .expect("live entry")
+        };
+        let _state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        state_held_tx.send(()).expect("state held");
+        let mut stuck_since: Option<Instant> = None;
+        let mut deadline = Instant::now() + MAP_PROBE_WINDOW;
+        let held = loop {
+            match PLAN_WAITS.try_lock() {
+                Ok(_) => stuck_since = None,
+                Err(_) => {
+                    let since = stuck_since.get_or_insert(Instant::now());
+                    if since.elapsed() >= MAP_STUCK_LIMIT {
+                        break true;
+                    }
+                }
+            }
+            // Once the reader is on its way into the helper the probe only
+            // needs the stuck limit to decide, so the state hold ends
+            // earlier and a foreign Home-less notify stalls for less.
+            if entered_rx.try_recv().is_ok() {
+                deadline = deadline.min(Instant::now() + READER_PROBE_WINDOW);
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The probe decision is made, so release the state lock before
+        // reporting: the reader only needs the state lock free.
+        drop(_state);
+        probe_tx.send(held).expect("probe result");
+    });
+    state_held_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the state lock was held");
+    let reader = std::thread::spawn(move || {
+        entered_tx.send(()).expect("reader entered");
+        generation_tx
+            .send(plan_wait_generation_for_test(home))
+            .expect("generation read");
+    });
+    let held = probe_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the table probe decided");
+    // The helper can only finish once the state lock is free again, which
+    // also proves it really waited for the state lock.
+    generation_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the helper read the generation");
+    reader.join().expect("the helper thread");
+    holder.join().expect("the state holder thread");
+    assert!(
+        !held,
+        "the helper held the table lock while it waited for the wait state"
+    );
+    drop(_permit);
+}
+
+/// A control Home that detects the wake-everyone bursts of foreign tests.
+/// Runtime tests in this binary stop guests whose Runtime has no instance
+/// authority, and each such stop fires a Home-less notify that wakes every
+/// Home's wait in the process. While the control holds a permit its entry
+/// sits in the table, so such a burst moves its generation too, and a moved
+/// generation marks the trial it landed in.
+#[cfg(test)]
+struct PlanWaitBurstWatch {
+    home: &'static Path,
+    _permit: PlanWaitHold,
+    before: u64,
+}
+
+#[cfg(test)]
+impl PlanWaitBurstWatch {
+    fn hold(home: &'static Path) -> Self {
+        let _permit = hold_plan_wait_for_test(home).expect("control Home permit");
+        let before = plan_wait_generation_for_test(home);
+        Self {
+            home,
+            _permit,
+            before,
+        }
+    }
+
+    /// Whether a wake-everyone burst has fired since `baseline`. A burst's
+    /// table walk takes a moment to reach this control, so the check lets
+    /// one that just fired finish before trusting a clean reading.
+    fn burst_fired_since(&self, baseline: u64) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        plan_wait_generation_for_test(self.home) != baseline
+    }
+
+    fn burst_fired(&self) -> bool {
+        self.burst_fired_since(self.before)
+    }
+}
+
+/// How many times a notify trial restarts when a wake-everyone burst lands
+/// in it. The bursts come from foreign tests and are rare and short, so a
+/// handful of restarts always finds a clean window.
+#[cfg(test)]
+const PLAN_WAIT_NOTIFY_TRIES: usize = 8;
+
+/// What a test waiter's park ended with.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum TestParkOutcome {
+    WokenByNotify,
+    TimedOut,
+}
+
+/// A notify for another Home leaves this Home's wait alone; a notify for
+/// this Home wakes a parked waiter, and the last dropped permit leaves no
+/// plan-wait entry for the Home.
+#[cfg(test)]
+#[test]
+fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
+    // The wake-everyone test below is itself a Home-less notify producer,
+    // and the two tests therefore serialize. Foreign Runtime tests in this
+    // binary stop guests without an instance authority and each such stop
+    // fires a Home-less notify that would wake this Home's parked waiter,
+    // so a trial one lands in is detected by the burst watch and retried;
+    // only a clean trial decides.
+    let _serial = plan_wait_notify_all_test_lock();
+    let home = std::path::Path::new("/plan-notify-home");
+    let other = std::path::Path::new("/plan-notify-other");
+    let watch_home = std::path::Path::new("/plan-notify-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        let permit = hold_plan_wait_for_test(home).expect("held wait");
+
+        // The negative half needs no parked waiter: wake_plan_wait bumps
+        // this Home's generation under the same state lock a parked waiter
+        // holds, so a foreign notify that would wake one moves the
+        // generation first, and an unchanged generation proves no wake was
+        // targeted at this Home.
+        let before = plan_wait_generation_for_test(home);
+        notify_plan_waiters(Some(other));
+        if plan_wait_generation_for_test(home) != before {
+            if watch.burst_fired() {
+                continue; // a wake-everyone burst stole this trial
+            }
+            panic!("another Home's notify must not wake this Home's wait");
+        }
+
+        // The positive half parks a real waiter: the waiter holds this
+        // Home's state lock until it sits inside its condvar wait, so this
+        // Home's notify cannot lose its wake. The waiter re-parks on a
+        // spurious wakeup and only reports a wake the generation confirms.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let wait = Arc::clone(&permit._permit.wait);
+            std::thread::spawn(move || {
+                let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+                parked_tx.send(()).expect("parked signal");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let generation = state.generation;
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    let (guard, waited) = wait
+                        .cv
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|err| err.into_inner());
+                    state = guard;
+                    if waited.timed_out() {
+                        return TestParkOutcome::TimedOut;
+                    }
+                    if state.generation != generation {
+                        return TestParkOutcome::WokenByNotify;
+                    }
+                    // A spurious wakeup: park again for the rest of the
+                    // window.
+                }
+            })
+        };
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the waiter reached its park");
+        notify_plan_waiters(Some(home));
+        if waiter.join().expect("the waiter thread") == TestParkOutcome::TimedOut {
+            panic!("this Home's notify must wake its own wait");
+        }
+        if watch.burst_fired() {
+            drop(permit);
+            continue; // a burst may have caused the wake
+        }
+
+        // The last permit's drop must leave no plan-wait entry. A
+        // wake-everyone burst holding a transient clone while this permit
+        // drops defers the prune past this point, so a burst around the
+        // drop taints the trial; anything else means the prune is broken.
+        let watch_before_drop = plan_wait_generation_for_test(watch_home);
+        drop(permit);
+        if plan_wait_entry_present_for_test(home) {
+            if watch.burst_fired_since(watch_before_drop) {
+                continue; // the burst's transient clone deferred the prune
+            }
+            panic!("the last dropped permit must leave no plan-wait entry");
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every notify trial was burst-tainted");
+}
+
+/// A notify that cannot name a Home wakes every Home's wait, and the last
+/// dropped permit leaves no plan-wait entry for either Home.
+#[cfg(test)]
+#[test]
+fn a_notify_without_a_home_wakes_every_homes_wait() {
+    // This test is itself the Home-less notify producer the test above
+    // serializes against; it takes the same lock so its wake-everyone burst
+    // cannot land inside the other test's trial. A burst from a foreign
+    // Runtime test that lands in one of this test's own trials is detected
+    // by the burst watch and the trial is retried.
+    let _serial = plan_wait_notify_all_test_lock();
+    let home = std::path::Path::new("/plan-notify-all-home");
+    let other = std::path::Path::new("/plan-notify-all-other");
+    let watch_home = std::path::Path::new("/plan-notify-all-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        let first = hold_plan_wait_for_test(home).expect("first held wait");
+        let second = hold_plan_wait_for_test(other).expect("second held wait");
+        let before = (
+            plan_wait_generation_for_test(home),
+            plan_wait_generation_for_test(other),
+        );
+        notify_plan_waiters(None);
+        // This test's own notify moved the control too; the prune check
+        // below only cares about bursts that fire after it.
+        let watch_after_own_notify = plan_wait_generation_for_test(watch_home);
+        // A concurrent foreign Home-less notify can add wakes, never take
+        // them, so this one must have advanced each generation by at least
+        // one.
+        assert!(
+            plan_wait_generation_for_test(home) >= before.0.wrapping_add(1),
+            "a Home-less notify wakes this Home's wait"
+        );
+        assert!(
+            plan_wait_generation_for_test(other) >= before.1.wrapping_add(1),
+            "a Home-less notify wakes the other Home's wait too"
+        );
+        drop(first);
+        drop(second);
+        if plan_wait_entry_present_for_test(home) || plan_wait_entry_present_for_test(other) {
+            if watch.burst_fired_since(watch_after_own_notify) {
+                continue; // a burst's transient clone deferred a prune
+            }
+            panic!("the last dropped permits must leave no plan-wait entries");
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every notify trial was burst-tainted");
+}
+
+/// Serializes the two notify tests: the wake-everyone test is itself a
+/// Home-less notify producer, and the other test's trial would catch it.
+#[cfg(test)]
+fn plan_wait_notify_all_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn plan_result_value(
+    data_dir: &Path,
+    request_id: &str,
+    owner_id: &str,
+    requester_id: &str,
+    capsule_id: &str,
+    session_id: &str,
+) -> serde_json::Value {
+    match crate::api::gateway::agent_plan_result_for_requester(
+        data_dir,
+        request_id,
+        owner_id,
+        requester_id,
+        capsule_id,
+        session_id,
+    ) {
+        Ok(receipt) => serde_json::json!({
+            "type": "resource_result",
+            "result": {"status": "ok", "data": receipt},
+        }),
+        Err(err) if err.to_string() == "agent plan has no settled result" => serde_json::json!({
+            "type": "resource_result",
+            "result": {"status": "pending", "message": "agent plan has no settled result"},
+        }),
+        Err(err) => resource_error_response("agent_plan_result_refused", &err.to_string()),
+    }
+}
+
+fn plan_result_is_unsettled(value: &serde_json::Value) -> bool {
+    value["result"]["status"] == "pending"
+        && value["result"]["message"] == "agent plan has no settled result"
+}
+
+/// Park the status read until the row changes, the guest is stopped, or the
+/// park bound passes. The wait is a condition variable on this host thread.
+/// It is not a loop that polls, and it spends no guest fuel: it runs inside
+/// the Bus call, whose time the compute deadline does not count.
+fn park_for_agent_plan_result(
+    bridge_ctx: &BridgeContext,
+    data_dir: &Path,
+    request_id: &str,
+    owner_id: &str,
+    requester_id: &str,
+) -> serde_json::Value {
+    let _ = crate::api::gateway::expire_pending_agent_plans(data_dir);
+    let read = || {
+        plan_result_value(
+            data_dir,
+            request_id,
+            owner_id,
+            requester_id,
+            &bridge_ctx.capsule_id,
+            &bridge_ctx.session_id,
+        )
+    };
+    let first = read();
+    if !plan_result_is_unsettled(&first) {
+        return first;
+    }
+    if instance_has_ended(bridge_ctx) {
+        let settled = read();
+        if !plan_result_is_unsettled(&settled) {
+            return settled;
+        }
+        return resource_error_response("stopped", "the agent was stopped");
+    }
+    let Some(permit) = try_acquire_plan_wait(data_dir) else {
+        return resource_error_response("plan_wait_full", PLAN_WAIT_FULL);
+    };
+    let wait = &permit.wait;
+    let deadline = Instant::now() + plan_park_limit(data_dir);
+    loop {
+        let generation = wait
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation;
+        let current = read();
+        if !plan_result_is_unsettled(&current) {
+            return current;
+        }
+        if instance_has_ended(bridge_ctx) {
+            let settled = read();
+            if !plan_result_is_unsettled(&settled) {
+                return settled;
+            }
+            return resource_error_response("stopped", "the agent was stopped");
+        }
+        let _ = crate::api::gateway::expire_pending_agent_plans(data_dir);
+        let after_expiry = read();
+        if !plan_result_is_unsettled(&after_expiry) {
+            return after_expiry;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return current;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.generation != generation {
+            drop(state);
+            continue;
+        }
+        #[cfg(test)]
+        set_plan_park_waiting(data_dir, true);
+        let (guard, waited) = wait
+            .cv
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|err| err.into_inner());
+        #[cfg(test)]
+        set_plan_park_waiting(data_dir, false);
+        drop(guard);
+        if waited.timed_out() {
+            return read();
+        }
     }
 }
 
@@ -1262,6 +2127,21 @@ pub(crate) async fn dispatch_agent_plan_step(
     if let Some(book) = ctx.plan_book.as_ref() {
         crate::runtime::wire_home_runtime(data_dir, book);
     }
+    // The book is read before the stop flag. Once the instance is marked
+    // ending, the refusal is `instance ended`. The flag is the earlier
+    // window, while the instance is still open: the step was stopped before
+    // it was sent, and this check still runs before a mint. An effect that
+    // has already entered the provider is still tracked to its outcome. The
+    // same flag is read again under the one-use lock, immediately before
+    // the mint.
+    if ctx.plan_book.as_ref().is_some_and(|book| {
+        !crate::runtime::Runtime::plan_instance_is_open(book, capsule_id, requester_id)
+    }) {
+        return instance_ended_response();
+    }
+    if instance_has_ended(&ctx) {
+        return stopped_before_send();
+    }
     if held.owner_id != owner_id
         || ctx.principal_id.as_deref() != Some(requester_id)
         || ctx.capsule_id != capsule_id
@@ -1321,6 +2201,14 @@ pub(crate) async fn dispatch_agent_plan_step(
     let token = if own_root {
         // The retained record binds this one-use grant to its exact approved
         // scheme, operation and body hash; the bridge consumes it on send.
+        // The stop flag is read while this lock is held, and the token id is
+        // noted before the lock is released. end_instance raises that flag
+        // before it takes the same lock to revoke, so an ended instance
+        // cannot mint a token this revoke misses.
+        let mut one_use = plan_one_use().lock().unwrap_or_else(|err| err.into_inner());
+        if instance_has_ended(&ctx) {
+            return stopped_before_send();
+        }
         let token = ctx.capability_manager.grant(
             &ctx.capsule_id,
             ResourceId::new(&dispatch.resource),
@@ -1328,6 +2216,14 @@ pub(crate) async fn dispatch_agent_plan_step(
             elastos_runtime::capability::TokenConstraints::new(0, false, None, Some(1)),
             None,
         );
+        if let Some(dir) = ctx.data_dir.as_deref() {
+            let key = PlanUseKey {
+                data_dir: dir.to_path_buf(),
+                capsule_id: ctx.capsule_id.clone(),
+            };
+            one_use.entry(key).or_default().push(*token.id());
+        }
+        drop(one_use);
         #[cfg(test)]
         AGENT_PLAN_ONE_USE_TOKENS
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -1337,6 +2233,9 @@ pub(crate) async fn dispatch_agent_plan_step(
                 request_id.to_string(),
                 (ctx.capability_manager.clone(), token.clone()),
             );
+        if instance_has_ended(&ctx) {
+            return stopped_before_send();
+        }
         token
     } else {
         let mut granted = None;
@@ -2182,11 +3081,15 @@ async fn dispatch_admitted_effect(
         }
     }
 
-    match bridge_ctx
-        .provider_registry
-        .send_raw(&dispatch.scheme, &dispatch.request)
-        .await
-    {
+    let result = if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
+        await_bus_model_run(&bridge_ctx.provider_registry, &dispatch.request).await
+    } else {
+        bridge_ctx
+            .provider_registry
+            .send_raw(&dispatch.scheme, &dispatch.request)
+            .await
+    };
+    match result {
         Ok(mut result) => {
             if dispatch.scheme == "object" {
                 if let Some(data_dir) = bridge_ctx.data_dir.as_deref() {
@@ -2282,19 +3185,13 @@ fn submit_agent_plan_response(
         Err(err) => return resource_error_response("submit_agent_plan_refused", &err.to_string()),
     };
     if let Some(request_id) = plan.get("request_id").and_then(serde_json::Value::as_str) {
-        return match crate::api::gateway::agent_plan_result_for_requester(
+        return park_for_agent_plan_result(
+            bridge_ctx,
             data_dir,
             request_id,
             &owner_id,
             requester_id,
-            &bridge_ctx.capsule_id,
-            &bridge_ctx.session_id,
-        ) {
-            Ok(receipt) => serde_json::json!({
-                "type": "resource_result", "result": {"status": "ok", "data": receipt},
-            }),
-            Err(err) => resource_error_response("agent_plan_result_refused", &err.to_string()),
-        };
+        );
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2655,6 +3552,36 @@ fn agents_area_dispatch_refusal(dispatch: &ResourceInvokeDispatch) -> Option<ser
 /// once instead of waiting for the shell.
 fn agents_area_capability_refusal(resource: &str, action: &str) -> Option<serde_json::Value> {
     agent_path_refusal(&rooted_localhost_uri(resource)?, action)
+}
+
+/// Park pending Bus reads so guests can wait without spending component fuel.
+/// The deadline also bounds a provider that stops answering. A timeout leaves
+/// the run active; the caller can read it again with the same run authority.
+async fn await_bus_model_run(
+    registry: &elastos_runtime::provider::ProviderRegistry,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let result = registry.send_raw("model", request).await?;
+            if result["status"] != "ok"
+                || !matches!(
+                    result["data"]["status"].as_str(),
+                    Some("prepared" | "running" | "reconciling")
+                )
+            {
+                return Ok(result);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Ok(serde_json::json!({
+            "status": "error", "code": "model_run_wait_timeout",
+            "message": "The model run wait timed out. Read the run again."
+        }))
+    })
 }
 
 /// What a completed invoke is audited as: a result whose status is not ok is
@@ -3324,6 +4251,21 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                     return Ok(serde_json::json!({"id": id, "response": response}));
                 }
 
+                if let (Some(dir), Some(principal)) =
+                    (ctx.data_dir.as_deref(), ctx.principal_id.as_deref())
+                {
+                    if let Err(error) = crate::agents::refuse_inactive_agent(dir, principal) {
+                        return Ok(serde_json::json!({
+                            "id": id,
+                            "response": {
+                                "type": "error",
+                                "code": "agent_inactive",
+                                "message": error.to_string(),
+                            },
+                        }));
+                    }
+                }
+
                 // Create a pending request — the shell decides whether to grant.
                 let pending = crate::api::handlers::capability::create_request_retiring(
                     &ctx.pending_store,
@@ -3843,6 +4785,19 @@ pub async fn handle_remote_request_with_audit_dir(
                 }));
             }
 
+            if let (Some(dir), Some(principal)) = (data_dir, principal_id) {
+                if let Err(error) = crate::agents::refuse_inactive_agent(dir, principal) {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": {
+                            "type": "error",
+                            "code": "agent_inactive",
+                            "message": error.to_string(),
+                        },
+                    }));
+                }
+            }
+
             let resp = client
                 .post(api_base.join("/api/capability/request")?)
                 .header("Authorization", format!("Bearer {}", client_token))
@@ -4274,6 +5229,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// The bridge a parked plan wait uses. Fields the wait reads are the caller's.
+    #[cfg(unix)]
+    fn plan_wait_bridge(
+        data_dir: &Path,
+        requester_id: &str,
+        capsule_id: &str,
+        session_id: &str,
+    ) -> BridgeContext {
+        let mut ctx = bridge_context();
+        ctx.capsule_id = capsule_id.to_string();
+        ctx.session_id = session_id.to_string();
+        ctx.principal_id = Some(requester_id.to_string());
+        ctx.manifest_capabilities.clear();
+        ctx.data_dir = Some(data_dir.to_path_buf());
+        ctx
+    }
+
+    /// Park the same way a guest status read does. The caller is the waiting agent.
+    #[cfg(unix)]
+    pub(crate) fn park_agent_plan_result_for_test(
+        data_dir: &Path,
+        request_id: &str,
+        owner_id: &str,
+        requester_id: &str,
+        capsule_id: &str,
+        session_id: &str,
+    ) -> serde_json::Value {
+        let bridge_ctx = plan_wait_bridge(data_dir, requester_id, capsule_id, session_id);
+        super::park_for_agent_plan_result(&bridge_ctx, data_dir, request_id, owner_id, requester_id)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn plan_wait_bridge_for_test(
+        data_dir: &Path,
+        requester_id: &str,
+        capsule_id: &str,
+        session_id: &str,
+    ) -> BridgeContext {
+        plan_wait_bridge(data_dir, requester_id, capsule_id, session_id)
+    }
+
     fn bridge_context() -> BridgeContext {
         let audit_log = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
         let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
@@ -4316,11 +5312,15 @@ pub(crate) mod tests {
             Some(crate::local_apps::LOCAL_APPS_CHECKING.to_string()),
         );
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 crate::local_apps::LOCAL_APPS_CHECKING.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let provider = Arc::new(CapturingProvider::default());
         let mut ctx = bridge_context();
         ctx.provider_registry = registry.clone();
@@ -4332,7 +5332,9 @@ pub(crate) mod tests {
         let ready = provider.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            registry.register(ready).await;
+            crate::provider_claims::replace_builtin(&registry, "test", ready)
+                .await
+                .expect("test provider claim");
             crate::local_apps::set_local_apps_refusal(&data, None);
         });
         let read = authorize_and_dispatch_resource_invoke(
@@ -4361,11 +5363,15 @@ pub(crate) mod tests {
         let sentence = "Users/secret.bin is not readable. Make it readable, then restart.";
         crate::local_apps::set_local_apps_refusal(home.path(), Some(sentence.to_string()));
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 sentence.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let source: Arc<dyn crate::inspect_provider::InspectSource> =
             Arc::new(crate::inspect_provider::RegistryInspectSource::new(
                 Arc::downgrade(&registry),
@@ -4376,7 +5382,9 @@ pub(crate) mod tests {
                 source,
                 Arc::downgrade(&registry),
             ));
-        registry.register(inspect.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", inspect.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("inspect", inspect)
             .await
@@ -6345,7 +7353,8 @@ pub(crate) mod tests {
     /// pinned by `(file, count)` with the same walker as the r3 row above: the
     /// field, the request literal, the HTTP entrance's refusal read, the
     /// gateway's in-process literal, the supervisor's destructure and moves,
-    /// and the one serialisation read. The
+    /// the register_started_vm_route parameter and its whole-value move into
+    /// VmCapsuleProvider, and the one serialisation read. The
     /// serialisation is also pinned once as an exact literal, so the read
     /// cannot move or grow an inspection. A new use, a new file or a second
     /// read turns this row red and forces a ruling. These are review triggers,
@@ -6360,7 +7369,7 @@ pub(crate) mod tests {
             expected_counts(&[
                 ("elastos-server/src/api/handlers/supervisor_api.rs", 7),
                 ("elastos-server/src/gateway_cmd.rs", 1),
-                ("elastos-server/src/supervisor.rs", 6),
+                ("elastos-server/src/supervisor.rs", 8),
                 ("elastos-server/src/supervisor_protocol.rs", 1),
             ]),
             "guest_payload uses"
@@ -8776,7 +9785,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let object_uri = format!("{root}/.AppData/Agents/demo-agent/tasks/task-1/journal");
         for precondition in [
             serde_json::json!({ "create_only": true }),
@@ -8886,7 +9897,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let object_uri = format!("{root}/.AppData/Agents/demo-agent/tasks/task-1/journal");
         for uri in ODD_JOURNAL_URIS {
             let response =
@@ -8922,7 +9935,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let other = format!("{root}/Documents/note.txt");
         for precondition in [
             serde_json::json!({ "create_only": true }),
@@ -9123,7 +10138,9 @@ pub(crate) mod tests {
         let root = crate::auth::principal_localhost_root("person:local:journal-owner");
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         journal_write(
             &ctx,
             &object_uri,
@@ -9614,9 +10631,13 @@ pub(crate) mod tests {
         ctx.manifest_capabilities = any_action(vec![
             "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
         ]);
-        ctx.provider_registry
-            .register(Arc::new(FailingProvider))
-            .await;
+        crate::provider_claims::replace_builtin(
+            &ctx.provider_registry,
+            "test",
+            Arc::new(FailingProvider),
+        )
+        .await
+        .expect("test provider claim");
         let resource = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let token = bridge_token(&ctx, resource, Action::Read);
         let line = serde_json::json!({
@@ -9679,6 +10700,18 @@ pub(crate) mod tests {
                     resource: "localhost://UsersAI/self/Documents/*".to_string(),
                     actions: Some(vec![elastos_common::AskAction::Write]),
                 },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Execute]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/runs/sha256/*".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
             ]
         );
         let temp = tempfile::tempdir().unwrap();
@@ -9687,7 +10720,9 @@ pub(crate) mod tests {
         let agent = crate::agents::tests::plant_for_dispatch(temp.path(), owner, owner);
         let (ctx, _) = submit_plan_bridge(temp.path(), &agent).await;
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let root = crate::auth::principal_stored_localhost_root(Some(temp.path()), &agent).unwrap();
         let journal = format!("{root}/.AppData/Agents/agent-host/tasks/demo/journal");
         let journal_self = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/demo/journal";
@@ -10064,7 +11099,9 @@ pub(crate) mod tests {
     async fn resource_invoke_localhost_uses_envelope_token_and_redacts_body_token() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let preview = resource_invoke_dispatch(
             &serde_json::json!({
@@ -10126,7 +11163,9 @@ pub(crate) mod tests {
             "localhost://Users/self".to_string(),
         ]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
 
         for area in ["Users", "UsersAI"] {
             let root = format!("localhost://{area}");
@@ -10284,7 +11323,9 @@ pub(crate) mod tests {
     async fn resource_invoke_validates_canonical_operation_action_not_token_action() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let write_token = bridge_token(&ctx, uri, Action::Write);
         let line = serde_json::json!({
@@ -10333,7 +11374,9 @@ pub(crate) mod tests {
             "localhost://Local/SharedByLocalUsersAndBots/Home/allowed/*".to_string(),
         ]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/denied/a.md";
         let read_token = bridge_token(&ctx, uri, Action::Read);
         let line = serde_json::json!({
@@ -10372,7 +11415,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec![WALLET_STATUS_RESOURCE.to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let token = bridge_token(&ctx, WALLET_STATUS_RESOURCE, Action::Read);
         let line = serde_json::json!({
             "id": 37,
@@ -10406,7 +11451,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec!["elastos://wallet/*".to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let response = handle_component_resource_request(
             r#"{"id":35,"request":{"type":"resource_invoke","uri":"elastos://wallet/meta/status","operation":"wallet_contract","token":"caller-token","body":{"principal_id":"caller-selected-principal","request":{"operation":{"kind":"list_accounts"}}}}}"#,
             ctx,
@@ -10443,7 +11490,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec!["elastos://wallet/*".to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
 
         for (id, uri, operation) in [
             (38, "elastos://wallet/account/list", "accounts"),
@@ -10576,7 +11625,9 @@ pub(crate) mod tests {
         let capsule = ctx.capsule_id.clone();
         crate::runtime::Runtime::bind_detached_plan_for_test(&mut ctx, &capsule, principal);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         (ctx, provider)
     }
 
@@ -10599,9 +11650,17 @@ pub(crate) mod tests {
         Some((home, ctx, provider, requester, owner))
     }
 
+    /// The guest bridge, without the test provider in the type.
+    #[cfg(unix)]
+    pub(crate) async fn open_submit_agent_plan(
+    ) -> Option<(crate::agents::tests::Home, BridgeContext, String, String)> {
+        let (home, ctx, _provider, requester, owner) = submit_agent_plan_context().await?;
+        Some((home, ctx, requester, owner))
+    }
+
     /// A granted submission of `plan` by the bridge's principal.
     #[cfg(unix)]
-    async fn submit_with_write(
+    pub(crate) async fn submit_with_write(
         ctx: &BridgeContext,
         id: u64,
         plan: &serde_json::Value,
@@ -10761,8 +11820,18 @@ pub(crate) mod tests {
             "a submission asks for no grant"
         );
         let query = serde_json::json!({"request_id": request_id});
+        let park_home = ctx
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| home.path().to_path_buf());
+        crate::api::gateway::seams::set_plan_park_ms(&park_home, 5);
         let pending = submit_with_write(&ctx, 78, &query).await;
-        assert_eq!(pending["response"]["code"], "agent_plan_result_refused");
+        crate::api::gateway::seams::set_plan_park_ms(&park_home, 0);
+        assert_eq!(pending["response"]["result"]["status"], "pending");
+        assert_eq!(
+            pending["response"]["result"]["message"],
+            "agent plan has no settled result"
+        );
         let mut settled = stored.clone();
         settled["status"] = serde_json::json!("completed");
         settled["result"] = serde_json::json!({"status": "ok", "data": {"done": true}});
@@ -11066,7 +12135,9 @@ pub(crate) mod tests {
     async fn resource_invoke_localhost_rejects_missing_envelope_token_even_with_body_token() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let line = serde_json::json!({
             "id": 32,
@@ -11433,21 +12504,23 @@ pub(crate) mod tests {
     /// The next module is the row a build without agents lists, with the reason.
     mod hosted_agent_rows;
     mod hosted_agent_rows_feature_off;
+    mod model_wait;
 
-    /// The seven macOS rows stay declared from this module. Linux CI runs this
-    /// count in job `test-elastos`, in the step that tests the agents build.
-    /// A Studio receipt of that library test on a Mac runs the seven rows.
-    /// The default Studio receipt is featureless, so it lists the ignored row
-    /// and does not run the seven. Job `source-home-macos`, step "hosted agent
-    /// rows", runs the seven after merge and requires 7 passed. The rows file
-    /// names the cargo line.
+    /// The eight macOS rows stay declared from this module. Linux CI runs
+    /// this count in job `test-elastos`, in the step that tests the agents
+    /// build. A Studio receipt of that library test on a Mac runs the eight
+    /// rows. The default Studio receipt is featureless, so it lists the
+    /// ignored row and does not run the eight. Job `source-home-macos`, step
+    /// "hosted agent rows", runs the eight after merge and requires 8 passed.
+    /// The rows file names the cargo line.
     #[test]
     fn hosted_agent_rows_stay_in_the_agents_build() {
-        const HOSTED_AGENT_ROWS: usize = 7;
+        const HOSTED_AGENT_ROWS: usize = 8;
         const NAMES: [&str; HOSTED_AGENT_ROWS] = [
             "fn agent_hosted_run_reaches_the_egress_broker_once",
             "fn agent_hosted_run_without_admin_owner_is_refused",
             "fn agent_hosted_run_over_its_ceiling_is_refused_before_dispatch",
+            "fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third",
             "fn spent_total_survives_a_new_runtime_and_blocks_the_next_create",
             "fn unreadable_agent_record_refuses_the_create_by_name",
             "fn two_runtimes_refuse_from_the_stored_total_before_dispatch",
@@ -11661,7 +12734,8 @@ fn after() {
                 // The claim rebuilds the approved binding, then the existing signer uses it.
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_home_system.rs", 2),
-                ("elastos-server/src/api/gateway_home_token.rs", 4),
+                // Includes agent_stop_signer_context for retry and demote stops.
+                ("elastos-server/src/api/gateway_home_token.rs", 5),
                 ("elastos-server/src/api/gateway_model_service.rs", 1),
                 // The Bus request resolves its principal root from Runtime state.
                 ("elastos-server/src/api/gateway_provider_proxy.rs", 1),
@@ -11903,5 +12977,16 @@ fn after() {
             index += 1;
         }
         panic!("unclosed {name}");
+    }
+
+    #[test]
+    fn an_unheld_plan_authority_is_not_held() {
+        assert!(!super::agent_plan_authority_is_held("missing-plan"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_submit_bridge_is_named() {
+        let _ = open_submit_agent_plan;
     }
 }

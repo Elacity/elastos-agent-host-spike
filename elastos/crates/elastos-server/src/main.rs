@@ -1908,7 +1908,8 @@ async fn get_content_registry_with_local_ipfs_backend(
         sources::default_data_dir(),
         Arc::downgrade(&registry),
     ));
-    registry.register(content.clone()).await;
+    elastos_server::provider_claims::register_builtin(&registry, "content", content.clone())
+        .await?;
     registry.register_sub_provider("content", content).await?;
     Ok((registry, ipfs_bridge))
 }
@@ -2112,6 +2113,8 @@ async fn serve_web_capsule(
         ready_tx: None,
         attach_secret: None,
         host_helpers: infra.host_helpers,
+        agents_only: false,
+        listener: None,
     })
     .await;
 

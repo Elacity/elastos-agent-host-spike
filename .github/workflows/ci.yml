@@ -84,6 +84,8 @@ jobs:
         run: ./scripts/test-source-gate.sh release
       - name: lab red-team plant anchors
         run: ./scripts/test-source-gate.sh redteam
+      - name: bus v2 WIT and fixture contract
+        run: ./scripts/test-source-gate.sh bus-wit
       - name: trusted code list
         run: ./scripts/test-source-gate.sh trusted
 
@@ -205,6 +207,14 @@ jobs:
             echo "::group::$lock"
             cargo-audit audit --db "$db" --file "../$lock" || failed=1
             echo "::endgroup::"
+          done
+          # The reviewed exceptions ignore RUSTSEC-2026-0620 for the curve25519-dalek 4.1.3 copies only (not
+          # built on our stable toolchain). The affected 5.0.0 must never come back: fail on it here.
+          for lock in "${locks[@]}"; do
+            if grep -A1 '^name = "curve25519-dalek"$' "../$lock" | grep -q '^version = "5\.0\.0"$'; then
+              echo "::error file=$lock::curve25519-dalek 5.0.0 is affected by RUSTSEC-2026-0620; use >= 5.1.0"
+              failed=1
+            fi
           done
           exit "$failed"
 
@@ -576,9 +586,16 @@ jobs:
         run: |
           cargo test --locked --test report
           bash tests/demo-gates.sh "${{ runner.temp }}/a14-demo-gates"
+      - name: componentize unit tests and formatting
+        run: |
+          cargo test --locked --manifest-path elastos/tools/componentize/Cargo.toml
+          cargo fmt --manifest-path elastos/tools/componentize/Cargo.toml -- --check
       - name: prepare stand-in probe component
         run: |
           bash scripts/build-component-capsule.sh lab/agent-conformance/probe
+          # Rebuilds the committed Bus v2 fixture in a scratch copy and fails
+          # when the committed component no longer matches its sources.
+          bash scripts/check-bus-v2-fixture-drift.sh
           # The effects rows build the elastos binary offline; fetch its workspace first.
           cargo fetch --locked --manifest-path elastos/Cargo.toml
       # Rong's re-check gate (CI-LS1, 29 Oct): the stand-in effects journeys, plan approval,
@@ -678,7 +695,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
-    timeout-minutes: 60
+    timeout-minutes: 90  # main runs take 45-55 min; 60 cancelled good runs (29 Nov)
     needs: fork-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -798,7 +815,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Lane PRs (spark/*) run only the quick checks; the full CI runs on the twice-daily batch PR (batch/*).
     if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/')) }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     needs: fork-gate
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -856,6 +873,12 @@ jobs:
       # Product smokes launch Playwright Chromium. BRAVE_BIN names another executable.
       # This job installs Chromium for the engine package and points BRAVE_BIN at it.
       - name: browser layout smokes
+        timeout-minutes: 20
+        env:
+          # Arms the smoke's own PEOPLE_SMOKE_DEADLINE_MS deadline (15 minutes):
+          # a hung smoke kills its browser and removes its profile and exits
+          # before this step's 20-minute limit ends the process uncleanly.
+          PEOPLE_SMOKE_DEADLINE_MS: 900000
         run: |
           BRAVE_BIN="$(cd elastos/tools/browser-playwright-engine && node -p "require('playwright').chromium.executablePath()")"
           export BRAVE_BIN
@@ -1659,7 +1682,7 @@ jobs:
             grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
               || { echo "::error::${name} selected no test or failed"; exit 1; }
           done
-      # The seven hosted agent rows need this Mac and the agents feature.
+      # The eight hosted agent rows need this Mac and the agents feature.
       # A cold library build on this runner is the 25-minute class recorded on
       # the step above, so this stays on the post-merge job and off pull requests.
       # The same target directory keeps the second build on that tree.
@@ -1674,8 +1697,8 @@ jobs:
           mkdir -p "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
           log="${RUNNER_TEMP}/hosted-agent-rows.log"
           cargo test --locked -p elastos-server --lib --features prototype-agents hosted_agent_rows:: -- --test-threads=8 | tee "$log"
-          grep -Eq '^test result: ok\. 7 passed; 0 failed;' "$log" \
-            || { echo "::error::hosted agent rows did not pass 7 tests"; exit 1; }
+          grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" \
+            || { echo "::error::hosted agent rows did not pass 8 tests"; exit 1; }
       # Helper fence rows on this Mac runner. The three debug binaries are the
       # ones those rows spawn. The cold localhost-provider build is the same
       # shape as the 25m04s B4-R debug build above (run 44658596104); object
