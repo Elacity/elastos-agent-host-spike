@@ -1632,6 +1632,28 @@ mod tests {
     }
 
     #[test]
+    fn an_overlong_publisher_key_is_refused_and_left_in_place() {
+        let data = tempfile::tempdir().unwrap();
+        let mut bytes = vec![b'a'; 64];
+        bytes.extend(std::iter::repeat_n(b' ', 65));
+        assert_eq!(bytes.len(), 129);
+        let path = plant_key_bytes(data.path(), &bytes);
+        let mut wide = std::fs::metadata(&path).unwrap().permissions();
+        wide.set_mode(0o644);
+        std::fs::set_permissions(&path, wide).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mode = mode_of(&path);
+        let error = open_publisher_key(data.path()).unwrap_err();
+        assert!(error.to_string().contains("corrupt"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(mode_of(&path), mode);
+        let again = open_publisher_key(data.path()).unwrap_err();
+        assert!(again.to_string().contains("corrupt"), "{again}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(mode_of(&path), mode);
+    }
+
+    #[test]
     fn a_truncated_publisher_key_is_refused_and_left_in_place() {
         let data = tempfile::tempdir().unwrap();
         let empty = plant_key_bytes(data.path(), b"");
