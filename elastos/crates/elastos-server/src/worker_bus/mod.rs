@@ -1,0 +1,8 @@
+//! Bus behavior that stays in Home: frames, grants, and the call table.
+
+mod codec;
+
+pub use codec::{
+    legal_activation, CodecError, Message, Op, ACTIVATION_QUEUE, CODE_CAP, CONTROL_RESERVE,
+    HOME_QUEUE, MAX_CALLS, MAX_CHUNK_FRAME, MAX_ENCODED_FRAME, REPLY_CAP,
+};

@@ -112,6 +112,7 @@ pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
+pub mod worker_bus;
 
 pub mod provider_claims;
 

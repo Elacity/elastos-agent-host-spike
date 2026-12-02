@@ -8,6 +8,8 @@
     "elastos/crates/elastos-server/src/run_cmd.rs",
     "elastos/crates/elastos-server/src/capsule_cmd.rs",
     "elastos/crates/elastos-server/src/resource_bridge.rs",
+    "elastos/crates/elastos-server/src/worker_bus/mod.rs",
+    "elastos/crates/elastos-server/src/worker_bus/codec/mod.rs",
     "elastos/crates/elastos-server/src/provider_resource.rs",
     "elastos/crates/elastos-server/src/page_launch.rs",
     "elastos/crates/elastos-compute/src/providers/component.rs",
