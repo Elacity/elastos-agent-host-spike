@@ -40,6 +40,7 @@ struct Artifact {
 struct AdmittedMetadata {
     file: File,
     admitted: StatStamp,
+    sha256: String,
 }
 
 /// Open files retain the admitted directory and inode identities. Artifact
@@ -310,10 +311,28 @@ impl Publication {
     }
 
     /// Cached publication bytes belong to this admitted immutable generation.
-    /// This check observes file identities and metadata without reading content.
+    /// Check identity and content: timestamps can miss same-size in-place writes.
+    /// Read only the admitted set, once per check, using a 64 KiB stream buffer;
+    /// large artifacts are hashed against their signed digests without buffering
+    /// the whole artifact.
     pub fn unchanged_published(&self) -> Result<()> {
         ensure!(self.published, "published layout required");
+        self.unchanged()?;
+        self.contents_unchanged()?;
         self.unchanged()
+    }
+
+    fn contents_unchanged(&self) -> Result<()> {
+        for metadata in &self.metadata_files {
+            ensure!(
+                stream_file(&metadata.file, metadata.admitted.size, |_| Ok(()))? == metadata.sha256,
+                "publication metadata hash differs"
+            );
+        }
+        for artifact in self.artifacts.values() {
+            stream_verified(artifact, |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     fn held_unchanged(&self) -> Result<()> {
@@ -868,7 +887,15 @@ fn admitted_metadata(dir: &File, name: &str, limit: u64) -> Result<(AdmittedMeta
         stamp(&file)? == admitted,
         "metadata changed during admission"
     );
-    Ok((AdmittedMetadata { file, admitted }, bytes))
+    let sha256 = digest(&bytes);
+    Ok((
+        AdmittedMetadata {
+            file,
+            admitted,
+            sha256,
+        },
+        bytes,
+    ))
 }
 fn stream_file(
     file: &File,
@@ -1193,27 +1220,44 @@ mod tests {
     }
 
     #[test]
-    fn published_cache_check_keeps_hash_reads_at_admission_and_requested_artifact() {
-        let fixture = PublicPublicationFixture::new();
+    fn published_cache_check_hashes_each_admitted_file_once_per_check() {
+        let mut fixture = PublicPublicationFixture::new();
+        // Include an artifact that crosses stream-buffer boundaries.
+        let binary = vec![7u8; 2 * 64 * 1024 + 1];
+        std::fs::write(fixture.input.join("elastos-aarch64-darwin"), &binary).unwrap();
+        fixture.release["platforms"]["aarch64-darwin"]["binary"] = descriptor(&binary);
+        fixture.write_signed();
         let output = fixture.parent.join("published");
         fixture.open().unwrap().snapshot_into(&output).unwrap();
         let publication = Publication::open_published(&output, &fixture.did).unwrap();
         let reads = STREAM_READS.with(|reads| reads.get());
+        let reads_per_check: u64 = publication
+            .metadata_files
+            .iter()
+            .map(|metadata| metadata.admitted.size)
+            .chain(publication.artifacts().iter().map(|artifact| artifact.size))
+            .map(|size| size.div_ceil(64 * 1024))
+            .sum();
         for _ in 0..3 {
             publication.unchanged_published().unwrap();
         }
-        assert_eq!(STREAM_READS.with(|reads| reads.get()), reads);
+        assert_eq!(
+            STREAM_READS.with(|reads| reads.get()),
+            reads + 3 * reads_per_check
+        );
+        let reads = STREAM_READS.with(|reads| reads.get());
         publication.read_verified_artifact("home.tar.gz").unwrap();
         assert!(STREAM_READS.with(|reads| reads.get()) > reads);
     }
 
     #[test]
-    fn published_cache_accepts_ledger_updates_and_unadvertised_history_without_hash_reads() {
+    fn published_cache_hashes_only_admitted_files_despite_ledger_and_history_updates() {
         let fixture = PublicPublicationFixture::new();
         let output = fixture.parent.join("published");
         fixture.open().unwrap().snapshot_into(&output).unwrap();
         let publication = Publication::open_published(&output, &fixture.did).unwrap();
         let reads = STREAM_READS.with(|reads| reads.get());
+        let reads_per_check = (METADATA.len() + publication.artifacts().len()) as u64;
         let ledger = output.join("release-ledger.json");
         std::fs::write(&ledger, br#"{"receipts":[]}"#).unwrap();
         publication.unchanged_published().unwrap();
@@ -1226,7 +1270,11 @@ mod tests {
         )
         .unwrap();
         publication.unchanged_published().unwrap();
-        assert_eq!(STREAM_READS.with(|reads| reads.get()), reads);
+        assert_eq!(
+            STREAM_READS.with(|reads| reads.get()),
+            reads + 2 * reads_per_check
+        );
+        let reads = STREAM_READS.with(|reads| reads.get());
         assert_eq!(
             publication.read_verified_artifact("home.tar.gz").unwrap(),
             b"public qualified support archive"
@@ -1258,6 +1306,53 @@ mod tests {
             file.sync_all().unwrap();
             assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
             assert!(publication.unchanged_published().is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn published_cache_refuses_same_size_edits_with_restored_mtime() {
+        for name in METADATA.into_iter().chain([
+            "artifacts/elastos-aarch64-darwin",
+            "artifacts/components-aarch64-darwin.json",
+            "artifacts/home.tar.gz",
+            "artifacts/model-catalog.json",
+        ]) {
+            let fixture = PublicPublicationFixture::new();
+            let output = fixture.parent.join("published");
+            fixture.open().unwrap().snapshot_into(&output).unwrap();
+            let path = output.join(name);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut publication = Publication::open_published(&output, &fixture.did).unwrap();
+            let before = std::fs::metadata(&path).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let first = std::fs::read(&path).unwrap()[0];
+            file.write_at(&[first ^ 1], 0).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+                .unwrap();
+            file.sync_all().unwrap();
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+            // The OS owns ctime. Model a coarse ctime tick by aligning only
+            // those cached fields; the real mtime was restored above.
+            let admitted =
+                if let Some(index) = METADATA.iter().position(|metadata| *metadata == name) {
+                    &mut publication.metadata_files[index].admitted
+                } else {
+                    &mut publication
+                        .artifacts
+                        .get_mut(name.strip_prefix("artifacts/").unwrap())
+                        .unwrap()
+                        .admitted
+                };
+            admitted.ctime = after.ctime();
+            admitted.ctime_nsec = after.ctime_nsec();
+            publication.unchanged().unwrap();
+            let error = publication.unchanged_published().unwrap_err();
+            assert!(
+                error.to_string().contains("hash differs"),
+                "{name}: {error}"
+            );
         }
     }
 
