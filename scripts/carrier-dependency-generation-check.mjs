@@ -107,13 +107,14 @@ function requireReachable(metadata, graphName, source, target) {
 function inspectGraph(manifestPath, graphName) {
   const metadata = loadMetadata(manifestPath);
   const expected = new Map([
-    ["iroh", ["1.0.2"]],
+    ["iroh", ["1.0.3"]],
     ["iroh-gossip", ["0.101.0"]],
     ["iroh-mdns-address-lookup", ["0.4.0"]],
-    ["distributed-topic-tracker", ["0.3.5"]],
+    ["distributed-topic-tracker", ["0.3.6"]],
     ["hickory-proto", ["0.26.2"]],
-    ["hickory-resolver", ["0.26.1"]],
-    ["ed25519-dalek", ["2.2.0", "3.0.0-rc.0"]],
+    ["hickory-resolver", ["0.26.2"]],
+    ["ed25519-dalek", ["3.0.0"]],
+    ["curve25519-dalek", ["5.1.0"]],
     ["crossbeam-epoch", ["0.9.20"]],
     ["quinn", ["0.11.9"]],
     ["quinn-proto", ["0.11.19"]],
@@ -130,32 +131,32 @@ function inspectGraph(manifestPath, graphName) {
   requireReachable(
     metadata,
     graphName,
-    { name: "distributed-topic-tracker", version: "0.3.5" },
-    { name: "iroh", version: "1.0.2" },
+    { name: "distributed-topic-tracker", version: "0.3.6" },
+    { name: "iroh", version: "1.0.3" },
   );
   requireReachable(
     metadata,
     graphName,
-    { name: "distributed-topic-tracker", version: "0.3.5" },
+    { name: "distributed-topic-tracker", version: "0.3.6" },
     { name: "iroh-gossip", version: "0.101.0" },
   );
   requireReachable(
     metadata,
     graphName,
     { name: "elastos-identity", version: "2.0.1" },
-    { name: "ed25519-dalek", version: "2.2.0" },
+    { name: "ed25519-dalek", version: "3.0.0" },
   );
   requireReachable(
     metadata,
     graphName,
-    { name: "iroh", version: "1.0.2" },
-    { name: "ed25519-dalek", version: "3.0.0-rc.0" },
+    { name: "iroh", version: "1.0.3" },
+    { name: "ed25519-dalek", version: "3.0.0" },
   );
   requireReachable(
     metadata,
     graphName,
-    { name: "distributed-topic-tracker", version: "0.3.5" },
-    { name: "ed25519-dalek", version: "3.0.0-rc.0" },
+    { name: "distributed-topic-tracker", version: "0.3.6" },
+    { name: "ed25519-dalek", version: "3.0.0" },
   );
 
   return {
@@ -199,14 +200,17 @@ for (const path of ["README.md", "docs/GETTING_STARTED.md", "elastos/README.md"]
 }
 const serverManifest = requireText(
   "elastos/crates/elastos-server/Cargo.toml",
-  /ed25519-dalek3 = \{ package = "ed25519-dalek", version = "=3\.0\.0-rc\.0" \}/,
-  "the Ed25519 3 transport boundary must remain explicit",
+  /^ed25519-dalek = \{ version = "3\.0\.0", features = \["rand_core"\] \}$/m,
+  "Runtime identity and the Carrier transport must share one Ed25519 3 generation",
 );
+if (/ed25519-dalek3|3\.0\.0-rc\.0/.test(serverManifest)) {
+  fail("the server manifest must not bring back a second Ed25519 generation");
+}
 for (const declaration of [
-  /^iroh = "=1\.0\.2"$/m,
+  /^iroh = "=1\.0\.3"$/m,
   /^iroh-gossip = "=0\.101\.0"$/m,
   /^iroh-mdns-address-lookup = "=0\.4\.0"$/m,
-  /^distributed-topic-tracker = "=0\.3\.5"$/m,
+  /^distributed-topic-tracker = "=0\.3\.6"$/m,
 ]) {
   if (!declaration.test(serverManifest)) {
     fail(`server manifest is missing ${declaration}`);
@@ -214,7 +218,7 @@ for (const declaration of [
 }
 const carrierSource = requireText(
   "elastos/crates/elastos-server/src/carrier.rs",
-  /ed25519_dalek3::SigningKey::from_bytes\(&sk_bytes\)/,
+  /ed25519_dalek::SigningKey::from_bytes\(&sk_bytes\)/,
   "tracker signing must cross the Ed25519 boundary as raw key bytes",
 );
 if (!/SecretKey::from_bytes\(&signing_key\.to_bytes\(\)\)/.test(carrierSource)) {
