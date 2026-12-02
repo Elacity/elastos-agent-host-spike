@@ -1465,12 +1465,9 @@ async fn run() -> anyhow::Result<()> {
             return serve_cmd::run_serve(addr, storage_path, capsule, cid).await;
         }
 
-        Commands::Keys(keys_cmd) => match keys_cmd {
-            KeysCommand::Publisher => {
-                elastos_server::publisher_key::print_publisher_key(&sources::default_data_dir())?;
-            }
-            other => trust_cmd::run_keys(other)?,
-        },
+        Commands::Keys(keys_cmd) => {
+            trust_cmd::run_keys(keys_cmd)?;
+        }
 
         Commands::Sign { path, key } => {
             trust_cmd::run_sign(path, key)?;
