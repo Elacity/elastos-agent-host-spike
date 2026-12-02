@@ -38,6 +38,16 @@ const MAX_NODE_RELEASE_RECORDS: usize = MAX_REPLAY_CLAIMS / 2;
 const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATE_PAYLOAD_BYTES: usize = MAX_STATE_BYTES - STATE_DIGEST_BYTES;
 
+/// Authenticated release and node-owned material used to produce a contribution.
+pub struct NodeContributionInputsV1<'a> {
+    pub operation: AuthenticatedRuntimeReleaseOperationV1,
+    pub signed_rights_decision: &'a SignedNodeRightsDecisionV1,
+    pub node_share: &'a NodeLocalStoredShareV1,
+    pub node_signing_key: &'a SigningKey,
+    pub node_custody_secret: &'a NodeCustodySecretKeyV1,
+    pub recipient_public_key: &'a RecipientPublicKeyV1,
+}
+
 /// Atomically claimed node-release authority for one custody node.
 ///
 /// This token is non-serializable and has no public constructor. Only the
@@ -252,6 +262,37 @@ impl DurableReplayClaimStoreV1 {
             authenticated_operation: operation,
             selected_node_public_key,
         })
+    }
+
+    /// Release at the node's current clock reading. A small backward clock
+    /// step may leave an accepted rights decision ahead of that reading.
+    /// Start the contribution at the decision in that case; all validation
+    /// still uses the actual reading, including the existing skew limit.
+    pub fn claim_or_replay_node_contribution_at(
+        &mut self,
+        inputs: NodeContributionInputsV1<'_>,
+        now: u64,
+    ) -> Result<SignedNodeContributionV1, CustodyError> {
+        let NodeContributionInputsV1 {
+            operation,
+            signed_rights_decision,
+            node_share,
+            node_signing_key,
+            node_custody_secret,
+            recipient_public_key,
+        } = inputs;
+        let decision = signed_rights_decision.statement();
+        self.claim_or_replay_node_contribution(
+            operation,
+            signed_rights_decision,
+            node_share,
+            node_signing_key,
+            node_custody_secret,
+            recipient_public_key,
+            now.max(decision.issued_at()),
+            decision.expires_at(),
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1379,6 +1420,154 @@ mod tests {
         store
             .claim_pair_inner([claim(1, 40), claim(2, 40)], 21)
             .unwrap();
+    }
+
+    #[test]
+    fn node_release_after_a_backward_clock_step_keeps_the_decision_window() {
+        let temp = owner_only_tempdir();
+        let envelope = provisioned_envelope();
+        // The node signed at NOW + 4. Its next request arrives after the
+        // clock steps back one second, within the contract's allowed skew.
+        let decision = allowed_decision_for(&envelope, 0x30);
+        let operation = || {
+            authenticated_runtime_release_operation_for_envelope_and_recipient_seed(&envelope, 0x30)
+        };
+        let share = node_share_for(&envelope, 1);
+        let key = node_signing_key(1);
+        let secret = node_custody_secret(1);
+        let recipient = recipient_public_key(0x30);
+        let mut store = durable_store(1, &temp);
+        operation()
+            .verify_node_rights_decision(&decision, &share.node_set().unwrap(), NOW + 3)
+            .unwrap();
+        // The former provider timestamps refuse the accepted decision before
+        // claiming anything. An exact resume at the same reading also fails.
+        for _ in 0..2 {
+            assert!(matches!(
+                store.claim_or_replay_node_contribution(
+                    operation(),
+                    &decision,
+                    &share,
+                    &key,
+                    &secret,
+                    &recipient,
+                    NOW + 3,
+                    decision.statement().expires_at(),
+                    NOW + 3,
+                ),
+                Err(CustodyError::Release(
+                    elastos_protected_content_contracts::KeyReleaseError::BindingMismatch(
+                        "node_decision_window"
+                    )
+                ))
+            ));
+        }
+        let first = store
+            .claim_or_replay_node_contribution_at(
+                NodeContributionInputsV1 {
+                    operation: operation(),
+                    signed_rights_decision: &decision,
+                    node_share: &share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                    recipient_public_key: &recipient,
+                },
+                NOW + 3,
+            )
+            .unwrap();
+        assert_eq!(
+            first.statement().issued_at(),
+            decision.statement().issued_at()
+        );
+        assert_eq!(
+            first.statement().expires_at(),
+            decision.statement().expires_at()
+        );
+        operation()
+            .verify_node_contribution(&first, &share.node_set().unwrap(), NOW + 3)
+            .unwrap();
+        let mut reopened = durable_store(1, &temp);
+        let replay = reopened
+            .claim_or_replay_node_contribution_at(
+                NodeContributionInputsV1 {
+                    operation: operation(),
+                    signed_rights_decision: &decision,
+                    node_share: &share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                    recipient_public_key: &recipient,
+                },
+                NOW + 5,
+            )
+            .unwrap();
+        assert_eq!(
+            first.canonical_bytes().unwrap(),
+            replay.canonical_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn node_release_clock_step_keeps_the_existing_skew_and_expiry_limits() {
+        use ed25519_dalek::Signer as _;
+        use elastos_protected_content_contracts::{
+            KeyReleaseError, NodeRightsDecisionStatementV1, RightsError, RIGHTS_CLOCK_SKEW_SECS,
+        };
+        let temp = owner_only_tempdir();
+        let envelope = provisioned_envelope();
+        let request = verified_release_request_for_envelope_and_recipient_seed(&envelope, 0x30);
+        let issued_at = NOW + 10;
+        let statement = NodeRightsDecisionStatementV1::new(
+            request.request_hash(),
+            request.rights_request_hash(),
+            request.binding().clone(),
+            request.action(),
+            node_public_key(1),
+            RightsDecisionV1::Allowed,
+            Digest32::new([0x81; 32]),
+            issued_at,
+            NOW + 30,
+        )
+        .unwrap();
+        let key = node_signing_key(1);
+        let decision = SignedNodeRightsDecisionV1::new(
+            statement.clone(),
+            key.sign(&statement.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let mut store = durable_store(1, &temp);
+        let mut release_at = |now| {
+            store.claim_or_replay_node_contribution_at(
+                NodeContributionInputsV1 {
+                    operation:
+                        authenticated_runtime_release_operation_for_envelope_and_recipient_seed(
+                            &envelope, 0x30,
+                        ),
+                    signed_rights_decision: &decision,
+                    node_share: &node_share_for(&envelope, 1),
+                    node_signing_key: &key,
+                    node_custody_secret: &node_custody_secret(1),
+                    recipient_public_key: &recipient_public_key(0x30),
+                },
+                now,
+            )
+        };
+        assert!(matches!(
+            release_at(issued_at - RIGHTS_CLOCK_SKEW_SECS - 1),
+            Err(CustodyError::Release(KeyReleaseError::Rights(
+                RightsError::NotYetValid
+            )))
+        ));
+        let contribution = release_at(issued_at - RIGHTS_CLOCK_SKEW_SECS).unwrap();
+        assert_eq!(contribution.statement().issued_at(), issued_at);
+        assert_eq!(contribution.statement().expires_at(), NOW + 30);
+        assert!(matches!(
+            release_at(NOW + 30),
+            Err(CustodyError::Release(KeyReleaseError::Rights(
+                RightsError::Expired
+            )))
+        ));
     }
 
     #[test]

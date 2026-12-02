@@ -1,0 +1,16 @@
+id: S1-duplicate-declared-scheme
+file: elastos/crates/elastos-runtime/src/provider/registry.rs
+test: provider_claims::tests::server_claim_guard_invalid_claims_are_atomic
+--- old
+            if owner.trim().is_empty()
+                || scheme.trim().is_empty()
+                || scheme != scheme.trim()
+                || !seen.insert(scheme)
+            {
+--- new
+            if owner.trim().is_empty()
+                || scheme.trim().is_empty()
+                || scheme != scheme.trim()
+                || (false && !seen.insert(scheme))
+            {
+--- end

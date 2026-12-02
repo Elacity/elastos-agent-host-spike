@@ -76,6 +76,39 @@ pub fn registration_sites() -> Vec<Site> {
         .collect()
 }
 
+/// Every raw scheme mutation call in server production, including receiver aliases.
+pub fn scheme_mutation_sites() -> Vec<Site> {
+    let mut counts = BTreeMap::new();
+    for (file, source) in production_sources()
+        .into_iter()
+        .filter(|(file, _)| file.contains("/elastos-server/"))
+    {
+        let blank = blank_source(&source);
+        let fns = production_fns(&blank);
+        for method in ["register", "unregister"] {
+            for (function, at) in method_calls(&blank, &fns, method, false) {
+                let before = skip_ws_back(&blank, at);
+                let policy_call = before >= 2
+                    && &blank.as_bytes()[before - 2..before] == b"::"
+                    && matches!(
+                        receiver_ident(&blank, before - 2).as_deref(),
+                        Some("claims" | "provider_claims")
+                    );
+                if method == "unregister" && policy_call {
+                    continue;
+                }
+                *counts
+                    .entry((file.clone(), function, method.to_string()))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .map(|((file, function, method), count)| Site::new(&file, &function, &method, count))
+        .collect()
+}
+
 pub fn provides_readers() -> Vec<Site> {
     let field = join(&["pro", "vides"]);
     let mut counts: BTreeMap<(String, String), u32> = BTreeMap::new();
@@ -317,16 +350,6 @@ pub fn manifest_struct_fields(relative: &str) -> Vec<String> {
     names.sort();
     names.dedup();
     names
-}
-
-pub fn register_signature_returns_nothing(source: &str) -> bool {
-    let needle = join(&["fn register(&self, provider:"]);
-    let Some(at) = source.find(&needle) else {
-        return false;
-    };
-    let after = &source[at + needle.len()..];
-    let end = after.find('{').unwrap_or(after.len());
-    !after[..end].contains("->")
 }
 
 pub fn production_sources() -> Vec<(String, String)> {

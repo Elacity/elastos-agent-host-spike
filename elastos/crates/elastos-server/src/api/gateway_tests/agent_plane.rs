@@ -133,14 +133,18 @@ impl Home {
         id
     }
 
-    async fn launch(&self, agent_id: &str, dir: &Path) -> String {
-        let grant = super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
+    fn grant(&self, agent_id: &str) -> String {
+        super::super::gateway_home_token::issue_home_agent_launch_token_with_context(
             &self.data,
             agent_id,
             HOST,
             &self.context,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn launch(&self, agent_id: &str, dir: &Path) -> String {
+        let grant = self.grant(agent_id);
         super::super::gateway_home_runtime::launch_runtime_agent(&self.data, dir, agent_id, &grant)
             .await
             .unwrap()
@@ -329,7 +333,8 @@ fn socket(url: &str) -> std::net::SocketAddr {
 
 async fn port_closed(url: &str) {
     let addr = socket(url);
-    for _ in 0..50 {
+    // A hang bound only (10s): the loop ends as soon as the listener is gone.
+    for _ in 0..500 {
         if tokio::net::TcpStream::connect(addr).await.is_err() {
             return;
         }
@@ -937,6 +942,120 @@ async fn two_agents_keep_their_own_roots_and_stop_retires_only_one() {
     plane.shutdown().await;
 }
 
+/// U4 on the agent package: admission looks up a stored agent, and one Agent
+/// Host runs two of them side by side, each as itself. The plane's Runtime
+/// refuses an id no record holds and a grant minted for the other agent, and
+/// no launch writes an agent record or a sign-in principal.
+#[tokio::test]
+async fn admission_looks_up_stored_agents_and_one_host_runs_two_as_themselves() {
+    let home = Home::open();
+    let dir = home._temp.path().join("probe");
+    let cid = sign_probe(&dir);
+    let first = home.create_agent("A", &cid);
+    let second = home.create_agent("B", &cid);
+    let stored_ids = || {
+        let mut ids: Vec<String> = crate::agents::list(&home.data, &home.caller())
+            .unwrap()
+            .into_iter()
+            .map(|view| view.agent_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let principals = || {
+        crate::auth::load_auth_state(&home.data)
+            .unwrap()
+            .principals
+            .len()
+    };
+    let mut created = vec![first.clone(), second.clone()];
+    created.sort();
+    assert_eq!(stored_ids(), created, "two stored agents");
+    let principals_before = principals();
+    let plane = home.plane().await;
+    let runtime = plane.runtime();
+
+    // An id in the right shape that no record holds, carried by a valid
+    // grant: the lookup refuses it, starts nothing and creates no agent.
+    let unknown = "agent:v2:ffffffffffffffffffffffffffffffff";
+    let (status, body) = post_launch(
+        &plane.url,
+        &plane.secret,
+        &dir,
+        unknown,
+        &home.grant(unknown),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("the caller owns no agent with that id"),
+        "the unknown id is refused by the lookup: {body}"
+    );
+
+    // A's own grant does not start B.
+    let (status, body) = post_launch(
+        &plane.url,
+        &plane.secret,
+        &dir,
+        &second,
+        &home.grant(&first),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains("agent launch grant binding mismatch"),
+        "A's grant is refused as B's launch: {body}"
+    );
+    assert!(
+        runtime.list_capsules().await.is_empty(),
+        "a refused launch started a guest"
+    );
+
+    let first_session = home.launch(&first, &dir).await;
+    let second_session = home.launch(&second, &dir).await;
+    assert_ne!(first_session, second_session, "two sessions");
+    assert!(
+        capsule_live(&plane.url, &plane.secret, &first_session).await,
+        "first agent is not running"
+    );
+    assert!(
+        capsule_live(&plane.url, &plane.secret, &second_session).await,
+        "second agent is not running beside the first"
+    );
+    let rows = runtime.list_capsules().await;
+    let row = |session: &str| {
+        rows.iter()
+            .find(|row| row.session_id == session)
+            .unwrap_or_else(|| panic!("no row for {session}: {rows:?}"))
+    };
+    let (row_a, row_b) = (row(&first_session), row(&second_session));
+    assert_eq!(row_a.name, HOST, "A runs on the one Agent Host");
+    assert_eq!(row_b.name, HOST, "B runs on the one Agent Host");
+    assert_eq!(
+        row_a.principal.as_deref(),
+        Some(first.as_str()),
+        "A's guest runs as A's stored id"
+    );
+    assert_eq!(
+        row_b.principal.as_deref(),
+        Some(second.as_str()),
+        "B's guest runs as B's stored id"
+    );
+    assert_eq!(stored_ids(), created, "no launch created an agent");
+    assert_eq!(
+        principals(),
+        principals_before,
+        "no launch wrote a principal into the sign-in file"
+    );
+    super::super::gateway_agents::end_live_agent(&home.data, &first)
+        .await
+        .unwrap();
+    super::super::gateway_agents::end_live_agent(&home.data, &second)
+        .await
+        .unwrap();
+    plane.shutdown().await;
+}
+
 #[tokio::test]
 async fn an_approved_plan_is_found_by_dispatch_in_this_process() {
     let home = Home::open();
@@ -1036,6 +1155,31 @@ async fn a_hung_guest_leaves_the_gateway_up() {
     let agent = home.create_agent("Hung", &cid);
     let gateway = Gateway::start(&home.data).await;
     let session = home.launch(&agent, &dir).await;
+    // The hang is the guest's parked capability request. The bridge holds it
+    // for a bounded wait before the guest gives up, so reach the park before
+    // the health checks and fail fast with the cause if the guest already
+    // left on its own.
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let (store, _, _) = runtime.instance_authority_plane().expect("authority plane");
+    let park_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if store.list_session_pending(&session).await.is_empty() {
+            if let Some(info) = runtime.get_capsule(&session).await {
+                assert!(
+                    info.ended_at.is_none(),
+                    "the guest ended before it parked: {:?}",
+                    info.cause
+                );
+            }
+            assert!(
+                tokio::time::Instant::now() < park_deadline,
+                "the guest did not park a pending capability request within 30 seconds"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } else {
+            break;
+        }
+    }
     for _ in 0..8 {
         gateway.health().await;
         assert!(
@@ -1316,15 +1460,10 @@ async fn route_panic_child() {
 async fn task_panic_child() {
     let home = Home::open();
     let gateway = Gateway::start(&home.data).await;
-    crate::api::agent_plane::plant_task_panic();
-    let mut fault = None;
-    for _ in 0..100 {
-        fault = crate::api::agent_plane::task_fault(&home.data);
-        if fault.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let done = crate::api::agent_plane::plant_task_panic(&home.data);
+    // A hang bound only: the notice fires once Home has finished the ended task.
+    let _ = tokio::time::timeout(Duration::from_secs(30), done.notified()).await;
+    let fault = crate::api::agent_plane::task_fault(&home.data);
     let launch = super::super::gateway_home_runtime::launch_runtime_agent(
         &home.data,
         std::path::Path::new("."),
@@ -2562,7 +2701,7 @@ async fn disable_racing_list_keeps_the_stopping_plane() {
     )
     .expect("effect hold");
     plain_launch_refused(&home.data).await;
-    crate::api::agent_plane::arm_stop_gap();
+    crate::api::agent_plane::arm_stop_gap(&home.data);
     let token = system_token(&home);
     let disable = home_http(
         &gateway.addr,
@@ -3324,6 +3463,20 @@ async fn an_unauthenticated_or_guest_caller_cannot_turn_agents_off() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(up, "guest is up before the refused Off");
+    // A detached launch returns before the guest's first capability request.
+    // Park the guest before agents go Off: a slow guest that asked after the
+    // Off would be refused as inactive and exit, which would look like a
+    // refused Off stopping it.
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let (store, _, _) = runtime.instance_authority_plane().expect("authority plane");
+    let parked = tokio::time::Instant::now() + Duration::from_secs(30);
+    while store.list_session_pending(&session).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < parked,
+            "the guest did not park a pending capability request within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let plan = super::super::gateway_inspect_actions::submit_pending_agent_plan(
         &home.data,
         &home.owner,
@@ -3854,6 +4007,11 @@ fn owe_failed_agent_off(home: &Home, agent: &str) {
     );
 }
 
+/// How long a deadlock test waits for a route to answer. It bounds a hang
+/// only: a deadlocked route never answers, while a host running 24-32 test
+/// threads answers late. 15s was too short under that load.
+const ROUTE_HANG_BOUND: Duration = Duration::from_secs(60);
+
 async fn wait_live_run_released(runtime: &crate::runtime::Runtime, agent: &str) {
     for _ in 0..500 {
         if !runtime.agent_live_run_held(agent) {
@@ -3898,8 +4056,9 @@ async fn agents_off_answers_with_a_failed_agent_off_owed() {
     let agent = home.create_agent("Owed", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
     owe_failed_agent_off(&home, &agent);
+    // A hang bound only: a deadlock never answers, a slow host answers late.
     let (status, body) = tokio::time::timeout(
-        Duration::from_secs(15),
+        ROUTE_HANG_BOUND,
         home_http(
             &gateway.addr,
             &system_token(&home),
@@ -3946,12 +4105,12 @@ async fn a_failed_agent_off_retry_does_not_deadlock_a_loading_start() {
         .expect("the retry did not reach its stop");
     stop.release.notify_one();
     load.release.notify_one();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(15), listed)
+    let (status, body) = tokio::time::timeout(ROUTE_HANG_BOUND, listed)
         .await
         .expect("the retry deadlocked against a loading start")
         .expect("list task");
     assert_eq!(status, 200, "{body}");
-    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(15), started)
+    let (launch_status, launch_body) = tokio::time::timeout(ROUTE_HANG_BOUND, started)
         .await
         .expect("the loading start deadlocked against the retry")
         .expect("start task");
@@ -3976,7 +4135,8 @@ async fn a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(retire:
     let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
     let first = home.launch(&agent, &dir).await;
     let mut up = false;
-    for _ in 0..50 {
+    // A hang bound only (10s): the loop ends as soon as the session is live.
+    for _ in 0..500 {
         if capsule_live(&gateway.agent_url, &gateway.secret, &first).await {
             up = true;
             break;
@@ -4022,12 +4182,12 @@ async fn a_stop_must_not_deadlock_a_start_loading_after_the_session_ends(retire:
         .expect("the second start did not load");
     load.release.notify_one();
     stop.release.notify_one();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(15), routed)
+    let (status, body) = tokio::time::timeout(ROUTE_HANG_BOUND, routed)
         .await
         .expect("the route deadlocked against a loading start")
         .expect("route task");
     assert_eq!(status, 200, "{body}");
-    let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(15), started)
+    let (launch_status, launch_body) = tokio::time::timeout(ROUTE_HANG_BOUND, started)
         .await
         .expect("the loading start deadlocked against the route")
         .expect("start task");
@@ -4346,6 +4506,27 @@ async fn revoke_with_failed_admin_read(
                 .await
                 .unwrap();
         sessions.push(launched.session_id);
+    }
+    // Detached launch returns before the guest's first capability request. Park
+    // both guests before the failed read can make their agent records unreadable.
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("plane");
+    let (store, _, _) = runtime.instance_authority_plane().expect("authority plane");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut waiting = Vec::new();
+        for session in &sessions {
+            if store.list_session_pending(session).await.is_empty() {
+                waiting.push(session);
+            }
+        }
+        if waiting.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "agent sessions did not park a pending capability request within 30 seconds: {waiting:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     crate::agents::fail_owner_admin_read(&home.data);
     if let Some(then) = then {
@@ -6454,17 +6635,17 @@ async fn a_panicked_runtime_signs_the_stop_and_stop_reports_it() {
     let agent = home.create_agent("Live", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
     let session = home.launch(&agent, &dir).await;
-    crate::api::agent_plane::plant_task_panic();
-    let mut signed = false;
-    for _ in 0..100 {
-        signed = stopped_rows(&home.data)
-            .iter()
-            .any(|row| row.session_id.as_deref() == Some(session.as_str()));
-        if signed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let done = crate::api::agent_plane::plant_task_panic(&home.data);
+    // A hang bound only: the notice fires once Home has finished the ended
+    // task. The product path bounds its own wait for the leaving guest, so
+    // this outer bound must stay above that wait plus signing, even on a
+    // saturated machine.
+    tokio::time::timeout(Duration::from_secs(120), done.notified())
+        .await
+        .expect("the planted panic did not end the task");
+    let signed = stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.session_id.as_deref() == Some(session.as_str()));
     assert!(signed, "the panic path did not sign the stop");
     let before = stopped_rows(&home.data).len();
     let (status, body) = post_json(
