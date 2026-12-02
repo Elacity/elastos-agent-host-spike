@@ -112,7 +112,7 @@ pub(super) fn create_rootfs_overlay(
     seed: &Path,
     seed_fd: RawFd,
     overlay: &Path,
-) -> Result<(), String> {
+) -> Result<File, String> {
     // The held descriptor is the boot input; the seed path only proves the
     // seed still resolves to a regular file at prepare time.
     if !fs::metadata(seed).map_err(|e| e.to_string())?.is_file() {
@@ -199,7 +199,7 @@ pub(super) fn create_rootfs_overlay(
             "crosvm create_qcow2 did not bind the overlay to the held seed descriptor".into(),
         );
     }
-    Ok(())
+    Ok(file)
 }
 
 fn trusted_program(path: &Path) -> Result<PathBuf, String> {

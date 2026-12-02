@@ -30,11 +30,12 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
         || crate::setup::ensure_browser_vm_image_for_local_engine(data_dir),
     )
     .await?;
+    let data = data_dir.to_path_buf();
     let seed =
         match browser_engine_runtime_image_path(registry, data_dir, &adapter_id, &platform).await {
             Some(path) => Some(
                 tokio::task::spawn_blocking(move || {
-                    crate::setup::verified_browser_vm_seed_identity(&path, &platform)
+                    crate::setup::verified_browser_vm_seed_identity(&data, &path, &platform)
                 })
                 .await
                 .map_err(|_| BrowserCompatibilityError::EngineUnavailable)?

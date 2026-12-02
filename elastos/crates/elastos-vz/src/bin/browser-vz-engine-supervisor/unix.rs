@@ -3748,10 +3748,11 @@ fn confirm_copied_name(dir: &File, name: &CStr, file: &File, path: &Path) -> Res
     let listed_path = fs::symlink_metadata(path).map_err(|err| err.to_string())?;
     let kind = listed.st_mode & libc::S_IFMT;
     // macOS st_dev is 32-bit. Linux st_dev and both hosts' st_ino are 64-bit.
-    #[allow(clippy::unnecessary_cast)]
+    #[cfg(target_os = "macos")]
     let listed_dev = listed.st_dev as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let listed_ino = listed.st_ino as u64;
+    #[cfg(not(target_os = "macos"))]
+    let listed_dev = listed.st_dev;
+    let listed_ino = listed.st_ino;
     if kind != libc::S_IFREG
         || listed_dev != opened.dev()
         || listed_ino != opened.ino()
@@ -3869,7 +3870,7 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
         // The Mac overlay is separately shipped and remains part of that
         // host's closure; Linux consumes the admitted guest's baked service.
         #[cfg(target_os = "macos")]
-        overlay_guest_selkies_control_service(&launch_rootfs)?;
+        overlay_guest_selkies_control_service(&launch_rootfs, verified.control_service.as_ref())?;
         overlay_guest_webrtc_send_diagnostic(&launch_rootfs)?;
         Ok(PreparedLaunchRootfs {
             path: launch_rootfs,
@@ -3943,7 +3944,7 @@ fn prepare_launch_rootfs_overlay(
         overlay: true,
         overlay_file: None,
     };
-    linux::create_rootfs_overlay(
+    let held_overlay = linux::create_rootfs_overlay(
         &linux::crosvm_binary(),
         &prepared.boot.rootfs_copy_path,
         seed_fd,
@@ -3952,12 +3953,6 @@ fn prepare_launch_rootfs_overlay(
     .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
     // Hold the verified overlay open above the child lock handoff range; the
     // crosvm child reopens it read-write through /proc/self/fd at boot.
-    let held_overlay = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&prepared.path)
-        .map_err(|error| format!("Browser VM rootfs overlay open: {error}"))?;
     prepared.overlay_file = Some(durable_launch_descriptor(&held_overlay)?);
     Ok(prepared)
 }
@@ -4064,17 +4059,29 @@ fn host_selkies_control_service_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
+fn overlay_guest_selkies_control_service(
+    rootfs: &Path,
+    admitted: Option<&elastos_common::browser_vm_seed::BrowserVmBootArtifact>,
+) -> Result<(), String> {
     let source = host_selkies_control_service_path()?;
+    let admitted = admitted.ok_or("Browser launch requires signed control-service digest")?;
+    let directory = rootfs.parent().ok_or("Browser launch session is absent")?;
+    let session = open_private_session(directory)?;
+    let staging = directory.join("verified-control-service.mjs");
+    let mut checked = copy_verified_boot_file_in(
+        &source,
+        &session,
+        OsStr::new("verified-control-service.mjs"),
+        &staging,
+        &admitted.sha256,
+        admitted.admitted_len(),
+        |path| admitted.check(path),
+    )?;
+    // debugfs consumes only the checked, unnamed copy through its inherited fd.
+    fs::remove_file(&staging).map_err(|error| error.to_string())?;
+    checked.rewind().map_err(|error| error.to_string())?;
+    let fd = checked.as_raw_fd();
     let debugfs = find_debugfs_bin()?;
-    let staging =
-        std::env::temp_dir().join(format!("evz-selkies-control-{}.mjs", std::process::id()));
-    fs::copy(&source, &staging).map_err(|err| {
-        format!(
-            "stage guest Browser control service {} failed: {err}",
-            source.display()
-        )
-    })?;
     let rm = Command::new(&debugfs)
         .args([
             "-w",
@@ -4091,28 +4098,34 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs rm guest Browser control service failed: {err}"))?;
     if !rm.success() {
-        let _ = fs::remove_file(&staging);
         return Err("debugfs rm guest Browser control service failed".to_string());
     }
-    let write = Command::new(&debugfs)
+    let mut write = Command::new(&debugfs);
+    write
         .args([
             "-w",
             "-R",
-            &format!(
-                "write {} {GUEST_SELKIES_CONTROL_SERVICE}",
-                staging.display()
-            ),
+            &format!("write /dev/fd/{fd} {GUEST_SELKIES_CONTROL_SERVICE}"),
             rootfs
                 .as_os_str()
                 .to_str()
                 .ok_or_else(|| "per-launch Browser VM rootfs path is not UTF-8".to_string())?,
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: only async-signal-safe fcntl runs after fork; checked owns fd.
+    unsafe {
+        write.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let write = write
         .spawn_gated()
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs write guest Browser control service failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
     if !write.success() {
         return Err("debugfs write guest Browser control service failed".to_string());
     }
@@ -8662,17 +8675,62 @@ mod tests {
             b"export function flushAndUnmountBrowserProfileDisk() {}\n",
         )
         .unwrap();
-        let rootfs = tmp.path().join("rootfs.ext4");
+        let session = tmp.path().join("session");
+        create_private_session(&session);
+        let rootfs = session.join("rootfs.ext4");
         fs::write(&rootfs, b"rootfs").unwrap();
+        let admitted = admitted_boot_set(&rootfs, &source, &source).kernel.unwrap();
         std::env::set_var("ELASTOS_DEBUGFS_BIN", tmp.path().join("absent-debugfs"));
         std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
-        let error = overlay_guest_selkies_control_service(&rootfs).unwrap_err();
+        let error = overlay_guest_selkies_control_service(&rootfs, Some(&admitted)).unwrap_err();
         assert!(
             error.contains("ELASTOS_DEBUGFS_BIN is not a file"),
             "{error}"
         );
     }
 
+    #[test]
+    fn macos_control_service_changed_bytes_refuse_before_guest_write() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data_dir = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("session");
+        create_private_session(&session);
+        let source = tmp.path().join("service.mjs");
+        let rootfs = session.join("rootfs.ext4");
+        fs::write(&rootfs, b"seed").unwrap();
+        fs::write(tmp.path().join("config.toml"), b"dev_mode = true\n").unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
+        let debugfs = tmp.path().join("debugfs");
+        // Model debugfs's write by reading the inherited file into the disk.
+        fs::write(&debugfs, "#!/bin/sh\ncase \"$3\" in\nwrite*) set -- $3 \"$4\"; /bin/cat \"$2\" > \"$4\";;\nesac\n").unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", &debugfs);
+        let signed = b"signed service";
+        fs::write(&source, signed).unwrap();
+        let admitted = admitted_boot_set(&rootfs, &source, &source).kernel.unwrap();
+        overlay_guest_selkies_control_service(&rootfs, Some(&admitted)).unwrap();
+        assert_eq!(fs::read(&rootfs).unwrap(), signed);
+        fs::write(&rootfs, b"seed").unwrap();
+        fs::write(&source, b"forged service").unwrap();
+        let error = overlay_guest_selkies_control_service(&rootfs, Some(&admitted)).unwrap_err();
+        assert!(error.contains("changed after Runtime admission"), "{error}");
+        // Isolate the signed-byte gate from the identity gate: retain the signed
+        // digest while supplying the changed file's current metadata. Removing
+        // the digest comparison makes this plant write the forged guest bytes.
+        let mut changed = admitted_boot_set(&rootfs, &source, &source).kernel.unwrap();
+        changed.sha256 = admitted.sha256;
+        let error = overlay_guest_selkies_control_service(&rootfs, Some(&changed)).unwrap_err();
+        assert!(error.contains("changed after Runtime admission"), "{error}");
+        assert_eq!(fs::read(&rootfs).unwrap(), b"seed");
+        assert!(!session.join("verified-control-service.mjs").exists());
+        assert!(overlay_guest_selkies_control_service(&rootfs, None)
+            .unwrap_err()
+            .contains("requires signed control-service digest"));
+    }
 
     #[test]
     fn selkies_control_service_override_requires_source_home_dev_mode() {
@@ -9212,6 +9270,21 @@ mod tests {
         };
         create_private_session(&paths.session_dir);
 
+        let held_seed = File::open(&seed).unwrap();
+        let checked_path = paths.session_dir.join("checked-overlay.qcow2");
+        let checked =
+            linux::create_rootfs_overlay(&crosvm, &seed, held_seed.as_raw_fd(), &checked_path)
+                .unwrap();
+        let original = fs::read(&checked_path).unwrap();
+        fs::rename(&checked_path, tmp.path().join("original-overlay.qcow2")).unwrap();
+        fs::write(&checked_path, b"forged-overlay").unwrap();
+        let held = durable_launch_descriptor(&checked).unwrap();
+        assert_eq!(
+            fs::read(format!("/proc/self/fd/{}", held.as_raw_fd())).unwrap(),
+            original
+        );
+        fs::remove_file(&checked_path).unwrap();
+        fs::write(&calls, b"").unwrap();
         let prepared = prepare_launch_rootfs(&paths).unwrap();
         let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
         assert_eq!(prepared.path, overlay);
@@ -9490,4 +9563,3 @@ mod tests {
         LifetimeFileLock::acquire_lock_file(&lock_path, "test Browser VM resource").unwrap();
     }
 }
-// probe

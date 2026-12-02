@@ -270,10 +270,37 @@ fn verified_sets() -> &'static Mutex<VecDeque<VerifiedSet>> {
 /// Capture only identities whose bytes this process admitted. Alias links may
 /// select the verified target; changed target bytes require another admission.
 pub(crate) fn verified_seed_identity(
+    data: &Path,
     rootfs: &Path,
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
-    verified_seed_identity_in(verified_sets(), rootfs, platform)
+    let mut identity = verified_seed_identity_in(verified_sets(), rootfs, platform)?;
+    if platform.starts_with("darwin-") {
+        identity.control_service = Some(checked_control_service(data)?);
+    }
+    Ok(identity)
+}
+
+fn checked_control_service(data: &Path) -> anyhow::Result<BrowserVmBootArtifact> {
+    let source = super::installed_release_source(data)?
+        .context("Browser control service requires a signed release")?;
+    let binary = fs::canonicalize(&source.install_path)?;
+    let signed = crate::installed_release::read_signed_components(data, &binary, &source, false)?;
+    let path = data.join("scripts/browser-selkies-control-service.mjs");
+    let identity = BrowserVmSeedIdentity::read(&path)?;
+    let entry = super::installed_component_entry(
+        data,
+        "browser-selkies-control-service",
+        &path,
+        Some(&signed),
+    )?;
+    super::verify_installed_component_bytes("browser-selkies-control-service", &path, &entry)?;
+    identity.check(&path).map_err(anyhow::Error::msg)?;
+    Ok(BrowserVmBootArtifact {
+        link: identity.link,
+        target: identity.target,
+        sha256: super::bare_sha256(&entry.checksum).to_string(),
+    })
 }
 
 fn verified_seed_identity_in(
@@ -1312,6 +1339,50 @@ pub(super) mod tests {
 
     fn sha(bytes: &[u8]) -> String {
         hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    #[tokio::test]
+    async fn control_service_admission_uses_the_signed_release_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let path = data.join("scripts/browser-selkies-control-service.mjs");
+        fs::create_dir(data.join("scripts")).unwrap();
+        let bytes = b"signed service";
+        fs::write(&path, bytes).unwrap();
+        let platform = super::super::detect_platform();
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&json!({
+                "external": {"browser-selkies-control-service": {
+                    "install_path": "scripts/browser-selkies-control-service.mjs",
+                    "platforms": {platform: {"checksum": format!("sha256:{}", sha(bytes))}}
+                }}, "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(checked_control_service(&data).is_err());
+        let (server, serving, _) = super::super::tests::signed_engine_fixture(&data, "none").await;
+        let admitted = checked_control_service(&data).unwrap();
+        assert_eq!(admitted.sha256, sha(bytes));
+        assert_eq!(admitted.admitted_len(), bytes.len() as u64);
+        fs::write(&path, b"forged service").unwrap();
+        let error = checked_control_service(&data).unwrap_err().to_string();
+        assert!(error.contains("failed checksum verification"), "{error}");
+        // Rewriting the local checksum cannot change the publisher's admission.
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(data.join("components.json")).unwrap()).unwrap();
+        manifest["external"]["browser-selkies-control-service"]["platforms"]
+            [super::super::detect_platform()]["checksum"] =
+            json!(format!("sha256:{}", sha(b"forged service")));
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(checked_control_service(&data).is_err());
+        server.close().await;
+        assert_eq!(serving.await.unwrap(), 0);
     }
 
     fn fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -3506,9 +3577,9 @@ JSON
                 verify_payload_paths(&paths, "darwin-arm64")
             })
             .unwrap();
-            verified_seed_identity(&paths[1], "darwin-arm64").unwrap();
+            verified_seed_identity_in(verified_sets(), &paths[1], "darwin-arm64").unwrap();
         }
-        verified_seed_identity(&first[1], "darwin-arm64").unwrap();
+        verified_seed_identity_in(verified_sets(), &first[1], "darwin-arm64").unwrap();
         verify_cached_payload(&first, "darwin-arm64", "legacy", None, || {
             panic!("other Homes must retain this Home's verification")
         })

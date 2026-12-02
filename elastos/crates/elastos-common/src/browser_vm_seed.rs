@@ -38,6 +38,8 @@ pub struct BrowserVmSeedIdentity {
     pub kernel: Option<BrowserVmBootArtifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initrd: Option<BrowserVmBootArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_service: Option<BrowserVmBootArtifact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -86,6 +88,7 @@ impl BrowserVmSeedIdentity {
             sha256: None,
             kernel: None,
             initrd: None,
+            control_service: None,
         })
     }
 
