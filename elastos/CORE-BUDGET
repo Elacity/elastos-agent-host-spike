@@ -78,4 +78,5 @@
 # on the runtime config and on the signature verifier, so the bundle check can
 # read the fingerprint the person approved. The accept-or-refuse decision stays
 # in elastos-server. Measured 2 Dec 2026.
-13648
+# merged main (3 Dec 03:5x) into #1819; measured after the merge.
+13635

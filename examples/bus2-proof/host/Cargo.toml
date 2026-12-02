@@ -18,6 +18,6 @@ wasmparser = { version = "=0.254.2", default-features = false, features = ["std"
 wit-component = "=0.254.2"
 
 [dev-dependencies]
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 rand = "0.8"
 wat = "=1.254.2"
