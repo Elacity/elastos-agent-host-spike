@@ -171,10 +171,37 @@ for (const close of ["Close", "Escape"]) {
   });
 }
 
-test("a config error reaches the Admin, keeps polling and recovers after repair", async () => {
+test("a background poll error leaves a closed panel hidden and keeps polling", async () => {
+  const h = harness();
+  h.error(Object.assign(new Error("Home is unavailable."), { status: 500 }));
+  h.prompt.start(); await settle();
+  await h.schedules[0]();
+  assert.equal(h.nodes.prompt.hidden, true);
+  assert.equal(h.nodes.status.hidden, true);
+  assert.equal(h.nodes.status.textContent, "");
+  assert.equal(h.document.activeElement, null);
+  assert.equal(h.nodes.manage.hidden, false);
+  assert.deepEqual(h.cleared, []);
+  h.prompt.stop();
+});
+test("a background poll error shows its message in a panel opened by the person", async () => {
+  const h = harness(); h.data({ requests: [], trusted_publishers: [row] });
+  h.prompt.start(); await settle();
+  h.nodes.manage.click(); await settle();
+  const focus = h.document.activeElement;
+  h.error(Object.assign(new Error("Home is unavailable."), { status: 500 }));
+  await h.schedules[0]();
+  assert.equal(h.nodes.prompt.hidden, false);
+  assert.equal(h.nodes.status.hidden, false);
+  assert.equal(h.nodes.status.textContent, "Home is unavailable. Home will try again.");
+  assert.equal(h.document.activeElement, focus);
+  h.prompt.stop();
+});
+test("an explicit open shows a config error, keeps polling and recovers after repair", async () => {
   const h = harness();
   h.error(Object.assign(new Error("Check config.toml and its lock."), { status: 500 }));
   h.prompt.start(); await settle();
+  h.nodes.manage.click(); await settle();
   assert.equal(h.nodes.prompt.hidden, false);
   assert.match(h.nodes.status.textContent, /Check config.toml.*Home will try again/);
   assert.deepEqual(h.cleared, []);

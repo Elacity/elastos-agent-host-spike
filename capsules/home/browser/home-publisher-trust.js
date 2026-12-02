@@ -139,6 +139,7 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
         const detail = `${error.message || "Home is unavailable."} Home will try again.`;
         const key = `error:${detail}`;
         if (manage) manage.hidden = false;
+        if (!open && panel.hidden) return;
         if (!open && dismissed === key) return;
         shown = key;
         message(detail);
