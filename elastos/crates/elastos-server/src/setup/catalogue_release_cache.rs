@@ -71,28 +71,63 @@ fn file_state(path: &Path) -> Option<Option<FileState>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
         Err(_) => return None, // Unreadable inputs always take the full verifier path.
     };
-    // Directories have no file body. A regular file adds a cheap content hash
-    // and, on macOS, the generation count, so a same-tick rewrite is visible.
-    let revision = if meta.is_file() {
-        match regular_file_revision(path) {
-            Ok(revision) => revision,
+    // Directories have no file body. A regular file records a content hash of
+    // the whole body when the platform has no generation count, so a same-tick
+    // rewrite is visible there too.
+    let state = if meta.is_file() {
+        let (opened, revision) = match regular_file_revision(path) {
+            Ok(opened) => opened,
             Err(_) => return None,
+        };
+        if !same_unix_metadata(&meta, &opened) {
+            return None;
         }
+        FileState::new(&opened, revision)
     } else {
-        ContentRevision::metadata_only()
+        let settled = fs::symlink_metadata(path).ok()?;
+        if !same_unix_metadata(&meta, &settled) {
+            return None;
+        }
+        FileState::new(&settled, ContentRevision::metadata_only())
     };
-    let settled = fs::symlink_metadata(path).ok()?;
-    if !same_unix_metadata(&meta, &settled) {
-        return None;
-    }
-    Some(Some(FileState::new(&settled, revision)))
+    Some(Some(state))
 }
 
-fn regular_file_revision(path: &Path) -> std::io::Result<ContentRevision> {
+/// Open `path`, require the descriptor to be that same regular file, and
+/// return the descriptor's metadata with its content revision.
+fn regular_file_revision(path: &Path) -> std::io::Result<(fs::Metadata, ContentRevision)> {
+    let listed = fs::symlink_metadata(path)?;
     let mut options = OpenOptions::new();
     options.read(true);
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    ContentRevision::of_file(&options.open(path)?)
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !same_opened_file(&listed, &opened) {
+        return Err(std::io::Error::other("opened file does not match the path"));
+    }
+    let revision = ContentRevision::of_file(&file)?;
+    let settled = file.metadata()?;
+    // `metadata` follows a symlink. A link that replaced the path after the
+    // open must still name the file whose bytes were hashed.
+    let followed = fs::metadata(path)?;
+    if !same_opened_file(&opened, &settled) || !same_opened_file(&settled, &followed) {
+        return Err(std::io::Error::other(
+            "file changed while reading its revision",
+        ));
+    }
+    Ok((settled, revision))
+}
+
+fn same_opened_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.is_file()
+        && right.is_file()
+        && left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
 }
 
 fn key(data: &Path, runtime: &Path, source: &TrustedSource) -> Option<ReleaseKey> {
@@ -251,6 +286,76 @@ mod tests {
             clear_clocks(before),
             clear_clocks(after),
             "a same-tick rewrite must still change the catalogue cache key"
+        );
+    }
+
+    #[test]
+    fn catalogue_cache_key_skips_a_symlinked_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let runtime = data.join("runtime");
+        fs::write(&runtime, b"runtime-bytes").unwrap();
+        let real = data.join("components-real.json");
+        fs::write(&real, b"aaaaaaaaaa").unwrap();
+        std::os::unix::fs::symlink(&real, data.join("components.json")).unwrap();
+        let source: crate::sources::TrustedSource = serde_json::from_value(serde_json::json!({
+            "name": "fixture",
+            "install_path": runtime,
+        }))
+        .unwrap();
+        assert!(
+            key(data, &runtime, &source).is_none(),
+            "a symlink is not a cache key"
+        );
+    }
+
+    /// This platform's `stat` has no generation count. A file above 4 MiB must
+    /// still change the cache key after a same-size rewrite.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn catalogue_cache_key_sees_large_file_rewrite_without_a_generation_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let runtime = data.join("runtime");
+        fs::write(&runtime, b"runtime-bytes").unwrap();
+        let components = data.join("components.json");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&components)
+            .unwrap();
+        file.set_len(elastos_common::content_revision::CHEAP_CONTENT_HASH_LIMIT + 1)
+            .unwrap();
+        file.write_all(&[0x11]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let source: crate::sources::TrustedSource = serde_json::from_value(serde_json::json!({
+            "name": "fixture",
+            "install_path": runtime,
+        }))
+        .unwrap();
+        let before = key(data, &runtime, &source).expect("cache key");
+        let modified = fs::metadata(&components).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&components).unwrap();
+        file.write_all(&[0x22]).unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(
+            fs::metadata(&components).unwrap().len(),
+            elastos_common::content_revision::CHEAP_CONTENT_HASH_LIMIT + 1
+        );
+        assert_eq!(
+            fs::metadata(&components).unwrap().modified().unwrap(),
+            modified
+        );
+        let after = key(data, &runtime, &source).expect("rewritten cache key");
+        assert_ne!(
+            clear_clocks(before),
+            clear_clocks(after),
+            "a file above 4 MiB must change the cache key when no generation count exists"
         );
     }
 }

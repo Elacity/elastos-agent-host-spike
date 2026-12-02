@@ -1,13 +1,11 @@
 //! Content revision for a unix file whose `stat` metadata can stay unchanged.
 //!
 //! Nanosecond ctime moves when a rewrite restores mtime. A rewrite inside one
-//! timestamp tick can keep device, inode, size, mode, mtime, and ctime. This
-//! revision adds a sha256 when the file is small enough to read cheaply, and
-//! on macOS the filesystem generation count when that count is non-zero.
-//!
-//! Other unix systems expose no data-generation counter through `stat`. A file
-//! above [`CHEAP_CONTENT_HASH_LIMIT`] on those systems still depends on the
-//! caller's ctime. Windows does not compile this module.
+//! timestamp tick can keep device, inode, size, mode, mtime, and ctime. When
+//! the platform reports no generation count, this revision is the sha256 of
+//! the whole file, so a cached check reads the bytes again. On macOS a
+//! non-zero generation count covers a file above the cheap hash limit, and a
+//! smaller file still carries its hash. Windows does not compile this module.
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -16,11 +14,11 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-/// Largest regular file hashed into a verification cache key.
+/// Largest regular file hashed when a generation count already proves the body.
 ///
-/// The installed components manifest is refused above 4 MiB, so every accepted
-/// `components.json` is hashed. Hashing a virtual-machine image or a model
-/// weight file is the verification those caches exist to avoid repeating.
+/// Without a generation count the whole file is hashed, at any size. The
+/// installed components manifest is refused above 4 MiB, so every accepted
+/// `components.json` is inside this limit.
 pub const CHEAP_CONTENT_HASH_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Bytes and, on macOS, the generation count that distinguish one file body.
@@ -41,15 +39,21 @@ impl ContentRevision {
 
     /// Revision of an open file. The file offset is left where it was.
     pub fn of_file(file: &File) -> io::Result<Self> {
+        Self::observe_file(file, generation_of_fd)
+    }
+
+    /// `generation_of` is the platform counter. Linux passes a function that
+    /// returns `None`, and the whole file is then hashed.
+    fn observe_file(file: &File, generation_of: impl Fn(&File) -> Option<u32>) -> io::Result<Self> {
         let before = file.metadata()?;
-        let generation = generation_of_fd(file);
-        let content_hash = if before.is_file() && before.len() <= CHEAP_CONTENT_HASH_LIMIT {
+        let generation = generation_of(file);
+        let content_hash = if before.is_file() && hashes_whole_file(generation, before.len()) {
             Some(hash_file(file, before.len())?)
         } else {
             None
         };
         let after = file.metadata()?;
-        if !same_unix_metadata(&before, &after) || generation_of_fd(file) != generation {
+        if !same_unix_metadata(&before, &after) || generation_of(file) != generation {
             return Err(changed());
         }
         Ok(Self {
@@ -60,18 +64,33 @@ impl ContentRevision {
 
     /// Revision of a symlink's own text, not the file it points at.
     pub fn of_symlink(path: &Path) -> io::Result<Self> {
+        let before = std::fs::symlink_metadata(path)?;
+        let generation = generation_of_path(path);
         let target = std::fs::read_link(path)?;
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str());
-        let content_hash = if bytes.len() as u64 <= CHEAP_CONTENT_HASH_LIMIT {
+        let content_hash = if hashes_whole_file(generation, bytes.len() as u64) {
             Some(Sha256::digest(bytes).into())
         } else {
             None
         };
+        let after = std::fs::symlink_metadata(path)?;
+        if !same_unix_metadata(&before, &after) || generation_of_path(path) != generation {
+            return Err(changed());
+        }
+        let reread = std::fs::read_link(path)?;
+        if reread != target {
+            return Err(changed());
+        }
         Ok(Self {
-            generation: generation_of_path(path),
+            generation,
             content_hash,
         })
     }
+}
+
+/// A missing generation count cannot stand in for the bytes, at any size.
+fn hashes_whole_file(generation: Option<u32>, len: u64) -> bool {
+    generation.is_none() || len <= CHEAP_CONTENT_HASH_LIMIT
 }
 
 /// Device, inode, size, mode, and timestamps, including nanosecond ctime.
@@ -207,22 +226,35 @@ fn read_generation(
         fileattr: 0,
         forkattr: 0,
     };
-    let mut buf = [0u8; 8];
-    let size = libc::size_t::try_from(buf.len()).ok()?;
-    if query(&mut list, buf.as_mut_ptr().cast(), size) != 0 {
+    let mut buf = GenerationCount {
+        length: 0,
+        count: 0,
+    };
+    let size = libc::size_t::try_from(std::mem::size_of::<GenerationCount>()).ok()?;
+    if query(
+        &mut list,
+        std::ptr::from_mut(&mut buf).cast::<libc::c_void>(),
+        size,
+    ) != 0
+    {
         return None;
     }
-    let length = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if length < 8 {
-        return None;
-    }
-    let generation = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    if generation == 0 {
+    if buf.length < 8 || buf.count == 0 {
         None
     } else {
-        Some(generation)
+        Some(buf.count)
     }
 }
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct GenerationCount {
+    length: u32,
+    count: u32,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<GenerationCount>() == 8);
 
 #[cfg(test)]
 mod tests {
@@ -264,8 +296,8 @@ mod tests {
         );
     }
 
-    /// Files above the cheap limit are not hashed. macOS still has a generation
-    /// count. Other unix systems keep the caller's ctime for those files.
+    /// A generation count covers a file above the cheap limit, so the body is
+    /// not hashed. The count still moves on a same-size rewrite.
     #[cfg(target_os = "macos")]
     #[test]
     fn large_file_generation_changes_when_same_size_rewrite_restores_mtime() {
@@ -292,5 +324,79 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), CHEAP_CONTENT_HASH_LIMIT + 1);
         assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
         assert_ne!(before.generation, after.generation);
+    }
+
+    // Linux `of_file` calls `observe_file` with `generation_of_fd`, which
+    // returns None. Passing None here runs that same function on macOS, where
+    // a real file would otherwise report a generation count.
+    #[test]
+    fn large_file_without_generation_hashes_full_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_file(dir.path(), "rootfs.ext4");
+        let open = || File::open(&path).unwrap();
+        let before = ContentRevision::observe_file(&open(), |_| None).unwrap();
+        let again = ContentRevision::observe_file(&open(), |_| None).unwrap();
+        assert_eq!(
+            before, again,
+            "an unchanged file keeps its full-content hash"
+        );
+        assert!(before.generation.is_none());
+        assert!(
+            before.content_hash.is_some(),
+            "no generation count must hash a file above 4 MiB"
+        );
+
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        rewrite_first_byte(&path, modified);
+        let after_meta = fs::metadata(&path).unwrap();
+        assert_eq!(after_meta.len(), CHEAP_CONTENT_HASH_LIMIT + 1);
+        assert_eq!(after_meta.modified().unwrap(), modified);
+        let after = ContentRevision::observe_file(&open(), |_| None).unwrap();
+        assert_ne!(
+            before.content_hash, after.content_hash,
+            "a same-tick rewrite of a file above 4 MiB must change the hash when no generation count exists"
+        );
+    }
+
+    /// The production entry on a platform that has no generation count.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn large_file_of_file_hashes_full_content_without_a_generation_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = large_file(dir.path(), "rootfs.ext4");
+        let before = ContentRevision::of_file(&File::open(&path).unwrap()).unwrap();
+        assert!(before.generation.is_none());
+        assert!(before.content_hash.is_some());
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        rewrite_first_byte(&path, modified);
+        let after = ContentRevision::of_file(&File::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            CHEAP_CONTENT_HASH_LIMIT + 1
+        );
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert_ne!(before.content_hash, after.content_hash);
+    }
+
+    fn large_file(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(CHEAP_CONTENT_HASH_LIMIT + 1).unwrap();
+        file.write_all(&[0x11]).unwrap();
+        file.sync_all().unwrap();
+        path
+    }
+
+    fn rewrite_first_byte(path: &std::path::Path, modified: std::time::SystemTime) {
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(&[0x22]).unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
     }
 }

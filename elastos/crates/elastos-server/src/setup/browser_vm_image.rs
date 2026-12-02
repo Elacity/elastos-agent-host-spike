@@ -168,11 +168,10 @@ fn signed_image_receipt(entry: &VmImageEntry) -> Value {
     })
 }
 
-// Inode, size, mode, mtime, and nanosecond ctime, plus a content hash when the
-// file is small enough to read cheaply and the macOS generation count when the
-// filesystem reports one. Restoring mtime still changes ctime. A same-tick
-// rewrite that keeps ctime still changes the hash or the generation count.
-// A larger file on other unix systems keeps ctime as its content discriminator.
+// Inode, size, mode, mtime, and nanosecond ctime. A generation count, or the
+// sha256 of the whole file when the platform has no generation count, shows a
+// same-tick rewrite that keeps ctime. A file at or below the cheap hash limit
+// carries its hash as well.
 use elastos_common::browser_vm_seed::{BrowserVmSeedIdentity, FileIdentity};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -307,15 +306,18 @@ fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, F
     paths
         .iter()
         .map(|path| {
-            let target = fs::metadata(path)?;
+            let listed = fs::symlink_metadata(path)?;
+            let target_is_file = if listed.file_type().is_symlink() {
+                fs::metadata(path)?.is_file()
+            } else {
+                listed.is_file()
+            };
             ensure!(
-                target.is_file(),
+                target_is_file,
                 "Browser image artifact must be a regular file"
             );
-            Ok((
-                FileIdentity::observe(path, false)?,
-                FileIdentity::observe(path, true)?,
-            ))
+            let (link, target) = FileIdentity::observe_both(path)?;
+            Ok((link, target))
         })
         .collect()
 }

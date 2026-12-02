@@ -19,16 +19,43 @@ pub struct FileIdentity {
     /// macOS filesystem generation count. `None` when the kernel does not
     /// report one, including other unix systems.
     generation: Option<u32>,
-    /// sha256 of a regular file at or below the cheap-hash limit, or of a
-    /// symlink's own text. `None` for a larger file.
+    /// sha256 of the whole regular file when no generation count is available,
+    /// or of a file at or below the cheap-hash limit, or of a symlink's own
+    /// text. `None` when a generation count covers a larger file.
     content_hash: Option<[u8; 32]>,
 }
 
 impl FileIdentity {
     /// Stat fields only. A verification cache uses [`Self::observe`], which
-    /// also records a content hash or the macOS generation count.
+    /// records a content hash or the macOS generation count.
     pub fn from_metadata(metadata: &fs::Metadata) -> Self {
         Self::from_parts(metadata, ContentRevision::metadata_only())
+    }
+
+    /// Link and target identities. A regular file is opened and hashed once;
+    /// the same identity is both ends. A symlink still records its own text
+    /// and, separately, the file it points at.
+    pub fn observe_both(path: &Path) -> io::Result<(Self, Self)> {
+        let listed = fs::symlink_metadata(path)?;
+        if listed.file_type().is_symlink() {
+            return Ok((Self::observe(path, false)?, Self::observe(path, true)?));
+        }
+        if !listed.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "identity requires a regular file",
+            ));
+        }
+        let identity = Self::observe(path, false)?;
+        let after = fs::symlink_metadata(path)?;
+        if !after.is_file()
+            || after.file_type().is_symlink()
+            || after.dev() != listed.dev()
+            || after.ino() != listed.ino()
+        {
+            return Err(changed());
+        }
+        Ok((identity.clone(), identity))
     }
 
     /// Identity of `path`. `follow` selects the target of a symlink; otherwise
@@ -105,17 +132,20 @@ pub struct BrowserVmSeedIdentity {
 
 impl BrowserVmSeedIdentity {
     pub fn read(path: &Path) -> io::Result<Self> {
-        let target = fs::metadata(path)?;
-        if !target.is_file() {
+        let listed = fs::symlink_metadata(path)?;
+        let target_is_file = if listed.file_type().is_symlink() {
+            fs::metadata(path)?.is_file()
+        } else {
+            listed.is_file()
+        };
+        if !target_is_file {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Browser rootfs seed must be a regular file",
             ));
         }
-        Ok(Self {
-            link: FileIdentity::observe(path, false)?,
-            target: FileIdentity::observe(path, true)?,
-        })
+        let (link, target) = FileIdentity::observe_both(path)?;
+        Ok(Self { link, target })
     }
 
     pub fn check(&self, path: &Path) -> Result<(), String> {
@@ -127,5 +157,74 @@ impl BrowserVmSeedIdentity {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn regular_file_link_and_target_are_one_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rootfs.ext4");
+        fs::write(&path, b"target-bytes").unwrap();
+        let read = BrowserVmSeedIdentity::read(&path).unwrap();
+        assert_eq!(read.link, read.target);
+        assert!(read.target.content_hash.is_some());
+    }
+
+    #[test]
+    fn symlink_keeps_link_text_separate_from_target_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("rootfs.ext4");
+        fs::write(&target, b"target-bytes").unwrap();
+        let link = dir.path().join("alias");
+        symlink(&target, &link).unwrap();
+        let read = BrowserVmSeedIdentity::read(&link).unwrap();
+        assert_ne!(read.link, read.target);
+        assert_eq!(read.target, FileIdentity::observe(&target, false).unwrap());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn large_regular_file_without_generation_changes_hash_on_rewrite() {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::io::Write;
+
+        use crate::content_revision::CHEAP_CONTENT_HASH_LIMIT;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rootfs.ext4");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(CHEAP_CONTENT_HASH_LIMIT + 1).unwrap();
+        file.write_all(&[0x11]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let before = BrowserVmSeedIdentity::read(&path).unwrap();
+        assert!(before.target.generation.is_none());
+        assert!(before.target.content_hash.is_some());
+        assert_eq!(before.link, before.target);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(&[0x22]).unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
+        let after = BrowserVmSeedIdentity::read(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            CHEAP_CONTENT_HASH_LIMIT + 1
+        );
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert_ne!(before.target.content_hash, after.target.content_hash);
     }
 }

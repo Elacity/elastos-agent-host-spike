@@ -51,9 +51,9 @@ impl Stamp {
         }
     }
 
-    /// Admission cache key for one staged file. Small files include a content
-    /// hash. macOS also includes the generation count. Other unix systems keep
-    /// ctime for a file above the cheap hash limit.
+    /// Admission cache key for one staged file. The key includes a hash of the
+    /// whole file when the platform has no generation count. macOS records the
+    /// generation count and hashes a file only up to the cheap limit.
     fn from_open_file(file: &File) -> std::io::Result<Self> {
         let before = file.metadata()?;
         let revision = ContentRevision::of_file(file)?;
@@ -987,6 +987,58 @@ mod tests {
             clear_clock(before),
             clear_clock(after),
             "a same-tick rewrite must still change the admitted model stamp"
+        );
+    }
+
+    /// This platform's `stat` has no generation count. A weight above 4 MiB
+    /// must still change the admission stamp after a same-size rewrite.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn admitted_model_stamp_sees_large_file_rewrite_without_a_generation_count() {
+        use std::fs::{self, FileTimes};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let stage_path = root.path().join("stage");
+        fs::create_dir(&stage_path).unwrap();
+        fs::set_permissions(&stage_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = Stage {
+            dir: File::open(&stage_path).unwrap(),
+            path: stage_path.clone(),
+        };
+        let mut created = stage.create_file("weights.gguf").unwrap();
+        let len = elastos_common::content_revision::CHEAP_CONTENT_HASH_LIMIT + 1;
+        created.set_len(len).unwrap();
+        created.write_all(&[0x11]).unwrap();
+        created.sync_all().unwrap();
+        drop(created);
+        let expected = crate::content::ContentObjectFile {
+            path: "weights.gguf".into(),
+            sha256: "unused".into(),
+            size: len,
+        };
+        let before = stage.file_stamp(&expected).unwrap();
+        assert!(before.generation.is_none());
+        assert!(before.content_hash.is_some());
+        let weights = stage_path.join("weights.gguf");
+        let modified = fs::metadata(&weights).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&weights).unwrap();
+        file.write_all(&[0x22]).unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&weights).unwrap().len(), len);
+        assert_eq!(
+            fs::metadata(&weights).unwrap().modified().unwrap(),
+            modified
+        );
+        let after = stage.file_stamp(&expected).unwrap();
+        assert_ne!(
+            clear_clock(before),
+            clear_clock(after),
+            "a weight above 4 MiB must change the stamp when no generation count exists"
         );
     }
 
