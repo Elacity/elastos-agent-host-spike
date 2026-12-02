@@ -10671,21 +10671,105 @@ fn main() {
         planted
     }
 
-    // Blocking file work uses host time. Keep the paused Tokio clock fixed while
-    // waiting for its real signal, so an idle executor cannot spend the retry budget.
+    /// `Spin` keeps polling so a paused clock cannot jump while file work runs.
+    /// `Park` leaves the task parked so the next product sleep is the only timer.
+    enum SignalWait {
+        Spin,
+        Park,
+    }
+
+    /// Wakes `on_timeout` on the wall clock, and returns early when dropped.
+    /// A paused runtime that is not polled does not check its own deadline.
+    struct WallState {
+        cancel: bool,
+    }
+
+    struct WallThread {
+        pair: std::sync::Arc<(Mutex<WallState>, std::sync::Condvar)>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WallThread {
+        fn spawn(limit: Duration, on_timeout: impl FnOnce() + Send + 'static) -> Self {
+            let pair = std::sync::Arc::new((
+                Mutex::new(WallState { cancel: false }),
+                std::sync::Condvar::new(),
+            ));
+            let pair_thread = std::sync::Arc::clone(&pair);
+            let thread = std::thread::spawn(move || {
+                let (lock, cvar) = &*pair_thread;
+                let guard = lock.lock().unwrap();
+                let (guard, status) = cvar
+                    .wait_timeout_while(guard, limit, |state| !state.cancel)
+                    .unwrap();
+                let timed_out = status.timed_out();
+                let cancelled = guard.cancel;
+                drop(guard);
+                if timed_out && !cancelled {
+                    on_timeout();
+                }
+            });
+            Self {
+                pair,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for WallThread {
+        fn drop(&mut self) {
+            {
+                let mut guard = self.pair.0.lock().unwrap();
+                guard.cancel = true;
+                self.pair.1.notify_one();
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// After `grace` of wall time, move the paused clock by `jump`.
+    /// Dropping the handle before `grace` leaves the clock where it is.
+    fn advance_paused_clock_after(grace: Duration, jump: Duration) -> WallThread {
+        let handle = tokio::runtime::Handle::current();
+        WallThread::spawn(grace, move || {
+            handle.spawn(async move {
+                tokio::time::advance(jump).await;
+            });
+        })
+    }
+
+    // Blocking file work uses host time. `Spin` keeps the paused clock fixed.
+    // `Park` lets the product sleep be the next timer. The wall thread polls
+    // again after `limit` when the signal stored no waker, so the wait cannot hang.
     async fn localhost_check_signal<T>(
         limit: Duration,
+        wait: SignalWait,
         signal: impl std::future::Future<Output = T>,
     ) -> T {
         let mut signal = std::pin::pin!(signal);
         let deadline = Instant::now() + limit;
+        let slot = std::sync::Arc::new(Mutex::new(None::<std::task::Waker>));
+        let slot_for_bound = std::sync::Arc::clone(&slot);
+        let _bound = WallThread::spawn(limit, move || {
+            if let Some(waker) = slot_for_bound.lock().unwrap().take() {
+                waker.wake();
+            }
+        });
         std::future::poll_fn(|cx| {
             assert!(
                 Instant::now() < deadline,
                 "localhost check signal timed out"
             );
+            {
+                let mut guard = slot.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(cx.waker().clone());
+                }
+            }
             let result = std::future::Future::poll(signal.as_mut(), cx);
-            if result.is_pending() {
+            if result.is_pending() && matches!(wait, SignalWait::Spin) {
                 cx.waker().wake_by_ref();
             }
             result
@@ -10705,10 +10789,16 @@ fn main() {
         });
         let mut release = Some(release);
         let mut observed_pending = false;
-        // Inject a pending observation while the file worker is held. Its next
-        // poll releases the worker; only real worker completion can finish it.
+        let started = tokio::time::Instant::now();
+        // The first poll sees the worker held and stores no waker. A later poll
+        // releases it only while the paused clock is still fixed. A moved clock
+        // leaves the worker on recv.
         let completion = std::future::poll_fn(|cx| {
             if !std::mem::replace(&mut observed_pending, true) {
+                assert!(!path.exists());
+                return std::task::Poll::Pending;
+            }
+            if started.elapsed() != Duration::ZERO {
                 assert!(!path.exists());
                 return std::task::Poll::Pending;
             }
@@ -10718,16 +10808,22 @@ fn main() {
             }
             std::future::Future::poll(std::pin::Pin::new(&mut worker), cx)
         });
-        let started = tokio::time::Instant::now();
-        // Without the signal wait's clock control, Tokio skips to this deadline
-        // while the worker is held, and the regression fails with Elapsed.
-        localhost_check_signal(
-            Duration::from_secs(30),
-            tokio::time::timeout(LOCALHOST_UPDATE_TICK * 5, completion),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        // spawn_blocking inhibits paused-time auto-advance on Tokio 1.53.1, and
+        // the future above stores no waker while the worker is held. Without
+        // the busy wake the runtime parks. This helper then moves the paused
+        // clock to the five-tick timeout. The file is still absent and the wait
+        // returns Elapsed.
+        let outcome = {
+            let _nudge =
+                advance_paused_clock_after(Duration::from_secs(2), LOCALHOST_UPDATE_TICK * 5);
+            localhost_check_signal(
+                Duration::from_secs(30),
+                SignalWait::Spin,
+                tokio::time::timeout(LOCALHOST_UPDATE_TICK * 5, completion),
+            )
+            .await
+        };
+        outcome.unwrap().unwrap();
         assert_eq!(fs::read(path).unwrap(), b"finished");
         assert_eq!(started.elapsed(), Duration::ZERO);
     }
@@ -10770,7 +10866,12 @@ fn main() {
             assert_eq!(serde_json::to_value(body.0).unwrap()["status"], "ok");
             let mut check = LOCALHOST_CHECK_TASK.with(|slot| slot.borrow_mut().take().unwrap());
             assert_eq!(
-                localhost_check_signal(Duration::from_secs(10), check.waiting.recv()).await,
+                localhost_check_signal(
+                    Duration::from_secs(10),
+                    SignalWait::Spin,
+                    check.waiting.recv()
+                )
+                .await,
                 Some(())
             );
             assert_eq!(
@@ -10796,8 +10897,11 @@ fn main() {
             }
             let finished = tokio::time::Instant::now();
             let deadline = finished + Duration::from_secs(30);
-            tokio::time::advance(LOCALHOST_UPDATE_TICK).await;
-            localhost_check_signal(Duration::from_secs(30), check.task)
+            // Park until the retry sleep is due. That sleep is the next timer,
+            // so the paused clock moves one tick and the task then finishes.
+            // Removing the sleep finishes the task with the clock still fixed,
+            // and the equality below fails for this row.
+            localhost_check_signal(Duration::from_secs(30), SignalWait::Park, check.task)
                 .await
                 .unwrap();
             assert!(
