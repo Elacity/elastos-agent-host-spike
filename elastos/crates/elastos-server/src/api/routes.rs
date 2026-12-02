@@ -10715,6 +10715,60 @@ pub(crate) mod tests {
     }
 }
 
+/// A resident launch carries only a canonical CID; the signed grant owns identity.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentLaunchRequest {
+    cid: String,
+}
+
+pub async fn resident_launch(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(audit_log): Extension<Arc<AuditLog>>,
+    Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    headers: HeaderMap,
+    Json(req): Json<ResidentLaunchRequest>,
+) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
+    let data_dir = data_dir.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no data folder for launches".to_string(),
+    ))?;
+    let principal =
+        super::gateway::require_internal_shell_resident_principal(&data_dir, &headers, &req.cid)
+            .map_err(|err| (StatusCode::FORBIDDEN, err.to_string()))?;
+    let owner = principal.principal_str().to_string();
+    let (handle, accepted) = runtime
+        .start_resident_by_bundle(&data_dir, &req.cid, Some(principal))
+        .await
+        .map_err(|err| match err {
+            crate::bundle_admission::BundleRefusal::ResidentNameReserved => {
+                (StatusCode::FORBIDDEN, "resident_name_reserved".into())
+            }
+            crate::bundle_admission::BundleRefusal::CidMismatch { .. } => {
+                (StatusCode::BAD_REQUEST, "cid_mismatch".into())
+            }
+            err => (StatusCode::BAD_REQUEST, format!("{}: {err}", err.code())),
+        })?;
+    audit_log.emit(AuditEvent::CapsuleLaunch {
+        timestamp: SecureTimestamp::now(),
+        capsule_id: handle.id.0.clone(),
+        capsule_name: handle.manifest.name.clone(),
+        cid: Some(req.cid),
+        trust_level: TrustLevel::Untrusted,
+        signer_did: Some(accepted.signer_did),
+        agent_id: None,
+        owner: Some(owner),
+        launch_id: None,
+        session_id: Some(handle.id.0.clone()),
+    });
+    Ok(Json(LaunchResponse {
+        id: handle.id.0.clone(),
+        name: handle.manifest.name,
+        status: crate::runtime::CAPSULE_STARTING.into(),
+        session_id: handle.id.0,
+    }))
+}
+
 /// `POST /api/launch/open` (shell only), `{cid}`: start the content at `cid`
 /// for the person whose Home launch grant the shell carries, and keep its launch
 /// for the page it pins (`page_launch.rs`). Answers the launch's id and the

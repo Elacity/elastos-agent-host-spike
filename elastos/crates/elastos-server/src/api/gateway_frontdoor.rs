@@ -211,7 +211,13 @@ pub(super) async fn gateway_admission(
     let path = request.uri().path();
     let method = request.method();
     let refused = || {
-        let reason = if matches!(path, "/api/apps/home/launch" | "/api/home/launch/content") {
+        let reason = if matches!(
+            path,
+            "/api/apps/home/launch"
+                | "/api/home/launch/content"
+                | "/api/apps/home/launch/open"
+                | "/api/apps/home/launch/resident"
+        ) {
             "home_page_only"
         } else {
             "Gateway request requires an admitted host and caller"
@@ -269,7 +275,14 @@ pub(super) async fn gateway_admission(
     }
     let read = method == Method::GET || method == Method::HEAD;
     if path.starts_with("/api/apps/home/")
-        && path != "/api/apps/home/launch"
+        // Launch routes admit Home-page or exported CLI grants below. The
+        // wallet gate owns the other Home app routes.
+        && !matches!(
+            path,
+            "/api/apps/home/launch"
+                | "/api/apps/home/launch/open"
+                | "/api/apps/home/launch/resident"
+        )
         && gateway_home_system::require_home_active_shell_wallet_authority(&state.data_dir, headers)
             .is_err()
     {
@@ -306,7 +319,15 @@ pub(super) async fn gateway_admission(
     if !public && !sign_in && !ticket && !runtime_session && !cli_mint_request {
         match gateway_home_token::require_gateway_launch_for(&state.data_dir, headers, path) {
             Ok(()) => {}
-            Err(err) if matches!(path, "/api/apps/home/launch" | "/api/home/launch/content") => {
+            Err(err)
+                if matches!(
+                    path,
+                    "/api/apps/home/launch"
+                        | "/api/home/launch/content"
+                        | "/api/apps/home/launch/open"
+                        | "/api/apps/home/launch/resident"
+                ) =>
+            {
                 let reason = err.to_string();
                 return match reason.as_str() {
                     "home_cli_launch_grant_mismatch" => {
@@ -364,4 +385,21 @@ pub(super) async fn gateway_admission(
         );
     }
     response
+}
+
+/// Home-page provenance or an exported CLI grant, followed by human owner authority.
+pub(in crate::api) fn home_resident_owner_context(
+    data_dir: &FsPath,
+    headers: &HeaderMap,
+) -> anyhow::Result<HomeLaunchTokenContext> {
+    let context = gateway_home_token::require_home_page_or_cli_launch_context(data_dir, headers)?;
+    if headers.contains_key("origin")
+        || headers.contains_key("referer")
+        || headers.contains_key("sec-fetch-site")
+    {
+        gateway_home_cli_mint::home_admin_context(data_dir, headers)?;
+    } else {
+        gateway_home_token::require_resident_owner(data_dir, &context)?;
+    }
+    Ok(context)
 }

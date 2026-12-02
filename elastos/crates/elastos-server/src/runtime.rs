@@ -280,6 +280,27 @@ pub(crate) fn shared_home_bundle_and_trust_dir(data_dir: &Path) -> PathBuf {
     crate::api::gateway::home_launch_auth_data_dir(data_dir)
 }
 
+fn reserved_resident_name(name: &str) -> bool {
+    name.starts_with("home")
+        || name.starts_with("wallet")
+        || matches!(
+            name,
+            "system"
+                | "inbox"
+                | "shell"
+                | "people"
+                | "library"
+                | "documents"
+                | "browser"
+                | "marketplace"
+                | "services"
+                | "chat-room"
+                | "assistant"
+                | "archive-manager"
+                | "gba-emulator"
+        )
+}
+
 fn read_trusted_publishers_bounded(
     trust_dir: &Path,
 ) -> Vec<elastos_runtime::bootstrap::TrustedPublisher> {
@@ -4882,7 +4903,8 @@ impl Runtime {
     ///
     /// Admits only a signed `BundleKind::Program` declaring
     /// `elastos:bus@2.0.0`, checks its full pinned closure under one reading of
-    /// trust and the shared walk budget, loads it unsealed so `ui::present`
+    /// trust and the shared walk budget, refuses names reserved by the Home's
+    /// first-party and installed components, and loads it unsealed so `ui::present`
     /// works while `hold_launch_context` enforces `manifest.asks`, and runs it
     /// detached.
     pub async fn start_resident_by_bundle(
@@ -4926,6 +4948,18 @@ impl Runtime {
         } = self
             .admit_bundle_closure(data_dir, cid, budget, false, after_walk)
             .await?;
+        // Judge the same admitted manifest that will be loaded, after the
+        // closure has spent its one shared walk budget and passed trust.
+        let shared_dir = shared_home_bundle_and_trust_dir(data_dir);
+        let installed =
+            crate::api::capsule_inventory::installed_external_component_names(&shared_dir)
+                .ok_or_else(|| {
+                    BundleRefusal::StartFailed("installed component inventory unavailable".into())
+                })?;
+        let name = &starts.manifest().name;
+        if reserved_resident_name(name) || installed.contains(name) {
+            return Err(BundleRefusal::ResidentNameReserved);
+        }
         let bus_contract = starts.bus_contract();
         if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
             return Err(BundleRefusal::NotAComponent(format!(
