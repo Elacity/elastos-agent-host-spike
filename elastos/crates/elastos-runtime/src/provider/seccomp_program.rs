@@ -20,7 +20,7 @@ const NUMBERS: &str = concat!(
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
     "renameat:-:38 renameat2:316:276 rmdir:84:- rseq:334:293 rt_sigaction:13:134 socketpair:53:199 statx:332:291 ",
     "sysinfo:99:179 uname:63:160 unlink:87:- unlinkat:263:35 write:1:64 writev:20:66 ",
-    "clone:56:220 clone3:435:435 prctl:157:167 getcwd:79:17 sigaltstack:131:132 ",
+    "clone:56:220 clone3:435:435 prctl:157:167 getcwd:79:17 sigaltstack:131:132 rt_sigreturn:15:139 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
     "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
@@ -117,7 +117,17 @@ pub(super) fn program(
 // The flag mask covers glibc threads and musl threads with CLONE_DETACHED.
 fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     let nr = |name| number(name, arch).expect("worker syscall number");
-    let mut code = vec![jump(0x15, nr("clone3"), 0, 1), stmt(6, 0x0005_0026)];
+    // Wasmtime 48.0.9 unix/signals.rs:184-192 returns from its handler after
+    // changing ucontext to the trap continuation (:348). Linux rt_sigreturn
+    // restores registers, signal mask and alternate stack from that frame.
+    // It has no syscall arguments on either supported architecture; argument
+    // registers hold arbitrary interrupted values. BPF cannot inspect the frame.
+    let mut code = vec![
+        jump(0x15, nr("rt_sigreturn"), 0, 1),
+        stmt(6, ALLOW),
+        jump(0x15, nr("clone3"), 0, 1),
+        stmt(6, 0x0005_0026),
+    ];
     code.extend([
         jump(0x15, nr("clone"), 0, 9),
         stmt(0x20, 20),
@@ -532,6 +542,36 @@ mod tests {
                 AuditArch::Aarch64 => &[117, 270], // ptrace, process_vm_readv
             };
             for nr in forbidden { assert_eq!(interpret(&code, *nr, [0; 6], audit), DENY); }
+        }
+    }
+
+    #[test]
+    fn worker_trap_signal_return_is_argumentless_and_worker_only() {
+        use super::super::rights::admit_runtime_grant;
+        // Linux rt_sigreturn reads the saved signal frame from SP, not the
+        // syscall argument registers. Wasmtime 48.0.9 unix/signals.rs changes
+        // that frame to its trap continuation before returning normally.
+        for (arch, audit, nr) in [(AuditArch::X86_64, 0xc000_003e, 15), (AuditArch::Aarch64, 0xc000_00b7, 139)] {
+            let code = program(RuntimeProviderId::Worker, &admit_runtime_grant(RuntimeProviderId::Worker), arch);
+            for args in [[0; 6], [u64::MAX; 6], [1 << 32; 6], [1, 2, 3, 4, 5, 6]] {
+                let action = interpret(&code, nr, args, audit);
+                assert_eq!(action, ALLOW, "{arch:?} rt_sigreturn syscall {nr}, registers {args:?}, seccomp action {action:#x}");
+                assert_eq!(number("rt_sigreturn", arch), Some(nr));
+                assert_eq!(interpret(&code, nr, args, 0), DENY, "foreign audit architecture");
+                assert_eq!(interpret(&code, nr | 0x4000_0000, args, audit), DENY, "foreign syscall ABI");
+                for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model, RuntimeProviderId::Localhost, RuntimeProviderId::Object, RuntimeProviderId::Chain] {
+                    let other = program(provider, &admit_runtime_grant(provider), arch);
+                    assert_eq!(interpret(&other, nr, args, audit), DENY, "{provider:?} {arch:?} rt_sigreturn");
+                }
+            }
+            // Re-raise and guard-page calls are absent from this recovery path.
+            let refused = match arch {
+                AuditArch::X86_64 => [234, 186, 28], // tgkill, gettid, madvise
+                AuditArch::Aarch64 => [131, 178, 233],
+            };
+            for nr in refused {
+                assert_eq!(interpret(&code, nr, [0; 6], audit), DENY, "{arch:?} syscall {nr}");
+            }
         }
     }
 
