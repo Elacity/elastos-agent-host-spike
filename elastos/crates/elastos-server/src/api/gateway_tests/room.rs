@@ -3240,6 +3240,10 @@ async fn test_chat_room_configured_send_asks_a_fast_sender_to_slow_down() {
             ))
             .unwrap()
     };
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(
+        dir.path(),
+        crate::auth::now_ts(),
+    );
     for index in 0..crate::collaboration_rate_limit::COMMUNITY_SENDS_PER_WINDOW {
         let response = app.clone().oneshot(send(index)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
