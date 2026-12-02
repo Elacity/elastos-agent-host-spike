@@ -20,6 +20,7 @@ members = [
     "crates/elastos-model-contract",
     "crates/elastos-wallet-contract",
     "crates/elastos-runtime",
+    "crates/elastos-provider-fence",
     "crates/elastos-server",
     "crates/elastos-guest",
     "capsules/shell",
