@@ -1,5 +1,6 @@
 //! Home's grant book. The signed token stays here. The worker sees an opaque handle.
 
+mod complete;
 mod pause;
 
 use std::collections::{HashMap, HashSet};
