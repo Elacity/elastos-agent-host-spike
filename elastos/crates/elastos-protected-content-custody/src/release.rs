@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signer as _, SigningKey};
-use hpke::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
+use rand09::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
 #[cfg(test)]
 use rand09::{rngs::StdRng, SeedableRng as _};
 

@@ -76,6 +76,28 @@ impl LibraryObjectStore for ExplicitStore {
     fn protection_key_id(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
+
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+        data_key_id: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let access = authority.content_access(None)?;
+        ObjectStore {
+            data_dir,
+            path,
+            expected: PrincipalRootObjectExpectation {
+                principal_id: access.authority().principal_id(),
+                localhost_root: access.authority().root(),
+                object_uri: uri,
+                data_key_id,
+            },
+        }
+        .content_bound()
+    }
 }
 
 /// Refuses the target guard and all content, so only a path that runs
@@ -119,6 +141,17 @@ impl LibraryObjectStore for GuardRefusingStore {
 
     fn protection_key_id(&self, _: &Path, _: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
         bail!("protection was read")
+    }
+
+    fn content_bound(
+        &self,
+        _: &Path,
+        _: &ObjectAuthorityV1,
+        _: &str,
+        _: &Path,
+        _: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        bail!("content was measured")
     }
 }
 
@@ -525,7 +558,7 @@ fn row_d_envelope_store_serves_stored_unprotected_with_auth_unreadable() {
     assert_eq!(std::fs::read(&created_path).unwrap(), b"new");
     assert_eq!(
         crate::object_store::EnvelopeLibraryStore
-            .content_bound(dir.path(), &context.authority, &uri, &path)
+            .content_bound(dir.path(), &context.authority, &uri, &path, None)
             .unwrap(),
         3
     );
@@ -579,7 +612,7 @@ fn content_errors(
             .write(data_dir, &context.authority, uri, path, b"changed", false)
             .unwrap_err(),
         store
-            .content_bound(data_dir, &context.authority, uri, path)
+            .content_bound(data_dir, &context.authority, uri, path, None)
             .map(|_| ())
             .unwrap_err(),
     ]
@@ -1171,4 +1204,379 @@ async fn row_4a1_r9_store_mutation_guard_refuses_before_any_coordinator_change()
     }
     assert_eq!(snapshot(co.path()), before);
     assert!(co.content.requests.lock().unwrap().is_empty());
+}
+
+const ARCHIVE_ROOT: &str = "localhost://Users/stored-archive-root";
+
+/// A stored principal whose stored root is not the ID-derived one, and a
+/// supplied context on it. Auth stays readable until the row makes it not.
+fn archive_fixture() -> (tempfile::TempDir, LibraryContext<'static>) {
+    let dir = tempfile::tempdir().unwrap();
+    r4_fixture::store(dir.path(), PrincipalKind::Human);
+    r4_fixture::set_kind(
+        dir.path(),
+        r4_fixture::ID,
+        PrincipalKind::Human,
+        ARCHIVE_ROOT,
+    );
+    let admitted = LibraryContext::existing(dir.path(), r4_fixture::ID).unwrap();
+    assert_eq!(admitted.root(), ARCHIVE_ROOT);
+    (dir, supplied(r4_fixture::ID, ARCHIVE_ROOT))
+}
+
+fn try_run(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    mut request: Value,
+) -> anyhow::Result<Value> {
+    request["principal_id"] = json!(context.principal_id());
+    handle_library_request_in_context(data_dir, context, serde_json::from_value(request).unwrap())
+}
+
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        writer
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+/// Every file an archive holds, by its path in the archive.
+fn archive_files(
+    bytes: &[u8],
+    format: LibraryArchiveFormat,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    if format == LibraryArchiveFormat::TarGz {
+        let mut archive = tar::Archive::new(GzDecoder::new(bytes));
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.header().entry_type().is_file() {
+                let path = entry.path().unwrap().to_string_lossy().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                files.insert(path, data);
+            }
+        }
+        return files;
+    }
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).unwrap();
+        if file.is_file() {
+            let name = file.name().unwrap().into_owned();
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).unwrap();
+            files.insert(name, data);
+        }
+    }
+    files
+}
+
+fn files(entries: &[(&str, &[u8])]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    entries
+        .iter()
+        .map(|(name, bytes)| (name.to_string(), bytes.to_vec()))
+        .collect()
+}
+
+/// A file whose length is over one archive entry's limit, without its bytes.
+fn seed_oversized(data_dir: &Path, uri: &str) {
+    let path = seed(data_dir, uri, b"");
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(MAX_ARCHIVE_ENTRY_BYTES + 1)
+        .unwrap();
+}
+
+const DOWNLOAD_TOO_LARGE: &str = "Too large to download at once (limit 1 GB, and no file over \
+     100 MB). Choose fewer or smaller items.";
+const COMPRESS_TOO_LARGE: &str =
+    "Too large to compress at once (limit 100 MB). Choose fewer or smaller items.";
+
+fn last_event_op(data_dir: &Path, context: &LibraryContext<'_>) -> String {
+    let events = read_library_events_with_root_in_context(data_dir, context).unwrap();
+    events.last().unwrap().op.clone()
+}
+
+/// Serves like `ExplicitStore` but refuses every content write.
+struct WriteRefusingStore;
+
+impl LibraryObjectStore for WriteRefusingStore {
+    fn guard_target(&self, data_dir: &Path, authority: &ObjectAuthorityV1) -> anyhow::Result<()> {
+        ExplicitStore.guard_target(data_dir, authority)
+    }
+
+    fn guard_mutation(&self, authority: &ObjectAuthorityV1) -> anyhow::Result<()> {
+        ExplicitStore.guard_mutation(authority)
+    }
+
+    fn read_file(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        ExplicitStore.read_file(d, a, uri, p)
+    }
+
+    fn read(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+    ) -> anyhow::Result<Vec<u8>> {
+        ExplicitStore.read(d, a, uri, p)
+    }
+
+    fn write(
+        &self,
+        _: &Path,
+        _: &ObjectAuthorityV1,
+        _: &str,
+        _: &Path,
+        _: &[u8],
+        _: bool,
+    ) -> anyhow::Result<()> {
+        bail!("the store refused the write")
+    }
+
+    fn protection_key_id(&self, d: &Path, a: &ObjectAuthorityV1) -> anyhow::Result<Option<String>> {
+        ExplicitStore.protection_key_id(d, a)
+    }
+
+    fn content_bound(
+        &self,
+        d: &Path,
+        a: &ObjectAuthorityV1,
+        uri: &str,
+        p: &Path,
+        key: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        ExplicitStore.content_bound(d, a, uri, p, key)
+    }
+}
+
+#[test]
+fn row_4a2_r10_folder_download_archives_under_the_admitted_root_without_auth() {
+    let (dir, context) = archive_fixture();
+    let folder = format!("{}/Documents/Trip", context.root());
+    seed(dir.path(), &format!("{folder}/a.txt"), b"alpha");
+    seed(dir.path(), &format!("{folder}/inner/b.txt"), b"beta");
+    let auth = make_auth_unreadable(dir.path());
+    for format in [LibraryArchiveFormat::TarGz, LibraryArchiveFormat::Zip] {
+        let (object, filename, bytes) =
+            library_download_object_in_context(dir.path(), &context, &folder, format).unwrap();
+        assert_eq!(filename, format!("Trip.{}", format.extension()));
+        assert_eq!(
+            (object.mime.as_str(), object.size),
+            (format.mime(), bytes.len() as u64)
+        );
+        let expected = files(&[("Trip/a.txt", b"alpha"), ("Trip/inner/b.txt", b"beta")]);
+        assert_eq!(archive_files(&bytes, format), expected, "{format:?}");
+    }
+    seed_oversized(dir.path(), &format!("{folder}/inner/big.bin"));
+    for format in [LibraryArchiveFormat::TarGz, LibraryArchiveFormat::Zip] {
+        let refused =
+            library_download_object_in_context(dir.path(), &context, &folder, format).unwrap_err();
+        assert!(refused.downcast_ref::<LibraryArchiveTooLarge>().is_some());
+        assert_eq!(refused.to_string(), DOWNLOAD_TOO_LARGE);
+    }
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn row_4a2_r11_selection_download_archives_under_the_admitted_root_without_auth() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    seed(dir.path(), &format!("{documents}/a.txt"), b"alpha");
+    seed(dir.path(), &format!("{documents}/Trip/b.txt"), b"beta");
+    let uris = vec![format!("{documents}/a.txt"), format!("{documents}/Trip")];
+    let auth = make_auth_unreadable(dir.path());
+    let (filename, bytes) =
+        archive_library_selection(dir.path(), &context, &uris, LibraryArchiveFormat::Zip).unwrap();
+    assert_eq!(filename, "Documents Selection.zip");
+    let expected = files(&[("a.txt", b"alpha"), ("Trip/b.txt", b"beta")]);
+    assert_eq!(archive_files(&bytes, LibraryArchiveFormat::Zip), expected);
+    seed_oversized(dir.path(), &format!("{documents}/Trip/big.bin"));
+    let refused = archive_library_selection(dir.path(), &context, &uris, LibraryArchiveFormat::Zip)
+        .unwrap_err();
+    assert_eq!(refused.to_string(), DOWNLOAD_TOO_LARGE);
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn row_4a2_r12_archive_entries_and_preview_read_through_the_store_without_auth() {
+    let (dir, context) = archive_fixture();
+    let uri = format!("{}/Documents/Pack.zip", context.root());
+    let big = vec![b'x'; MAX_ARCHIVE_PREVIEW_BYTES + 1];
+    let bytes = zip_of(&[("notes/a.txt", b"alpha"), ("big.txt", &big)]);
+    seed(dir.path(), &uri, &bytes);
+    let auth = make_auth_unreadable(dir.path());
+    let object = library_object_in_context(dir.path(), &context, &uri).unwrap();
+    let entries = run(
+        dir.path(),
+        &context,
+        json!({"op":"archive_entries", "uri":uri}),
+    );
+    let pure = archive_entries_for_object(object.clone(), &uri, "Pack.zip", bytes.clone());
+    assert_eq!(entries, pure.unwrap());
+    assert!(!entries["entries"].as_array().unwrap().is_empty());
+    for (entry, truncated) in [("notes/a.txt", false), ("big.txt", true)] {
+        let request = json!({"op":"archive_preview_entry", "uri":uri, "entry":entry});
+        let preview = run(dir.path(), &context, request);
+        let pure = archive_preview_entry_for_object(
+            dir.path(),
+            object.clone(),
+            &uri,
+            "Pack.zip",
+            bytes.clone(),
+            entry,
+        );
+        assert_eq!(preview, pure.unwrap());
+        assert_eq!(preview["preview"]["truncated"], truncated, "{entry}");
+        assert_eq!(preview["entry"]["safety"]["status"], "safe");
+    }
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn row_4a2_r13_extract_archive_writes_through_the_store_without_auth() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let uri = format!("{documents}/Pack.zip");
+    seed(
+        dir.path(),
+        &uri,
+        &zip_of(&[("notes/a.txt", b"alpha"), ("b.txt", b"beta")]),
+    );
+    let hostile = format!("{documents}/Hostile.zip");
+    seed(dir.path(), &hostile, &zip_of(&[("../evil.txt", b"evil")]));
+    let auth = make_auth_unreadable(dir.path());
+    let extracted = run(
+        dir.path(),
+        &context,
+        json!({"op":"extract_archive", "uri":uri}),
+    );
+    let folder = format!("{documents}/Pack");
+    assert_eq!(
+        (&extracted["object"]["uri"], &extracted["source_uri"]),
+        (&json!(folder), &json!(uri))
+    );
+    for (name, bytes) in [("notes/a.txt", &b"alpha"[..]), ("b.txt", b"beta")] {
+        let path = rooted_localhost_fs_path(dir.path(), &format!("{folder}/{name}")).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes, "{name}");
+    }
+    assert_eq!(last_event_op(dir.path(), &context), "extract_archive");
+    let before = snapshot(dir.path());
+    let refused = try_run(
+        dir.path(),
+        &context,
+        json!({"op":"extract_archive", "uri":hostile}),
+    );
+    assert!(refused.is_err());
+    assert_eq!(snapshot(dir.path()), before, "a refused archive wrote");
+    let destination = rooted_localhost_fs_path(dir.path(), &format!("{documents}/Hostile"));
+    assert!(!destination.unwrap().exists());
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn row_4a2_r14_extract_selected_entries_writes_only_through_the_store() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    let uri = format!("{documents}/Pack.zip");
+    seed(
+        dir.path(),
+        &uri,
+        &zip_of(&[("notes/a.txt", b"alpha"), ("b.txt", b"beta")]),
+    );
+    let out = format!("{documents}/Out");
+    let extract = |policy: &str| {
+        json!({"op":"archive_extract_entries", "uri":uri, "destination_uri":out,
+               "entries":["b.txt"], "conflict_policy":policy})
+    };
+    let landed = rooted_localhost_fs_path(dir.path(), &format!("{out}/b.txt")).unwrap();
+    // Auth is readable here: only the store decides whether bytes land.
+    let refusing = LibraryContext {
+        authority: supplied(r4_fixture::ID, ARCHIVE_ROOT).authority,
+        store: &WriteRefusingStore,
+    };
+    let refused = try_run(dir.path(), &refusing, extract("keep_both")).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("the store refused the write"),
+        "{refused:#}"
+    );
+    assert!(!landed.exists(), "a file bypassed the store");
+    let auth = make_auth_unreadable(dir.path());
+    let first = run(dir.path(), &context, extract("keep_both"));
+    assert_eq!(first["written"][0]["uri"], format!("{out}/b.txt"));
+    assert_eq!(first["receipt"]["progress"]["written_entries"], 1);
+    assert_eq!(std::fs::read(&landed).unwrap(), b"beta");
+    let both = run(dir.path(), &context, extract("keep_both"));
+    let kept = both["written"][0]["uri"].as_str().unwrap();
+    assert!(kept.starts_with(&format!("{out}/b (")), "{kept}");
+    std::fs::write(&landed, b"older").unwrap();
+    let replaced = run(dir.path(), &context, extract("replace"));
+    assert_eq!(replaced["written"][0]["uri"], format!("{out}/b.txt"));
+    assert_eq!(std::fs::read(&landed).unwrap(), b"beta");
+    let skipped = run(dir.path(), &context, extract("skip"));
+    assert_eq!(skipped["skipped"][0]["reason"], "conflict_skipped");
+    assert_eq!(skipped["receipt"]["progress"]["written_entries"], 0);
+    assert_eq!(
+        last_event_op(dir.path(), &context),
+        "archive_extract_entries"
+    );
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
+}
+
+#[test]
+fn row_4a2_r15_compress_writes_under_the_admitted_root_without_auth() {
+    let (dir, context) = archive_fixture();
+    let documents = format!("{}/Documents", context.root());
+    seed(dir.path(), &format!("{documents}/a.txt"), b"alpha");
+    seed(dir.path(), &format!("{documents}/Trip/b.txt"), b"beta");
+    let auth = make_auth_unreadable(dir.path());
+    let zipped = |uri: &str| {
+        let path = rooted_localhost_fs_path(dir.path(), uri).unwrap();
+        archive_files(&std::fs::read(path).unwrap(), LibraryArchiveFormat::Zip)
+    };
+    let trip = format!("{documents}/Trip");
+    let single = run(
+        dir.path(),
+        &context,
+        json!({"op":"compress_archive", "uri":trip}),
+    );
+    assert_eq!(single["object"]["uri"], format!("{documents}/Trip.zip"));
+    assert_eq!(
+        zipped(&format!("{documents}/Trip.zip")),
+        files(&[("Trip/b.txt", b"beta")])
+    );
+    assert_eq!(last_event_op(dir.path(), &context), "compress_archive");
+    let uris = json!([format!("{documents}/a.txt"), trip]);
+    let selection = run(
+        dir.path(),
+        &context,
+        json!({"op":"compress_archive", "uris":uris}),
+    );
+    let selection_uri = format!("{documents}/Documents Selection.zip");
+    assert_eq!(selection["object"]["uri"], selection_uri);
+    let expected = files(&[("a.txt", b"alpha"), ("Trip/b.txt", b"beta")]);
+    assert_eq!(zipped(&selection_uri), expected);
+    seed_oversized(dir.path(), &format!("{trip}/big.bin"));
+    for request in [
+        json!({"op":"compress_archive", "uri":trip}),
+        json!({"op":"compress_archive", "uris":uris}),
+    ] {
+        let refused = try_run(dir.path(), &context, request).unwrap_err();
+        assert_eq!(refused.to_string(), COMPRESS_TOO_LARGE);
+    }
+    assert_eq!(std::fs::read(auth).unwrap(), b"Auth unavailable to Library");
 }
