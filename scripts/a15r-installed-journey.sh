@@ -121,6 +121,13 @@ echo "building did-provider and shell"
 "$ROOT/scripts/build-component-capsule.sh" "$ROOT/examples/agent-host" \
   >"$OUT/cargo-agent-host.log" 2>&1 || fail release_signed "agent-host component build failed; see $OUT/cargo-agent-host.log"
 
+MODEL_ARGS=()
+if [[ -n "${ELASTOS_A4R_MODEL_URL:-}" ]]; then
+  cargo build --locked --manifest-path "$ROOT/capsules/model-provider/Cargo.toml" --release --bin model-provider \
+    >"$OUT/cargo-model-provider.log" 2>&1 || fail release_signed "model-provider build failed"
+  MODEL_ARGS=(--model-provider "$CARGO_TARGET_DIR/release/model-provider")
+fi
+
 RUNTIME="$CARGO_TARGET_DIR/release/elastos"
 PROVIDER="$CARGO_TARGET_DIR/release/localhost-provider"
 DID="$CARGO_TARGET_DIR/release/did-provider"
@@ -133,6 +140,7 @@ python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --data "$DATA" \
   --runtime "$RUNTIME" \
   --provider "$PROVIDER" \
+  "${MODEL_ARGS[@]}" \
   --did "$DID" \
   --shell "$SHELL_BIN" \
   --wasm "$WASM" \

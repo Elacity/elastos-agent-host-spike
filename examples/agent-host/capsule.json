@@ -2,7 +2,7 @@
   "schema": "elastos.capsule/v1",
   "name": "agent-host",
   "version": "0.1.0",
-  "description": "Agent Host journal and document plan guest. It asks for write and read on its own task journal, write on the exact Runtime plan submit resource, read on the model offers list, execute on the model run create resource, and read on model runs. The document plan waits for owner approval. Model turns are capped at 100352 tokens, two hosted runs. No Home icon.",
+  "description": "Agent Host journal and document plan guest. It asks for write and read on its own task journal, write on the exact Runtime plan submit resource, read on the model offers list, execute on the model run create resource, and read on model runs. The document plan waits for owner approval. Booking tasks read their task file and use Sparks DeepSeek through Runtime grants with a 16000-token ceiling. No Home icon.",
   "author": "local-development",
   "role": "app",
   "agent": {"kind": "agent"},
@@ -24,7 +24,7 @@
     },
     {
       "resource": "localhost://UsersAI/self/Documents/*",
-      "actions": ["write"]
+      "actions": ["write", "read"]
     },
     {
       "resource": "elastos://model/offers",
@@ -37,12 +37,16 @@
     {
       "resource": "elastos://model/runs/sha256/*",
       "actions": ["read"]
+    },
+    {
+      "resource": "elastos://model/offers/sha256/f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8/runs",
+      "actions": ["execute"]
     }
   ],
   "resources": {
     "memory_mb": 16,
     "cpu_shares": 10,
     "gpu": false,
-    "model_tokens": 100352
+    "model_tokens": 16000
   }
 }

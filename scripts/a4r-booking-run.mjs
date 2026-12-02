@@ -1,0 +1,621 @@
+#!/usr/bin/env node
+// A dry run exercises the controller with a fake Runtime and an HTTP model.
+// Only installed mode can produce a real acceptance receipt.
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { agentIdV2 } from './a15r-installed-journey.mjs';
+import { gatewayOwnsListener } from './a15r-installed-journey-proof.mjs';
+
+export const OFFER = 'offer:sparks-deepseek';
+export const MODEL = 'deepseek-v4.1-flash';
+export const RESOURCE = `elastos://model/offers/sha256/${hash(OFFER)}/runs`;
+export const TASKS = {
+  'agent-a': 'Summarise the two-turn conversation after the system head in one short paragraph. Return only one short paragraph under 120 characters.',
+  'agent-b': 'List the three questions the owner must answer before booking. Return only three short questions under 120 characters total.',
+};
+export const FILES = { 'agent-a': 'Documents/session-summary.txt', 'agent-b': 'Documents/booking-questions.txt' };
+export const ROWS = ['owner_and_agents', 'seed_tasks', 'activate_a', 'no_capability_grant',
+  'no_egress_grant', 'approve_egress', 'task_a', 'task_b', 'spending_limit', 'stop_agents'];
+export function hash(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
+const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+const digest = value => /^[a-f0-9]{64}$/.test(value || '');
+
+// This is the success gate, shared by both modes. It never fills missing evidence.
+export function checkReceipt(r, { allowDryRun = false } = {}) {
+  assert.equal(r.schema, 'elastos.a4r.model-run/v1');
+  assert.ok(r.mode === 'installed' || (allowDryRun && r.mode === 'dry-run'), 'installed evidence required');
+  assert.deepEqual(r.rows.map(row => row.name), ROWS);
+  assert.ok(r.rows.every(row => row.status === 'matched'), 'every observed row must match');
+  assert.equal(r.endpoint.offer_id, OFFER);
+  assert.equal(r.endpoint.offer_resource, RESOURCE);
+  assert.equal(r.endpoint.model, MODEL);
+  assert.equal(r.endpoint.key_present, false);
+  const url = new URL(r.endpoint.runtime_url);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.pathname, '/v1/chat/completions');
+  assert.equal(url.protocol, 'http:');
+  assert.ok(!url.username && !url.password && !url.search && !url.hash);
+  assert.ok(nonempty(r.endpoint.relay) && nonempty(r.endpoint.upstream));
+  for (const name of ['runtime_sha256', 'model_provider_sha256', 'agent_wasm_sha256', 'components_sha256']) {
+    assert.ok(digest(r.candidate[name]), name);
+  }
+  for (const name of ['source_commit', 'source_tree']) assert.match(r.candidate[name], /^[0-9a-f]{40}$/);
+  assert.ok(nonempty(r.candidate.gateway_url));
+  assert.equal(r.sparks.new_requests, 2);
+  assert.equal(r.sparks.authorization_header, 'absent');
+  assert.ok(r.sparks.models.includes(MODEL));
+  assert.equal(r.sparks.requests.length, 2);
+  assert.deepEqual(Object.keys(r.agents).sort(), ['agent-a', 'agent-b']);
+  for (const request of r.sparks.requests) {
+    assert.equal(request.method, 'POST');
+    assert.equal(request.path, '/v1/chat/completions');
+    assert.equal(request.authorization_present, false);
+    assert.equal(request.body.model, MODEL);
+    assert.equal(request.status, 200);
+  }
+  assert.notEqual(r.agents['agent-a'].agent_id, r.agents['agent-b'].agent_id);
+  assert.notEqual(r.agents['agent-a'].root, r.agents['agent-b'].root);
+  const bindings = [];
+  for (const [label, agent] of Object.entries(r.agents)) {
+    assert.ok(Object.hasOwn(TASKS, label));
+    assert.ok(agentIdV2(agent.agent_id));
+    assert.ok(nonempty(agent.root));
+    assert.equal(agent.task_file_sha256, hash(TASKS[label]));
+    const run = agent.run;
+    assert.equal(run.status, 'completed');
+    assert.ok(nonempty(run.output_text));
+    assert.equal(run.output_sha256, hash(run.output_text));
+    assert.equal(run.backend_report.resolved_model.status, 'reported');
+    assert.equal(run.backend_report.resolved_model.value, MODEL);
+    const usage = run.backend_report.usage;
+    assert.equal(usage.status, 'reported');
+    for (const field of ['input_tokens', 'output_tokens', 'total_tokens']) {
+      assert.ok(Number.isSafeInteger(usage.value[field]) && usage.value[field] > 0);
+    }
+    assert.equal(usage.value.total_tokens, usage.value.input_tokens + usage.value.output_tokens);
+    const binding = agent.runtime_binding;
+    assert.equal(binding.principal_id, agent.agent_id);
+    assert.equal(binding.grant_id, agent.model_grant_id);
+    assert.ok(nonempty(binding.grant_id));
+    assert.match(binding.request_id, /^model-v1:\d+:[a-f0-9]+$/);
+    assert.equal(agent.egress_grant.run_id, run.run_id);
+    assert.equal(agent.egress_grant.request_id, binding.request_id);
+    assert.equal(agent.egress_grant.decision_id, agent.egress_decision_id);
+    assert.ok(agent.egress_grant.expires_at_ms > 0);
+    assert.equal(agent.capability_audit.token_id, binding.grant_id);
+    assert.equal(agent.capability_audit.event_type, 'capability_grant');
+    assert.equal(agent.capability_audit.capsule_id, binding.capsule_id);
+    const request = r.sparks.requests[label === 'agent-a' ? 0 : 1];
+    assert.ok(request.body.messages.some(message => typeof message.content === 'string' && message.content.includes(TASKS[label])), 'upstream received this agent task');
+    assert.equal(agent.written.path, FILES[label]);
+    assert.equal(agent.written.sha256, run.output_sha256);
+    const budget = agent.budget;
+    assert.equal(budget.ceiling, 16000);
+    assert.equal(budget.held_before, label === 'agent-a' ? 7168 : 0);
+    assert.equal(budget.held_after, label === 'agent-a' ? 14336 : 7168);
+    assert.equal(budget.model_tokens_spent_before, budget.held_before);
+    assert.equal(budget.model_tokens_spent_after, budget.held_after);
+    assert.equal(budget.held_after - budget.held_before, 7168);
+    assert.equal(budget.model_tokens_spent_after - budget.model_tokens_spent_before, 7168);
+    assert.equal(budget.spend_audit.event_type, 'agent.record.spend');
+    assert.ok(nonempty(budget.spend_audit.signature));
+    assert.equal(budget.spend_audit.spent, budget.model_tokens_spent_after);
+    assert.ok(budget.spend_audit.sequence > 0);
+    bindings.push(binding);
+  }
+  assert.equal(r.agents['agent-a'].egress_decision_id, r.agents['agent-b'].egress_decision_id);
+  assert.notEqual(r.agents['agent-a'].run.run_id, r.agents['agent-b'].run.run_id);
+  assert.notEqual(bindings[0].request_id, bindings[1].request_id);
+  assert.equal(r.provider_journal.bindings_sha256, hash(JSON.stringify(bindings)));
+  assert.equal(r.provider_journal.run_records.length, 3, 'one failed and two completed provider runs');
+  for (const [name, code, dispatch, count] of [
+    ['no_capability_grant', 'capability_denied', false, 0],
+    ['no_egress_grant', 'hosted_access_pending', true, 0],
+    ['spending_limit', 'model_budget_exceeded', false, 2],
+  ]) {
+    const row = r.negative[name];
+    assert.equal(row.code, code);
+    assert.ok(nonempty(row.sentence));
+    assert.equal(row.provider_dispatched, dispatch);
+    assert.equal(row.relay_lines_before, count);
+    assert.equal(row.relay_lines_after, count);
+    assert.equal(row.provider_runs_after - row.provider_runs_before, dispatch ? 1 : 0);
+  }
+  assert.match(r.negative.no_capability_grant.sentence, /capability_denied|no model grant/);
+  assert.equal(r.negative.no_capability_grant.provider_runs_before, 0);
+  assert.equal(r.negative.no_egress_grant.provider_runs_before, 0);
+  assert.equal(r.negative.spending_limit.provider_runs_before, 3);
+  assert.equal(r.negative.no_egress_grant.run.status, 'failed');
+  assert.equal(r.negative.no_egress_grant.run.error.code, 'hosted_access_pending');
+  assert.equal(r.negative.spending_limit.sentence,
+    'model_budget_exceeded: run needs 7168 tokens; 14336 of 16000 held');
+  if (r.mode === 'installed') {
+    assert.equal(r.audit_proof.verified, true); assert.ok(digest(r.audit_proof.sha256));
+    assert.equal(r.candidate.gateway_process.listener_verified, true);
+  }
+  assert.equal(r.egress_grants_before_success, 0);
+  assert.equal(r.stopped_agents.length, 2);
+  assert.deepEqual([...r.stopped_agents].sort(), Object.values(r.agents).map(a => a.agent_id).sort());
+  return true;
+}
+
+// The adapter supplies observations. Only this controller sets row verdicts.
+export async function runBooking(adapter, receipt) {
+  receipt.rows = [];
+  receipt.negative = {};
+  try {
+    for (const name of ROWS) {
+      await adapter.row(name, receipt);
+      receipt.rows.push({ name, status: 'matched' });
+    }
+    receipt.sparks = await adapter.sparks();
+    receipt.provider_journal = await adapter.journal(receipt);
+    checkReceipt(receipt, { allowDryRun: receipt.mode === 'dry-run' });
+    receipt.result = receipt.mode === 'dry-run' ? 'DRY_RUN_PASS' : 'PASS';
+  } catch (error) {
+    receipt.result = 'FAIL';
+    receipt.error = String(error.stack || error);
+    receipt.rows.push({ name: ROWS[receipt.rows.length] || 'receipt_checks', status: 'failed' });
+    throw error;
+  } finally {
+    try { await adapter.close(); }
+    catch (error) { receipt.result = 'FAIL'; receipt.error = String(error.stack || error); throw error; }
+  }
+  return receipt;
+}
+
+// Runtime sends the body to this relay. The relay records headers and bodies,
+// forwards bytes unchanged, and owns the exact counters used by all rows.
+export async function startRelay(upstream, requests = [], port = 0) {
+  const target = new URL(upstream);
+  assert.ok(['http:', 'https:'].includes(target.protocol));
+  assert.equal(target.pathname, '/v1/chat/completions');
+  assert.ok(!target.username && !target.password && !target.search && !target.hash);
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    let record;
+    try {
+      assert.ok(['/v1/models', '/v1/chat/completions'].includes(req.url));
+      const headers = { 'content-type': 'application/json' };
+      // Fail before forwarding a credential. Its presence remains in evidence.
+      if (req.method === 'POST') {
+        record = { method: req.method, path: req.url, authorization_present: req.headers.authorization !== undefined,
+          body: JSON.parse(bytes), body_sha256: hash(bytes), status: 0 };
+        requests.push(record);
+        assert.equal(record.authorization_present, false);
+      }
+      const response = await fetch(new URL(req.url, target.origin), {
+        method: req.method, headers, body: req.method === 'POST' ? bytes : undefined,
+        redirect: 'error', signal: AbortSignal.timeout(130000),
+      });
+      if (record) record.status = response.status;
+      res.writeHead(response.status, { 'content-type': 'application/json' });
+      res.end(Buffer.from(await response.arrayBuffer()));
+    } catch (error) {
+      res.writeHead(502); res.end(JSON.stringify({ error: error.message }));
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject); server.listen(port, '127.0.0.1', resolve);
+  });
+  return { url: `http://127.0.0.1:${server.address().port}/v1/chat/completions`, requests,
+    close: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }) };
+}
+
+export async function dryAdapter(modelUrl, out, { relayFactory = startRelay, request = fetch } = {}) {
+  const relay = await relayFactory(modelUrl);
+  let models;
+  try {
+    const response = await request(new URL('/v1/models', relay.url), { signal: AbortSignal.timeout(10000) });
+    assert.equal(response.status, 200);
+    models = await response.json();
+    assert.ok(models.data.some(model => model.id === MODEL));
+  } catch (error) { await relay.close(); throw error; }
+  const agents = {};
+  const runs = [];
+  let approved = false;
+  let grants = 0;
+  const negative = (code, sentence, before, dispatched, run) => ({ code, sentence,
+    provider_dispatched: dispatched, relay_lines_before: before, relay_lines_after: relay.requests.length,
+    provider_runs_before: runs.length - (dispatched ? 1 : 0), provider_runs_after: runs.length, ...(run ? { run } : {}) });
+  return {
+    endpoint: { offer_id: OFFER, offer_resource: RESOURCE, model: MODEL, runtime_url: relay.url,
+      upstream: modelUrl, relay: 'runner HTTP byte relay (dry-run)', key_present: false },
+    async row(name, r) {
+      if (name === 'owner_and_agents') {
+        for (const [i, label] of ['agent-a', 'agent-b'].entries()) {
+          agents[label] = { agent_id: `agent:v2:${String(i + 1).repeat(32)}`, root: `localhost://UsersAI/dry-${label}/`, spent: 0 };
+        }
+      } else if (name === 'seed_tasks') {
+        for (const label of Object.keys(agents)) fs.writeFileSync(path.join(out, `${label}-task.txt`), TASKS[label]);
+      } else if (name === 'activate_a') {
+        agents['agent-a'].active = true;
+      } else if (name === 'no_capability_grant') {
+        r.negative[name] = negative('capability_denied', 'no model grant', 0, false);
+      } else if (name === 'no_egress_grant') {
+        assert.equal(approved, false);
+        agents['agent-a'].spent += 7168;
+        const run = { status: 'failed', error: { code: 'hosted_access_pending' } };
+        runs.push(run);
+        r.negative[name] = negative('hosted_access_pending', 'hosted_access_pending', 0, true, run);
+      } else if (name === 'approve_egress') {
+        approved = true; r.egress_grants_before_success = grants;
+      } else if (name === 'task_a' || name === 'task_b') {
+        assert.equal(approved, true);
+        const label = name === 'task_a' ? 'agent-a' : 'agent-b';
+        const a = agents[label];
+        const before = a.spent;
+        assert.ok(before + 7168 <= 16000);
+        const response = await request(relay.url, { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: TASKS[label] }], max_tokens: 4096 }) });
+        assert.equal(response.status, 200);
+        const answer = await response.json();
+        const text = answer.choices[0].message.content.trim();
+        assert.ok(nonempty(text));
+        const report = { resolved_model: { status: 'reported', value: answer.model },
+          usage: { status: 'reported', value: { input_tokens: answer.usage.prompt_tokens,
+            output_tokens: answer.usage.completion_tokens, total_tokens: answer.usage.total_tokens } } };
+        a.spent += 7168;
+        const runId = `run:sha256:${hash(label)}`;
+        const binding = { principal_id: a.agent_id, capsule_id: `dry-session-${label}`, grant_id: `dry-grant-${label}`, request_id: `model-v1:${Date.now()}:${hash(label)}` };
+        const file = path.join(out, `${label}-answer.txt`); fs.writeFileSync(file, text);
+        const run = { run_id: runId, status: 'completed', output_text: text, output_sha256: hash(text), backend_report: report };
+        runs.push(run); grants++;
+        r.agents ||= {};
+        r.agents[label] = { agent_id: a.agent_id, root: a.root, task_file_sha256: hash(TASKS[label]),
+          model_grant_id: binding.grant_id, runtime_binding: binding,
+          capability_audit: { event_type: 'capability_grant', token_id: binding.grant_id, capsule_id: binding.capsule_id },
+          egress_decision_id: 'dry-decision', egress_grant: { decision_id: 'dry-decision', run_id: runId,
+            request_id: binding.request_id, expires_at_ms: Date.now() + 60000 }, run,
+          budget: { ceiling: 16000, held_before: before, held_after: a.spent,
+            model_tokens_spent_before: before, model_tokens_spent_after: a.spent,
+            spend_audit: { event_type: 'agent.record.spend', spent: a.spent, sequence: runs.length, signature: 'dry-signature' } },
+          written: { path: FILES[label], sha256: hash(fs.readFileSync(file)) } };
+      } else if (name === 'spending_limit') {
+        assert.equal(agents['agent-a'].spent, 14336);
+        assert.ok(agents['agent-a'].spent + 7168 > 16000);
+        r.negative[name] = negative('model_budget_exceeded', 'model_budget_exceeded: run needs 7168 tokens; 14336 of 16000 held', 2, false);
+      } else if (name === 'stop_agents') r.stopped_agents = Object.values(agents).map(a => a.agent_id);
+    },
+    sparks: async () => ({ new_requests: relay.requests.length, authorization_header: 'absent',
+      requests: relay.requests, models: models.data.map(m => m.id) }),
+    journal: async r => ({ run_records: runs.map((_, i) => `dry-run-${i}.json`),
+      bindings_sha256: hash(JSON.stringify(Object.values(r.agents).map(a => a.runtime_binding))) }),
+    close: relay.close,
+  };
+}
+
+async function waitFor(check, label, timeout = 150000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const value = await check();
+    if (value) return value;
+    await delay(250);
+  }
+  throw new Error(`Timed out: ${label}`);
+}
+function jsonFiles(dir) {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    const file = path.join(dir, entry.name);
+    return entry.isDirectory() ? jsonFiles(file) : entry.name.endsWith('.json') ? [{ file, value: read(file) }] : [];
+  });
+}
+
+async function installedAdapter(options) {
+  assert.equal(process.platform, 'darwin', 'the Runtime hosted-effect fixture requires macOS');
+  const data = path.resolve(options.data);
+  const out = path.resolve(options.out);
+  const gateway = options.gateway;
+  assert.equal(new URL(gateway).hostname, 'localhost', 'passkeys require the localhost gateway URL');
+  const install = read(path.join(out, 'install.json'));
+  const config = read(path.join(data, 'providers/model-provider/config.json'));
+  assert.equal(config.offers.length, 1);
+  assert.equal(config.offers[0].id, OFFER);
+  assert.equal(config.offers[0].adapter.model, MODEL);
+  assert.equal(config.offers[0].adapter.api_url, options.modelUrl);
+  assert.equal(config.offers[0].policy.input_bytes_limit, 2048);
+  assert.equal(config.offers[0].policy.inline_output_bytes_limit, 16384);
+  assert.equal(JSON.stringify(config).includes('secret'), false);
+  assert.equal(fs.existsSync(path.join(data, 'providers/model-provider/secrets')), false);
+  // The operator stages against this listener before starting the Home. The
+  // fixed listener port is explicit; an occupied port fails before owner setup.
+  const requests = [];
+  const fixedRelay = await startRelayAt(options.upstream, options.modelUrl, requests);
+  try {
+  const modelsResponse = await fetch(new URL('/v1/models', options.modelUrl), { signal: AbortSignal.timeout(10000) });
+  assert.equal(modelsResponse.status, 200);
+  const models = await modelsResponse.json();
+  assert.ok(models.data.some(m => m.id === MODEL));
+  Object.assign(process.env, { A15R_ROOT: path.resolve('.'), A15R_DATA: data, A15R_OUT: out,
+    A15R_HOME: options.home, A15R_GATEWAY: gateway, A15R_SERVE_BIN: path.join(data, 'bin/elastos') });
+  // Import a fresh helper module after binding its isolated Home environment.
+  const helpers = await import(`./a15r-installed-journey.mjs?booking=${Date.now()}`);
+  const gatewayPid = Number(fs.readFileSync(path.join(out, 'serve.pid'), 'utf8').trim());
+  assert.equal(gatewayOwnsListener(gatewayPid, Number(new URL(gateway).port)), true, 'staged gateway owns the listener');
+  const processes = helpers.homeExecutables();
+  assert.equal(processes.ok, true);
+  const processRow = processes.rows.find(row => row.pid === gatewayPid);
+  assert.ok(processRow);
+  assert.equal(fs.realpathSync(processRow.exe), fs.realpathSync(path.join(data, 'bin/elastos')));
+  let owner, system, inbox;
+  const agents = {};
+  const providerDir = path.join(data, 'providers/model-provider');
+  const runs = () => jsonFiles(path.join(providerDir, 'journal/runs'));
+  const stored = id => read(path.join(data, 'ElastOS/System/Auth/agent-records.json')).agents.find(a => a.record.principal_id === id);
+  const egressGrants = () => fs.existsSync(path.join(providerDir, 'egress-grants.json')) ? read(path.join(providerDir, 'egress-grants.json')).grants : [];
+  const api = async (urlPath, body, token = system) => {
+    const reply = await helpers.call(body === undefined ? 'GET' : 'POST', urlPath, token, body);
+    assert.equal(reply.status, 200, `${urlPath}: ${reply.status} ${reply.text}`);
+    return reply.json;
+  };
+  const planeApi = async (route, body) => {
+    const auth = await helpers.runtimeToken('agent-runtime-coords.json');
+    const reply = await fetch(auth.api + route, { method: body === undefined ? 'GET' : 'POST',
+      headers: { authorization: `Bearer ${auth.token}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    assert.equal(reply.status, 200, `${route}: ${reply.status}`);
+    return reply.json();
+  };
+  const cards = async () => (await api('/api/apps/inbox/summary', undefined, inbox)).notifications.entries;
+  const action = async card => {
+    const actionId = card.action_ref.action_id;
+    const body = { action_id: actionId, request_binding: card.request_binding || null };
+    if (actionId.startsWith('agent-plan-approve-request:')) {
+      body.step_up_token = await helpers.stepUp(inbox, 'agent_plan.approve', { request_id: actionId.split(':').slice(1).join(':') });
+    }
+    return api('/api/apps/inbox/actions', body, inbox);
+  };
+  const pump = async deny => {
+    for (const card of await cards()) {
+      const id = card.action_ref?.action_id || '';
+      if (!id.startsWith('capability-approve-request:')) continue;
+      if (deny && String(card.body).includes(RESOURCE)) {
+        const requestId = id.slice('capability-approve-request:'.length).replace(/^agent:/, '');
+        const reply = await api('/api/capability/deny', { request_id: requestId, reason: 'no model grant' }, owner.home_token);
+        return reply;
+      }
+      await action(card);
+    }
+    return null;
+  };
+  const stop = id => api('/api/apps/system/agents/stop', { agent_id: id });
+  const launch = async label => {
+    const id = agents[label].agent_id;
+    await api('/api/apps/system/agents/activate', { agent_id: id, active: true });
+    const step = await helpers.stepUp(system, 'agent.start', { agent_id: id });
+    const session = await api('/api/apps/system/agents/launch', { agent_id: id, step_up_token: step });
+    agents[label].sessions ||= [];
+    agents[label].sessions.push(session.session_id);
+    return session;
+  };
+  const failureText = async session => {
+    const listed = await planeApi('/api/capsules');
+    const row = listed.capsules.find(c => c.session_id === session.session_id);
+    // Read the current instance's terminal error, never an earlier log line.
+    return row && JSON.stringify(row);
+  };
+  const observeNegative = (code, sentence, before, beforeRuns, run) => ({ code, sentence,
+    provider_dispatched: runs().length !== beforeRuns, relay_lines_before: before,
+    relay_lines_after: requests.length, provider_runs_before: beforeRuns, provider_runs_after: runs().length,
+    ...(run ? { run } : {}) });
+  const complete = async (label, r) => {
+    const agent = agents[label];
+    const before = stored(agent.agent_id).model_tokens_spent;
+    const beforeRuns = runs().length;
+    await launch(label);
+    const file = path.join(data, agent.root.replace('localhost://', ''), FILES[label]);
+    await waitFor(async () => {
+      await pump(false);
+      for (const card of await cards()) {
+        if (card.action_ref?.action_id?.startsWith('agent-plan-approve-request:')) await action(card);
+      }
+      return fs.existsSync(file);
+    }, `${label} approved write`);
+    assert.equal(runs().length, beforeRuns + 1);
+    const row = runs().find(row => row.value.runtime_binding.principal_id === agent.agent_id && row.value.status === 'completed');
+    assert.ok(row, `${label} completed provider journal`);
+    const run = row.value;
+    assert.equal(run.offer.id, OFFER);
+    assert.equal(run.runtime_binding.offer_id, OFFER);
+    const grant = egressGrants().find(g => g.run_id === run.run_id && g.request_id === run.runtime_binding.request_id);
+    assert.ok(grant, 'per-run egress grant');
+    const audit = await planeApi('/api/audit?type=capability_grant&limit=1000');
+    const capEvent = audit.events.find(event => (event.event?.token_id || event.token_id) === run.runtime_binding.grant_id);
+    assert.ok(capEvent, 'capability grant audit');
+    assert.equal(capEvent.type, 'capability_grant');
+    assert.equal(capEvent.capsule_id, run.runtime_binding.capsule_id);
+    const after = stored(agent.agent_id).model_tokens_spent;
+    const spend = helpers.auditEvents().filter(event => event.event_type === 'agent.record.spend' && event.principal_id === agent.agent_id).at(-1);
+    assert.ok(spend?.signature);
+    const text = run.output.text.trim();
+    r.agents ||= {};
+    r.agents[label] = { ...agent, task_file_sha256: hash(fs.readFileSync(path.join(data, agent.root.replace('localhost://', ''), 'Documents/task.txt'))),
+      runtime_binding: run.runtime_binding, model_grant_id: run.runtime_binding.grant_id,
+      capability_audit: { ...capEvent, event_type: capEvent.type, token_id: capEvent.token_id },
+      egress_decision_id: grant.decision_id, egress_grant: grant,
+      run: { run_id: run.run_id, status: run.status, output_text: text, output_sha256: hash(text), backend_report: run.events.at(-1).backend_report },
+      budget: { ceiling: 16000, held_before: before, held_after: after, model_tokens_spent_before: before,
+        model_tokens_spent_after: after, spend_audit: { ...spend,
+          spent: Number(spend.reason.match(/spent=(\d+)/)?.[1]), sequence: Number(spend.reason.match(/seq=(\d+)/)?.[1]) } },
+      written: { path: FILES[label], sha256: hash(fs.readFileSync(file)) } };
+    await stop(agent.agent_id);
+  };
+  return {
+    install,
+    gatewayProcess: { pid: gatewayPid, executable: processRow.exe, listener_verified: true },
+    endpoint: { offer_id: OFFER, offer_resource: RESOURCE, model: MODEL, runtime_url: options.modelUrl,
+      upstream: options.upstream, relay: 'a4r-booking-run HTTP byte relay; private validate-fixtures.json lab seam', key_present: false },
+    async row(name, r) {
+      if (name === 'owner_and_agents') {
+        owner = await helpers.bookingOwner();
+        await api('/api/apps/home/runtime/ensure', {}, owner.home_token);
+        system = (await helpers.launchApp(owner.home_token, 'system')).token;
+        inbox = (await helpers.launchApp(owner.home_token, 'inbox')).token;
+        await api('/api/apps/system/agents/enable', {});
+        for (const [label, display] of [['agent-a', 'Agent A'], ['agent-b', 'Agent B']]) {
+          const created = await api('/api/apps/system/agents/create', { display_name: display, agent_host: 'agent-host', request_id: `a4r-${label}` });
+          const record = stored(created.agent_id);
+          assert.ok(record);
+          agents[label] = { agent_id: created.agent_id, root: record.record.localhost_root };
+        }
+      } else if (name === 'seed_tasks') {
+        for (const [label, agent] of Object.entries(agents)) {
+          const directory = path.join(data, agent.root.replace('localhost://', ''), 'Documents');
+          fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+          fs.writeFileSync(path.join(directory, 'task.txt'), TASKS[label], { mode: 0o600, flag: 'wx' });
+        }
+      } else if (name === 'activate_a') {
+        agents['agent-a'].session = await launch('agent-a');
+      } else if (name === 'no_capability_grant') {
+        const before = requests.length, count = runs().length;
+        await waitFor(() => pump(true), 'denied model execute grant');
+        const sentence = await waitFor(async () => {
+          const text = await failureText(agents['agent-a'].session);
+          return /model grant refused|capability_denied|no model grant/.test(text || '') && text;
+        }, 'guest capability refusal');
+        await stop(agents['agent-a'].agent_id);
+        r.negative[name] = observeNegative('capability_denied', `no model grant: ${sentence}`, before, count);
+      } else if (name === 'no_egress_grant') {
+        const before = requests.length, count = runs().length;
+        await launch('agent-a');
+        const failed = await waitFor(async () => {
+          await pump(false);
+          return runs().find(row => row.value.status === 'failed' && row.value.error?.code === 'hosted_access_pending');
+        }, 'provider hosted_access_pending');
+        await stop(agents['agent-a'].agent_id);
+        r.negative[name] = observeNegative('hosted_access_pending', failed.value.error.message, before, count, failed.value);
+      } else if (name === 'approve_egress') {
+        const card = await waitFor(async () => (await cards()).find(card => card.action_ref?.action_id?.startsWith('model-egress-approve:')), 'egress decision');
+        // This route uses the admin passkey proof. A fresh ceremony precedes it.
+        await helpers.stepUp(system, 'agent.start', { agent_id: agents['agent-a'].agent_id });
+        await action(card);
+        r.egress_grants_before_success = egressGrants().length;
+      } else if (name === 'task_a' || name === 'task_b') {
+        await complete(name === 'task_a' ? 'agent-a' : 'agent-b', r);
+      } else if (name === 'spending_limit') {
+        const before = requests.length, count = runs().length;
+        const session = await launch('agent-a');
+        const text = await waitFor(async () => {
+          await pump(false);
+          const text = await failureText(session);
+          return /model_budget_exceeded: run needs \d+ tokens; \d+ of 16000 held/.test(text || '') && text;
+        }, 'exact budget refusal');
+        const sentence = text.match(/model_budget_exceeded: run needs \d+ tokens; \d+ of 16000 held/)[0];
+        await stop(agents['agent-a'].agent_id);
+        r.negative[name] = observeNegative('model_budget_exceeded', sentence, before, count);
+      } else if (name === 'stop_agents') {
+        r.stopped_agents = [];
+        for (const agent of Object.values(agents)) {
+          await stop(agent.agent_id);
+          await waitFor(async () => {
+            const listed = await planeApi('/api/capsules');
+            return !listed.capsules.some(row => agent.sessions.includes(row.session_id) && ['starting', 'running', 'stopping'].includes(row.status));
+          }, 'agent stopped');
+          r.stopped_agents.push(agent.agent_id);
+        }
+      }
+    },
+    sparks: async () => ({ new_requests: requests.length, authorization_header: requests.some(r => r.authorization_present) ? 'present' : 'absent', requests, models: models.data.map(m => m.id) }),
+    journal: async r => {
+      const auth = read(path.join(data, 'ElastOS/System/Auth/auth-state.json'));
+      const runtimeDid = helpers.runtimeIdentityDid();
+      const verified = helpers.verifyInstalledAudit(auth, runtimeDid);
+      assert.equal(verified.ok, true, verified.reason);
+      const proof = { audit: auth.audit, audit_chain: auth.audit_chain, audit_chain_state: auth.audit_chain_state };
+      write(path.join(out, 'audit-proof.json'), proof);
+      r.audit_proof = { runtime_did: runtimeDid, verified: true, sha256: hash(JSON.stringify(proof)) };
+      for (const row of runs()) fs.copyFileSync(row.file, path.join(out, path.basename(row.file)));
+      return { run_records: runs().map(row => path.relative(data, row.file)),
+        bindings_sha256: hash(JSON.stringify(Object.values(r.agents).map(a => a.runtime_binding))) };
+    },
+    async close() {
+      try {
+      write(path.join(out, 'relay-requests.json'), requests);
+      for (const row of runs()) fs.copyFileSync(row.file, path.join(out, path.basename(row.file)));
+      for (const name of ['egress-grants.json', 'egress-decisions.json']) {
+        const file = path.join(providerDir, name);
+        if (fs.existsSync(file)) fs.copyFileSync(file, path.join(out, name));
+      }
+      write(path.join(out, 'agent-spend-audit.json'), helpers.auditEvents().filter(e => e.event_type === 'agent.record.spend'));
+      } finally {
+        try { for (const a of Object.values(agents)) await stop(a.agent_id); }
+        finally { try { await helpers.closeBookingBrowser(); } finally { await fixedRelay.close(); } }
+      }
+    },
+  };
+  } catch (error) { await fixedRelay.close(); throw error; }
+}
+
+async function startRelayAt(upstream, modelUrl, requests) {
+  return startRelay(upstream, requests, Number(new URL(modelUrl).port));
+}
+
+export async function main(args = process.argv.slice(2)) {
+  const options = {};
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--dry-run') options.dryRun = true;
+    else {
+      assert.ok(['--out', '--model-url', '--upstream', '--home', '--data', '--gateway'].includes(args[i]), `unknown option ${args[i]}`);
+      assert.ok(args[i + 1], `value required for ${args[i]}`);
+      options[args[i].slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = args[++i];
+    }
+  }
+  assert.ok(options.out && options.modelUrl, '--out and --model-url required');
+  fs.mkdirSync(options.out, { recursive: true, mode: 0o700 });
+  const receiptPath = path.join(options.out, 'receipt.json');
+  fs.rmSync(receiptPath, { force: true });
+  const receipt = { schema: 'elastos.a4r.model-run/v1', mode: options.dryRun ? 'dry-run' : 'installed', result: 'FAIL', rows: [] };
+  let adapter;
+  let controllerStarted = false;
+  try {
+    adapter = options.dryRun ? await dryAdapter(options.modelUrl, options.out) : await installedAdapter(options);
+    const git = field => {
+      const result = spawnSync('git', ['rev-parse', field], { encoding: 'utf8' });
+      assert.equal(result.status, 0); return result.stdout.trim();
+    };
+    const i = adapter.install;
+    receipt.candidate = { source_commit: git('HEAD'), source_tree: git('HEAD^{tree}'),
+      gateway_url: options.gateway || 'http://localhost:1/dry-runtime',
+      runtime_sha256: i?.runtime_sha256 || hash('dry-runtime'), model_provider_sha256: i?.model_provider_sha256 || hash('dry-provider'),
+      agent_wasm_sha256: i?.wasm_sha256 || hash('dry-wasm'), components_sha256: i?.components_sha256 || hash('dry-components') };
+    if (!options.dryRun) {
+      receipt.candidate.gateway_process = adapter.gatewayProcess;
+      assert.equal(hash(fs.readFileSync(path.join(options.data, 'bin/elastos'))), i.runtime_sha256);
+      assert.equal(hash(fs.readFileSync(path.join(options.data, 'bin/model-provider'))), i.model_provider_sha256);
+      assert.equal(hash(fs.readFileSync(path.join(options.data, 'components.json'))), i.components_sha256);
+      assert.equal(hash(fs.readFileSync(path.join(options.data, 'capsules/agent-host/agent-host.component.wasm'))), i.wasm_sha256);
+    }
+    const status = spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8' });
+    const diff = spawnSync('git', ['diff', 'HEAD', '--binary'], { encoding: 'utf8' });
+    assert.equal(status.status, 0); assert.equal(diff.status, 0);
+    receipt.candidate.source_status = status.stdout;
+    receipt.candidate.source_patch_sha256 = hash(diff.stdout);
+    receipt.candidate.runner_sha256 = hash(fs.readFileSync(new URL(import.meta.url)));
+    receipt.endpoint = adapter.endpoint;
+    controllerStarted = true;
+    await runBooking(adapter, receipt);
+  } catch (error) {
+    receipt.result = 'FAIL'; receipt.error = String(error.stack || error);
+    throw error;
+  } finally {
+    if (adapter && !controllerStarted) {
+      try { await adapter.close(); } catch (error) { receipt.result = 'FAIL'; receipt.cleanup_error = String(error.message || error); }
+    }
+    write(receiptPath, receipt);
+  }
+  return receipt;
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().then(receipt => console.log(receipt.result)).catch(error => { console.error(error.message); process.exitCode = 1; });
+}

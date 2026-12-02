@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+from urllib.parse import urlsplit
 from pathlib import Path
 
 
@@ -114,6 +115,15 @@ def write_bytes(path, payload, mode):
 
 
 def stage(args):
+    model_url = args.model_url or os.environ.get("ELASTOS_A4R_MODEL_URL")
+    if args.model_provider:
+        url = urlsplit(model_url or "")
+        if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port
+                or url.path != "/v1/chat/completions" or url.username or url.password
+                or url.query or url.fragment):
+            raise SystemExit("--model-provider requires a loopback ELASTOS_A4R_MODEL_URL ending /v1/chat/completions")
+    elif model_url:
+        raise SystemExit("model URL requires --model-provider")
     home = args.home.resolve()
     data = args.data.resolve()
     built = args.runtime.resolve()
@@ -142,6 +152,33 @@ def stage(args):
     provider_dest = install_bin(provider, "localhost-provider")
     did_dest = install_bin(did, "did-provider")
     shell_dest = install_bin(shell_bin, "shell")
+
+    model_dest = install_bin(args.model_provider.resolve(), "model-provider") if args.model_provider else None
+    if model_dest:
+        origin = f"http://127.0.0.1:{url.port}"
+        model_root = data / "providers" / "model-provider"
+        model_root.mkdir(parents=True, exist_ok=True)
+        chmod(data / "providers", 0o700)
+        chmod(model_root, 0o700)
+        config = {"offers": [{
+            "id": "offer:sparks-deepseek", "title": "Sparks DeepSeek", "operation": "text.generate",
+            "input_modalities": ["text/plain"], "output_modalities": ["text/plain"], "enabled": True,
+            "policy": {"concurrency_limit": 1, "input_bytes_limit": 2048,
+                       "inline_output_bytes_limit": 16384, "event_bytes_limit": 32768,
+                       "runtime_ms_limit": 120000, "retention_secs": 3600,
+                       "cancel_settlement_timeout_ms": 15000},
+            "adapter": {"kind": "open_ai_compatible_text", "api_url": model_url,
+                        "model": "deepseek-v4.1-flash", "hosted": {
+                            "backend_provider_label": "Sparks", "selection_mode": "pinned",
+                            "privacy_policy_ref": "operator://sparks", "terms_ref": "operator://sparks",
+                            "upstream_routing_fallback_assertion": "operator_asserted_disabled"}}
+        }]}
+        fixtures = {"openrouter_models_url": origin + "/v1/models",
+                    "venice_models_url": origin + "/v1/models",
+                    "venice_rate_limits_url": origin + "/rate_limits",
+                    "openrouter_chat_url": model_url}
+        for name, value in (("config.json", config), ("validate-fixtures.json", fixtures)):
+            write_bytes(model_root / name, canonical(value), 0o600)
 
     capsule = data / "capsules" / "agent-host"
     capsule.mkdir(parents=True, exist_ok=True)
@@ -248,6 +285,10 @@ def stage(args):
             },
             "profiles": {},
         }
+        if model_dest:
+            components["external"]["model-provider"] = file_component(
+                "model-provider", sha256(model_dest), model_dest.stat().st_size,
+                "Model provider for the isolated A4-R Home", "elastos://model/*")
         components_path = data / "components.json"
         components_path.write_text(json.dumps(components, sort_keys=True) + "\n")
         chmod(components_path, 0o644)
@@ -319,6 +360,9 @@ def stage(args):
         }
     finally:
         key.unlink(missing_ok=True)
+    if model_dest:
+        install["model_provider_sha256"] = sha256(model_dest)
+        install["model_url"] = model_url
     install["key_deleted"] = not key.exists()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(install, sort_keys=True) + "\n")
@@ -333,6 +377,8 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--provider", type=Path, required=True)
+    parser.add_argument("--model-provider", type=Path)
+    parser.add_argument("--model-url")
     parser.add_argument("--did", type=Path, required=True)
     parser.add_argument("--shell", type=Path, required=True)
     parser.add_argument("--wasm", type=Path, required=True)

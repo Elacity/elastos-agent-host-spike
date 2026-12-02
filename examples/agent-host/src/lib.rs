@@ -4031,7 +4031,7 @@ fn model_call(
     action: &str,
     operation: &str,
     body: serde_json::Value,
-) -> Result<serde_json::Value, &'static str> {
+) -> Result<serde_json::Value, String> {
     let grant = ask_model_grant(bus, resource, action)?;
     model_invoke(bus, resource, operation, body, &grant)
 }
@@ -4046,7 +4046,7 @@ fn model_invoke(
     operation: &str,
     body: serde_json::Value,
     grant: &str,
-) -> Result<serde_json::Value, &'static str> {
+) -> Result<serde_json::Value, String> {
     let bytes = serde_json::to_vec(&body).map_err(|_| "model request invalid")?;
     let reply = bus
         .invoke(resource, operation, &bytes, grant)
@@ -4054,7 +4054,10 @@ fn model_invoke(
     let reply: serde_json::Value =
         serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
     if reply["status"] != "ok" || !reply["data"].is_object() {
-        return Err("model provider refused");
+        return Err(reply["message"]
+            .as_str()
+            .unwrap_or("model provider refused")
+            .to_string());
     }
     Ok(reply["data"].clone())
 }
@@ -4067,7 +4070,7 @@ const MODEL_OFFER: &str = "model:openrouter";
 /// resource. This is the only step before a run is dispatched: a refused
 /// grant or an unlisted offer means the model path never opened.
 #[cfg(any(test, target_arch = "wasm32"))]
-fn model_offers_open(bus: &mut impl ResourceBus) -> Result<String, &'static str> {
+fn model_offers_open(bus: &mut impl ResourceBus) -> Result<String, String> {
     let offers = model_call(
         bus,
         "elastos://model/offers",
@@ -4075,11 +4078,20 @@ fn model_offers_open(bus: &mut impl ResourceBus) -> Result<String, &'static str>
         "offers_list",
         serde_json::json!({}),
     )?;
+    if offers["offers"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|offer| offer["id"] == "offer:sparks-deepseek")
+    }) {
+        return Ok(format!(
+            "elastos://model/offers/sha256/{}/runs",
+            hex_digest(&sha256(b"offer:sparks-deepseek"))
+        ));
+    }
     if !offers["offers"]
         .as_array()
         .is_some_and(|rows| rows.iter().any(|offer| offer["id"] == MODEL_OFFER))
     {
-        return Err("model offer unavailable");
+        return Err("model offer unavailable".to_string());
     }
     Ok(format!(
         "elastos://model/offers/sha256/{}/runs",
@@ -4094,7 +4106,7 @@ fn poll_read_grant(
     bus: &mut impl ResourceBus,
     resource: &str,
     held: &mut Option<String>,
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     match held {
         Some(grant) => Ok(grant.clone()),
         None => {
@@ -4114,14 +4126,21 @@ fn model_turn_after_offers(
     journal: &mut Journal,
     prompt: &str,
     offers_runs: &str,
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
+    let offer = if offers_runs
+        .contains("f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8")
+    {
+        "offer:sparks-deepseek"
+    } else {
+        MODEL_OFFER
+    };
     let mut run = model_call(
         bus,
         offers_runs,
         "execute",
         "runs_create",
         serde_json::json!({
-            "offer_id": MODEL_OFFER,
+            "offer_id": offer,
             "operation": "text.generate",
             "input": {"schema": "elastos.model.input.text/v1", "prompt": prompt},
             "request_id": "",
@@ -4139,7 +4158,7 @@ fn model_turn_after_offers(
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Err("model run id invalid");
+        return Err("model run id invalid".to_string());
     }
     let resource = format!("elastos://model/runs/sha256/{digest}");
     // One read grant covers every poll of this run. Runtime parks the plan
@@ -4149,13 +4168,13 @@ fn model_turn_after_offers(
     // inside `runs_create` never polls and never needs it.
     let mut poll_grant: Option<String> = None;
     for poll in 0..=MODEL_POLL_LIMIT {
-        if run["run_id"] != run_id || run["offer_id"] != MODEL_OFFER {
-            return Err("model run binding changed");
+        if run["run_id"] != run_id || run["offer_id"] != offer {
+            return Err("model run binding changed".to_string());
         }
         match run["status"].as_str() {
             Some("completed") => {
                 if run["terminal"]["status"] != "completed" {
-                    return Err("model terminal invalid");
+                    return Err("model terminal invalid".to_string());
                 }
                 let text = run["terminal"]["output"]["text"]
                     .as_str()
@@ -4170,10 +4189,10 @@ fn model_turn_after_offers(
                 return Ok(text);
             }
             Some("prepared" | "running" | "reconciling") if run["terminal"].is_null() => {}
-            _ => return Err("model run failed"),
+            _ => return Err("model run failed".to_string()),
         }
         if poll == MODEL_POLL_LIMIT {
-            return Err("model wait limit reached");
+            return Err("model wait limit reached".to_string());
         }
         let grant = poll_read_grant(bus, &resource, &mut poll_grant)?;
         // The Runtime stamps the empty request id and parks this read while
@@ -4194,10 +4213,13 @@ fn model_turn_after_offers(
         } else if reply["code"] == "model_run_wait_timeout" {
             continue;
         } else {
-            return Err("model provider refused");
+            return Err(reply["message"]
+                .as_str()
+                .unwrap_or("model provider refused")
+                .to_string());
         }
     }
-    Err("model wait limit reached")
+    Err("model wait limit reached".to_string())
 }
 
 /// The task and answer stay in the guest journal. Runtime receives the same
@@ -4210,26 +4232,77 @@ fn model_turn_after_offers(
 fn model_document_plan(
     bus: &mut impl ResourceBus,
     journal: &mut Journal,
-) -> Result<Option<serde_json::Value>, &'static str> {
+) -> Result<Option<serde_json::Value>, String> {
     const TASK: &str = "Write a short useful note for the owner. Return only the note text.";
     const DOCUMENT: &str = "localhost://UsersAI/self/Documents/note.txt";
-    admit_user(journal, TASK);
     let resource = match model_offers_open(bus) {
         Ok(resource) => resource,
         // No run was dispatched and no answer was admitted, so the fixed
         // planner's prepared step is the caller's fallback.
         Err(_) => return Ok(None),
     };
+    if resource.contains("f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8") {
+        let task_resource = "localhost://UsersAI/self/Documents/task.txt";
+        let grant = ask_model_grant(bus, task_resource, "read")?;
+        let bytes = bus
+            .invoke(task_resource, "read", b"{}", &grant)
+            .map_err(|_| "task read refused")?;
+        let Some(ProviderReply::Ok(data)) = provider_reply(&bytes) else {
+            return Err("task read invalid".to_string());
+        };
+        let bytes = data
+            .get("content")
+            .and_then(reply_content)
+            .ok_or("task content invalid")?;
+        let task = std::str::from_utf8(&bytes).map_err(|_| "task text invalid")?;
+        let path = if task.starts_with("Summarise the two-turn conversation") {
+            "localhost://UsersAI/self/Documents/session-summary.txt"
+        } else if task.starts_with("List the three questions") {
+            "localhost://UsersAI/self/Documents/booking-questions.txt"
+        } else {
+            return Err("booking task invalid".to_string());
+        };
+        // Send a bounded conversation tail after the system head. The task
+        // file and tail are data; Runtime alone supplies model authority.
+        let mut tail: Vec<_> = journal
+            .events
+            .iter()
+            .skip(1)
+            .filter(|node| matches!(node.role, Role::User | Role::Assistant))
+            .rev()
+            .take(4)
+            .map(|node| {
+                format!(
+                    "{:?}: {}",
+                    node.role,
+                    node.text.chars().take(120).collect::<String>()
+                )
+            })
+            .collect();
+        tail.reverse();
+        let prompt = format!("{task}\nConversation tail:\n{}", tail.join("\n"));
+        admit_user(journal, task);
+        let answer = model_turn_after_offers(bus, journal, &prompt, &resource)?;
+        if cap_note_to_preview(&answer, path) != answer {
+            return Err("booking answer exceeds preview".to_string());
+        }
+        return Ok(Some(
+            serde_json::json!({"steps": [document_plan_step(path, answer.as_bytes())]}),
+        ));
+    }
+    admit_user(journal, TASK);
     let answer = model_turn_after_offers(bus, journal, TASK, &resource)?;
     // The full answer stays in the journal; only the note the preview
     // carries is capped to the Runtime's binding budget.
     let note = cap_note_to_preview(&answer, DOCUMENT);
     let mut document = empty_journal();
     if !observe(&mut document, DOCUMENT, 2, "two lines") {
-        return Err("document observation refused");
+        return Err("document observation refused".to_string());
     }
     let edit = propose_edit(&mut document, DOCUMENT, "two lines", &note, Some(2))?;
-    preview_document_plan(bus, &document, edit).map(Some)
+    preview_document_plan(bus, &document, edit)
+        .map(Some)
+        .map_err(str::to_string)
 }
 
 /// The prepared document edit becomes one typed provider step. The observed
@@ -8833,7 +8906,7 @@ fn model_turn(
     bus: &mut impl ResourceBus,
     journal: &mut Journal,
     prompt: &str,
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     let resource = model_offers_open(bus)?;
     model_turn_after_offers(bus, journal, prompt, &resource)
 }
@@ -9107,7 +9180,8 @@ struct ManifestDeclaredAsk {
 
 #[cfg(test)]
 fn manifest_resource_refusal(resource: &str) -> Option<&'static str> {
-    if resource == "elastos://inspect/submit_agent_plan"
+    if resource == "elastos://model/offers/sha256/f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8/runs"
+        || resource == "elastos://inspect/submit_agent_plan"
         || resource == "elastos://model/offers"
         || resource == "elastos://model/runs/sha256/*"
         || resource
@@ -10322,15 +10396,86 @@ mod tests {
     }
 
     #[test]
+    fn booking_reads_task_and_submits_only_the_sparks_answer() {
+        let task = "List the three questions the owner must answer before booking. Return only three short questions.";
+        let mut answer = model_answer("When? Where? How many people?");
+        answer["offer_id"] = serde_json::json!("offer:sparks-deepseek");
+        let mut bus = model_bus(vec![]);
+        bus.replies = std::collections::VecDeque::from([
+            serde_json::json!({"offers": [{"id": "offer:sparks-deepseek"}]}),
+            serde_json::json!({"content": task.as_bytes()}),
+            answer,
+        ]);
+        let plan = model_document_plan(&mut bus, &mut empty_journal())
+            .unwrap()
+            .unwrap();
+        assert_eq!(bus.calls[1].0, "read");
+        assert!(bus.calls[2].1["input"]["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with(task));
+        assert_eq!(bus.calls[2].1["offer_id"], "offer:sparks-deepseek");
+        assert_eq!(
+            plan["steps"][0]["request"]["path"],
+            "localhost://UsersAI/self/Documents/booking-questions.txt"
+        );
+        assert_eq!(
+            plan["steps"][0]["request"]["content"],
+            serde_json::json!(b"When? Where? How many people?".as_slice())
+        );
+        let mut bus = model_bus(vec![]);
+        bus.replies = std::collections::VecDeque::from([
+            serde_json::json!({"offers": [{"id": "offer:sparks-deepseek"}]}),
+            serde_json::json!({"content": b"unknown task".as_slice()}),
+        ]);
+        assert_eq!(
+            model_document_plan(&mut bus, &mut empty_journal()),
+            Err("booking task invalid".to_string())
+        );
+        assert!(!bus.calls.iter().any(|(op, _)| op == "runs_create"));
+    }
+
+    #[test]
+    fn booking_summary_sends_the_journal_tail_and_keeps_the_system_head_private() {
+        let task =
+            "Summarise the two-turn conversation after the system head in one short paragraph.";
+        let mut journal = one_turn();
+        journal.events.truncate(1);
+        admit_user(&mut journal, "Book for three people");
+        admit_assistant(&mut journal, "Which city?");
+        admit_user(&mut journal, "Bangkok");
+        admit_assistant(&mut journal, "Which date?");
+        let mut answer = model_answer("Three people need a booking in Bangkok; the date is open.");
+        answer["offer_id"] = serde_json::json!("offer:sparks-deepseek");
+        let mut bus = model_bus(vec![]);
+        bus.replies = std::collections::VecDeque::from([
+            serde_json::json!({"offers": [{"id": "offer:sparks-deepseek"}]}),
+            serde_json::json!({"content": task.as_bytes()}),
+            answer,
+        ]);
+        let plan = model_document_plan(&mut bus, &mut journal)
+            .unwrap()
+            .unwrap();
+        let prompt = bus.calls[2].1["input"]["prompt"].as_str().unwrap();
+        assert!(prompt.contains("User: Book for three people\nAssistant: Which city?\nUser: Bangkok\nAssistant: Which date?"));
+        assert!(!prompt.contains("System:"));
+        assert_eq!(
+            plan["steps"][0]["request"]["path"],
+            "localhost://UsersAI/self/Documents/session-summary.txt"
+        );
+        assert_eq!(journal.events.last().unwrap().role, Role::Assistant);
+    }
+
+    #[test]
     fn a4r_manifest_has_model_authority_and_two_run_ceiling() {
         let mut bus = model_bus(vec![model_run("running"), model_answer("A useful note.")]);
         assert!(model_document_plan(&mut bus, &mut empty_journal())
             .unwrap()
             .is_some());
-        assert_eq!(bus.manifest["resources"]["model_tokens"], 100352);
+        assert_eq!(bus.manifest["resources"]["model_tokens"], 16000);
         let ceiling = bus.manifest["resources"]["model_tokens"].as_u64().unwrap();
-        assert!(2 * (32768 + 1024 + 65536 / 4) <= ceiling);
-        assert!(3 * (32768 + 1024 + 65536 / 4) > ceiling);
+        assert!(2 * (2048 + 1024 + 16384 / 4) <= ceiling);
+        assert!(3 * (2048 + 1024 + 16384 / 4) > ceiling);
         assert_eq!(
             bus.grants
                 .iter()
@@ -10412,7 +10557,7 @@ mod tests {
         let before = journal.clone();
         assert_eq!(
             model_turn(&mut bus, &mut journal, "task"),
-            Err("model wait limit reached")
+            Err("model wait limit reached".to_string())
         );
         assert_eq!(bus.calls.len(), 2 + MODEL_POLL_LIMIT);
         // One read grant covers every poll: offers read, run execute, and the
@@ -10489,7 +10634,7 @@ mod tests {
             let before = journal.clone();
             assert_eq!(
                 model_turn(&mut bus, &mut journal, "task"),
-                Err("model run id invalid")
+                Err("model run id invalid".to_string())
             );
             assert_eq!(journal, before);
             assert_eq!(bus.calls.len(), 2);
@@ -10524,7 +10669,7 @@ mod tests {
             let before = journal.clone();
             assert_eq!(
                 model_turn(&mut bus, &mut journal, "task"),
-                Err("model grant refused")
+                Err("model grant refused".to_string())
             );
             assert_eq!(bus.calls.len(), calls);
             assert_eq!(journal, before);
@@ -10603,7 +10748,7 @@ mod tests {
         let before = journal.clone();
         assert_eq!(
             model_turn(&mut bus, &mut journal, "task"),
-            Err("model run failed")
+            Err("model run failed".to_string())
         );
         assert_eq!(journal, before);
     }
@@ -10616,7 +10761,7 @@ mod tests {
         let before = journal.clone();
         assert_eq!(
             model_turn(&mut bus, &mut journal, "task"),
-            Err("model answer invalid")
+            Err("model answer invalid".to_string())
         );
         assert_eq!(journal, before);
     }
@@ -10634,7 +10779,7 @@ mod tests {
         })]);
         assert_eq!(
             model_document_plan(&mut bus, &mut one_turn()),
-            Err("model provider refused")
+            Err("The provider refused the run.".to_string())
         );
         assert_eq!(bus.calls.len(), 2);
     }
@@ -10644,7 +10789,7 @@ mod tests {
         let mut bus = model_bus(vec![model_run("running")]);
         assert_eq!(
             model_document_plan(&mut bus, &mut one_turn()),
-            Err("model wait limit reached")
+            Err("model wait limit reached".to_string())
         );
         assert_eq!(bus.calls.len(), 2 + MODEL_POLL_LIMIT);
         let mut bus = model_bus(vec![
@@ -10657,7 +10802,7 @@ mod tests {
         ]);
         assert_eq!(
             model_document_plan(&mut bus, &mut one_turn()),
-            Err("model provider refused")
+            Err("The provider stopped answering.".to_string())
         );
     }
 
@@ -10749,7 +10894,7 @@ mod tests {
                 "offers_list",
                 serde_json::json!({}),
             ),
-            Err("model grant invalid")
+            Err("model grant invalid".to_string())
         );
     }
 
@@ -10785,7 +10930,7 @@ mod tests {
                 "offers_list",
                 serde_json::json!({}),
             ),
-            Err("model provider refused")
+            Err("model provider refused".to_string())
         );
     }
 
@@ -22212,13 +22357,13 @@ mod tests {
             .unwrap_or_else(|reason| panic!("the manifest asks are refused: {reason}"));
         assert_eq!(
             asks.len(),
-            6,
-            "the manifest lists journal, submit, document and three model asks"
+            7,
+            "the manifest lists journal, submit, document and four model asks"
         );
         assert_eq!(asks[1].resource, "elastos://inspect/submit_agent_plan");
         assert_eq!(asks[1].actions, ["write"]);
         assert_eq!(asks[2].resource, "localhost://UsersAI/self/Documents/*");
-        assert_eq!(asks[2].actions, ["write"]);
+        assert_eq!(asks[2].actions, ["write", "read"]);
         assert_eq!(asks[3].resource, "elastos://model/offers");
         assert_eq!(asks[3].actions, ["read"]);
         assert_eq!(
