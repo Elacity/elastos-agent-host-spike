@@ -266,18 +266,13 @@ impl CustodyProvider {
                     Ok(value) => value,
                     Err(_) => return invalid_request(),
                 };
-                match state.replay_store.claim_or_replay_node_contribution(
+                match state.replay_store.claim_or_replay_node_contribution_at(
                     operation,
                     release.signed_node_rights_decision(),
                     node_share.node_share(),
                     &state.node_signing_key,
                     &state.node_custody_secret,
                     &recipient_public_key,
-                    now,
-                    release
-                        .signed_node_rights_decision()
-                        .statement()
-                        .expires_at(),
                     now,
                 ) {
                     Ok(contribution) => {
