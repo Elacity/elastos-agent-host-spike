@@ -2,6 +2,7 @@
 //!
 //! The ElastosRuntime struct ties together all components and provides
 //! a clean interface for starting and stopping the runtime.
+use std::io::Read;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
@@ -29,6 +30,9 @@ use crate::primitives::time::SecureTimeSource;
 use super::shell::ShellConfig;
 #[cfg(test)]
 use super::shell::ShellManager;
+
+// Matches MAX_CONFIG_BYTES in elastos-server/src/config_file.rs.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// One publisher this Home approved, stored as a `[[trusted_publishers]]` row
 /// in `config.toml`. `fingerprint` is the text `keys publisher` prints for
@@ -188,13 +192,26 @@ impl RuntimeConfig {
     /// Approved publishers in `{data_dir}/config.toml`.
     ///
     /// A missing file is no approval, and this read does not create one.
-    /// A file that does not parse is no approval.
+    /// A file that exceeds the size cap or does not parse is no approval.
     pub fn read_trusted_publishers(data_dir: &std::path::Path) -> Vec<TrustedPublisher> {
         let path = data_dir.join("config.toml");
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
             Err(_) => return Vec::new(),
         };
+        Self::trusted_publishers_from_reader(file)
+    }
+
+    fn trusted_publishers_from_reader(reader: impl Read) -> Vec<TrustedPublisher> {
+        let mut contents = String::new();
+        if reader
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_string(&mut contents)
+            .is_err()
+            || contents.len() as u64 > MAX_CONFIG_BYTES
+        {
+            return Vec::new();
+        }
         let Ok(file) = toml::from_str::<ConfigFile>(&contents) else {
             return Vec::new();
         };
@@ -686,6 +703,29 @@ trusted_keys = ["abc123"]
         assert!(!config.enable_cache);
         assert_eq!(config.trusted_keys, vec!["abc123".to_string()]);
         assert!(config.trusted_publishers.is_empty());
+    }
+
+    #[test]
+    fn trusted_publisher_read_is_bounded_and_refuses_oversized_config() {
+        use std::io::Seek as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut contents = String::from(
+            "[[trusted_publishers]]\ndid = 'did:key:z6Mkexample'\n\
+             fingerprint = '3f2a-91c4-7d10-88be'\napproved_at = 1700000000\n",
+        );
+        contents.push_str(&" ".repeat(MAX_CONFIG_BYTES as usize - contents.len()));
+        std::fs::write(&path, &contents).unwrap();
+        assert_eq!(RuntimeConfig::read_trusted_publishers(dir.path()).len(), 1);
+
+        for extra_bytes in [1, 1024] {
+            std::fs::write(&path, format!("{contents}{}", " ".repeat(extra_bytes))).unwrap();
+            assert!(RuntimeConfig::read_trusted_publishers(dir.path()).is_empty());
+            let mut file = std::fs::File::open(&path).unwrap();
+            assert!(RuntimeConfig::trusted_publishers_from_reader(&mut file).is_empty());
+            assert_eq!(file.stream_position().unwrap(), MAX_CONFIG_BYTES + 1);
+        }
     }
 
     #[test]

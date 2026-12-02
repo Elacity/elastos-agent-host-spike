@@ -78,4 +78,5 @@
 # on the runtime config and on the signature verifier, so the bundle check can
 # read the fingerprint the person approved. The accept-or-refuse decision stays
 # in elastos-server. Measured 2 Dec 2026.
-13648
+# +14: X77 bounds live trusted-publisher config reads to 1 MiB plus one detection byte.
+13662
