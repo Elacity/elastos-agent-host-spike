@@ -11,7 +11,6 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use elastos_guest::prelude::*;
 use elastos_identity::{decode_did_key, encode_did_key, encode_signing_key_did};
-use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -456,7 +455,7 @@ impl DidProvider {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return Response::error("key_error", &format!("Failed to create dir: {}", e));
             }
-            let sk = SigningKey::generate(&mut OsRng);
+            let sk = SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
             let vk = sk.verifying_key();
             match encrypt_data(&storage_key, sk.as_bytes()) {
                 Ok(encrypted) => {
@@ -1562,7 +1561,7 @@ mod tests {
 
     #[test]
     fn test_did_key_encoding_roundtrip() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let vk = signing_key.verifying_key();
         let did = encode_did_key(&vk).unwrap();
 
@@ -1580,7 +1579,7 @@ mod tests {
 
     #[test]
     fn test_resolve_rejects_overlong_did_via_shared_codec() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let provider = DidProvider::new();
         assert_invalid_did(provider.resolve(&overlong_did(&encode_signing_key_did(&signing_key))));
     }
@@ -1673,7 +1672,7 @@ mod tests {
 
     #[test]
     fn test_verify_rejects_overlong_did_via_shared_codec() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let provider = DidProvider::new();
         let did = overlong_did(&encode_signing_key_did(&signing_key));
         assert_invalid_did(provider.verify(&did, "00", "00"));
@@ -1730,7 +1729,7 @@ mod tests {
 
     #[test]
     fn test_verify_did_recovery_accepts_typed_did_key_proof() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let did = encode_signing_key_did(&signing_key);
         let principal_id = "person:local:abc123";
         let localhost_root = "localhost://Users/person:local:abc123";
@@ -1780,7 +1779,7 @@ mod tests {
     /// the suffix through. Either change loses the exact refusal below.
     #[test]
     fn test_verify_did_recovery_rejects_noncanonical_root_binding() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let did = encode_signing_key_did(&signing_key);
         let provider = DidProvider::new();
 
@@ -1814,7 +1813,7 @@ mod tests {
 
     #[test]
     fn test_verify_did_recovery_rejects_tampered_payload_binding() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let did = encode_signing_key_did(&signing_key);
         let principal_id = "person:local:abc123";
         let localhost_root = "localhost://Users/person:local:abc123";
@@ -1896,7 +1895,7 @@ mod tests {
 
     #[test]
     fn test_verify_did_recovery_rejects_overlong_did_via_shared_codec() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let did = overlong_did(&encode_signing_key_did(&signing_key));
         let provider = DidProvider::new();
         assert_invalid_recovery_proof(provider.verify_did_recovery(
@@ -1917,7 +1916,7 @@ mod tests {
     /// expired guard accepts them; changing `<=` to `<` accepts the boundary.
     #[test]
     fn test_verify_did_recovery_rejects_expired_proof() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let did = encode_signing_key_did(&signing_key);
         let now = now_ts();
         let issued_at = now.saturating_sub(600);

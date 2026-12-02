@@ -453,7 +453,10 @@ fn test_keys_use_fresh_os_randomness() {
         "two fresh test keys were the same"
     );
 
-    let generate = format!("SigningKey::generate(&mut {})", "OsRng");
+    let generate = format!(
+        "SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::{}))",
+        "SysRng"
+    );
     let banned = [
         format!("SigningKey::from_{}", "bytes"),
         format!("SigningKey::from_{}", "seed"),

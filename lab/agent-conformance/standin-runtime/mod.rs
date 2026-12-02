@@ -2907,7 +2907,6 @@ mod tests {
 
     use capsule_identity::sign_bundle;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     use tempfile::TempDir;
 
     /// The committed `agent-host` fixture: a real bundle the walk accepts.
@@ -3036,7 +3035,7 @@ mod tests {
 
     /// A fresh Ed25519 test key. Nothing writes it or keeps a seed.
     fn fresh_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        SigningKey::generate(&mut rand10::rng())
     }
 
     fn did_of(key: &SigningKey) -> String {

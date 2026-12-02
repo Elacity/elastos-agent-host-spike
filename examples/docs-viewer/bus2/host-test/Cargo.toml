@@ -11,7 +11,7 @@ publish.workspace = true
 bus2-host = { path = "../../../bus2-proof/host" }
 # For the proof's own test helpers (bus2-proof/host/tests/common), used as they
 # are: they also hold its credential helpers.
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 sha2 = "0.10"
 wat = "=1.254.2"
 serde_json = "1"

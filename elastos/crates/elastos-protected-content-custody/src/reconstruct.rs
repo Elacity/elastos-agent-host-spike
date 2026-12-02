@@ -13,7 +13,7 @@ use elastos_protected_content_contracts::{
 #[cfg(test)]
 use elastos_protected_content_contracts::CustodyEnvelopeV1;
 
-use hpke::rand_core::{CryptoRng, RngCore};
+use rand09::rand_core::{CryptoRng, RngCore};
 
 use crate::{
     possession::{

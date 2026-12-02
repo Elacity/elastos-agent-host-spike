@@ -8,7 +8,7 @@ copy, so a pass here is not a re-run of the owner's suite.
 
 The temp copy is laid out by lay_copy. The probe does not build the guest and
 does not define another verifier. Cargo runs offline. The test key is
-SigningKey::generate with OsRng inside the temp test. Nothing prints the key
+SigningKey::generate with SysRng inside the temp test. Nothing prints the key
 or the signature, and nothing writes a key file.
 
 The live file is lab/wasm-capsule/tools/src/verify.rs. This module records
@@ -106,7 +106,6 @@ SWAP_RS = """\
 
 use capsule_identity::{sign_bundle, NameSignature};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use std::fs;
 use std::path::{Path, PathBuf};
 use wasm_capsule_tools::verify::verify_bundle;
@@ -149,7 +148,7 @@ fn prepare() -> RemoveDir {
 }
 
 fn sign(dir: &Path) -> NameSignature {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng));
     sign_bundle(&key, dir).unwrap_or_else(|refusal| panic!("sign_bundle refused: {refusal}"))
 }
 
@@ -398,7 +397,7 @@ def write_accept_finding():
                 "call sequence:",
                 "1. Write capsule.json from CAPSULE_MANIFEST and capsule.wasm as "
                 "the eight bytes 00 61 73 6d 01 00 00 00.",
-                "2. Sign that directory with SigningKey::generate and OsRng. "
+                "2. Sign that directory with SigningKey::generate and SysRng. "
                 "The key and the signature stay in memory.",
                 "3. verify_bundle of that directory, with that signature and a "
                 "one-element accepted list of the signer's did:key, returns Ok. "
@@ -658,7 +657,7 @@ class WasmVerifySwapProbe(unittest.TestCase):
             )
             self.assertEqual(
                 lines[4],
-                "2. Sign that directory with SigningKey::generate and OsRng. "
+                "2. Sign that directory with SigningKey::generate and SysRng. "
                 "The key and the signature stay in memory.",
             )
             self.assertEqual(
