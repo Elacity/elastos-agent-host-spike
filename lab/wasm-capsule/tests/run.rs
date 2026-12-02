@@ -32,7 +32,6 @@ use common::componentize::componentize;
 use common::grants::{importing, IMPORTING_MODULE};
 use common::wasm_shape::{self, FuncType, ValType};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -130,7 +129,7 @@ const NOT_FOUND: &str = "No such file or directory (os error 2)";
 const DENIED: &str = "Permission denied (os error 13)";
 
 fn fresh_key() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng))
 }
 
 /// The test's temp dir by its canonical path: on macOS the temp dir sits under

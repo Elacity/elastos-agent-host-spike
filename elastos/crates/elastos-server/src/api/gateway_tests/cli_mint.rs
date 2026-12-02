@@ -203,6 +203,7 @@ fn assertion(challenge: &str, signature_ok: bool) -> Value {
     let mut signed = auth.clone();
     signed.extend_from_slice(&Sha256::digest(&client_bytes));
     let signature = if signature_ok {
+        use p256::ecdsa::signature::Signer as _;
         let signature: p256::ecdsa::Signature = p256::ecdsa::SigningKey::from_slice(&[7u8; 32])
             .unwrap()
             .sign(&signed);

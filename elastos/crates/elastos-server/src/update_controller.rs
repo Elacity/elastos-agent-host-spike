@@ -863,7 +863,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         host_ready: false,
         carrier: None,
         carrier_close: None,
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         test_readiness: None,
     };
     #[cfg(unix)]
@@ -1006,13 +1006,21 @@ struct Controller {
     host_ready: bool,
     carrier: Option<Arc<crate::carrier::CarrierClient>>,
     carrier_close: Option<tokio::task::JoinHandle<()>>,
-    /// Test fixture: shortens the claimed candidate's readiness budget. A fixture Home
-    /// binds an ephemeral port and reports it in `readiness-port`.
-    #[cfg(test)]
-    test_readiness: Option<Duration>,
+    /// Test-only readiness clock and optional candidate budget. Fixture Homes
+    /// report their ephemeral port and request clock steps by generation.
+    #[cfg(all(test, unix))]
+    test_readiness: Option<tests::ReadinessClock>,
 }
 
 impl Controller {
+    fn readiness_now(&self) -> tokio::time::Instant {
+        #[cfg(all(test, unix))]
+        if let Some(clock) = &self.test_readiness {
+            return clock.now();
+        }
+        tokio::time::Instant::now()
+    }
+
     async fn close_carrier(&mut self) -> Result<()> {
         if self.carrier_close.is_none() {
             if let Some(client) = self.carrier.take() {
@@ -1154,8 +1162,14 @@ impl Controller {
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()?;
-        let deadline = tokio::time::Instant::now() + budget;
+        let deadline = self.readiness_now() + budget;
+        #[cfg(all(test, unix))]
+        let real_started = std::time::Instant::now();
         loop {
+            #[cfg(all(test, unix))]
+            if let Some(clock) = &self.test_readiness {
+                clock.poll(&self.receipt.data_dir, generation, real_started);
+            }
             if child.observed_exit()?.is_some() {
                 bail!("Home exited before it became ready.");
             }
@@ -1165,7 +1179,7 @@ impl Controller {
                 // macOS hides an exiting Home's start time before its exit is observable, so
                 // check again until the exit shows or the deadline passes.
                 None => {
-                    if tokio::time::Instant::now() >= deadline {
+                    if self.readiness_now() >= deadline {
                         bail!(
                             "Home did not become ready within {} seconds.",
                             budget.as_secs()
@@ -1182,7 +1196,7 @@ impl Controller {
                 .ok()
                 .and_then(|port| port.trim().parse().ok())
                 .unwrap_or(home_port);
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(self.readiness_now());
             if tokio::time::timeout(
                 remaining,
                 prove_ready(
@@ -1204,7 +1218,7 @@ impl Controller {
                 self.host_ready = true;
                 return Ok(());
             }
-            if tokio::time::Instant::now() >= deadline {
+            if self.readiness_now() >= deadline {
                 bail!(
                     "Home did not become ready within {} seconds.",
                     budget.as_secs()
@@ -1631,12 +1645,14 @@ impl crate::update::RestartOwner for Controller {
                 process_start(pid).context("Home exited during start")?,
             )?;
             // Tests shorten only the candidate start; the previous Home keeps its budget.
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             let budget = self
                 .test_readiness
+                .as_ref()
+                .and_then(|clock| clock.candidate_budget)
                 .filter(|_| !previous)
                 .unwrap_or(READY_TIMEOUT);
-            #[cfg(not(test))]
+            #[cfg(not(all(test, unix)))]
             let budget = READY_TIMEOUT;
             self.wait_ready(&record.generation, version, &expected, budget)
                 .await?;

@@ -46,17 +46,17 @@ wit-bindgen = "0.57.1"
 # call cc-capsule-identity's `checked_bundle` and `sign_bundle` and the
 # Runtime's `encode_signing_key_did` directly (read-only path dependencies),
 # name `wasm_capsule_audit`'s types and API version, and make each test key
-# fresh in memory with `ed25519-dalek` and `rand`'s `OsRng`, as
-# cc-capsule-identity's own tests do. All of them are the versions the
-# lockfile already held. Cargo builds a dev-dependency only for tests, never
+# fresh in memory with `ed25519-dalek` and `rand`'s `SysRng`, as
+# cc-capsule-identity's own tests do. The lane's Cargo.lock pins their
+# versions. Cargo builds a dev-dependency only for tests, never
 # for the capsule, and `capsule`'s one `[dependencies]` entry is `wit-bindgen`
 # above, built only for the Wasm guest (P18).
 [dev-dependencies]
 capsule-identity = { path = "../capsule-identity" }
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 elastos-common = { path = "../../elastos/crates/elastos-common" }
 elastos-identity = { path = "../../elastos/crates/elastos-identity" }
-rand = "0.8"
+rand10 = { package = "rand", version = "0.10" }
 serde_json = "1.0"
 wasm-capsule-audit = { path = "audit" }
 wasm-capsule-tools = { path = "tools" }

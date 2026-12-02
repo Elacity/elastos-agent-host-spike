@@ -70,6 +70,8 @@ pub(super) enum LaunchError {
 }
 
 /// The successful PID belongs to the caller. Failed children belong to this function.
+/// Stdio numbers borrow the caller's descriptors until return; the parent leaves
+/// their ownership with the caller. The fork child exits or execs without drops.
 pub(super) fn start(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
@@ -137,7 +139,7 @@ pub(super) fn start(
 
 /// Start a child whose Landlock plan and seccomp filter are already prepared.
 /// `data_dir` is one `ELASTOS_DATA_DIR=...` entry. The single-root launcher
-/// passes none.
+/// passes none. Stdio numbers borrow descriptors held by the caller until return.
 pub(super) fn start_prepared(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
