@@ -9,6 +9,8 @@
 //! `elastos sign-bundle` signs that key over the bundle's CID text and writes
 //! the four-field signature file the existing check already accepts.
 
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
@@ -16,8 +18,57 @@ use sha2::{Digest, Sha256};
 
 use crate::bundle_admission::{BundleRefusal, BUNDLE_SIGNATURE_DOMAIN, BUNDLE_SIGNATURE_SCHEMA};
 use crate::crypto::{domain_separated_sign, encode_signing_key_did};
-use crate::shares::load_or_create_share_key_at;
 use crate::stage_cmd::bundle_cid;
+
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+/// Bytes of `signing.key` read before the file is refused as too large.
+const PUBLISHER_KEY_READ_LIMIT: u64 = 128;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublisherKeyFault {
+    BeforeKeyRename,
+    BeforeSignatureRename,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PUBLISHER_KEY_FAULT: std::cell::Cell<Option<PublisherKeyFault>> =
+        const { std::cell::Cell::new(None) };
+    static BEFORE_PUBLISHER_KEY_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn publisher_key_fault_is(fault: PublisherKeyFault) -> bool {
+    PUBLISHER_KEY_FAULT.with(|slot| slot.get() == Some(fault))
+}
+
+#[cfg(test)]
+fn set_publisher_key_fault(fault: Option<PublisherKeyFault>) {
+    PUBLISHER_KEY_FAULT.with(|slot| slot.set(fault));
+}
+
+#[cfg(test)]
+fn set_before_publisher_key_open(callback: Option<Box<dyn FnOnce()>>) {
+    BEFORE_PUBLISHER_KEY_OPEN.with(|slot| *slot.borrow_mut() = callback);
+}
+
+#[cfg(unix)]
+fn run_before_publisher_key_open() {
+    #[cfg(test)]
+    BEFORE_PUBLISHER_KEY_OPEN.with(|slot| {
+        if let Some(callback) = slot.borrow_mut().take() {
+            callback();
+        }
+    });
+}
 
 /// What `elastos keys publisher` tells the person.
 pub const PUBLISHER_KEY_LINE: &str = "Your publisher key stays in your ElastOS folder.";
@@ -91,20 +142,32 @@ pub fn fingerprint(verifying_key: &ed25519_dalek::VerifyingKey) -> String {
 
 /// Open the publisher key, creating it the first time.
 ///
-/// The secret is written only by [`load_or_create_share_key_at`], at
-/// [`publisher_key_path`]. A link at that path, or at the `publisher`
-/// folder, is refused before any byte is written through it.
+/// Creation holds an exclusive lock, writes a temporary file whose mode is
+/// `0600` from the moment it exists, fsyncs that file, then renames it onto
+/// `signing.key`. A crash or a second run cannot replace an existing key
+/// with a partial one. The folder is mode `0700`.
 pub fn open_publisher_key(data_dir: &Path) -> anyhow::Result<PublisherKey> {
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        return refuse_publisher_key_custody();
+    }
+    #[cfg(unix)]
+    {
+        open_publisher_key_unix(data_dir)
+    }
+}
+
+#[cfg(any(test, not(unix)))]
+fn refuse_publisher_key_custody() -> anyhow::Result<PublisherKey> {
+    anyhow::bail!("publisher key custody is unsupported on this operating system")
+}
+
+#[cfg(unix)]
+fn open_publisher_key_unix(data_dir: &Path) -> anyhow::Result<PublisherKey> {
     let path = publisher_key_path(data_dir);
-    let directory = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("the publisher key path has no folder"))?;
-    std::fs::create_dir_all(directory)?;
-    refuse_link(directory)?;
-    refuse_link(&path)?;
-    set_mode(directory, 0o700)?;
-    let signing_key = load_or_create_share_key_at(&path)?;
-    set_mode(&path, 0o600)?;
+    let directory = open_publisher_dir(data_dir)?;
+    let signing_key = load_or_create_publisher_key(&directory, &path)?;
     let did = encode_signing_key_did(&signing_key);
     let fingerprint = fingerprint(&signing_key.verifying_key());
     Ok(PublisherKey {
@@ -113,6 +176,271 @@ pub fn open_publisher_key(data_dir: &Path) -> anyhow::Result<PublisherKey> {
         did,
         fingerprint,
     })
+}
+
+#[cfg(unix)]
+fn open_publisher_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir)?;
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(data_dir)?;
+    let publisher = data_dir.join("publisher");
+    refuse_link(&publisher)?;
+    refuse_link(&publisher.join("signing.key"))?;
+    // SAFETY: `parent` is the open data directory. The name is a fixed
+    // NUL-terminated literal, and 0700 is the mode of a new directory.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), c"publisher".as_ptr(), 0o700) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+    } else {
+        parent.sync_all()?;
+    }
+    let directory = open_at(&parent, c"publisher", libc::O_RDONLY | libc::O_DIRECTORY)
+        .map_err(publisher_key_io)?;
+    fchmod_fd(&directory, 0o700)?;
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn load_or_create_publisher_key(
+    directory: &std::fs::File,
+    path: &Path,
+) -> anyhow::Result<SigningKey> {
+    let lock_guard = lock_publisher_dir(directory)?;
+    let signing_key = read_or_create_publisher_key(directory, path)?;
+    drop(lock_guard);
+    Ok(signing_key)
+}
+
+#[cfg(unix)]
+fn lock_publisher_dir(directory: &std::fs::File) -> anyhow::Result<std::fs::File> {
+    // macOS openat(O_CREAT | O_NOFOLLOW) returns ENOENT when another caller
+    // creates the same name in the lookup. Exclusive create, then open the
+    // existing file, and retry while the name is missing. The lock is held
+    // only when the descriptor is still the directory entry.
+    for _ in 0..32 {
+        let file = match open_publisher_lock(directory) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(publisher_key_io(error)),
+        };
+        if !file.metadata()?.is_file() {
+            anyhow::bail!("the publisher key lock is not a regular file");
+        }
+        fchmod_fd(&file, 0o600)?;
+        file.lock()?;
+        if publisher_lock_is_current(directory, &file)? {
+            return Ok(file);
+        }
+    }
+    anyhow::bail!("the publisher key lock could not be held")
+}
+
+#[cfg(unix)]
+fn open_publisher_lock(directory: &std::fs::File) -> std::io::Result<std::fs::File> {
+    match open_at(
+        directory,
+        c"signing.lock",
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK,
+    ) {
+        Ok(file) => Ok(file),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                || error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            open_at(directory, c"signing.lock", libc::O_RDWR | libc::O_NONBLOCK)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn publisher_lock_is_current(
+    directory: &std::fs::File,
+    held: &std::fs::File,
+) -> anyhow::Result<bool> {
+    let current = match open_at(directory, c"signing.lock", libc::O_RDWR | libc::O_NONBLOCK) {
+        Ok(current) => current,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(publisher_key_io(error)),
+    };
+    let held = held.metadata()?;
+    let current = current.metadata()?;
+    Ok(held.dev() == current.dev() && held.ino() == current.ino())
+}
+
+#[cfg(unix)]
+fn read_or_create_publisher_key(
+    directory: &std::fs::File,
+    path: &Path,
+) -> anyhow::Result<SigningKey> {
+    run_before_publisher_key_open();
+    match read_publisher_key(directory)? {
+        Some(signing_key) => Ok(signing_key),
+        None => store_new_publisher_key(directory, path),
+    }
+}
+
+#[cfg(unix)]
+fn read_publisher_key(directory: &std::fs::File) -> anyhow::Result<Option<SigningKey>> {
+    let file = match open_at(directory, c"signing.key", libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+            anyhow::bail!("the publisher key file is not a regular file");
+        }
+        Err(error) => return Err(publisher_key_io(error)),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        anyhow::bail!("the publisher key file is not a regular file");
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(PUBLISHER_KEY_READ_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > PUBLISHER_KEY_READ_LIMIT {
+        anyhow::bail!("the publisher key file is corrupt");
+    }
+    let signing_key = signing_key_from_stored_bytes(&bytes)?;
+    fchmod_fd(&file, 0o600)?;
+    Ok(Some(signing_key))
+}
+
+fn signing_key_from_stored_bytes(bytes: &[u8]) -> anyhow::Result<SigningKey> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("the publisher key file is corrupt"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("the publisher key file is truncated");
+    }
+    let decoded = match hex::decode(trimmed) {
+        Ok(decoded) => decoded,
+        Err(_) => anyhow::bail!("the publisher key file is corrupt"),
+    };
+    if decoded.len() < 32 {
+        anyhow::bail!("the publisher key file is truncated");
+    }
+    if decoded.len() > 32 {
+        anyhow::bail!("the publisher key file is corrupt");
+    }
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&decoded);
+    Ok(SigningKey::from_bytes(&secret))
+}
+
+/// The line printed when a publisher key is created.
+fn generated_publisher_key_notice(path: &Path) -> String {
+    format!("Generated publisher key: {}", path.display())
+}
+
+#[cfg(unix)]
+fn store_new_publisher_key(directory: &std::fs::File, path: &Path) -> anyhow::Result<SigningKey> {
+    let signing_key = create_publisher_key_file(directory)?;
+    eprintln!("{}", generated_publisher_key_notice(path));
+    Ok(signing_key)
+}
+
+/// Write the secret to a new `0600` file, fsync it, then rename it onto
+/// `signing.key`. The rename is the first time that name points at these
+/// bytes, so a crash leaves the previous key, or no key.
+#[cfg(unix)]
+fn create_publisher_key_file(directory: &std::fs::File) -> anyhow::Result<SigningKey> {
+    let (signing_key, _) = elastos_runtime::signature::generate_keypair();
+    let text = hex::encode(signing_key.to_bytes());
+    let temp_name = c".signing.key.tmp";
+    // SAFETY: `directory` is the open publisher directory. The name is a
+    // fixed NUL-terminated literal, so unlinkat removes only this temp entry.
+    unsafe {
+        libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0);
+    }
+    let mut temp = open_at(
+        directory,
+        temp_name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?;
+    fchmod_fd(&temp, 0o600)?;
+    let mut renamed = false;
+    let stored = (|| {
+        temp.write_all(text.as_bytes())?;
+        temp.sync_all()?;
+        #[cfg(test)]
+        if publisher_key_fault_is(PublisherKeyFault::BeforeKeyRename) {
+            anyhow::bail!("the publisher key was not stored");
+        }
+        // A key that appeared while this temp was written stays. Replacing
+        // it would lose a secret that is already stored.
+        if open_at(directory, c"signing.key", libc::O_RDONLY | libc::O_NONBLOCK).is_ok() {
+            return read_publisher_key(directory)?
+                .ok_or_else(|| anyhow::anyhow!("the publisher key file is not a regular file"));
+        }
+        // SAFETY: both names are NUL-terminated and live in `directory`.
+        // renameat replaces the directory entry in one step.
+        if unsafe {
+            libc::renameat(
+                directory.as_raw_fd(),
+                temp_name.as_ptr(),
+                directory.as_raw_fd(),
+                c"signing.key".as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        directory.sync_all()?;
+        renamed = true;
+        Ok(signing_key)
+    })();
+    if !renamed {
+        // SAFETY: same temp name created above. A crash is what skips this.
+        unsafe {
+            libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0);
+        }
+    }
+    stored
+}
+
+#[cfg(unix)]
+fn open_at(
+    directory: &std::fs::File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    // SAFETY: `directory` is open. `name` is NUL-terminated. On success this
+    // owns the new descriptor; on failure nothing was allocated.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn fchmod_fd(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    // SAFETY: `file` is open. fchmod changes that descriptor only.
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn publisher_key_io(error: std::io::Error) -> anyhow::Error {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        anyhow::anyhow!("the publisher key stays in the ElastOS folder")
+    } else {
+        anyhow::Error::from(error)
+    }
 }
 
 /// The lines `elastos keys publisher` prints. The secret is not among them.
@@ -145,13 +473,19 @@ fn refuse_link(path: &Path) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    fchmod_fd(&file, mode)
 }
 
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "publisher key custody is unsupported on this operating system",
+    ))
 }
 
 /// A signature written for one bundle.
@@ -255,7 +589,7 @@ pub fn sign_bundle(
             std::fs::create_dir_all(parent).map_err(SignBundleError::Io)?;
         }
     }
-    std::fs::write(&signature_file, bytes).map_err(SignBundleError::Io)?;
+    write_signature_file(folder, &signature_file, &bytes)?;
     set_mode(&signature_file, 0o644).map_err(SignBundleError::Io)?;
     Ok(SignedBundle {
         cid,
@@ -299,10 +633,292 @@ fn default_signature_path(folder: &Path) -> Result<PathBuf, SignBundleError> {
 }
 
 fn signature_inside_bundle(folder: &Path, signature: &Path) -> bool {
-    if link_target_inside(folder, signature) {
+    if link_target_inside(folder, signature) || lexical_inside(folder, signature) {
         return true;
     }
-    lexical_inside(folder, signature)
+    opened_signature_is_inside(folder, signature)
+}
+
+fn write_signature_file(
+    folder: &Path,
+    signature: &Path,
+    bytes: &[u8],
+) -> Result<(), SignBundleError> {
+    if signature_inside_bundle(folder, signature) {
+        return Err(SignBundleError::SignatureInsideBundle);
+    }
+    #[cfg(unix)]
+    {
+        write_signature_file_unix(signature, bytes).map_err(SignBundleError::Io)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (signature, bytes);
+        Err(SignBundleError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "publisher key custody is unsupported on this operating system",
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn write_signature_file_unix(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::env::current_dir()?,
+    };
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the signature file has no name",
+        )
+    })?;
+    let directory = open_directory(&parent)?;
+    let mut temp_owned = std::ffi::OsString::from(".");
+    temp_owned.push(file_name);
+    temp_owned.push(".tmp");
+    let temp_name = std::ffi::CString::new(temp_owned.as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let dest_name = std::ffi::CString::new(file_name.as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `directory` is the open parent. The name is NUL-terminated.
+    unsafe {
+        libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0);
+    }
+    let mut temp = open_at(
+        &directory,
+        &temp_name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?;
+    fchmod_fd(&temp, 0o644)?;
+    let stored = (|| {
+        temp.write_all(bytes)?;
+        temp.sync_all()?;
+        #[cfg(test)]
+        if publisher_key_fault_is(PublisherKeyFault::BeforeSignatureRename) {
+            return Err(std::io::Error::other("the signature file was not stored"));
+        }
+        // SAFETY: both names are NUL-terminated and live in `directory`.
+        if unsafe {
+            libc::renameat(
+                directory.as_raw_fd(),
+                temp_name.as_ptr(),
+                directory.as_raw_fd(),
+                dest_name.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        directory.sync_all()?;
+        Ok(())
+    })();
+    if stored.is_err() {
+        // SAFETY: same temp name created above.
+        unsafe {
+            libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0);
+        }
+    }
+    stored
+}
+
+/// Compare the canonical paths of the opened bundle directory and the opened
+/// directory that would hold the signature file.
+#[cfg(unix)]
+fn opened_signature_is_inside(folder: &Path, signature: &Path) -> bool {
+    let Ok(bundle_dir) = open_directory(folder) else {
+        return std::fs::metadata(folder).is_ok();
+    };
+    let Ok(bundle_path) = canonical_path_of(&bundle_dir) else {
+        return true;
+    };
+    let Ok(signature_path) = resolved_write_path(signature) else {
+        return true;
+    };
+    if signature_path.starts_with(&bundle_path) {
+        return true;
+    }
+    let Some(parent) = signature_path.parent() else {
+        return true;
+    };
+    if parent.as_os_str().is_empty() {
+        return true;
+    }
+    let Ok(parent_dir) = open_directory(parent) else {
+        return false;
+    };
+    let parent_path_inside = canonical_path_of(&parent_dir)
+        .map(|path| path == bundle_path || path.starts_with(&bundle_path))
+        .unwrap_or(true);
+    parent_path_inside || opened_dir_is_inside(&bundle_dir, &parent_dir)
+}
+
+#[cfg(not(unix))]
+fn opened_signature_is_inside(_folder: &Path, _signature: &Path) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn resolved_write_path(signature: &Path) -> std::io::Result<PathBuf> {
+    let mut current = absolute_path(signature)?;
+    for _ in 0..32 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    match current.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => parent.join(target),
+                        _ => target,
+                    }
+                };
+            }
+            Ok(_) => {
+                let file = OpenOptions::new().read(true).open(&current)?;
+                return canonical_path_of(&file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (ancestor, rest) = existing_ancestor(&current)?;
+                let directory = open_directory(&ancestor)?;
+                let mut canonical = canonical_path_of(&directory)?;
+                for name in rest.into_iter().rev() {
+                    if name.as_os_str() == ".." {
+                        canonical.pop();
+                    } else if name.as_os_str() != "." {
+                        canonical.push(name);
+                    }
+                }
+                return Ok(canonical);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "the signature path has too many symlinks",
+    ))
+}
+
+#[cfg(unix)]
+fn absolute_path(path: &Path) -> std::io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+#[cfg(unix)]
+fn existing_ancestor(path: &Path) -> std::io::Result<(PathBuf, Vec<std::ffi::OsString>)> {
+    let mut rest = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => return Ok((current, rest)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name().map(|name| name.to_os_string()) else {
+                    return Err(error);
+                };
+                if !current.pop() {
+                    return Err(error);
+                }
+                rest.push(name);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn opened_dir_is_inside(bundle: &std::fs::File, start: &std::fs::File) -> bool {
+    let Ok(bundle_meta) = bundle.metadata() else {
+        return true;
+    };
+    let mut current = match start.try_clone() {
+        Ok(file) => file,
+        Err(_) => return true,
+    };
+    for _ in 0..64 {
+        let Ok(metadata) = current.metadata() else {
+            return true;
+        };
+        if metadata.dev() == bundle_meta.dev() && metadata.ino() == bundle_meta.ino() {
+            return true;
+        }
+        let parent = match open_parent(&current) {
+            Ok(file) => file,
+            Err(_) => return true,
+        };
+        let Ok(parent_meta) = parent.metadata() else {
+            return true;
+        };
+        if parent_meta.dev() == metadata.dev() && parent_meta.ino() == metadata.ino() {
+            return false;
+        }
+        current = parent;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn open_parent(directory: &std::fs::File) -> std::io::Result<std::fs::File> {
+    // SAFETY: `directory` is open. `..` is a fixed name. The descriptor is
+    // owned by the returned file.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c"..".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(all(unix, target_os = "macos"))]
+fn canonical_path_of(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buffer` is PATH_MAX writable bytes. F_GETPATH writes one
+    // NUL-terminated path and does not keep the pointer.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..end])))
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn canonical_path_of(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(stripped) = bytes.strip_suffix(b" (deleted)") {
+        return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(stripped)));
+    }
+    Ok(path)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn canonical_path_of(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    let _ = file;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the opened signature path cannot be resolved on this operating system",
+    ))
 }
 
 fn link_target_inside(folder: &Path, signature: &Path) -> bool {
@@ -354,10 +970,56 @@ fn normalized(path: &Path) -> Result<PathBuf, SignBundleError> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeSet;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    struct FaultGuard;
+
+    impl FaultGuard {
+        fn set(fault: PublisherKeyFault) -> Self {
+            set_publisher_key_fault(Some(fault));
+            Self
+        }
+    }
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            set_publisher_key_fault(None);
+        }
+    }
+
+    struct CallbackGuard;
+
+    impl Drop for CallbackGuard {
+        fn drop(&mut self) {
+            set_before_publisher_key_open(None);
+        }
+    }
+
+    struct UmaskGuard(libc::mode_t);
+
+    impl UmaskGuard {
+        fn permissive() -> Self {
+            // SAFETY: umask is process-global. Call this only in the child
+            // process started by `the_publisher_key_is_created_at_mode_0600`.
+            // Restoring the mask here would not protect tests in the parent.
+            Self(unsafe { libc::umask(0) })
+        }
+    }
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the mask saved by `permissive`.
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
 
     struct RemoveNewFiles {
         cwd: PathBuf,
@@ -665,5 +1327,459 @@ mod tests {
             "{linked}"
         );
         assert!(!bundle.join("inside.sig.json").exists());
+    }
+
+    #[test]
+    fn a_second_open_waits_while_the_publisher_lock_is_held() {
+        let data = tempfile::tempdir().unwrap();
+        let first = open_publisher_key(data.path()).unwrap();
+        let bytes = std::fs::read(first.path()).unwrap();
+        let lock_path = data.path().join("publisher").join("signing.lock");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock.lock().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let path = data.path().to_path_buf();
+        let started_flag = Arc::clone(&started);
+        let finished_flag = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            started_flag.store(true, Ordering::SeqCst);
+            let key = open_publisher_key(&path).unwrap();
+            finished_flag.store(true, Ordering::SeqCst);
+            key.signing_key().to_bytes()
+        });
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "the publisher key lock did not exclude a second open"
+        );
+        lock.unlock().unwrap();
+        let opened = handle.join().unwrap();
+        assert_eq!(opened.as_slice(), hex::decode(bytes).unwrap());
+    }
+
+    #[test]
+    fn concurrent_opens_keep_one_publisher_key() {
+        let data = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let barrier = Arc::clone(&barrier);
+            let path = data.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                open_publisher_key(&path).unwrap().signing_key().to_bytes()
+            }));
+        }
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        for key in &keys[1..] {
+            assert_eq!(key, &keys[0]);
+        }
+        let stored = std::fs::read(publisher_key_path(data.path())).unwrap();
+        assert_eq!(stored, hex::encode(keys[0]).into_bytes());
+        assert_eq!(mode_of(&publisher_key_path(data.path())), 0o600);
+    }
+
+    #[test]
+    fn a_crash_before_the_publisher_key_is_renamed_leaves_no_partial_key() {
+        let data = tempfile::tempdir().unwrap();
+        let _fault = FaultGuard::set(PublisherKeyFault::BeforeKeyRename);
+        let error = open_publisher_key(data.path()).unwrap_err();
+        assert!(error.to_string().contains("was not stored"), "{error}");
+        let path = publisher_key_path(data.path());
+        assert!(!path.exists(), "a crash wrote a partial publisher key");
+        drop(_fault);
+        let key = open_publisher_key(data.path()).unwrap();
+        let stored = std::fs::read(&path).unwrap();
+        assert_eq!(stored.len(), 64);
+        assert!(stored.iter().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(
+            hex::encode(key.signing_key().to_bytes()).into_bytes(),
+            stored
+        );
+
+        let _fault = FaultGuard::set(PublisherKeyFault::BeforeKeyRename);
+        let again = open_publisher_key(data.path()).unwrap();
+        assert_eq!(again.signing_key().to_bytes(), key.signing_key().to_bytes());
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
+    }
+
+    #[test]
+    fn the_publisher_key_is_created_at_mode_0600() {
+        if std::env::var_os("PUBLISHER_KEY_MODE_CHILD").is_some() {
+            watch_publisher_key_creation(Path::new(
+                &std::env::var_os("PUBLISHER_KEY_MODE_DIR").unwrap(),
+            ));
+            return;
+        }
+        let body = function_source("create_publisher_key_file");
+        assert!(body.contains("0o600"), "{body}");
+        assert!(body.contains("sync_all"), "{body}");
+        assert!(body.contains("renameat"), "{body}");
+        assert!(!body.contains("fs::write"), "{body}");
+        assert!(!body.contains("File::create"), "{body}");
+
+        let data = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PUBLISHER_KEY_MODE_CHILD", "1")
+            .env("PUBLISHER_KEY_MODE_DIR", data.path())
+            .arg("--exact")
+            .arg("publisher_key::tests::the_publisher_key_is_created_at_mode_0600")
+            .arg("--test-threads=1")
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            panic!(
+                "mode child status {}\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let path = publisher_key_path(data.path());
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(path.parent().unwrap()), 0o700);
+    }
+
+    fn watch_publisher_key_creation(data: &Path) {
+        let _umask = UmaskGuard::permissive();
+        let seen_wide = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch_root = data.join("publisher");
+        let flag = Arc::clone(&seen_wide);
+        let stop_flag = Arc::clone(&stop);
+        let watcher = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                if modes_wider_than_owner(&watch_root) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        open_publisher_key(data).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert!(
+            !seen_wide.load(Ordering::SeqCst),
+            "the publisher key was visible with a mode wider than 0600"
+        );
+    }
+
+    fn modes_wider_than_owner(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let mode = metadata.permissions().mode() & 0o777;
+            let allowed = if metadata.is_dir() { 0o700 } else { 0o600 };
+            if mode & !allowed != 0 {
+                return true;
+            }
+            if metadata.is_dir() && modes_wider_than_owner(&entry.path()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn publisher_key_does_not_follow_a_link_swapped_in_before_the_open() {
+        let _callback = CallbackGuard;
+        let data = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("stolen.key");
+        std::fs::write(&target, b"").unwrap();
+        let key_path = publisher_key_path(data.path());
+        let swapped = target.clone();
+        let link_at = key_path.clone();
+        set_before_publisher_key_open(Some(Box::new(move || {
+            let _ = std::fs::remove_file(&link_at);
+            std::os::unix::fs::symlink(&swapped, &link_at).unwrap();
+        })));
+        let error = open_publisher_key(data.path()).unwrap_err();
+        assert!(error.to_string().contains("ElastOS folder"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+        assert!(key_path
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn publisher_key_refuses_a_fifo_without_reading_it() {
+        if std::env::var_os("PUBLISHER_KEY_FIFO_CHILD").is_some() {
+            let path = std::env::var("PUBLISHER_KEY_FIFO_DIR").unwrap();
+            let error = open_publisher_key(Path::new(&path)).unwrap_err();
+            std::fs::write(Path::new(&path).join("fifo-error.txt"), error.to_string()).unwrap();
+            return;
+        }
+        let body = function_source("read_publisher_key");
+        assert!(body.contains("take("), "{body}");
+        assert!(body.contains("PUBLISHER_KEY_READ_LIMIT"), "{body}");
+        assert!(!body.contains("read_to_string"), "{body}");
+        assert_eq!(PUBLISHER_KEY_READ_LIMIT, 128);
+
+        let data = tempfile::tempdir().unwrap();
+        let publisher = data.path().join("publisher");
+        std::fs::create_dir(&publisher).unwrap();
+        let key = publisher.join("signing.key");
+        let name = std::ffi::CString::new(key.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path in the test directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PUBLISHER_KEY_FIFO_CHILD", "1")
+            .env("PUBLISHER_KEY_FIFO_DIR", data.path())
+            .arg("--exact")
+            .arg("publisher_key::tests::publisher_key_refuses_a_fifo_without_reading_it")
+            .arg("--test-threads=1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() >= Duration::from_secs(2) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("opening a fifo publisher key blocked");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let text = std::fs::read_to_string(data.path().join("fifo-error.txt")).unwrap_or_default();
+        assert!(status.success(), "{status}: {text}");
+        assert!(text.contains("not a regular file"), "{text}");
+        assert!(key.symlink_metadata().unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn publisher_key_custody_refuses_on_other_operating_systems() {
+        let source = production_source();
+        let marker = "#[cfg(not(unix))]\nfn set_mode(";
+        let start = source
+            .find(marker)
+            .expect("missing the other-operating-system set_mode");
+        let body = &source[start..];
+        let end = body[marker.len()..]
+            .find("\nfn ")
+            .or_else(|| body[marker.len()..].find("\npub fn "))
+            .map(|index| marker.len() + index)
+            .unwrap_or(body.len());
+        let body = &body[..end];
+        assert!(
+            !body.contains("Ok(())"),
+            "set_mode fails open on other operating systems: {body}"
+        );
+        assert!(
+            body.contains("Unsupported"),
+            "set_mode does not refuse on other operating systems: {body}"
+        );
+        let open = function_source("open_publisher_key");
+        assert!(open.contains("refuse_publisher_key_custody"), "{open}");
+        assert!(
+            !open.contains("create_dir_all"),
+            "open_publisher_key touches the disk before refusing: {open}"
+        );
+        let refused = refuse_publisher_key_custody().unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("unsupported on this operating system"),
+            "{refused}"
+        );
+    }
+
+    fn plant_key_bytes(data: &Path, bytes: &[u8]) -> PathBuf {
+        let path = publisher_key_path(data);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_corrupt_publisher_key_is_refused_and_left_in_place() {
+        let data = tempfile::tempdir().unwrap();
+        let path = plant_key_bytes(data.path(), b"zzzz");
+        let error = open_publisher_key(data.path()).unwrap_err();
+        assert!(error.to_string().contains("corrupt"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"zzzz");
+        let again = open_publisher_key(data.path()).unwrap_err();
+        assert!(again.to_string().contains("corrupt"), "{again}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"zzzz");
+    }
+
+    #[test]
+    fn a_truncated_publisher_key_is_refused_and_left_in_place() {
+        let data = tempfile::tempdir().unwrap();
+        let empty = plant_key_bytes(data.path(), b"");
+        let error = open_publisher_key(data.path()).unwrap_err();
+        assert!(error.to_string().contains("truncated"), "{error}");
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+
+        let short = plant_key_bytes(data.path(), b"abcd\n");
+        let error = open_publisher_key(data.path()).unwrap_err();
+        assert!(error.to_string().contains("truncated"), "{error}");
+        assert_eq!(std::fs::read(&short).unwrap(), b"abcd\n");
+    }
+
+    #[test]
+    fn a_publisher_key_of_the_wrong_type_is_refused_and_left_in_place() {
+        let data = tempfile::tempdir().unwrap();
+        let path = publisher_key_path(data.path());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("keep.txt"), b"keep").unwrap();
+        let error = open_publisher_key(data.path()).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read(path.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn sign_bundle_refuses_a_resolved_signature_inside_the_bundle() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir_in("/tmp").unwrap();
+        let slug = std::fs::canonicalize(work.path())
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        let via_tmp = PathBuf::from("/tmp").join(&slug);
+        let via_private = PathBuf::from("/private/tmp").join(&slug);
+        let bundle = via_private.join("MyApp");
+        copy_tree(&web_app(), &bundle);
+
+        let inside_private = via_private.join("MyApp").join("sig.json");
+        let crossed =
+            sign_bundle(data.path(), &via_tmp.join("MyApp"), Some(&inside_private)).unwrap_err();
+        assert!(
+            matches!(crossed, SignBundleError::SignatureInsideBundle),
+            "{crossed}"
+        );
+        assert!(!bundle.join("sig.json").exists());
+
+        let lower = via_tmp.join("myapp").join("sig.json");
+        let folded = sign_bundle(data.path(), &bundle, Some(&lower)).unwrap_err();
+        assert!(
+            matches!(folded, SignBundleError::SignatureInsideBundle),
+            "{folded}"
+        );
+        assert!(!bundle.join("sig.json").exists());
+
+        let link2 = via_tmp.join("link2");
+        let link1 = via_tmp.join("link1");
+        std::os::unix::fs::symlink(&bundle, &link2).unwrap();
+        std::os::unix::fs::symlink(&link2, &link1).unwrap();
+        let hopped = sign_bundle(data.path(), &bundle, Some(&link1.join("sig.json"))).unwrap_err();
+        assert!(
+            matches!(hopped, SignBundleError::SignatureInsideBundle),
+            "{hopped}"
+        );
+        assert!(!bundle.join("sig.json").exists());
+
+        let sub = bundle.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let sublink = via_tmp.join("sublink");
+        std::os::unix::fs::symlink(&sub, &sublink).unwrap();
+        let dotted = sign_bundle(
+            data.path(),
+            &bundle,
+            Some(&sublink.join("..").join("sig.json")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(dotted, SignBundleError::SignatureInsideBundle),
+            "{dotted}"
+        );
+        assert!(!bundle.join("sig.json").exists());
+
+        let file_link2 = via_tmp.join("file-link2");
+        let file_link1 = via_tmp.join("file-link1");
+        std::os::unix::fs::symlink(bundle.join("inside.sig.json"), &file_link2).unwrap();
+        std::os::unix::fs::symlink(&file_link2, &file_link1).unwrap();
+        let file_hop = sign_bundle(data.path(), &bundle, Some(&file_link1)).unwrap_err();
+        assert!(
+            matches!(file_hop, SignBundleError::SignatureInsideBundle),
+            "{file_hop}"
+        );
+        assert!(!bundle.join("inside.sig.json").exists());
+
+        let beside = via_private.join("MyApp.sig.json");
+        let signed = sign_bundle(data.path(), &via_tmp.join("MyApp"), Some(&beside)).unwrap();
+        assert_eq!(signed.signature_file, beside);
+        assert!(beside.is_file());
+        assert!(!beside.starts_with(&bundle));
+    }
+
+    #[test]
+    fn creating_a_publisher_key_names_it_on_stderr() {
+        let notice = generated_publisher_key_notice(Path::new("/data/publisher/signing.key"));
+        assert_eq!(
+            notice,
+            "Generated publisher key: /data/publisher/signing.key"
+        );
+        assert!(!notice.contains("share signing key"));
+        let body = function_source("store_new_publisher_key");
+        assert!(body.contains("generated_publisher_key_notice"), "{body}");
+        assert!(!body.contains("share signing key"), "{body}");
+    }
+
+    #[test]
+    fn sign_bundle_keeps_the_previous_signature_when_the_write_stops() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("web-app");
+        copy_tree(&web_app(), &folder);
+        let out = work.path().join("explicit.sig.json");
+        std::fs::write(&out, b"previous signature").unwrap();
+        let _fault = FaultGuard::set(PublisherKeyFault::BeforeSignatureRename);
+        let error = sign_bundle(data.path(), &folder, Some(&out)).unwrap_err();
+        assert!(
+            !matches!(error, SignBundleError::SignatureInsideBundle),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous signature");
+        let body = function_source("write_signature_file_unix");
+        assert!(body.contains("renameat"), "{body}");
+        assert!(body.contains("sync_all"), "{body}");
+        assert!(!body.contains("fs::write"), "{body}");
+    }
+
+    #[test]
+    fn keys_publisher_is_dispatched_once() {
+        let main =
+            std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let start = main
+            .find("Commands::Keys(keys_cmd)")
+            .expect("missing keys dispatch");
+        let rest = &main[start..];
+        let end = rest
+            .find("\n        Commands::")
+            .expect("missing the command after keys");
+        let arm = &rest[..end];
+        assert!(arm.contains("trust_cmd::run_keys(keys_cmd)"), "{arm}");
+        assert!(
+            !arm.contains("KeysCommand::Publisher"),
+            "keys publisher is dispatched twice: {arm}"
+        );
+        assert!(
+            !arm.contains("print_publisher_key"),
+            "keys publisher is dispatched twice: {arm}"
+        );
     }
 }
