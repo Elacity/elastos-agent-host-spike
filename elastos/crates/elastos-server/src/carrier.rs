@@ -1554,7 +1554,7 @@ async fn join_gossip_topic(
         Some(k) => k.to_bytes(),
         None => anyhow::bail!("no signing key"),
     };
-    let dtt_sk = ed25519_dalek3::SigningKey::from_bytes(&sk_bytes);
+    let dtt_sk = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
     let topic_id = TopicId::new(topic_name.to_string());
     let record_publisher = RecordPublisher::new(
         topic_id,

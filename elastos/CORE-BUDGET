@@ -81,4 +81,9 @@
 # an overlong header is refused. Measured 2 Dec 2026.
 # -88: production spawn starts the checked executable. Shebang parsing stays in
 # the test helper that writes provider scripts. Measured 2 Dec 2026.
-13514
+# +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
+# on the runtime config and on the signature verifier, so the bundle check can
+# read the fingerprint the person approved. The accept-or-refuse decision stays
+# in elastos-server. Measured 2 Dec 2026.
+# Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
+13550

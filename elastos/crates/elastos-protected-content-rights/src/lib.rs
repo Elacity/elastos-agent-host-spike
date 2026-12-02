@@ -170,6 +170,10 @@ pub fn evaluate_validated_rights_with_evidence_at(
     } else {
         RightsDecisionV1::Denied
     };
+    // The request can be accepted while a backward step leaves its signed
+    // start ahead of this reading. Keep the decision inside that parent
+    // window; validation and the existing expiry still use the actual clock.
+    let issued_at = now_unix_seconds.max(statement.release_request().issued_at());
     let decision_statement = NodeRightsDecisionStatementV1::new(
         authenticated.release_request_hash(),
         authenticated.rights_request_hash(),
@@ -178,7 +182,7 @@ pub fn evaluate_validated_rights_with_evidence_at(
         node_public_key,
         decision,
         evidence.canonical_hash()?,
-        now_unix_seconds,
+        issued_at,
         expires_at,
     )?;
     let signed_decision = SignedNodeRightsDecisionV1::new(
@@ -641,6 +645,58 @@ mod tests {
                 "forbidden output marker {forbidden} in {text}"
             );
         }
+    }
+
+    #[test]
+    fn rights_decision_after_a_backward_clock_step_keeps_the_release_window() {
+        let operation = signed_operation(0x42);
+        let request = validated_request(&operation, 1);
+        let authenticated = request.authenticated_runtime_release_operation();
+        let node_set = authenticated
+            .statement()
+            .custody_epoch()
+            .statement()
+            .node_set()
+            .unwrap();
+        // Evidence is acquired at NOW + 4, then the node steps back five
+        // seconds. The signed release starts at NOW + 1.
+        let response_now = NOW + 4 - 5;
+        for has_access in [true, false] {
+            let evidence = evidence_for(&request, has_access);
+            evidence
+                .validate_against_runtime_release_at(authenticated, response_now)
+                .unwrap();
+            let response = evaluate_validated_rights_with_evidence_at(
+                &node_signing_key(1),
+                &request,
+                evidence,
+                response_now,
+            )
+            .unwrap();
+            let decision = response.signed_node_rights_decision().unwrap();
+            assert_eq!(
+                decision.statement().issued_at(),
+                authenticated.statement().release_request().issued_at()
+            );
+            assert_eq!(decision.statement().expires_at(), NOW + 40);
+            authenticated
+                .verify_node_rights_decision(&decision, &node_set, response_now)
+                .unwrap();
+        }
+        assert!(evaluate_validated_rights_with_evidence_at(
+            &node_signing_key(1),
+            &request,
+            evidence_for(&request, true),
+            response_now - 1,
+        )
+        .is_err());
+        assert!(evaluate_validated_rights_with_evidence_at(
+            &node_signing_key(1),
+            &request,
+            evidence_for(&request, true),
+            NOW + 30,
+        )
+        .is_err());
     }
 
     #[test]

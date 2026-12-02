@@ -108,7 +108,7 @@ impl CapabilityManager {
         audit_log: Arc<AuditLog>,
         metrics: Arc<MetricsManager>,
     ) -> Self {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let verifying_key = signing_key.verifying_key();
 
         Self {
@@ -138,7 +138,7 @@ impl CapabilityManager {
                     "Signing key path {:?} is a symlink; refusing to follow or replace it",
                     key_path
                 );
-                SigningKey::generate(&mut rand::thread_rng())
+                SigningKey::generate(&mut rand10::rng())
             }
             Ok(metadata) if metadata.is_file() => match Self::read_signing_key_file(&key_path) {
                 Ok(key) => {
@@ -151,7 +151,7 @@ impl CapabilityManager {
                         key_path,
                         e
                     );
-                    SigningKey::generate(&mut rand::thread_rng())
+                    SigningKey::generate(&mut rand10::rng())
                 }
             },
             Ok(_) => {
@@ -159,7 +159,7 @@ impl CapabilityManager {
                     "Signing key path {:?} is not a regular file; using an ephemeral key",
                     key_path
                 );
-                SigningKey::generate(&mut rand::thread_rng())
+                SigningKey::generate(&mut rand10::rng())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Err(e) = std::fs::create_dir_all(data_dir) {
@@ -173,7 +173,7 @@ impl CapabilityManager {
                     key_path,
                     e
                 );
-                SigningKey::generate(&mut rand::thread_rng())
+                SigningKey::generate(&mut rand10::rng())
             }
         };
 
@@ -251,7 +251,7 @@ impl CapabilityManager {
 
     /// Generate a new signing key and persist it to disk
     fn generate_and_persist_key(key_path: &Path, audit_log: &AuditLog) -> SigningKey {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
 
         match Self::persist_signing_key_bytes(key_path, &signing_key.to_bytes()) {
             Ok(()) => {
@@ -649,7 +649,7 @@ impl CapabilityManager {
     /// All previously issued tokens become invalid (epoch revocation).
     /// Returns the new public key bytes.
     pub fn rotate_signing_key(&mut self, data_dir: &Path, reason: &str) -> [u8; 32] {
-        let new_key = SigningKey::generate(&mut rand::thread_rng());
+        let new_key = SigningKey::generate(&mut rand10::rng());
         let new_pub = new_key.verifying_key();
 
         // Persist new key with restrictive permissions

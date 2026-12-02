@@ -487,7 +487,7 @@ sealed envelopes; HTTP semantics never reach capsules or receipts.
 Peer discovery, gossip messaging, and peer-to-peer content transfer. Built into the runtime as `carrier.rs`.
 
 **Current implementation:**
-- Built-in Carrier node using **Iroh 1.0.2** with iroh-gossip 0.101.0 and
+- Built-in Carrier node using **Iroh 1.0.3** with iroh-gossip 0.101.0 and
   mDNS
 - `tunnel-provider` capsule using **cloudflared** (HTTP tunnel to public internet)
 

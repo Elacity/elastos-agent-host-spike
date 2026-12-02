@@ -26,6 +26,7 @@ const principal = "did:elastos:fixture-update-reload";
 
 // What the Runtime serves now; a "restart" drops every open event stream.
 const runtime = { version: "0.8.0", signedIn: true };
+let publishers = [{ did: "did:key:fixture-publisher", fingerprint: "0123-4567-89ab-cdef" }];
 const counts = { page: 0, summary: 0 };
 const streams = new Set();
 const errors = [];
@@ -123,6 +124,16 @@ async function api(req, res, url) {
     await body(req);
     return json(res, { schema: "elastos.home.cli-mint.waiting.result/v1", requests: [] });
   }
+  if (route === "POST /api/home/publisher-trust/waiting") {
+    await body(req);
+    return json(res, { requests: [], trusted_publishers: publishers });
+  }
+  if (route === "POST /api/home/publisher-trust/revoke") {
+    const input = JSON.parse(await body(req));
+    assert.equal(input.did, publishers[0].did);
+    publishers = [];
+    return json(res, { revoked: input.did });
+  }
   throw new Error(`Unexpected API request: ${route}`);
 }
 
@@ -216,6 +227,48 @@ async function assertOneBar(page, label) {
   }
 }
 
+// This row uses the real Home host, active Desktop iframe and stylesheet.
+// Visibility alone misses a covered button, so also test the actual hit target.
+async function assertPublisherApprovals(page) {
+  publishers = [{ did: "did:key:fixture-publisher", fingerprint: "0123-4567-89ab-cdef" }];
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector("#active-shell-root")?.hidden === false);
+  const manage = page.locator("#home-publisher-trust-manage");
+  const panel = page.locator("#home-publisher-trust-prompt");
+  async function reachable() {
+    await manage.waitFor({ state: "visible" });
+    assert.equal(await panel.isVisible(), false);
+    assert.equal(await manage.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0
+        && rect.right <= innerWidth && rect.bottom <= innerHeight
+        && node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    }), true, "Publisher approvals receives the pointer above the active shell");
+  }
+  await reachable();
+  await manage.click();
+  await panel.waitFor({ state: "visible" });
+  await panel.getByRole("button", { name: "Close", exact: true }).click();
+  await reachable();
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector("#active-shell-root")?.hidden === false);
+  await reachable();
+  for (const overlay of ["#home-unlock", "#shell-host-recovery", "#home-link-prompt"]) {
+    const sheet = page.locator(overlay);
+    await sheet.evaluate((node) => { node.hidden = false; });
+    assert.equal(await manage.isVisible(), false, `Publisher approvals gives way to ${overlay}`);
+    await sheet.evaluate((node) => { node.hidden = true; });
+    await reachable();
+  }
+  await manage.click();
+  await panel.getByRole("button", { name: "Undo approval", exact: true }).click();
+  await panel.locator("#home-publisher-trust-status").filter({ hasText: "Publisher approval removed." }).waitFor();
+  await panel.getByRole("button", { name: "Close", exact: true }).click();
+  assert.equal(await page.locator("#home-publisher-trust-status").textContent(), "");
+  assert.equal(await panel.isVisible(), false);
+  assert.deepEqual(publishers, []);
+}
+
 let browser, stage = "launch";
 let systemFixture = null;
 try {
@@ -227,6 +280,9 @@ try {
   stage = "first load";
   const page = await openHome(browser, origin, { viewport: { width: 1280, height: 800 } });
   await assertNoBar(page, "no bar on the first load");
+
+  stage = "publisher approvals above the active shell";
+  await assertPublisherApprovals(page);
 
   stage = "restart on the same version";
   await restart(page, "0.8.0");
@@ -269,6 +325,7 @@ try {
   const phone = await openHome(browser, origin,
     { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
   await assertNoBar(phone, "no bar on the first phone load");
+  await assertPublisherApprovals(phone);
   await restart(phone, "0.8.1");
   await assertOneBar(phone, "phone after the update");
   if (screenshots) await phone.screenshot({ path: join(screenshots, "reload-bar-phone.png") });
