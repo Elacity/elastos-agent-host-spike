@@ -4114,64 +4114,43 @@ async fn home_recovers_the_previous_release_after_its_start_died() {
     assert_recovered(&fixture, controller, &old, 2).await;
 }
 
-#[tokio::test]
-async fn fixture_waits_for_receipt_before_reading_restart_journal() {
+#[test]
+fn home_starts_when_record_started_replaces_its_open_journal() {
+    use crate::install_transaction::{authorize_host_start_with_generation, JOURNAL_OPEN_HOOK};
+    use std::os::unix::fs::MetadataExt;
+
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release();
-    publish_retained_receipt(&fixture);
-    fixture.file(&fixture.data.join("previous-fail"), b"", 0o600);
-    // Model the journal inode being replaced by record_started. Startup must
-    // wait for the receipt fence before it tries to read any journal bytes.
-    let journal = fixture
-        .binary
-        .parent()
-        .unwrap()
-        .join(".elastos.update-journal.json");
-    fixture.file(
-        &journal,
-        b"unreadable until the receipt is published",
-        0o600,
+    let transaction = prepare_host_fence_release(&fixture, &fixture.binary, true);
+    transaction.commit_checked(|| Ok(())).unwrap();
+    let record = transaction.claim_start(false).unwrap();
+    let generation = record.generation.clone();
+    let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = replaced.clone();
+    JOURNAL_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |path, file| {
+            assert_eq!(path.file_name().unwrap(), ".elastos.update-journal.json");
+            assert_eq!(file.metadata().unwrap().nlink(), 1);
+            transaction
+                .record_started(
+                    &record.generation,
+                    std::process::id(),
+                    process_start(std::process::id()).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(file.metadata().unwrap().nlink(), 0);
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+    });
+    let result = authorize_host_start_with_generation(
+        &fixture.data,
+        &fixture.binary,
+        Some(&generation),
+        std::process::id(),
     );
-    let generation = "b".repeat(32);
-    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "--exact",
-            &format!(
-                "{}::restart_home_fixture",
-                module_path!().split_once("::").unwrap().1
-            ),
-            "--ignored",
-            "--nocapture",
-        ])
-        .current_dir(&fixture.data)
-        .env("ELASTOS_UPDATE_GENERATION", &generation)
-        .env("ELASTOS_UPDATE_RESTART", "1");
-    let mut child = child::OwnedChild::spawn(&mut command).unwrap();
-    wait_for_fixture("fixture did not reach the receipt fence", || {
-        assert!(
-            child.observed_exit().unwrap().is_none(),
-            "fixture read the journal before release"
-        );
-        fixture
-            .data
-            .join(format!("readiness-step-{generation}"))
-            .exists()
-    })
-    .await;
-    assert!(!fixture.data.join("previous-starts").exists());
-    fs::remove_file(journal).unwrap();
-    ReadinessClock::new(None).poll(&fixture.data, &generation, std::time::Instant::now());
-    wait_for_fixture("released fixture did not refuse the previous start", || {
-        child.observed_exit().unwrap().is_some()
-    })
-    .await;
-    assert_eq!(child.observed_exit().unwrap().unwrap().code(), Some(9));
-    child.stop().await.unwrap();
-    assert_eq!(
-        fs::read(fixture.data.join("previous-starts")).unwrap(),
-        b"start\n"
-    );
+    JOURNAL_OPEN_HOOK.with(|slot| slot.borrow_mut().take());
+    assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -4225,20 +4204,6 @@ async fn restart_home_fixture() {
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     child::watch_parent().unwrap();
-    // Fence every startup journal read behind the controller's process receipt.
-    // record_started replaces the journal: a reader that opened the old inode
-    // can otherwise see nlink == 0 and refuse this start before recording it.
-    write_private(
-        &data.join(format!("readiness-step-{generation}")),
-        &if restarting { delay } else { 0 },
-    )
-    .unwrap();
-    tokio::select! {
-        _ = wait_for_fixture("controller did not release fixture Home", || {
-            data.join(format!("readiness-release-{generation}")).exists()
-        }) => {},
-        _ = term.recv() => return,
-    }
     crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
         .unwrap();
     // DID admission reads release signers while the update journal still owns
@@ -4284,6 +4249,18 @@ async fn restart_home_fixture() {
     if restarting && role == "previous" && data.join("previous-fail").exists() {
         eprintln!("fixture previous start refused");
         std::process::exit(9);
+    }
+    // Delay only readiness; startup journal reads run concurrently with the controller.
+    write_private(
+        &data.join(format!("readiness-step-{generation}")),
+        &if restarting { delay } else { 0 },
+    )
+    .unwrap();
+    tokio::select! {
+        _ = wait_for_fixture("controller did not release fixture Home", || {
+            data.join(format!("readiness-release-{generation}")).exists()
+        }) => {},
+        _ = term.recv() => return,
     }
     // A private ephemeral port, away from the operator's Home, reported to the controller.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
