@@ -152,16 +152,25 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
 }
 
 fn bus2_launch_instructions() -> String {
-    let body = serde_json::json!({ "path": "<installed-capsule-dir>" });
+    let body = serde_json::json!({ "cid": "<staged-cid>" });
     format!(
-        "Sign and install the capsule in your Home, then start the resident through the Runtime API.\n\
-         Set RUNTIME_API_URL to the Runtime API URL and SHELL_BEARER_TOKEN to the shell's Bearer token.\n\
-         Replace <installed-capsule-dir> with the installed capsule directory.\n\
-         If Home issued a launch grant, add its token as the optional launch_grant JSON field.\n\
-           curl --fail-with-body -X POST \"$RUNTIME_API_URL/api/capsules\" \\\n\
-             -H \"Authorization: Bearer $SHELL_BEARER_TOKEN\" \\\n\
-             -H 'Content-Type: application/json' \\\n\
-             --data-raw '{body}'"
+        "Sign the built capsule, then approve its publisher in Home with your owner passkey.\n\
+           elastos sign-bundle . --out ../capsule.sig.json\n\
+         Set HOME_URL to Home's URL. Use the signer's DID and a random 43-128 character requester secret:\n\
+           curl --fail-with-body \"$HOME_URL/api/home/publisher-trust/request\" -H \"Origin: $HOME_URL\" \\\n\
+             -H 'Content-Type: application/json' --data '{{\"did\":\"<signer-did>\",\"app_name\":\"<app-name>\",\"requester_secret\":\"<requester-secret>\"}}'\n\
+         Approve the request in Home with your passkey after comparing the DID and fingerprint.\n\
+           elastos stage-bundle . --signature ../capsule.sig.json\n\
+         Set HOME_OWNER_TOKEN to your signed-in owner Home token.\n\
+         Replace <staged-cid> with the CID printed by stage-bundle.\n\
+           curl --fail-with-body -X POST \"$HOME_URL/api/apps/home/launch/resident\" \\\n\
+             -H \"x-elastos-home-token: $HOME_OWNER_TOKEN\" \\\n\
+             -H \"Origin: $HOME_URL\" -H 'Content-Type: application/json' \\\n\
+             --data-raw '{body}'\n\
+         Replace <id> with the launch response's id. Read its frame through HTTP:\n\
+           curl --fail-with-body \"$HOME_URL/api/apps/home/frame?app=<id>\" \\\n\
+             -H \"x-elastos-home-token: $HOME_OWNER_TOKEN\" -H \"Origin: $HOME_URL\"\n\
+         Publisher revocation applies to future launches; the running resident continues."
     )
 }
 
@@ -432,20 +441,22 @@ mod tests {
     #[test]
     fn printed_bus2_launch_body_matches_runtime_request() {
         let instructions = bus2_launch_instructions();
-        assert!(instructions.contains("$RUNTIME_API_URL/api/capsules"));
-        assert!(instructions.contains("Authorization: Bearer $SHELL_BEARER_TOKEN"));
-        assert!(instructions.contains("optional launch_grant JSON field"));
+        for command in ["sign-bundle", "stage-bundle", "publisher-trust/request"] {
+            assert!(instructions.contains(command));
+        }
+        assert!(instructions.contains("/api/apps/home/launch/resident"));
+        assert!(instructions.contains("/api/apps/home/frame?app=<id>"));
+        assert!(instructions.contains("owner passkey"));
+        assert!(instructions.contains("x-elastos-home-token: $HOME_OWNER_TOKEN"));
         let body = instructions
             .lines()
             .find_map(|line| line.trim().strip_prefix("--data-raw '"))
             .unwrap()
             .strip_suffix('\'')
             .unwrap();
-        assert_eq!(body, r#"{"path":"<installed-capsule-dir>"}"#);
-        serde_json::from_str::<crate::api::routes::LaunchRequest>(body).unwrap();
-        let mut with_grant: serde_json::Value = serde_json::from_str(body).unwrap();
-        with_grant["launch_grant"] = "<Home-issued-launch-grant>".into();
-        serde_json::from_value::<crate::api::routes::LaunchRequest>(with_grant).unwrap();
+        assert_eq!(body, r#"{"cid":"<staged-cid>"}"#);
+        serde_json::from_str::<crate::api::viewer_gateway::HomeLaunchContentRequest>(body).unwrap();
+        serde_json::from_str::<crate::api::routes::ResidentLaunchRequest>(body).unwrap();
     }
 
     #[test]
