@@ -383,6 +383,20 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
         "{}",
         wrong.1
     );
+    let long_grant = issue_home_projection_launch_token_with_context(
+        root.path(),
+        &format!("elastos://bundle/{cid}"),
+        "home-shell",
+        &context,
+    )
+    .unwrap();
+    let overlong = direct(cid.clone(), Some(long_grant), Some(shell.clone())).await;
+    assert_eq!(overlong.0, StatusCode::FORBIDDEN);
+    assert!(
+        overlong.1.contains("home_shell_resident_grant_mismatch"),
+        "{}",
+        overlong.1
+    );
     assert_eq!(
         direct(cid.clone(), None, Some(shell.clone())).await.0,
         StatusCode::FORBIDDEN
@@ -641,6 +655,64 @@ async fn resident_route_refuses_non_owner_guest_agent_and_proofless_callers() {
             TEST_CIDV1
         )
         .is_err()
+    );
+}
+
+#[test]
+fn resident_gate_accepts_short_owner_grant_and_refuses_longer_projection() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(root.path());
+    let context = home_launch_token_context_from_parts(
+        root.path(),
+        &owner.principal_id,
+        &owner.session_id,
+        Some(&owner.proof_binding_id),
+        &owner.grant_id,
+    )
+    .unwrap();
+    let short =
+        gateway_home_token::issue_home_resident_launch_token(root.path(), TEST_CIDV1, &context)
+            .unwrap();
+    let mut short_headers = HeaderMap::new();
+    short_headers.insert("x-elastos-home-token", short.parse().unwrap());
+    let principal = gateway_home_token::require_internal_shell_resident_principal(
+        root.path(),
+        &short_headers,
+        TEST_CIDV1,
+    )
+    .expect("short resident grant passes");
+    assert_eq!(principal.principal_str(), owner.principal_id);
+
+    let long = issue_home_projection_launch_token_with_context(
+        root.path(),
+        &format!("elastos://bundle/{TEST_CIDV1}"),
+        "home-shell",
+        &context,
+    )
+    .unwrap();
+    let envelope: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&long)
+            .unwrap(),
+    )
+    .unwrap();
+    let (iat, exp) = (
+        envelope["payload"]["iat"].as_u64().unwrap(),
+        envelope["payload"]["exp"].as_u64().unwrap(),
+    );
+    assert!(exp.saturating_sub(iat) > 60);
+    let mut long_headers = HeaderMap::new();
+    long_headers.insert("x-elastos-home-token", long.parse().unwrap());
+    let refused = gateway_home_token::require_internal_shell_resident_principal(
+        root.path(),
+        &long_headers,
+        TEST_CIDV1,
+    )
+    .expect_err("resident grant longer than 60s must be refused")
+    .to_string();
+    assert!(
+        refused.contains("home_shell_resident_grant_mismatch"),
+        "{refused}"
     );
 }
 
