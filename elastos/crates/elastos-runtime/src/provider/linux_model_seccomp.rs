@@ -108,6 +108,7 @@ pub(super) fn install_on_command(_: &mut Command) -> io::Result<()> {
 ))]
 mod tests {
     use super::*;
+    use std::os::fd::{FromRawFd, OwnedFd};
 
     /// Printed by the filtered probe when its row passes. A child that exits
     /// zero without it exercised nothing and FAILS.
@@ -209,14 +210,26 @@ mod tests {
         }
     }
 
+    /// Descriptor-producing bodies consume their result here. The returned
+    /// number is only a syscall observation; the harness owns no descriptor.
+    fn descriptor_result(rc: libc::c_long) -> libc::c_long {
+        let failed = errno();
+        if rc >= 0 {
+            // SAFETY: callers pass only a newly returned, uniquely owned fd.
+            drop(unsafe { OwnedFd::from_raw_fd(rc as libc::c_int) });
+        }
+        unsafe { *libc::__errno_location() = failed };
+        rc
+    }
+
     /// `socket` with the row's own family, type and protocol. Each denied shape
     /// opens on this host without the filter, so only the socket gate can turn
     /// it into EPERM.
     fn socket_body(domain: libc::c_int, kind: libc::c_int, protocol: libc::c_int) -> libc::c_long {
-        sys(
+        descriptor_result(sys(
             libc::SYS_socket,
             [domain as _, kind as _, protocol as _, 0, 0, 0],
-        )
+        ))
     }
 
     /// `socketpair` of the row's family, type and protocol. A permitted pair (the
@@ -455,6 +468,13 @@ mod tests {
             "control lost SCM_RIGHTS: rc {rc}, errno {}",
             errno()
         );
+        // SAFETY: the successful receive above supplied one SCM_RIGHTS fd.
+        let received = unsafe {
+            std::ptr::read(
+                libc::CMSG_DATA(libc::CMSG_FIRSTHDR(&messages.hdr)).cast::<libc::c_int>(),
+            )
+        };
+        descriptor_result(received as libc::c_long);
         rc
     }
 
@@ -496,10 +516,7 @@ mod tests {
             libc::SYS_io_uring_setup,
             [1, params.as_mut_ptr() as _, 0, 0, 0, 0],
         );
-        if rc > 2 {
-            close_all(&[rc as libc::c_int]);
-        }
-        rc
+        descriptor_result(rc)
     }
 
     /// `getpid` must stay permitted: the filter denies by number, not by class.
@@ -542,18 +559,9 @@ mod tests {
         // `pidfd_getfd` deny entry alone.
         let borrowed = sys(libc::SYS_pidfd_getfd, [pidfd as _, 0, 0, 0, 0, 0]);
         let failed = errno();
-        // The borrowed descriptor stays open in the unfiltered sibling
-        // control, so that call really borrows from the helper. A negative
-        // pidfd fails both positions and would make the control prove nothing.
-        if std::env::var_os(UNFILTERED_VAR).is_none() || borrowed < 0 {
-            close_all(&[pidfd as libc::c_int]);
-        }
-        // The control checks the borrowed descriptor is a real fd. A filtered
-        // probe never gets here with one: the filter answers EPERM. `close_all`
-        // leaves its own errno, so the call's errno is restored for the check.
-        if borrowed >= 0 && std::env::var_os(UNFILTERED_VAR).is_none() {
-            close_all(&[borrowed as libc::c_int]);
-        }
+        // The pidfd and the returned descriptor each have one owner here.
+        close_all(&[pidfd as libc::c_int]);
+        descriptor_result(borrowed);
         unsafe { *libc::__errno_location() = failed };
         borrowed
     }
@@ -744,6 +752,34 @@ mod tests {
         }
     }
 
+    /// A syscall observation can be a PID, count, or an already consumed fd.
+    /// Only its body owns descriptors; the control checks the observed value.
+    fn check_control_result(name: &str, rc: libc::c_long) {
+        assert!(
+            rc >= 0 || errno() == libc::EAGAIN || errno() == libc::ENOSYS,
+            "row {name} is not valid unfiltered: {rc}, errno {}",
+            errno()
+        );
+    }
+
+    #[test]
+    fn control_result_preserves_a_descriptor_with_the_same_number() {
+        use std::os::fd::AsRawFd;
+
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = file.as_raw_fd();
+        // A PID/count or a consumed fd can equal a live descriptor in another
+        // test. The old control cleanup closed every positive result above 2.
+        check_control_result("non-owning observation", fd as libc::c_long);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            // Keep the regression failure readable even with the old cleanup:
+            // dropping the now-invalid File would abort the whole test binary.
+            std::mem::forget(file);
+        }
+        assert!(flags >= 0, "control closed a descriptor owned by File");
+    }
+
     /// Runs one named row in the filtered probe.
     fn probe(wanted: &str) {
         // The unfiltered sibling control takes no filter on purpose.
@@ -782,10 +818,6 @@ mod tests {
                 moved && rc >= row.outcome as libc::c_long,
                 "unfiltered sibling control for row {wanted}: rc {rc}, errno {failed}"
             );
-            // A real descriptor; the `process_vm` rows return a byte count.
-            if rc > 2 && !is_process_vm(wanted) {
-                close_all(&[rc as libc::c_int]);
-            }
             // This buffer was filled before the call, so a no-op differs.
             let buffer = body_bytes();
             if wanted == READV_ROW {
@@ -1068,10 +1100,6 @@ mod tests {
             "row {} is not valid unfiltered: rc {rc}, errno {failed}",
             row.name
         );
-        if rc > 2 {
-            close_all(&[rc as libc::c_int]);
-            unsafe { *libc::__errno_location() = failed };
-        }
     }
 
     /// The `process_vm_readv` control: the body returns the whole pattern, so
@@ -1380,18 +1408,7 @@ mod tests {
             } else {
                 (row.body)(row.domain, row.kind, row.protocol)
             };
-            // Only a descriptor the kernel returned is closed: a body that
-            // reports success as 0 is not handing back fd 0, and closing it
-            // would take this process's own stdin, then its stdout.
-            if rc > 2 {
-                unsafe { libc::close(rc as libc::c_int) };
-            }
-            assert!(
-                rc >= 0 || errno() == libc::EAGAIN || errno() == libc::ENOSYS,
-                "row {} is not valid unfiltered: {rc}, errno {}",
-                row.name,
-                errno()
-            );
+            check_control_result(row.name, rc);
         }
         for row in all {
             let name = row.name;

@@ -86,4 +86,5 @@
 # read the fingerprint the person approved. The accept-or-refuse decision stays
 # in elastos-server. Measured 2 Dec 2026.
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
-13550
+# -13: merged main (2 Dec 23:40); measured after the merge.
+13537
