@@ -1321,6 +1321,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                stopping: false,
             },
         );
         assert_eq!(
@@ -1486,6 +1487,7 @@ mod tests {
                 started_at: 1,
                 last_used: 1,
                 offline: true,
+                stopping: false,
             },
         );
         let ready =
@@ -1871,6 +1873,7 @@ mod tests {
                 started_at: 1,
                 last_used: crate::now_unix_secs(),
                 offline: true,
+                stopping: false,
             },
         );
         // One check every 500 ms, as a download does per window, for three idle limits.
@@ -1912,7 +1915,7 @@ mod tests {
         // Without use, the existing idle stop still ends the daemon.
         let deadline = Instant::now() + Duration::from_secs(crate::IDLE_TIMEOUT_SECS + 3);
         let stopped = loop {
-            if kubo.try_wait().unwrap().is_some() {
+            if kubo.try_wait().unwrap().is_some() && crate::read_coord_file(root.path()).is_none() {
                 break true;
             }
             if Instant::now() >= deadline {
