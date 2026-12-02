@@ -95,6 +95,8 @@ fn exited_unreaped_child(pid: libc::pid_t) -> bool {
     observe_child_exit(pid).unwrap_or(false)
 }
 
+/// macOS `waitid` reports a stopped child under `WEXITED`. Only an exit code
+/// counts, so a stop leaves the leader alive.
 fn observe_child_exit(pid: libc::pid_t) -> std::io::Result<bool> {
     let id =
         libc::id_t::try_from(pid).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -102,7 +104,11 @@ fn observe_child_exit(pid: libc::pid_t) -> std::io::Result<bool> {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
         if unsafe { libc::waitid(libc::P_PID, id, info.as_mut_ptr(), flags) } == 0 {
-            return Ok(unsafe { info.assume_init().si_pid() } == pid);
+            let info = unsafe { info.assume_init() };
+            let code = info.si_code;
+            let exited =
+                code == libc::CLD_EXITED || code == libc::CLD_KILLED || code == libc::CLD_DUMPED;
+            return Ok(unsafe { info.si_pid() } == pid && exited);
         }
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EINTR) {
@@ -744,6 +750,56 @@ mod tests {
     fn exit_observation_reports_a_non_child() {
         let error = observe_child_exit(unsafe { libc::getpid() }).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
+
+    /// macOS `waitid` names a stopped child under `WEXITED`. That stop is not
+    /// an exit, and the leader stays alive for the caller that stopped it.
+    #[test]
+    fn exit_observation_ignores_a_stopped_child() {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        assert!(pid > 0, "fork the stopped child");
+        let _reap = StoppedChild(pid);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let mut stopped = false;
+        for _ in 0..100 {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let ready = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    libc::id_t::try_from(pid).unwrap(),
+                    info.as_mut_ptr(),
+                    libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if ready == 0 {
+                let info = unsafe { info.assume_init() };
+                if unsafe { info.si_pid() } == pid && info.si_code == libc::CLD_STOPPED {
+                    stopped = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(stopped, "the child did not stop");
+        assert!(!observe_child_exit(pid).unwrap());
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    struct StoppedChild(libc::pid_t);
+
+    impl Drop for StoppedChild {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(self.0, &mut status, 0);
+            }
+        }
     }
 
     #[test]
