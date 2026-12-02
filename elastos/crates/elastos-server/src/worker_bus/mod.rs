@@ -4,6 +4,9 @@ mod calls;
 mod codec;
 mod grants;
 
+#[cfg(test)]
+mod tests;
+
 pub use calls::{
     arm_park_panic, arm_pause, call_is_cancelled, cancel_call, clear_home, end_activation,
     park_activation, park_cancelled, park_ended, park_stopped, pause_arrived, release_pause,
