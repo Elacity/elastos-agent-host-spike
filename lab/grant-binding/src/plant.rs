@@ -185,6 +185,30 @@ fn run_test(crate_dir: &Path, plant_id: &str, test: &str) -> String {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let manifest = crate_dir.join("Cargo.toml");
     let target_dir = crate_dir.join("target").join(format!("plant-{plant_id}"));
+    // The repo's .cargo/config.toml sets build-dir = "target-build", so every
+    // plant child shares one build dir with the outer test run. Cargo's
+    // freshness check is by file mtime, so an mtime tie lets a child reuse a
+    // stale build instead of compiling the planted bytes. Point the children
+    // at their own shared build dir, and before each run clean only this
+    // crate so its planted bytes must be recompiled while the already-built
+    // dependencies stay.
+    let build_dir = crate_dir.join("target").join("plant-build");
+    let clean = Command::new(&cargo)
+        .current_dir(crate_dir)
+        .args(["clean", "--offline", "--manifest-path"])
+        .arg(&manifest)
+        .arg("-p")
+        .arg("grant-binding")
+        .env_remove("RUSTFLAGS")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+        .output()
+        .unwrap_or_else(|error| panic!("plant {plant_id}: cannot run cargo clean: {error}"));
+    assert!(
+        clean.status.success(),
+        "plant {plant_id}: cargo clean failed:\n{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
     let output = Command::new(cargo)
         .current_dir(crate_dir)
         .args(["test", "--lib", "--locked", "--offline", "--manifest-path"])
@@ -200,6 +224,7 @@ fn run_test(crate_dir: &Path, plant_id: &str, test: &str) -> String {
         // judge the named test, not fail the build under the gate's -D warnings.
         .env_remove("RUSTFLAGS")
         .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", &build_dir)
         .output()
         .unwrap_or_else(|error| panic!("plant {plant_id}: cannot run cargo for {test}: {error}"));
     assert!(
