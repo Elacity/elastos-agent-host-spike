@@ -1,5 +1,9 @@
 //! Home's call table. One plan wait per activation. Sixteen v2 calls. One v1 call.
 
+mod signals;
+
+pub use signals::{call_is_cancelled, cancel_call, end_activation, request_stop};
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
