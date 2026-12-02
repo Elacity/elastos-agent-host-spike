@@ -2466,47 +2466,20 @@ impl ProviderBridge {
         })
     }
 
-    /// A copied script is not itself the image macOS should activate.
-    /// `posix_spawn` of a new shebang file waits on script-image checks and,
-    /// under a parallel test run, misses the real-time marker budget. The
-    /// interpreter on the first line is the program the kernel would run;
-    /// this starts that program with the verified copy as its script.
-    #[cfg(target_os = "macos")]
-    fn script_interpreter(path: &Path) -> Option<(std::ffi::OsString, Option<std::ffi::OsString>)> {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path).ok()?;
-        let mut header = [0u8; 1024];
-        let read = file.read(&mut header).ok()?;
-        let header = &header[..read];
-        if header.len() < 2 || header[0] != b'#' || header[1] != b'!' {
-            return None;
-        }
-        let line_end = header
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .unwrap_or(header.len());
-        let mut line = &header[..line_end];
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
-        let text = std::str::from_utf8(line).ok()?;
-        let mut words = text[2..].split_whitespace();
-        let program = words.next()?;
-        let argument = words.next().map(std::ffi::OsString::from);
-        Some((std::ffi::OsString::from(program), argument))
-    }
-
-    fn command_for_provider(path: &Path) -> Command {
+    /// On macOS a verified `#!` script starts through the absolute interpreter
+    /// recorded from the bytes checked at spawn. A binary starts as itself.
+    /// `posix_spawn` of the copied script waits on script-image checks.
+    fn command_for_provider(prepared: &PreparedExecutable) -> Command {
         #[cfg(target_os = "macos")]
-        if let Some((program, argument)) = Self::script_interpreter(path) {
-            let mut command = Command::new(program);
-            if let Some(argument) = argument {
+        if let Some(interpreter) = prepared.script_command() {
+            let mut command = Command::new(&interpreter.program);
+            if let Some(argument) = &interpreter.argument {
                 command.arg(argument);
             }
-            command.arg(path);
+            command.arg(prepared.exec_path());
             return command;
         }
-        Command::new(path)
+        Command::new(prepared.exec_path())
     }
 
     async fn spawn_with_timeouts(
@@ -2518,7 +2491,7 @@ impl ProviderBridge {
         let prepared = binary_path
             .verify_at_spawn()
             .map_err(BridgeError::Refused)?;
-        let command = Self::command_for_provider(prepared.exec_path());
+        let command = Self::command_for_provider(&prepared);
         Self::spawn_command(
             prepared,
             command,
@@ -2539,7 +2512,7 @@ impl ProviderBridge {
         let prepared = binary_path
             .verify_at_spawn()
             .map_err(BridgeError::Refused)?;
-        let command = Self::command_for_provider(prepared.exec_path());
+        let command = Self::command_for_provider(&prepared);
         Self::spawn_command(
             prepared,
             command,
@@ -5039,6 +5012,209 @@ int main(void) {
         })
         .await
         .expect("the verified copy goes after the confined fork child exits");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_provider_bytes(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = temp.path().join("provider");
+        std::fs::write(&binary, bytes).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (temp, binary)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn refused_provider_script(bytes: &[u8]) -> String {
+        let (_temp, binary) = write_provider_bytes(bytes);
+        match ProviderBridge::spawn(
+            &CheckedExecutable::for_test(&binary),
+            ProviderConfig::default(),
+        )
+        .await
+        {
+            Err(BridgeError::Refused(reason)) => reason,
+            Err(other) => panic!("expected Refused, got {other}"),
+            Ok(_) => panic!("a provider script header that is not safe was launched"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_provider_script_command_uses_the_verified_interpreter() {
+        let (_temp, binary) = write_provider_bytes(b"#!/usr/bin/env python3\nexit 0\n");
+        let prepared = CheckedExecutable::for_test(&binary)
+            .verify_at_spawn()
+            .unwrap();
+        let command = ProviderBridge::command_for_provider(&prepared);
+        assert_eq!(
+            command.as_std().get_program(),
+            std::ffi::OsStr::new("/usr/bin/env")
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsStr::new("python3"),
+                prepared.exec_path().as_os_str(),
+            ]
+        );
+
+        let (_temp, binary) = write_provider_bytes(b"#!/bin/sh\r\nexit 0\n");
+        let prepared = CheckedExecutable::for_test(&binary)
+            .verify_at_spawn()
+            .unwrap();
+        let command = ProviderBridge::command_for_provider(&prepared);
+        assert_eq!(
+            command.as_std().get_program(),
+            std::ffi::OsStr::new("/bin/sh")
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args, [prepared.exec_path().as_os_str()]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_bin_sh_provider_leads_its_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("Application Support");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = home.join("provider");
+        let pid_file = home.join("provider.pid");
+        let mut script = String::from("#!/bin/sh\n");
+        let limit = super::super::checked_executable::SCRIPT_HEADER_LIMIT;
+        script.push_str(&"#".repeat(limit));
+        script.push('\n');
+        script.push_str(&format!(
+            "printf '%s\\n' \"$$\" > '{}'\n",
+            pid_file.display()
+        ));
+        script.push_str("IFS= read -r _init || exit 1\n");
+        script.push_str("printf '%s\\n' '{\"status\":\"ok\"}'\n");
+        script.push_str("IFS= read -r _shutdown || exit 0\n");
+        script.push_str("printf '%s\\n' '{\"status\":\"ok\"}'\n");
+        script.push_str("exit 0\n");
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let prepared = CheckedExecutable::for_test(&binary)
+            .verify_at_spawn()
+            .unwrap();
+        let command = ProviderBridge::command_for_provider(&prepared);
+        assert_eq!(
+            command.as_std().get_program(),
+            std::ffi::OsStr::new("/bin/sh")
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args, [prepared.exec_path().as_os_str()]);
+        assert!(
+            prepared.exec_path().to_string_lossy().contains(' '),
+            "the verified copy path contains a space"
+        );
+        drop(command);
+        drop(prepared);
+
+        let bridge = spawn_test_bridge(&binary, ProviderConfig::default())
+            .await
+            .unwrap();
+        let pid = read_pid_when_written(&pid_file);
+        assert_eq!(
+            unsafe { libc::getpgid(pid) },
+            pid,
+            "the provider leads its group"
+        );
+        bridge.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_binary_provider_is_executed_as_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = temp.path().join("provider");
+        std::fs::copy("/usr/bin/true", &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let prepared = CheckedExecutable::for_test(&binary)
+            .verify_at_spawn()
+            .unwrap();
+        let command = ProviderBridge::command_for_provider(&prepared);
+        assert_eq!(
+            command.as_std().get_program(),
+            prepared.exec_path().as_os_str(),
+            "a binary is the program"
+        );
+        assert!(command.as_std().get_args().next().is_none());
+        drop(command);
+        drop(prepared);
+
+        match spawn_test_bridge_with_timeouts(
+            &binary,
+            ProviderConfig::default(),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        {
+            Err(BridgeError::InitFailed(detail)) if detail.contains("exited") => {}
+            Err(error) => panic!("expected the binary to start and exit, got {error}"),
+            Ok(_) => panic!("true answered provider init"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_provider_script_header_refusals() {
+        let mut non_ascii = b"#!/bin/sh".to_vec();
+        non_ascii.extend("\u{00a0}-e\nexit 0\n".as_bytes());
+        let mut overlong = b"#!/bin/sh ".to_vec();
+        overlong.resize(super::super::checked_executable::SCRIPT_HEADER_LIMIT, b' ');
+        overlong.extend_from_slice(b"-e\nexit 0\n");
+        let rows = [
+            (
+                "relative",
+                b"#!sh\nexit 0\n".to_vec(),
+                "provider script interpreter is relative",
+            ),
+            (
+                "more than one argument",
+                b"#!/bin/sh -e -u\nexit 0\n".to_vec(),
+                "provider script interpreter has more than one argument",
+            ),
+            (
+                "env -S",
+                b"#!/usr/bin/env -S python3\nexit 0\n".to_vec(),
+                "provider script interpreter has more than one argument",
+            ),
+            (
+                "missing newline",
+                b"#!/bin/sh".to_vec(),
+                "provider script header has no newline",
+            ),
+            (
+                "non-ASCII whitespace",
+                non_ascii,
+                "provider script header has non-ASCII whitespace",
+            ),
+            (
+                "overlong header",
+                overlong,
+                "provider script header is too long",
+            ),
+            (
+                "missing interpreter",
+                b"#!\nexit 0\n".to_vec(),
+                "provider script interpreter is missing",
+            ),
+            (
+                "not UTF-8",
+                b"#!/bin/sh\xff\nexit 0\n".to_vec(),
+                "provider script header is not UTF-8",
+            ),
+        ];
+        for (name, bytes, reason) in rows {
+            assert_eq!(refused_provider_script(&bytes).await, reason, "{name}");
+        }
     }
 
     #[cfg(target_os = "macos")]
