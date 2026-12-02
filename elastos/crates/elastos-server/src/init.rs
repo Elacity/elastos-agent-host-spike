@@ -151,20 +151,23 @@ fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::R
     Ok(())
 }
 
-fn bus2_launch_instructions() -> String {
+pub(crate) fn bus2_launch_instructions() -> String {
     let body = serde_json::json!({ "cid": "<staged-cid>" });
     format!(
         "Sign the built capsule, then approve its publisher in Home with your owner passkey.\n\
            elastos sign-bundle . --out ../capsule.sig.json\n\
-         Set HOME_URL to Home's URL. Use the signer's DID and a random 43-128 character requester secret:\n\
+         Set HOME_URL to the bare Home origin, for example http://localhost:61883 (without /home/).\n\
+         Open $HOME_URL/home/ and sign in as owner with your passkey.\n\
+         Use the signer's DID and a random 43-128 character requester secret:\n\
            curl --fail-with-body \"$HOME_URL/api/home/publisher-trust/request\" -H \"Origin: $HOME_URL\" \\\n\
              -H 'Content-Type: application/json' --data '{{\"did\":\"<signer-did>\",\"app_name\":\"<app-name>\",\"requester_secret\":\"<requester-secret>\"}}'\n\
          Approve the request in Home with your passkey after comparing the DID and fingerprint.\n\
            elastos stage-bundle . --signature ../capsule.sig.json\n\
-         Set HOME_OWNER_TOKEN to your signed-in owner Home token.\n\
+         Set HOME_OWNER_TOKEN to the Home-page token bound to your human admin passkey.\n\
          Replace <staged-cid> with the CID printed by stage-bundle.\n\
            curl --fail-with-body -X POST \"$HOME_URL/api/apps/home/launch/resident\" \\\n\
              -H \"x-elastos-home-token: $HOME_OWNER_TOKEN\" \\\n\
+             -H \"Referer: $HOME_URL/home/\" -H 'Sec-Fetch-Site: same-origin' \\\n\
              -H \"Origin: $HOME_URL\" -H 'Content-Type: application/json' \\\n\
              --data-raw '{body}'\n\
          Replace <id> with the launch response's id. Read its frame through HTTP:\n\
@@ -447,6 +450,11 @@ mod tests {
         assert!(instructions.contains("/api/apps/home/launch/resident"));
         assert!(instructions.contains("/api/apps/home/frame?app=<id>"));
         assert!(instructions.contains("owner passkey"));
+        assert!(instructions.contains("bare Home origin"));
+        assert!(instructions.contains("Open $HOME_URL/home/"));
+        assert!(instructions.contains("Referer: $HOME_URL/home/"));
+        assert!(instructions.contains("Sec-Fetch-Site: same-origin"));
+        assert!(instructions.contains("human admin passkey"));
         assert!(instructions.contains("x-elastos-home-token: $HOME_OWNER_TOKEN"));
         let body = instructions
             .lines()

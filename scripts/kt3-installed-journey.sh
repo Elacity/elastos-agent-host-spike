@@ -65,16 +65,19 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
 opener = build_opener(ProxyHandler({}), NoRedirect())
-url = 'http://localhost:' + str(int(os.environ.get('KT3_PORT', '61883')))
+HOME_URL = 'http://localhost:' + str(int(os.environ.get('KT3_PORT', '61883')))
 def http(path, body=None, expected=200):
-    headers = {'Origin': url, 'Content-Type': 'application/json', 'x-elastos-home-token': token}
-    req = Request(url+path, data=None if body is None else json.dumps(body).encode(), headers=headers)
+    headers = {'Origin': HOME_URL, 'Referer': HOME_URL + '/home/', 'Sec-Fetch-Site': 'same-origin',
+               'Content-Type': 'application/json', 'x-elastos-home-token': token}
+    remember_home_processes()
+    req = Request(HOME_URL+path, data=None if body is None else json.dumps(body).encode(), headers=headers)
     try:
         answer = opener.open(req, timeout=75)
     except HTTPError as error:
         answer = error
     with answer:
         status, content = answer.code, answer.read().decode()
+    remember_home_processes()
     receipt['steps'].append(dict(http=path, expected=expected, status=status))
     print(f'{req.get_method()} {path}: HTTP {status}; expected {expected}', flush=True)
     assert status == expected, f'Unexpected HTTP status for {path}'
@@ -82,7 +85,7 @@ def http(path, body=None, expected=200):
 def start_home():
     global gateway
     log = (work / 'home.log').open('w')
-    gateway = subprocess.Popen([str(binary), 'gateway', '--addr', url.removeprefix('http://')],
+    gateway = subprocess.Popen([str(binary), 'gateway', '--addr', HOME_URL.removeprefix('http://')],
                                env=env, stdout=log, stderr=log, start_new_session=True)
     log.close()
     for _ in range(600):
@@ -97,12 +100,15 @@ def approve():
     secret = secrets.token_urlsafe(32)
     request = json.loads(http('/api/home/publisher-trust/request',
                              dict(requester_secret=secret, did=signed['signer_did'], app_name='kt3-resident')))
-    print(f"In {url}, sign in as owner and approve publisher {signed['signer_did']} "
+    print(f"In {HOME_URL}/home/, sign in as owner and approve publisher {signed['signer_did']} "
           f"with fingerprint {signed['fingerprint']} using your passkey.", flush=True)
     claim = dict(request_id=request['request_id'], requester_secret=secret)
     for _ in range(140):
-        if json.loads(http('/api/home/publisher-trust/claim', claim))['approved']:
+        result = json.loads(http('/api/home/publisher-trust/claim', claim))
+        if result['approved']:
             return
+        if result['state'] != 'waiting':
+            raise RuntimeError('Publisher approval ended: ' + result['state'])
         time.sleep(2)
     raise RuntimeError('Publisher approval timed out')
 def build():
@@ -112,24 +118,54 @@ def build():
         return run(source / 'scripts/build-component-capsule.sh', capsule)
 def frame():
     for _ in range(100):
-        if 'Hello from Bus v2' in http('/api/apps/home/frame?app=' + launched['id']):
+        content = http('/api/apps/home/frame?app=' + launched['id'])
+        if 'Hello from Bus v2' in content:
+            print(content, flush=True)
             return
         time.sleep(.1)
     raise RuntimeError('Expected Bus v2 frame missing')
+owned, groups = set(), set()
+def remember_home_processes():
+    if gateway is None:
+        return set()
+    owned.add(gateway.pid)
+    groups.add(gateway.pid)  # start_new_session gives the gateway its own group.
+    coords_path = data / 'home-runtime-coords.json'
+    with suppress(FileNotFoundError, json.JSONDecodeError):
+        runtime_pid = int(json.loads(coords_path.read_text())['pid'])
+        if runtime_pid > 0:
+            owned.add(runtime_pid)
+            groups.add(runtime_pid)  # managed-home uses process_group(0).
+    rows = [tuple(map(int, row.split())) for row in run('ps', '-axo', 'pid=,ppid=,pgid=').splitlines()]
+    while True:
+        previous = len(owned), len(groups)
+        owned.update(pid for pid, parent, group in rows if parent in owned or group in groups)
+        groups.update(group for pid, _, group in rows if pid in owned)
+        if previous == (len(owned), len(groups)):
+            break
+    assert os.getpgrp() not in groups, 'Home cleanup group overlaps the journey runner'
+    return owned.intersection(pid for pid, _, _ in rows)
 def stop_home():
     if gateway is None:
         return
-    rows = [tuple(map(int, row.split())) for row in run('ps', '-axo', 'pid=,ppid=').splitlines()]
-    owned = {os.getpid()}
-    for _ in rows:
-        owned.update(pid for pid, parent in rows if parent in owned)
-    owned.remove(os.getpid())
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        for pid in sorted(owned, reverse=True):
-            with suppress(ProcessLookupError):
-                os.kill(pid, sig)
-        time.sleep(.2)
-    gateway.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        sent_groups = set()
+        while True:
+            gateway.poll()  # Reap the direct child before checking for exit.
+            alive = remember_home_processes()
+            if not alive:
+                gateway.wait(timeout=1)
+                receipt['cleanup'] = 'All observed Home processes exited'
+                return
+            for group in groups - sent_groups:
+                with suppress(ProcessLookupError):
+                    os.killpg(group, sig)
+                sent_groups.add(group)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.1)
+    raise RuntimeError('Home cleanup timed out; surviving PIDs: ' + ', '.join(map(str, sorted(alive))))
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
 try:
@@ -142,7 +178,7 @@ try:
     step('publisher_approval', approve)
     staged = json.loads(step('stage', lambda: run(binary, 'stage-bundle', capsule, '--signature', work / 'bundle.sig.json')))
     assert staged['cid'] == signed['cid']
-    print(f'Supply the owner Home token from your signed-in session at {url}.', flush=True)
+    print(f'Supply the Home-page token bound to your human admin passkey from your signed-in session at {HOME_URL}/home/.', flush=True)
     token = step('owner_token', lambda: getpass.getpass('Owner Home token: '))
     body = dict(cid=staged['cid'])
     launched = json.loads(step('launch', lambda: http('/api/apps/home/launch/resident', body)))
