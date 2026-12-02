@@ -38,6 +38,16 @@ const MAX_NODE_RELEASE_RECORDS: usize = MAX_REPLAY_CLAIMS / 2;
 const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATE_PAYLOAD_BYTES: usize = MAX_STATE_BYTES - STATE_DIGEST_BYTES;
 
+/// Authenticated release and node-owned material used to produce a contribution.
+pub struct NodeContributionInputsV1<'a> {
+    pub operation: AuthenticatedRuntimeReleaseOperationV1,
+    pub signed_rights_decision: &'a SignedNodeRightsDecisionV1,
+    pub node_share: &'a NodeLocalStoredShareV1,
+    pub node_signing_key: &'a SigningKey,
+    pub node_custody_secret: &'a NodeCustodySecretKeyV1,
+    pub recipient_public_key: &'a RecipientPublicKeyV1,
+}
+
 /// Atomically claimed node-release authority for one custody node.
 ///
 /// This token is non-serializable and has no public constructor. Only the
@@ -258,17 +268,19 @@ impl DurableReplayClaimStoreV1 {
     /// step may leave an accepted rights decision ahead of that reading.
     /// Start the contribution at the decision in that case; all validation
     /// still uses the actual reading, including the existing skew limit.
-    #[allow(clippy::too_many_arguments)]
     pub fn claim_or_replay_node_contribution_at(
         &mut self,
-        operation: AuthenticatedRuntimeReleaseOperationV1,
-        signed_rights_decision: &SignedNodeRightsDecisionV1,
-        node_share: &NodeLocalStoredShareV1,
-        node_signing_key: &SigningKey,
-        node_custody_secret: &NodeCustodySecretKeyV1,
-        recipient_public_key: &RecipientPublicKeyV1,
+        inputs: NodeContributionInputsV1<'_>,
         now: u64,
     ) -> Result<SignedNodeContributionV1, CustodyError> {
+        let NodeContributionInputsV1 {
+            operation,
+            signed_rights_decision,
+            node_share,
+            node_signing_key,
+            node_custody_secret,
+            recipient_public_key,
+        } = inputs;
         let decision = signed_rights_decision.statement();
         self.claim_or_replay_node_contribution(
             operation,
@@ -1452,12 +1464,14 @@ mod tests {
         }
         let first = store
             .claim_or_replay_node_contribution_at(
-                operation(),
-                &decision,
-                &share,
-                &key,
-                &secret,
-                &recipient,
+                NodeContributionInputsV1 {
+                    operation: operation(),
+                    signed_rights_decision: &decision,
+                    node_share: &share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                    recipient_public_key: &recipient,
+                },
                 NOW + 3,
             )
             .unwrap();
@@ -1475,12 +1489,14 @@ mod tests {
         let mut reopened = durable_store(1, &temp);
         let replay = reopened
             .claim_or_replay_node_contribution_at(
-                operation(),
-                &decision,
-                &share,
-                &key,
-                &secret,
-                &recipient,
+                NodeContributionInputsV1 {
+                    operation: operation(),
+                    signed_rights_decision: &decision,
+                    node_share: &share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                    recipient_public_key: &recipient,
+                },
                 NOW + 5,
             )
             .unwrap();
@@ -1523,14 +1539,17 @@ mod tests {
         let mut store = durable_store(1, &temp);
         let mut release_at = |now| {
             store.claim_or_replay_node_contribution_at(
-                authenticated_runtime_release_operation_for_envelope_and_recipient_seed(
-                    &envelope, 0x30,
-                ),
-                &decision,
-                &node_share_for(&envelope, 1),
-                &key,
-                &node_custody_secret(1),
-                &recipient_public_key(0x30),
+                NodeContributionInputsV1 {
+                    operation:
+                        authenticated_runtime_release_operation_for_envelope_and_recipient_seed(
+                            &envelope, 0x30,
+                        ),
+                    signed_rights_decision: &decision,
+                    node_share: &node_share_for(&envelope, 1),
+                    node_signing_key: &key,
+                    node_custody_secret: &node_custody_secret(1),
+                    recipient_public_key: &recipient_public_key(0x30),
+                },
                 now,
             )
         };
