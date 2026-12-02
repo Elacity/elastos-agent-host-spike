@@ -257,6 +257,10 @@ struct BinaryFileStamp {
     device_id: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
 }
 
 trait BinarySnapshotReader {
@@ -491,19 +495,20 @@ fn metadata_stamp_from_file(file: &fs::File) -> anyhow::Result<BinaryFileStamp> 
 }
 
 fn binary_file_stamp_from_metadata(metadata: &fs::Metadata) -> anyhow::Result<BinaryFileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+
     Ok(BinaryFileStamp {
         len: metadata.len(),
         modified: metadata.modified()?,
         #[cfg(unix)]
-        device_id: {
-            use std::os::unix::fs::MetadataExt as _;
-            metadata.dev()
-        },
+        device_id: metadata.dev(),
         #[cfg(unix)]
-        inode: {
-            use std::os::unix::fs::MetadataExt as _;
-            metadata.ino()
-        },
+        inode: metadata.ino(),
+        #[cfg(unix)]
+        ctime_secs: metadata.ctime(),
+        #[cfg(unix)]
+        ctime_nanos: metadata.ctime_nsec(),
     })
 }
 
@@ -688,7 +693,9 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .path();
-            fs::write(home.join("copy-ready"), copy_dir.to_str().unwrap()).unwrap();
+            let ready_tmp = home.join("copy-ready.tmp");
+            fs::write(&ready_tmp, copy_dir.to_str().unwrap()).unwrap();
+            fs::rename(&ready_tmp, home.join("copy-ready")).unwrap();
             std::io::stdin().read_exact(&mut [0u8]).unwrap();
             return;
         }
@@ -935,6 +942,76 @@ mod tests {
         fs::rename(&replacement, &exe).expect("replace file");
 
         let reason = watch.superseded_reason_with(&reader).expect("superseded");
+        assert!(reason.contains("changed on disk"), "{reason}");
+        assert_eq!(reader.digest_reads(), initial_reads + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supersession_watch_detects_same_size_in_place_rewrite_with_restored_mtime() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let exe = temp.path().join("elastos");
+        write_file(&exe, b"original");
+
+        let original = fs::metadata(&exe).expect("original metadata");
+        let original_mtime = original.modified().expect("original mtime");
+        let original_ctime = (original.ctime(), original.ctime_nsec());
+        let (mut watch, reader) = test_watch(&exe);
+        let initial_reads = reader.digest_reads();
+
+        let replacement = b"modified";
+        assert_eq!(replacement.len(), b"original".len());
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&exe)
+            .expect("open exe for in-place rewrite");
+        file.write_all(replacement).expect("rewrite exe in place");
+        file.sync_all().expect("sync rewritten exe");
+        drop(file);
+
+        let path = CString::new(exe.as_os_str().as_bytes()).expect("c path");
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: original.mtime() as libc::time_t,
+                tv_nsec: original.mtime_nsec() as libc::c_long,
+            },
+        ];
+        // Wait for the filesystem ctime clock to advance past the creation tick
+        // on coarse-grained Unix clocks while keeping mtime restored.
+        let mut attempts = 0;
+        let rewritten = loop {
+            assert_eq!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) },
+                0
+            );
+            let meta = fs::metadata(&exe).expect("rewritten metadata");
+            if (meta.ctime(), meta.ctime_nsec()) != original_ctime || attempts >= 200 {
+                break meta;
+            }
+            attempts += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(rewritten.dev(), original.dev());
+        assert_eq!(rewritten.ino(), original.ino());
+        assert_eq!(rewritten.len(), original.len());
+        assert_eq!(rewritten.modified().expect("mtime"), original_mtime);
+        assert_eq!(rewritten.mtime(), original.mtime());
+        assert_eq!(rewritten.mtime_nsec(), original.mtime_nsec());
+        let rewritten_ctime = (rewritten.ctime(), rewritten.ctime_nsec());
+        assert_ne!(rewritten_ctime, original_ctime);
+
+        let reason = watch
+            .superseded_reason_with(&reader)
+            .expect("ctime change must trigger re-hash and detect replacement");
         assert!(reason.contains("changed on disk"), "{reason}");
         assert_eq!(reader.digest_reads(), initial_reads + 1);
     }

@@ -996,13 +996,6 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/auth.rs",
-        "observe_runtime_device_key_file_identity",
-        "device_key_path",
-        1,
-        mark("home-own", "device key file", "Home", "Home watches the device key file so a changed key drops the cached auth state. The object helper treats a fence refusal to stat that file as absent and does not open it."),
-    ),
-    row(
-        "elastos-server/src/auth.rs",
         "persist_audit_chain_activation_unlocked",
         "load_or_create_did",
         1,
@@ -1049,6 +1042,13 @@ fn rows() -> Vec<HeldRow> {
         "load_or_create_did",
         1,
         mark("home-own", "recovery audit check", "Home", "Home checks a recovery audit event with this device"),
+    ),
+    row(
+        "elastos-server/src/auth_state_files.rs",
+        "observe_runtime_device_key_file_identity",
+        "device_key_path",
+        1,
+        mark("home-own", "device key file", "Home", "Home watches the device key file so a changed key drops the cached auth state. The object helper treats a fence refusal to stat that file as absent and does not open it."),
     ),
     row(
         "elastos-server/src/carrier_exit.rs",

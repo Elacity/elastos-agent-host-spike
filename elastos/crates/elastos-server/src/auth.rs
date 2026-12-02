@@ -34,8 +34,9 @@ use sha2::{Digest, Sha256};
 
 use crate::auth_state_files::{
     ensure_regular_auth_parent, home_key, home_mutex, observe_optional_regular_file_identity,
-    open_regular_lock_file, regular_file_identity_from_metadata, sync_parent_directory,
-    write_secret_bytes_atomic, write_secret_json_atomic, HomeMutexes, RegularFileIdentity,
+    observe_runtime_device_key_file_identity, open_regular_lock_file,
+    regular_file_identity_from_metadata, sync_parent_directory, write_secret_bytes_atomic,
+    write_secret_json_atomic, DeviceKeyFileIdentity, HomeMutexes, RegularFileIdentity,
 };
 use crate::host_lock::FileLock;
 
@@ -309,7 +310,7 @@ struct VerifiedAuthStateCacheBoundaryHook {
 struct VerifiedAuthStateCacheEntry {
     auth_state_identity: Option<AuthStateFileIdentity>,
     activation_identity: Option<RegularFileIdentity>,
-    runtime_device_key_identity: Option<RegularFileIdentity>,
+    runtime_device_key_identity: Option<DeviceKeyFileIdentity>,
     state: AuthState,
 }
 
@@ -607,15 +608,6 @@ fn observe_audit_chain_activation_file_identity(
     )
 }
 
-fn observe_runtime_device_key_file_identity(
-    data_dir: &Path,
-) -> anyhow::Result<Option<RegularFileIdentity>> {
-    observe_optional_regular_file_identity(
-        &elastos_identity::device_key_path(data_dir),
-        "runtime device key",
-    )
-}
-
 fn invalidate_verified_auth_state_cache(data_dir: &Path) {
     let key = auth_state_cache_key(data_dir);
     if let Ok(mut cache) = verified_auth_state_cache().lock() {
@@ -633,7 +625,7 @@ fn store_verified_auth_state_cache(
     data_dir: &Path,
     auth_state_identity: Option<AuthStateFileIdentity>,
     activation_identity: Option<RegularFileIdentity>,
-    runtime_device_key_identity: Option<RegularFileIdentity>,
+    runtime_device_key_identity: Option<DeviceKeyFileIdentity>,
     state: &AuthState,
 ) {
     let key = auth_state_cache_key(data_dir);
@@ -656,7 +648,7 @@ fn take_verified_auth_state_cache_hit(
     data_dir: &Path,
     auth_state_identity: Option<AuthStateFileIdentity>,
     activation_identity: Option<RegularFileIdentity>,
-    runtime_device_key_identity: Option<RegularFileIdentity>,
+    runtime_device_key_identity: Option<DeviceKeyFileIdentity>,
 ) -> Option<AuthState> {
     let key = auth_state_cache_key(data_dir);
     let cache = verified_auth_state_cache().lock().ok()?;
@@ -4733,11 +4725,11 @@ pub(crate) struct AuditBaseline {
     links: Vec<AuditChainLinkV1>,
     anchor: Option<AuditChainAnchorV1>,
     chain_state: Option<AuditChainStateV1>,
-    device_key_identity: Option<RegularFileIdentity>,
+    device_key_identity: Option<DeviceKeyFileIdentity>,
 }
 
 impl AuditBaseline {
-    fn new(state: &AuthState, device_key_identity: Option<RegularFileIdentity>) -> Self {
+    fn new(state: &AuthState, device_key_identity: Option<DeviceKeyFileIdentity>) -> Self {
         Self {
             audit: state.audit.clone(),
             links: state.audit_chain.clone(),
@@ -4975,7 +4967,7 @@ pub(crate) fn load_owner_principals(data_dir: &Path) -> anyhow::Result<Vec<Princ
 
 fn load_auth_state_with_identity(
     data_dir: &Path,
-) -> anyhow::Result<(AuthState, Option<RegularFileIdentity>)> {
+) -> anyhow::Result<(AuthState, Option<DeviceKeyFileIdentity>)> {
     with_audit_chain_activation_lock(data_dir, || {
         for _ in 0..2 {
             match load_auth_state_locked_once(data_dir) {
@@ -4993,7 +4985,7 @@ fn load_auth_state_with_identity(
 
 fn load_auth_state_locked_once(
     data_dir: &Path,
-) -> anyhow::Result<Option<(AuthState, Option<RegularFileIdentity>)>> {
+) -> anyhow::Result<Option<(AuthState, Option<DeviceKeyFileIdentity>)>> {
     let disk = read_auth_state_bytes(data_dir)?;
     let initial_auth_state_identity = disk.as_ref().map(|(_, identity)| *identity);
     let mut expected_activation_identity = observe_audit_chain_activation_file_identity(data_dir)?;
@@ -13603,6 +13595,102 @@ pub(crate) mod tests {
         let error = load_auth_state(data_dir.path())
             .expect_err("ctime change on runtime device key must prevent returning cached state");
         assert!(!error.to_string().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_auth_state_cache_detects_same_size_same_stamp_runtime_device_key_rewrite() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        set_guest_registration_enabled(data_dir.path(), true, 20).unwrap();
+        let device_key_path = elastos_identity::device_key_path(data_dir.path());
+        let original = std::fs::read(&device_key_path).unwrap();
+        let orig_id = observe_runtime_device_key_file_identity(data_dir.path())
+            .unwrap()
+            .unwrap();
+
+        invalidate_verified_auth_state_cache(data_dir.path());
+        let verifies_before_prime = verify_audit_chain_call_count(data_dir.path());
+        assert!(
+            load_auth_state(data_dir.path())
+                .unwrap()
+                .guest_registration_enabled
+        );
+        let verifies_after_prime = verify_audit_chain_call_count(data_dir.path());
+        assert!(verifies_after_prime > verifies_before_prime);
+        assert!(
+            load_auth_state(data_dir.path())
+                .unwrap()
+                .guest_registration_enabled
+        );
+        assert_eq!(
+            verify_audit_chain_call_count(data_dir.path()),
+            verifies_after_prime,
+            "unchanged files should hit the verified auth-state cache"
+        );
+
+        let replacement = vec![original[0].wrapping_add(1); original.len()];
+        assert_eq!(replacement.len(), original.len());
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&device_key_path)
+            .unwrap();
+        file.write_all(&replacement).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let path = CString::new(device_key_path.as_os_str().as_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: orig_id.file.mtime_secs as libc::time_t,
+                tv_nsec: orig_id.file.mtime_nanos as libc::c_long,
+            },
+        ];
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+
+        let next_id = observe_runtime_device_key_file_identity(data_dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_id.file.dev, orig_id.file.dev);
+        assert_eq!(next_id.file.ino, orig_id.file.ino);
+        assert_eq!(next_id.file.len, orig_id.file.len);
+        assert_eq!(next_id.file.mtime_secs, orig_id.file.mtime_secs);
+        assert_eq!(next_id.file.mtime_nanos, orig_id.file.mtime_nanos);
+        assert_ne!(next_id.content_hash, orig_id.content_hash);
+
+        // Model a same-tick rewrite where ctime also stayed equal: align the
+        // cached metadata stamp with disk while keeping the original content
+        // hash, so only the content hash can detect the replacement.
+        {
+            let key = auth_state_cache_key(data_dir.path());
+            let mut cache = verified_auth_state_cache().lock().unwrap();
+            let entry = cache
+                .get_mut(&key)
+                .expect("verified auth-state cache entry");
+            entry
+                .runtime_device_key_identity
+                .as_mut()
+                .expect("cached device key identity")
+                .file = next_id.file;
+        }
+
+        let error = load_auth_state(data_dir.path())
+            .expect_err("content hash mismatch must prevent returning cached state");
+        assert!(
+            error
+                .to_string()
+                .contains("audit chain activation signer is not the Runtime identity"),
+            "same-stamp rewrite must bypass cache and fail signer check: {error:#}"
+        );
     }
 
     #[cfg(unix)]

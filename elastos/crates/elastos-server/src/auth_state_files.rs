@@ -330,6 +330,81 @@ fn object_helper_device_key_miss(path: &Path, err: &std::io::Error) -> bool {
         && (err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(1))
 }
 
+/// Metadata stamp and SHA-256 content hash of `identity/device.key`.
+///
+/// The verified auth-state cache and audit baseline compare both the file
+/// metadata (including Unix ctime) and the content digest, so a same-tick
+/// in-place rewrite of `device.key` cannot keep a cached verification result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceKeyFileIdentity {
+    pub(crate) file: RegularFileIdentity,
+    pub(crate) content_hash: [u8; 32],
+}
+
+/// Observe `identity/device.key` metadata and hash its bytes under the caller's
+/// existing auth-state / audit-activation lock.
+pub(crate) fn observe_runtime_device_key_file_identity(
+    data_dir: &Path,
+) -> anyhow::Result<Option<DeviceKeyFileIdentity>> {
+    let path = elastos_identity::device_key_path(data_dir);
+    let Some(before) = observe_optional_regular_file_identity(&path, "runtime device key")? else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        observe_runtime_device_key_file_identity_unix(&path, before)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = before;
+        Err(unsupported_on_this_platform())
+    }
+}
+
+#[cfg(unix)]
+fn observe_runtime_device_key_file_identity_unix(
+    path: &Path,
+    before: RegularFileIdentity,
+) -> anyhow::Result<Option<DeviceKeyFileIdentity>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    if elastos_identity::object_helper_process() {
+        return Ok(None);
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            anyhow::bail!("runtime device key changed concurrently during readback");
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read runtime device key {path:?}"));
+        }
+    };
+    let opened = regular_file_identity_from_metadata(&file.metadata()?, "runtime device key")?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(33));
+    (&mut file)
+        .take(33)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read runtime device key {path:?}"))?;
+    let after = regular_file_identity_from_metadata(&file.metadata()?, "runtime device key")?;
+    if before != opened
+        || opened != after
+        || observe_optional_regular_file_identity(path, "runtime device key")? != Some(after)
+    {
+        anyhow::bail!("runtime device key changed concurrently during readback");
+    }
+    let content_hash = Sha256::digest(bytes.as_slice()).into();
+    Ok(Some(DeviceKeyFileIdentity {
+        file: after,
+        content_hash,
+    }))
+}
+
 #[cfg(unix)]
 pub(crate) fn sync_parent_directory(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
