@@ -1,8 +1,10 @@
 //! Length-prefixed worker frames. Home screens every body before it builds a JSON value.
 
+mod decode;
 mod frame;
 mod keys;
 
+pub use decode::{decode_body, decode_with, encode_message};
 pub use frame::FrameDecoder;
 
 use std::time::Duration;
