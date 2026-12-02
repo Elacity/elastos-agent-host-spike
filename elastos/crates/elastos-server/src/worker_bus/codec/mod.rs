@@ -3,9 +3,11 @@
 mod decode;
 mod frame;
 mod keys;
+mod session;
 
 pub use decode::{decode_body, decode_with, encode_message};
 pub use frame::FrameDecoder;
+pub use session::{PipeBudget, Session};
 
 use std::time::Duration;
 

@@ -3,7 +3,7 @@
 mod codec;
 
 pub use codec::{
-    decode_body, decode_with, legal_activation, CodecError, FrameDecoder, Message, Op,
-    ACTIVATION_QUEUE, CODE_CAP, CONTROL_RESERVE, HOME_QUEUE, MAX_CALLS, MAX_CHUNK_FRAME,
+    decode_body, decode_with, legal_activation, CodecError, FrameDecoder, Message, Op, PipeBudget,
+    Session, ACTIVATION_QUEUE, CODE_CAP, CONTROL_RESERVE, HOME_QUEUE, MAX_CALLS, MAX_CHUNK_FRAME,
     MAX_ENCODED_FRAME, REPLY_CAP,
 };
