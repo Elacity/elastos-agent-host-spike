@@ -153,3 +153,6 @@ scripts/dev/dkms-docker/shared
 
 # Local rehearsal and review output; never part of the repository.
 /output/
+
+# Scratch folders that scripts/release-publish.test.mjs creates and deletes (never commit them)
+/release-publish-fixture-*/
