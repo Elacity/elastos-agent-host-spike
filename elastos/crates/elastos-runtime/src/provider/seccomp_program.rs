@@ -130,8 +130,30 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
         stmt(6, DENY),
         stmt(6, DENY),
     ]);
-    code.extend_from_slice(&measured_argument_rules(arch)[22..33]);
-    code.extend_from_slice(&measured_argument_rules(arch)[33..42]);
+    // Query only our own limits, with a full-width null new_limit pointer.
+    code.extend([
+        jump(0x15, nr("prlimit64"), 0, 10),
+        stmt(0x20, 16),
+        jump(0x15, 0, 0, 7),
+        stmt(0x20, 20),
+        jump(0x15, 0, 0, 5),
+        stmt(0x20, 32),
+        jump(0x15, 0, 0, 3),
+        stmt(0x20, 36),
+        jump(0x15, 0, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+        // WAIT, WAKE, WAIT_BITSET and WAKE_BITSET, optionally PRIVATE/CLOCK_REALTIME.
+        jump(0x15, nr("futex"), 0, 8),
+        stmt(0x20, 24),
+        stmt(0x54, !0x180),
+        jump(0x15, 0, 3, 0),
+        jump(0x15, 1, 2, 0),
+        jump(0x15, 9, 1, 0),
+        jump(0x15, 10, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
     let mut prctl = Vec::new();
     for word in 0..10 {
         prctl.extend([
@@ -442,6 +464,16 @@ mod tests {
                 assert_eq!(check("clone", [flags, 0, 0, 0, 0, 0]), DENY);
             }
             assert_eq!(check("clone3", [0; 6]), 0x0005_0026);
+            assert_eq!(check("prlimit64", [0; 6]), ALLOW);
+            for args in [[1,0,0,0,0,0], [1 << 32,0,0,0,0,0], [0,0,1,0,0,0], [0,0,1 << 32,0,0,0]] {
+                assert_eq!(check("prlimit64", args), DENY);
+            }
+            for op in [0, 1, 9, 10, 128, 129, 137, 138, 256, 265] {
+                assert_eq!(check("futex", [0,op,0,0,0,0]), ALLOW);
+            }
+            for op in [2, 3, 4, 5, 6, 7, 8, 11] {
+                assert_eq!(check("futex", [0,op,0,0,0,0]), DENY);
+            }
             // Real socket arguments, including the native worker plant's
             // AF_INET/SOCK_STREAM call. Worker rules end in EACCES for every
             // family rather than inheriting the model's AF_UNIX allowance.

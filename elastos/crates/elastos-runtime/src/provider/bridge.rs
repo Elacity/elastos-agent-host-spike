@@ -484,6 +484,8 @@ pub struct BridgeTail {
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
     shutdown_timeout: std::time::Duration,
+    /// The S1 worker settles on pipe EOF and accepts no provider requests.
+    worker: bool,
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
     omitted_libraries: std::sync::Mutex<Vec<String>>,
@@ -1852,7 +1854,8 @@ impl ProviderBridge {
         .map_err(BridgeError::Refused)?;
         drop(stdin_read);
         drop(stdout_write);
-        let bridge = Self::bridge_from_launch(launched)?;
+        let mut bridge = Self::bridge_from_launch(launched)?;
+        bridge.tail.worker = component_key == "elastos-component-worker";
         if attach_resolver && component_key == "chain-provider" {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
                 component_key,
@@ -1864,28 +1867,72 @@ impl ProviderBridge {
             ));
         }
         if component_key == "elastos-component-worker" {
-            let ready = tokio::time::timeout(INIT_TIMEOUT, async {
-                use tokio::io::AsyncReadExt;
-                let mut io = bridge.io.lock().await;
-                io.writer
-                    .write_all(b"{\"op\":\"launch_verified\"}\n")
-                    .await?;
-                io.writer.flush().await?;
-                let mut reply = [0; 15];
-                io.reader.read_exact(&mut reply).await?;
-                Ok::<_, std::io::Error>(reply == *b"{\"ready\":true}\n")
-            })
-            .await;
-            if !matches!(ready, Ok(Ok(true))) {
-                bridge.shutdown().await?;
-                return Err(BridgeError::InitFailed("worker Ready was refused".into()));
-            }
+            bridge.worker_ready(INIT_TIMEOUT).await?;
         } else {
             bridge.init_provider(config, INIT_TIMEOUT).await?;
         }
         Ok(Confined {
             bridge: Arc::new(bridge),
         })
+    }
+
+    async fn worker_ready(&self, timeout: std::time::Duration) -> Result<(), BridgeError> {
+        let ready = tokio::time::timeout(timeout, async {
+            use tokio::io::AsyncReadExt;
+            let mut io = self.io.lock().await;
+            io.writer
+                .write_all(b"{\"op\":\"launch_verified\"}\n")
+                .await?;
+            io.writer.flush().await?;
+            let mut reply = [0; 16];
+            for length in 1..=reply.len() {
+                io.reader.read_exact(&mut reply[length - 1..length]).await?;
+                if reply[length - 1] == b'\n' {
+                    return Ok::<_, std::io::Error>((reply, length));
+                }
+            }
+            Ok((reply, reply.len()))
+        })
+        .await;
+        let detail = match ready {
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => return Ok(()),
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":false}\n" => {
+                "worker Ready was refused".into()
+            }
+            Ok(Ok(_)) => "worker Ready received a wrong reply".into(),
+            Err(_) => "worker Ready timed out".into(),
+            Ok(Err(error)) => {
+                let early = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                );
+                let named = Self::early_exit_detail(
+                    &if early {
+                        BridgeError::ProcessExited
+                    } else {
+                        BridgeError::Io(error)
+                    },
+                    &self
+                        .omitted_libraries
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()),
+                );
+                format!(
+                    "{}: {named}",
+                    if early {
+                        "worker exited early"
+                    } else {
+                        "worker Ready I/O failed"
+                    }
+                )
+            }
+        };
+        self.abandon_child_for_restart().await;
+        #[cfg(target_os = "macos")]
+        self.executable_copy.lock().await.take();
+        Err(BridgeError::InitFailed(format!(
+            "worker Ready failed: {detail}"
+        )))
     }
 
     fn install_chain_resolver(&self, resolver: Arc<super::chain_resolver::ChainResolver>) {
@@ -3051,6 +3098,13 @@ impl ProviderBridge {
 
     /// Deliver the protocol shutdown on the transport alone.
     async fn protocol_shutdown(&self) -> Result<(), BridgeError> {
+        if self.worker {
+            // Dropping the pipe writer sends EOF; File::shutdown alone keeps
+            // its descriptor open and cannot deliver EOF to a native pipe.
+            let mut io = self.io.lock().await;
+            io.writer = Box::new(tokio::io::sink());
+            return Ok(());
+        }
         tokio::time::timeout(
             self.shutdown_timeout,
             self.request_raw(ProviderRequest::Shutdown),
@@ -7584,3 +7638,7 @@ int main(void) {
         assert!(!body.contains("tracing") && !body.contains("eprintln") && !body.contains("log::"));
     }
 }
+
+#[cfg(test)]
+#[path = "worker_ready_tests.rs"]
+mod worker_ready_tests;

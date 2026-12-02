@@ -424,7 +424,7 @@ mod tests {
         };
         assert!(number("readx", AuditArch::X86_64).is_none());
         assert!(!allowed("readx", AuditArch::X86_64), "a typo is not allowlisted");
-        for provider in [Did, Wallet, Model, Localhost, Object, Chain] {
+        for provider in [Did, Wallet, Model, Localhost, Object, Chain, Worker] {
             let admitted = super::super::rights::admit_runtime_grant(provider);
             let names = declared_linux_names(provider, &admitted);
             for arch in [AuditArch::X86_64, AuditArch::Aarch64] {

@@ -77,8 +77,8 @@ fn rows() -> Vec<Row> {
             "elastos-runtime/src/provider/failure_record.rs",
             "launch",
             "libc::fexecve",
-            "confined provider",
-            "admitted rights+checked directory+bound executable",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
             "B3 S10",
             1,
         ),
@@ -118,21 +118,23 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Command construction moved to a shared helper; both source calls
+        // belong to it. Its caller retains the checked executable.
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_with_owned_helpers",
+            "command_for_provider",
             "command",
             "host process",
-            "CID+DID",
+            "none",
             "P2-8",
-            1,
+            2,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_with_timeouts",
-            "command",
-            "host process",
-            "CID+DID",
+            "spawn_path_allow_with",
+            "confined start",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
             "P2-8",
             1,
         ),
@@ -1048,6 +1050,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         let staged_folder = ["::run_staged", "_folder("].concat();
         for (label, needle) in [
             ("command", "Command::new("),
+            ("confined start", "super::os_entry::start_path_allow("),
             ("content import", "prepare_capsule_from_content_provider("),
             ("bundle start", bundle_start.as_str()),
             ("bundle start", bundle_run.as_str()),
@@ -1104,6 +1107,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "checked storage+Seatbelt profile"
                 | "none"
                 | "admitted rights+checked directory+bound executable"
+                | "admitted rights+bound executable+OS confinement"
         ));
         assert!(!row.kind.is_empty());
         let key = (row.file.to_string(), row.function.to_string(), row.call);
@@ -1169,7 +1173,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
-            "Command::new(prepared.exec_path())",
+            "Self::command_for_provider(prepared.exec_path())",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1184,7 +1188,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_timeouts",
-            "Command::new(prepared.exec_path())",
+            "Self::command_for_provider(prepared.exec_path())",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1205,6 +1209,46 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-runtime/src/provider/failure_record.rs",
             "launch",
             "libc::fexecve(executable_fd, argv.as_ptr(), envp.as_ptr())",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::admit_path_allow(component_key, authority)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::start_path_allow(",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "            binary_path,",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow",
+            "start_path_allow_os(provider, &admitted, executable, data_dir, stdio)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow_os",
+            "executable.verify_at_spawn()?",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow_os",
+            "failure_record::with_launch_fd(verified.fd(), ||",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow_os",
+            "launch_macos_path_allow(",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "launch_macos_path_allow",
+            "executable.verify_at_spawn()?",
         ),
         (
             "elastos-server/src/binaries.rs",

@@ -35,8 +35,9 @@ async fn checked_worker_reaches_ready_without_provider_init() {
     )
     .await
     .unwrap();
-    // S1 refuses post-Ready application messages and the bridge settles exit.
-    let _ = worker.bridge().shutdown().await;
+    // S1 settles cleanly on EOF, without sending a provider Shutdown.
+    worker.bridge().shutdown().await.unwrap();
+    worker.bridge().shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -59,4 +60,40 @@ async fn checked_worker_replacement_is_refused() {
     )
     .await
     .is_err());
+}
+
+#[tokio::test]
+async fn worker_refuses_post_ready_application_data() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    input
+        .write_all(b"{\"op\":\"launch_verified\"}\n")
+        .await
+        .unwrap();
+    let mut ready = [0; 15];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        output.read_exact(&mut ready),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&ready, b"{\"ready\":true}\n");
+    input.write_all(b"L").await.unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !status.success(),
+        "S1 must refuse application data after Ready"
+    );
 }

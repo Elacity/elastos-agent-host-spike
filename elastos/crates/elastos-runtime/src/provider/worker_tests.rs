@@ -225,3 +225,101 @@ fn provider_worker_refuses_application_rights() {
     .unwrap();
     assert!(admit_path_allow("elastos-component-worker", &declared).is_err());
 }
+
+// Linux-only kernel row. S3 owns launcher-thread longevity; this row checks
+// S1's armed signal when the launching process itself is killed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn worker_dies_when_launch_parent_exits_linux_only() {
+    const ROOT: &str = "ELASTOS_WORKER_DEATH_FIXTURE";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let binary = root.join("worker");
+        let pipes = || {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let (input, writer) = pipes();
+        let (reader, output) = pipes();
+        let launched = start_path_allow(
+            "elastos-component-worker",
+            &authority(),
+            &super::super::CheckedExecutable::for_test(&binary),
+            &root,
+            ChildStdio {
+                stdin: input.as_raw_fd(),
+                stdout: output.as_raw_fd(),
+                to_child: writer,
+                from_child: reader,
+            },
+        )
+        .unwrap();
+        std::fs::write(root.join("pid"), launched.pid.to_string()).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("worker.c");
+    std::fs::write(&source, "int main(void){for(;;){}}\n").unwrap();
+    let result = std::process::Command::new("cc")
+        .args(["-Wall", "-Werror", "-o"])
+        .arg(root.path().join("worker"))
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut parent = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "provider::os_entry::worker_tests::worker_dies_when_launch_parent_exits_linux_only",
+            "--nocapture",
+        ])
+        .env(ROOT, root.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid_file = root.path().join("pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pid_file.exists() && std::time::Instant::now() < deadline {
+        assert!(
+            parent.try_wait().unwrap().is_none(),
+            "fixture parent exited before launch"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    if !pid_file.exists() {
+        parent.kill().await.unwrap();
+        parent.wait().await.unwrap();
+        panic!("fixture did not launch its worker");
+    }
+    let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    let status = || std::fs::read_to_string(format!("/proc/{pid}/status"));
+    assert!(status()
+        .unwrap()
+        .lines()
+        .any(|line| line.starts_with("State:") && !line.contains("Z (zombie)")));
+    parent.kill().await.unwrap();
+    parent.wait().await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let dead = match status() {
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(text) => text
+                .lines()
+                .any(|line| line.starts_with("State:") && line.contains("Z (zombie)")),
+        };
+        if dead {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("worker survived its launch parent; fixture worker killed for cleanup");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}

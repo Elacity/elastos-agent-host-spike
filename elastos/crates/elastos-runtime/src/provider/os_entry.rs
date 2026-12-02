@@ -121,8 +121,8 @@ pub(super) fn start_provider(
     dispatch(provider, &admitted, executable, checked, stdio)
 }
 
-/// The signed-authority gate for localhost, object, and chain. Both OS arms
-/// start from this result. Linux does not admit a second grant.
+/// Runtime admits localhost, object, chain, and zero-rights workers here.
+/// Both OS arms start from this admitted grant.
 pub(crate) fn admit_path_allow(
     component_key: &str,
     authority: &ProviderAuthority,
@@ -143,7 +143,7 @@ pub(crate) fn admit_path_allow(
     Ok((provider, admitted))
 }
 
-/// Start localhost, object, or chain under that provider's path allow-list.
+/// Start a provider or worker under its Runtime-selected path allow-list.
 ///
 /// The data directory is not a storage root. `identity/device.key` stays
 /// outside the Seatbelt parameters and the Landlock rules. Admission is the

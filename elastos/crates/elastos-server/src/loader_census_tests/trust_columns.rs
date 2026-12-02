@@ -64,12 +64,14 @@ fn managed_runtime_trust_root() -> &'static str {
 
 fn columns() -> Vec<TrustColumn> {
     vec![
+        // The shared Linux loader accepts the worker's caller-pinned digest
+        // as well as release-admitted providers. Record its weakest input.
         TrustColumn {
             file: "elastos-runtime/src/provider/failure_record.rs",
             function: "launch",
             call: "libc::fexecve",
             class: "n/a",
-            trust_root: "release-signature",
+            trust_root: "caller-pinned-checksum",
             verified_when: "at-every-start",
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
             os_path: "",
@@ -116,25 +118,19 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
             os_path: "/usr/bin/sandbox-exec",
         },
+        // The helper accepts a path from its caller. Byte admission stays in
+        // spawn_command, not in this command constructor.
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_owned_helpers",
-            call: "command",
-            class: "other",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "command_for_provider", call: "command",
+            class: "other", trust_root: "none", verified_when: "never",
+            evidence: ["Command::new", "(path)"].concat(), os_path: "",
         },
+        // S1 accepts a CheckedExecutable supplied by Home. Its digest can be
+        // caller-pinned; S1 has no installed release registration yet.
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_timeouts",
-            call: "command",
-            class: "other",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_path_allow_with", call: "confined start",
+            class: "n/a", trust_root: "caller-pinned-checksum", verified_when: "at-every-start",
+            evidence: ["super::os_entry::start_", "path_allow("].concat(), os_path: "",
         },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
         // macos_sandbox_command. That function clears the environment and
@@ -1802,9 +1798,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     // and is not added into this number.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     assert_eq!(columns.len(), 105);
-    assert_eq!(classes.get("n/a"), Some(&56));
+    assert_eq!(classes.get("n/a"), Some(&57));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&37));
+    assert_eq!(classes.get("other"), Some(&36));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
@@ -1812,13 +1808,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&48));
-        assert_eq!(roots.get("release-signature"), Some(&32));
+        assert_eq!(roots.get("none"), Some(&49));
+        assert_eq!(roots.get("release-signature"), Some(&29));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&53));
-        assert_eq!(roots.get("release-signature"), Some(&27));
+        assert_eq!(roots.get("none"), Some(&54));
+        assert_eq!(roots.get("release-signature"), Some(&24));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -1826,17 +1822,18 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&41));
+    assert_eq!(times.get("at-every-start"), Some(&40));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&36));
+        assert_eq!(times.get("at-every-start"), Some(&35));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&48));
-    assert_eq!(to_gate, 31);
+    assert_eq!(times.get("never"), Some(&49));
+    assert_eq!(to_gate, 32);
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
 }
 
 #[test]

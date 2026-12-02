@@ -45,6 +45,8 @@ const RECORD_LEN: usize = 12;
 const EXEC_TAG: u32 = 7;
 const DUP2_TAG: u32 = 8;
 const GROUP_TAG: u32 = 10;
+const WORKER_TAG: u32 = 11;
+const WORKER_PARENT_TAG: u32 = 12;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -52,6 +54,7 @@ enum TestReport {
     Normal,
     NoRecordAfterDelay,
     ShortRecord,
+    WrongWorkerParent,
 }
 
 #[cfg(test)]
@@ -279,6 +282,16 @@ impl Drop for ClearCheckedDirectory {
     }
 }
 
+#[cfg(test)]
+fn launch_parent(hook: TestHook) -> libc::pid_t {
+    unsafe { libc::getpid() + i32::from(matches!(hook, TestReport::WrongWorkerParent)) }
+}
+
+#[cfg(not(test))]
+fn launch_parent(_: TestHook) -> libc::pid_t {
+    unsafe { libc::getpid() }
+}
+
 fn launch(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
@@ -359,7 +372,7 @@ fn launch(
     };
     let stderr_fd = stderr_null.as_raw_fd();
     let armed_grandchild = armed_grandchild_bytes();
-    let expected_parent = unsafe { libc::getpid() };
+    let expected_parent = launch_parent(test_hook);
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let error = std::io::Error::last_os_error();
@@ -387,12 +400,14 @@ fn launch(
             if unsafe { libc::chdir(c"/".as_ptr()) } != 0
                 || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
                 || unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0
-                || unsafe { libc::getppid() } != expected_parent
             {
                 write_record_and_exit(
                     pipe[1],
-                    &error_record(GROUP_TAG, unsafe { *libc::__errno_location() }),
+                    &error_record(WORKER_TAG, unsafe { *libc::__errno_location() }),
                 );
+            }
+            if unsafe { libc::getppid() } != expected_parent {
+                write_record_and_exit(pipe[1], &error_record(WORKER_PARENT_TAG, 0));
             }
         }
         spawn_armed_grandchild(&armed_grandchild);
@@ -682,7 +697,7 @@ fn spawn_armed_grandchild(_path: &[u8; 1024]) {}
 #[cfg(test)]
 fn child_test_hook(hook: TestHook, writer: i32) {
     match hook {
-        TestReport::Normal => {}
+        TestReport::Normal | TestReport::WrongWorkerParent => {}
         TestReport::NoRecordAfterDelay => {
             unsafe { libc::close(writer) };
             let delay = libc::timespec {
@@ -750,6 +765,12 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     if tag == DUP2_TAG {
         return format!("provider start is refused: dup2 failed with errno {errno}");
     }
+    if tag == WORKER_TAG {
+        return format!("worker start is refused: launch isolation failed with errno {errno}");
+    }
+    if tag == WORKER_PARENT_TAG {
+        return "worker start is refused: the launch parent exited".into();
+    }
     if tag == GROUP_TAG {
         return format!(
             "provider start is refused: the process group could not be set: errno {errno}"
@@ -806,6 +827,62 @@ mod tests {
             storage_dev: meta.dev(),
             storage_ino: meta.ino(),
         }
+    }
+
+    #[test]
+    fn worker_setup_failure_names_isolation_and_parent_loss() {
+        assert_eq!(
+            decode(&error_record(WORKER_TAG, libc::EPERM), None),
+            format!(
+                "worker start is refused: launch isolation failed with errno {}",
+                libc::EPERM
+            )
+        );
+        assert_eq!(
+            decode(&error_record(WORKER_PARENT_TAG, 0), None),
+            "worker start is refused: the launch parent exited"
+        );
+    }
+
+    // Linux-only: exercises the production parent recheck before the filter.
+    #[test]
+    fn worker_parent_recheck_refuses_and_reaps() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = Path::new("/bin/true");
+        let rights = super::super::super::rights::admit_runtime_grant(RuntimeProviderId::Worker);
+        let (_, plan) = super::super::super::path_allow::render_with_plan(
+            RuntimeProviderId::Worker,
+            &rights,
+            root.path(),
+            executable,
+            landlock_plan::kernel_abi().unwrap(),
+        )
+        .unwrap();
+        let prepared =
+            preexec_installer::prepare_path_allow(RuntimeProviderId::Worker, &rights, plan)
+                .unwrap();
+        let (pid, reason) = match launch(
+            &prepared,
+            &CheckedExecutable::for_test(executable),
+            &[],
+            TestReport::WrongWorkerParent,
+            None,
+            None,
+            None,
+        ) {
+            Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
+            other => panic!("parent mismatch must refuse: {other:?}"),
+        };
+        assert_eq!(reason, "worker start is refused: the launch parent exited");
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[test]

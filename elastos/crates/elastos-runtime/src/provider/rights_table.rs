@@ -228,6 +228,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Worker,
         ] {
             assert_eq!(
                 resolve(provider, &expanded)

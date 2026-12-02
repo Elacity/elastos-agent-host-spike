@@ -18,7 +18,9 @@ fn main() -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let protected = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
     if protected != 0 {
-        return Err(std::io::Error::last_os_error());
+        let error = std::io::Error::last_os_error();
+        std::io::stdout().write_all(b"{\"ready\":false}\n")?;
+        return Err(error);
     }
     std::io::stdout().write_all(b"{\"ready\":true}\n")?;
     // S1 accepts no Load, grant, code or application data.

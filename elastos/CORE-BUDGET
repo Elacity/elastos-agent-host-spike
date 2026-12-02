@@ -82,4 +82,7 @@
 # -88: production spawn starts the checked executable. Shebang parsing stays in
 # the test helper that writes provider scripts. Measured 2 Dec 2026.
 # +118: S1 admits a zero-application-rights worker, sets launch isolation, and checks worker-only syscall arguments and Ready before provider Init.
-13632
+# +87: S1 review fixes retain Ready causes through owned reap, settle worker EOF,
+# name worker isolation/parent loss, admit Linux Worker, and give its limit/futex
+# argument rules independent definitions.
+13719
