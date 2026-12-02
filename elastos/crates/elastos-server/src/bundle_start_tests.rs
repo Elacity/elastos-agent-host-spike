@@ -5865,9 +5865,7 @@ static long call4(long n, long a, long b, long c, long d) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
     return x0;
 }
-__attribute__((naked,noreturn)) void _start(void) {
-    __asm__ volatile("bl main\n mov x8,#94\n svc #0");
-}
+__asm__(".text\n.globl _start\n.type _start,%function\n_start:\n bl main\n mov x8,#94\n svc #0\n");
 #else
 #error unsupported probe architecture
 #endif
@@ -6527,9 +6525,7 @@ static long call3(long n, long a, long b, long c) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
     return x0;
 }
-__attribute__((naked,noreturn)) void _start(void) {
-    __asm__ volatile("bl main\n mov x8,#94\n svc #0");
-}
+__asm__(".text\n.globl _start\n.type _start,%function\n_start:\n bl main\n mov x8,#94\n svc #0\n");
 #else
 #error unsupported probe architecture
 #endif
@@ -6641,9 +6637,7 @@ static long call4(long n, long a, long b, long c, long d) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
     return x0;
 }
-__attribute__((naked,noreturn)) void _start(void) {
-    __asm__ volatile("bl main\n mov x8,#94\n svc #0");
-}
+__asm__(".text\n.globl _start\n.type _start,%function\n_start:\n bl main\n mov x8,#94\n svc #0\n");
 #else
 #error unsupported probe architecture
 #endif
