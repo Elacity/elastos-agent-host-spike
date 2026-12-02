@@ -496,23 +496,6 @@ fn refuse_link(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    fchmod_fd(&file, mode)
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "publisher key custody is unsupported on this operating system",
-    ))
-}
-
 /// A signature written for one bundle.
 #[derive(Debug)]
 pub struct SignedBundle {
@@ -615,7 +598,6 @@ pub fn sign_bundle(
         }
     }
     write_signature_file(folder, &signature_file, &bytes)?;
-    set_mode(&signature_file, 0o644).map_err(SignBundleError::Io)?;
     Ok(SignedBundle {
         cid,
         signer_did,
@@ -1183,7 +1165,6 @@ mod tests {
             "publisher_key_text",
             "print_publisher_key",
             "refuse_link",
-            "set_mode",
         ] {
             let body = function_source(name);
             assert!(
@@ -1251,6 +1232,11 @@ mod tests {
         assert_eq!(signed.signature_file, out);
         assert!(!out.starts_with(&folder));
         assert_eq!(mode_of(&out), 0o644);
+        let sign = function_source("sign_bundle");
+        assert!(
+            !sign.contains("set_mode"),
+            "sign_bundle changes the signature mode after rename: {sign}"
+        );
 
         let raw = std::fs::read(&out).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
@@ -1456,6 +1442,11 @@ mod tests {
             ));
             return;
         }
+        let opened = function_source("open_at");
+        assert!(
+            opened.contains("0o600,"),
+            "open_at does not pass 0o600: {opened}"
+        );
         let body = function_source("create_publisher_key_file");
         assert!(body.contains("0o600"), "{body}");
         assert!(body.contains("sync_all"), "{body}");
@@ -1603,25 +1594,19 @@ mod tests {
 
     #[test]
     fn publisher_key_custody_refuses_on_other_operating_systems() {
-        let source = production_source();
-        let marker = "#[cfg(not(unix))]\nfn set_mode(";
-        let start = source
+        let write = function_source("write_signature_file");
+        let marker = "#[cfg(not(unix))]";
+        let start = write
             .find(marker)
-            .expect("missing the other-operating-system set_mode");
-        let body = &source[start..];
-        let end = body[marker.len()..]
-            .find("\nfn ")
-            .or_else(|| body[marker.len()..].find("\npub fn "))
-            .map(|index| marker.len() + index)
-            .unwrap_or(body.len());
-        let body = &body[..end];
+            .expect("missing the other-operating-system signature write");
+        let arm = &write[start..];
         assert!(
-            !body.contains("Ok(())"),
-            "set_mode fails open on other operating systems: {body}"
+            !arm.contains("Ok(())"),
+            "write_signature_file fails open on other operating systems: {arm}"
         );
         assert!(
-            body.contains("Unsupported"),
-            "set_mode does not refuse on other operating systems: {body}"
+            arm.contains("Unsupported"),
+            "write_signature_file does not refuse on other operating systems: {arm}"
         );
         let open = function_source("open_publisher_key");
         assert!(open.contains("refuse_publisher_key_custody"), "{open}");
