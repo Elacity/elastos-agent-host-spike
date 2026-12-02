@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Run the complete source-home installer with inert external build/Runtime tools."""
+"""Run the complete source-home installer with inert external build/Runtime tools.
+
+SETUP_SOURCE_HOME_TEST_TIMEOUT_SECONDS sets the per-setup hard wall-clock limit
+(default: 1800 seconds; allowed range: 1..7200). Increase it for loaded runners.
+This harness setting is read from the caller's environment, outside the isolated
+installer environment.
+"""
 import hashlib
 import json
 import os
@@ -168,13 +174,18 @@ class NativeSourceHomeTest(unittest.TestCase):
         write(self.repo / 'components.json', json.dumps(self.manifest))
 
     def run_setup(self, overrides=None):
-        # Image verification alone has a 120-second budget in the real installer.
-        # The whole-setup bound must also cover native fixture builds and capsule
-        # staging: concurrent lib-suite load can exhaust 60 seconds before the
-        # installer reports the image rejection this harness needs to inspect.
+        # Leave room for slow fixture tools and staging under concurrent builds,
+        # while retaining a finite bound for a hung installer.
+        setting = 'SETUP_SOURCE_HOME_TEST_TIMEOUT_SECONDS'
+        try:
+            timeout = int(os.environ.get(setting, '1800'))
+        except ValueError as error:
+            raise ValueError(f'{setting} must be an integer from 1 to 7200') from error
+        if not 1 <= timeout <= 7200:
+            raise ValueError(f'{setting} must be an integer from 1 to 7200')
         return subprocess.run(['bash', str(self.repo / 'scripts/setup-source-home.sh')],
                               env={**self.env, **(overrides or {})},
-                              capture_output=True, text=True, timeout=180)
+                              capture_output=True, text=True, timeout=timeout)
 
     def assert_ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
