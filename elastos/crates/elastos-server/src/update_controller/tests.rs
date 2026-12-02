@@ -4479,22 +4479,6 @@ struct StagingRestartOwner {
     candidate_support: PathBuf,
 }
 
-impl StagingRestartOwner {
-    async fn stop_fixture_child(&mut self) -> Result<()> {
-        if let Some(child) = self.controller.child.as_ref() {
-            // These rows test staging and rollback, not the OS shutdown budget.
-            // Wait for the real child exit before entering bounded controller
-            // cleanup: a loaded host can otherwise exhaust that budget on the
-            // first stop and return before activation or rollback is attempted.
-            child::signal_group(child.pid(), libc::SIGTERM)?;
-            while child.observed_exit()?.is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-        self.controller.stop_child().await
-    }
-}
-
 impl crate::update::RestartOwner for StagingRestartOwner {
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.controller.publish(phase, message)
@@ -4545,7 +4529,7 @@ impl crate::update::RestartOwner for StagingRestartOwner {
             }
             self.stops += 1;
             self.host.take();
-            self.stop_fixture_child().await?;
+            self.controller.stop_child().await?;
             Ok(())
         })
     }
@@ -5641,7 +5625,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             );
         }
         owner.host.take();
-        owner.stop_fixture_child().await.unwrap();
+        owner.controller.stop_child().await.unwrap();
     }
 }
 
@@ -5857,7 +5841,7 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
         );
         assert!(!fixture.data.join(".elastos.update-support").exists());
         owner.host.take();
-        owner.stop_fixture_child().await.unwrap();
+        owner.controller.stop_child().await.unwrap();
     }
 }
 
