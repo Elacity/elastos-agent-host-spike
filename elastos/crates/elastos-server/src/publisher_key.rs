@@ -48,6 +48,8 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static BEFORE_PUBLISHER_KEY_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static BEFORE_SIGNATURE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(all(test, unix))]
@@ -65,10 +67,25 @@ fn set_before_publisher_key_open(callback: Option<Box<dyn FnOnce()>>) {
     BEFORE_PUBLISHER_KEY_OPEN.with(|slot| *slot.borrow_mut() = callback);
 }
 
+#[cfg(all(test, unix))]
+fn set_before_signature_rename(callback: Option<Box<dyn FnOnce()>>) {
+    BEFORE_SIGNATURE_RENAME.with(|slot| *slot.borrow_mut() = callback);
+}
+
 #[cfg(unix)]
 fn run_before_publisher_key_open() {
     #[cfg(test)]
     BEFORE_PUBLISHER_KEY_OPEN.with(|slot| {
+        if let Some(callback) = slot.borrow_mut().take() {
+            callback();
+        }
+    });
+}
+
+#[cfg(unix)]
+fn run_before_signature_rename() {
+    #[cfg(test)]
+    BEFORE_SIGNATURE_RENAME.with(|slot| {
         if let Some(callback) = slot.borrow_mut().take() {
             callback();
         }
@@ -669,6 +686,22 @@ fn write_signature_file(
     }
 }
 
+/// A temp name that belongs to this call. Two writes of the same signature
+/// file do not share it, so one call cannot unlink the other's bytes.
+#[cfg(unix)]
+fn signature_temp_name(file_name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(std::io::Error::other)?;
+    let mut temp_owned = std::ffi::OsString::from(".");
+    temp_owned.push(file_name);
+    temp_owned.push(".");
+    temp_owned.push(std::process::id().to_string());
+    temp_owned.push(".");
+    temp_owned.push(hex::encode(nonce));
+    temp_owned.push(".tmp");
+    std::ffi::CString::new(temp_owned.as_bytes()).map_err(std::io::Error::other)
+}
+
 #[cfg(unix)]
 fn write_signature_file_unix(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = match path.parent() {
@@ -682,17 +715,9 @@ fn write_signature_file_unix(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         )
     })?;
     let directory = open_directory(&parent)?;
-    let mut temp_owned = std::ffi::OsString::from(".");
-    temp_owned.push(file_name);
-    temp_owned.push(".tmp");
-    let temp_name = std::ffi::CString::new(temp_owned.as_bytes())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let temp_name = signature_temp_name(file_name)?;
     let dest_name = std::ffi::CString::new(file_name.as_bytes())
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    // SAFETY: `directory` is the open parent. The name is NUL-terminated.
-    unsafe {
-        libc::unlinkat(directory.as_raw_fd(), temp_name.as_ptr(), 0);
-    }
     let mut temp = open_at(
         &directory,
         &temp_name,
@@ -706,6 +731,7 @@ fn write_signature_file_unix(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if publisher_key_fault_is(PublisherKeyFault::BeforeSignatureRename) {
             return Err(std::io::Error::other("the signature file was not stored"));
         }
+        run_before_signature_rename();
         // SAFETY: both names are NUL-terminated and live in `directory`.
         if unsafe {
             libc::renameat(
@@ -980,7 +1006,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
@@ -1837,6 +1863,117 @@ mod tests {
         assert!(body.contains("renameat"), "{body}");
         assert!(body.contains("sync_all"), "{body}");
         assert!(!body.contains("fs::write"), "{body}");
+    }
+
+    #[test]
+    fn concurrent_sign_bundle_writes_keep_a_whole_signature() {
+        let first = signature_temp_name(std::ffi::OsStr::new("shared.sig.json")).unwrap();
+        let second = signature_temp_name(std::ffi::OsStr::new("shared.sig.json")).unwrap();
+        assert_ne!(first, second);
+        let pid = std::process::id().to_string();
+        assert!(
+            first
+                .as_bytes()
+                .windows(pid.len())
+                .any(|window| window == pid.as_bytes()),
+            "the temp name has no process id: {first:?}"
+        );
+        let body = function_source("write_signature_file_unix");
+        let open_at = body.find("open_at(").expect("missing open_at");
+        let unlink = body.find("unlinkat").expect("missing unlinkat");
+        assert!(
+            unlink > open_at,
+            "the temp name is removed before it is created: {body}"
+        );
+        assert!(body.contains("signature_temp_name"), "{body}");
+
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let folder_a = work.path().join("web-app-a");
+        let folder_b = work.path().join("web-app-b");
+        copy_tree(&web_app(), &folder_a);
+        copy_tree(&web_app(), &folder_b);
+        let index = folder_b.join("browser").join("index.html");
+        let mut text = std::fs::read_to_string(&index).unwrap();
+        text.push_str("\n<!-- other bundle -->\n");
+        std::fs::write(&index, text).unwrap();
+        let out = work.path().join("shared.sig.json");
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let scanned = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
+        let mut handles = Vec::new();
+        for folder in [folder_a, folder_b] {
+            let data = data.path().to_path_buf();
+            let out = out.clone();
+            let parent = work.path().to_path_buf();
+            let arrived = Arc::clone(&arrived);
+            let scanned = Arc::clone(&scanned);
+            let seen = Arc::clone(&seen);
+            handles.push(std::thread::spawn(move || {
+                set_before_signature_rename(Some(Box::new(move || {
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    wait_for_count(&arrived, 2);
+                    let mut bodies = Vec::new();
+                    for entry in std::fs::read_dir(&parent).unwrap() {
+                        let entry = entry.unwrap();
+                        let name = entry.file_name();
+                        let text = name.to_string_lossy();
+                        if text.starts_with(".shared.sig.json.") && text.ends_with(".tmp") {
+                            bodies.push(std::fs::read(entry.path()).unwrap());
+                        }
+                    }
+                    assert_eq!(
+                        bodies.len(),
+                        2,
+                        "concurrent signature writes shared one temp name"
+                    );
+                    assert!(bodies.iter().all(|body| !body.is_empty()));
+                    assert_ne!(bodies[0], bodies[1]);
+                    seen.lock().unwrap().push(bodies);
+                    scanned.fetch_add(1, Ordering::SeqCst);
+                    wait_for_count(&scanned, 2);
+                })));
+                let signed = sign_bundle(&data, &folder, Some(&out));
+                set_before_signature_rename(None);
+                signed
+            }));
+        }
+        let signed: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap().unwrap())
+            .collect();
+        let raw = std::fs::read(&out).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        assert_eq!(value["signature"].as_str().unwrap().len(), 128);
+        assert!(signed.iter().any(|item| item.cid == value["cid"]));
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|body| body == &raw));
+        assert_eq!(mode_of(&out), 0o644);
+        let leftovers: Vec<_> = std::fs::read_dir(work.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let cid: elastos_bundle_identity::LabCid = value["cid"].as_str().unwrap().parse().unwrap();
+        crate::bundle_admission::check_bundle_signature(&out, &cid, &trust_publisher(data.path()))
+            .expect("one whole signature remains after the concurrent writes");
+    }
+
+    fn wait_for_count(count: &AtomicUsize, goal: usize) {
+        let started = Instant::now();
+        while count.load(Ordering::SeqCst) < goal {
+            if started.elapsed() >= Duration::from_secs(10) {
+                panic!("the other signature write did not reach its temp file");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
