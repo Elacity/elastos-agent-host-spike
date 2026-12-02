@@ -1,7 +1,12 @@
 //! Home's call table. One plan wait per activation. Sixteen v2 calls. One v1 call.
 
+mod park;
 mod signals;
 
+pub use park::{
+    arm_park_panic, arm_pause, clear_home, park_activation, park_cancelled, park_ended,
+    park_stopped, pause_arrived, release_pause, take_park_panic, wait_park_pause, ParkPause,
+};
 pub use signals::{call_is_cancelled, cancel_call, end_activation, request_stop};
 
 use std::collections::HashMap;

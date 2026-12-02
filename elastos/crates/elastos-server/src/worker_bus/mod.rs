@@ -5,7 +5,9 @@ mod codec;
 mod grants;
 
 pub use calls::{
-    call_is_cancelled, cancel_call, end_activation, request_stop, start_call, RunningCall,
+    arm_park_panic, arm_pause, call_is_cancelled, cancel_call, clear_home, end_activation,
+    park_activation, park_cancelled, park_ended, park_stopped, pause_arrived, release_pause,
+    request_stop, start_call, take_park_panic, wait_park_pause, ParkPause, RunningCall,
 };
 pub use codec::{
     decode_body, decode_with, legal_activation, CodecError, FrameDecoder, Message, Op, PipeBudget,

@@ -22,6 +22,7 @@
     "elastos/crates/elastos-server/src/worker_bus/grants/publish.rs",
     "elastos/crates/elastos-server/src/worker_bus/calls/mod.rs",
     "elastos/crates/elastos-server/src/worker_bus/calls/signals.rs",
+    "elastos/crates/elastos-server/src/worker_bus/calls/park.rs",
     "elastos/crates/elastos-server/src/provider_resource.rs",
     "elastos/crates/elastos-server/src/page_launch.rs",
     "elastos/crates/elastos-compute/src/providers/component.rs",
