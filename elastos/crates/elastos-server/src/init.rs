@@ -244,15 +244,16 @@ export!(Capsule);
 });
 
 use elastos::bus::types::{BusError, Event};
+use elastos::bus::ui::{Block, Span};
 
 struct Capsule;
 
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        elastos::bus::ui::present(
-            "application/vnd.elastos.ui+json;v=0".to_string(),
-            br#"{"frame":[{"text":"Hello from Bus v2"}]}"#.to_vec(),
-        ).await?;
+        elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(
+            "Hello from Bus v2".to_string(),
+        )])])
+        .await?;
         while let Some(event) = events.next().await {
             if matches!(event, Event::StopRequested | Event::GrantRevoked(_)) {
                 break;
