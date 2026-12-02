@@ -4479,6 +4479,22 @@ struct StagingRestartOwner {
     candidate_support: PathBuf,
 }
 
+impl StagingRestartOwner {
+    async fn stop_fixture_child(&mut self) -> Result<()> {
+        if let Some(child) = self.controller.child.as_ref() {
+            // These rows test staging and rollback, not the OS shutdown budget.
+            // Wait for the real child exit before entering bounded controller
+            // cleanup: a loaded host can otherwise exhaust that budget on the
+            // first stop and return before activation or rollback is attempted.
+            child::signal_group(child.pid(), libc::SIGTERM)?;
+            while child.observed_exit()?.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        self.controller.stop_child().await
+    }
+}
+
 impl crate::update::RestartOwner for StagingRestartOwner {
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.controller.publish(phase, message)
@@ -4529,7 +4545,7 @@ impl crate::update::RestartOwner for StagingRestartOwner {
             }
             self.stops += 1;
             self.host.take();
-            self.controller.stop_child().await?;
+            self.stop_fixture_child().await?;
             Ok(())
         })
     }
@@ -4557,8 +4573,8 @@ impl crate::update::RestartOwner for StagingRestartOwner {
                 }
             );
             transaction.verify_support(previous)?;
-            let mut command = tokio::process::Command::new("/bin/sh");
-            command.args(["-c", "exec sleep 60"]);
+            let mut command = tokio::process::Command::new("/bin/sleep");
+            command.arg("60");
             let child = child::OwnedChild::spawn(&mut command)?;
             transaction.record_started(
                 &record.generation,
@@ -5343,8 +5359,8 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             assert!(owner_choice_matches_source(&request, &source));
             verify_update_choice(&head, &request, &source).unwrap();
         }
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "exec sleep 60"]);
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("60");
         let child = child::OwnedChild::spawn(&mut command).unwrap();
         let pid = child.pid();
         let birth = process_start(pid).unwrap();
@@ -5625,7 +5641,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             );
         }
         owner.host.take();
-        owner.controller.stop_child().await.unwrap();
+        owner.stop_fixture_child().await.unwrap();
     }
 }
 
@@ -5696,8 +5712,8 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
         let (_, mut request, _) = choice_fixture();
         request.head_cid = raw_cid(&head);
         request.release_cid = raw_cid(&release);
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "exec sleep 60"]);
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command.arg("60");
         let child = child::OwnedChild::spawn(&mut command).unwrap();
         let pid = child.pid();
         let birth = process_start(pid).unwrap();
@@ -5808,7 +5824,7 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
             }
             "join fails" => {
                 assert!(result.is_err());
-                assert_eq!((owner.stops, owner.starts), (2, 1));
+                assert_eq!((owner.stops, owner.starts), (2, 1), "{result:?}");
                 assert_eq!(status.phase, "restored");
                 assert!(fixture.data.join(config_file).is_dir());
             }
@@ -5841,7 +5857,7 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
         );
         assert!(!fixture.data.join(".elastos.update-support").exists());
         owner.host.take();
-        owner.controller.stop_child().await.unwrap();
+        owner.stop_fixture_child().await.unwrap();
     }
 }
 
