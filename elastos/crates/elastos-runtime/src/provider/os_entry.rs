@@ -15,6 +15,12 @@
 use super::rights::AdmittedRights;
 use super::rights_table::{self, RuntimeProviderId};
 use elastos_common::ProviderAuthority;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
@@ -29,12 +35,12 @@ pub(super) struct CheckedDirectory<'a> {
 /// The descriptors the caller created for the child's fd 0 and fd 1 (the
 /// child ends), plus the parent ends that are returned in `Launched`.
 ///
-/// The caller creates both pipes, passes the child ends to the launcher, and
-/// drops them after the call. The parent ends travel through this value so the
-/// launched handle carries the only remaining copies.
+/// The caller moves both pipes here. The launcher borrows the child ends until
+/// spawn returns, then drops them on success or error. The parent ends move
+/// into the launched handle on success.
 pub(super) struct ChildStdio {
-    pub stdin: i32,
-    pub stdout: i32,
+    pub stdin: OwnedFd,
+    pub stdout: OwnedFd,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,
 }
@@ -175,8 +181,8 @@ fn start_path_allow_os(
             failure_record::start_prepared(
                 &prepared,
                 executable,
-                Some(stdio.stdin),
-                Some(stdio.stdout),
+                Some(stdio.stdin.as_raw_fd()),
+                Some(stdio.stdout.as_raw_fd()),
                 Some(&env),
             )
         })
@@ -346,8 +352,8 @@ fn dispatch(
         checked,
         executable,
         args,
-        Some(stdio.stdin),
-        Some(stdio.stdout),
+        Some(stdio.stdin.as_raw_fd()),
+        Some(stdio.stdout.as_raw_fd()),
     )
     .map_err(|error| match error {
         failure_record::LaunchError::BeforeFork(reason) => reason,
@@ -454,25 +460,9 @@ fn macos_launch(
     prepared: super::checked_executable::PreparedExecutable,
     omitted_libraries: Vec<String>,
 ) -> Result<Launched, String> {
-    use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    let duplicate = |fd| {
-        // Command maps this copy to fd 0 or 1. Keep the original copy closed
-        // across exec so the provider receives only the protocol descriptors.
-        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if copy < 0 {
-            Err(format!(
-                "provider start is refused: cannot duplicate child pipe: {}",
-                std::io::Error::last_os_error()
-            ))
-        } else {
-            Ok(unsafe { OwnedFd::from_raw_fd(copy) })
-        }
-    };
-    let input = duplicate(stdio.stdin)?;
-    let output = duplicate(stdio.stdout)?;
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
         return Err(format!(
@@ -498,8 +488,8 @@ fn macos_launch(
         });
     }
     let child = command
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::from(output))
+        .stdin(Stdio::from(stdio.stdin))
+        .stdout(Stdio::from(stdio.stdout))
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| {
@@ -781,8 +771,8 @@ mod tests {
         let (output_read, output_write) = pipe_pair();
         unsafe {
             ChildStdio {
-                stdin: input_read,
-                stdout: output_write,
+                stdin: OwnedFd::from_raw_fd(input_read),
+                stdout: OwnedFd::from_raw_fd(output_write),
                 to_child: OwnedFd::from_raw_fd(input_write),
                 from_child: OwnedFd::from_raw_fd(output_read),
             }
@@ -1020,6 +1010,61 @@ mod tests {
             "rights": []
         }))
         .expect("full grant authority")
+    }
+
+    /// A separate test process prevents parallel opens from recycling the
+    /// numbers between return and F_GETFD. This fails with raw child ends:
+    /// each refused launch leaves its two child descriptors open.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[test]
+    fn refused_launch_consumes_all_pipe_ends() {
+        const CHILD: &str = "ELASTOS_FD_OWNERSHIP_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::os_entry::tests::refused_launch_consumes_all_pipe_ends",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let authority = full_grant();
+        let missing = Path::new("/no/such/elastos-fd-probe");
+        let executable = super::super::CheckedExecutable::for_test(missing);
+        for key in ["unknown-provider", "chain-provider"] {
+            let pipes = stdio();
+            let numbers = [
+                pipes.stdin.as_raw_fd(),
+                pipes.stdout.as_raw_fd(),
+                pipes.to_child.as_raw_fd(),
+                pipes.from_child.as_raw_fd(),
+            ];
+            let result = start_path_allow(key, &authority, &executable, missing, pipes);
+            // Make all four observations before assertion formatting can open a file.
+            let observed = numbers.map(|fd| {
+                let result = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                (result, std::io::Error::last_os_error().raw_os_error())
+            });
+            assert!(result.is_err());
+            assert_eq!(observed, [(-1, Some(libc::EBADF)); 4], "{key}: {numbers:?}");
+        }
     }
 
     #[test]
@@ -1428,7 +1473,7 @@ mod tests {
         assert!(!production.contains("applied_rows"));
         let normalised: String = production.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(normalised.contains(
-            "failure_record::start( provider, admitted, checked, executable, args, Some(stdio.stdin), Some(stdio.stdout), )"
+            "failure_record::start( provider, admitted, checked, executable, args, Some(stdio.stdin.as_raw_fd()), Some(stdio.stdout.as_raw_fd()), )"
         ));
         assert!(production.contains("render_macos_profile(provider, admitted)"));
         assert!(
@@ -1704,7 +1749,7 @@ mod tests {
                 .status()
                 .unwrap_or_else(|err| panic!("rustc: {err}"));
             assert!(compiled.success(), "{key} probe did not compile");
-            let (pipes, child_in, child_out) = probe_stdio();
+            let pipes = stdio();
             let started = start_path_allow(
                 key,
                 &full_grant(),
@@ -1712,10 +1757,6 @@ mod tests {
                 &data,
                 pipes,
             );
-            unsafe {
-                libc::close(child_in);
-                libc::close(child_out);
-            }
             let mut launched = started.unwrap_or_else(|err| panic!("{key} did not start: {err}"));
             let release = std::fs::File::open("/dev/null").expect("the probe release");
             drop(std::mem::replace(
@@ -1923,7 +1964,7 @@ mod tests {
             serde_json::from_str(text.trim()).unwrap_or_else(|err| panic!("{err} in {text}"))
         }
         fn launch(bin: &std::path::Path, data: &std::path::Path) -> Launched {
-            let (pipes, child_in, child_out) = probe_stdio();
+            let pipes = stdio();
             let started = start_path_allow(
                 "chain-provider",
                 &full_grant(),
@@ -1931,10 +1972,6 @@ mod tests {
                 data,
                 pipes,
             );
-            unsafe {
-                libc::close(child_in);
-                libc::close(child_out);
-            }
             started.unwrap_or_else(|err| panic!("chain-provider did not start: {err}"))
         }
         let quick = std::time::Duration::from_secs(20);
@@ -2104,30 +2141,6 @@ mod tests {
             )
         )
     ))]
-    fn probe_stdio() -> (ChildStdio, i32, i32) {
-        let (input_read, input_write) = pipe_pair();
-        let (output_read, output_write) = pipe_pair();
-        let stdio = unsafe {
-            ChildStdio {
-                stdin: input_read,
-                stdout: output_write,
-                to_child: OwnedFd::from_raw_fd(input_write),
-                from_child: OwnedFd::from_raw_fd(output_read),
-            }
-        };
-        (stdio, input_read, output_write)
-    }
-
-    #[cfg(all(
-        not(elastos_unsupported_os_check),
-        any(
-            target_os = "macos",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )
-    ))]
     fn wait_text(status: i32) -> String {
         if libc::WIFEXITED(status) {
             format!("exit {}", libc::WEXITSTATUS(status))
@@ -2197,7 +2210,7 @@ fn main() {
         std::fs::rename(&root, &parked).unwrap();
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (stdio, child_in, child_out) = probe_stdio();
+        let stdio = stdio();
         let started = super::launch_macos_path_allow(
             &confinement,
             &plan,
@@ -2205,10 +2218,6 @@ fn main() {
             &data,
             stdio,
         );
-        unsafe {
-            libc::close(child_in);
-            libc::close(child_out);
-        }
         match started {
             Err(error) => {
                 assert!(error.contains("chain-provider"), "{error}");
