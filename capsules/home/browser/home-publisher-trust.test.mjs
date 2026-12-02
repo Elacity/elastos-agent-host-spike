@@ -193,3 +193,85 @@ test("a config error reaches the Admin, keeps polling and recovers after repair"
   assert.equal(h.buttons()[0].textContent, "Trust publisher");
   h.prompt.stop();
 });
+test("approve presents the Home token captured before the passkey ceremony", async () => {
+  // Drives the real shell-auth wiring on a stub page: a session refresh while
+  // the passkey prompt is open rotates the current Home token, and the card
+  // must still present the token the step-up begin bound to.
+  const settleFully = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+  class StubNode {
+    constructor() {
+      this.hidden = true; this.disabled = false; this.textContent = ""; this.tag = "";
+      this.dataset = {}; this.children = []; this.listeners = {}; this.isConnected = true;
+      this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+    }
+    setAttribute() {}
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+    appendChild(child) { this.children.push(child); }
+    replaceChildren() { this.children = []; }
+    querySelectorAll(selector) {
+      return this.children.flatMap((child) => [...(child.tag === selector ? [child] : []), ...child.querySelectorAll(selector)]);
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+    contains(target) { return this === target || this.children.some((child) => child.contains(target)); }
+    focus() { document.activeElement = this; }
+    click() { this.listeners.click?.(); }
+  }
+  const elements = new Map();
+  const element = (selector) => {
+    if (!elements.has(selector)) elements.set(selector, new StubNode());
+    return elements.get(selector);
+  };
+  globalThis.document = {
+    activeElement: null,
+    querySelector: (selector) => element(selector),
+    createElement: (tag) => Object.assign(new StubNode(), { tag }),
+  };
+  globalThis.window = {
+    PublicKeyCredential: function PublicKeyCredential() {},
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    setInterval: () => 7,
+    clearInterval() {},
+    atob, btoa,
+  };
+  const credentials = {};
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { credentials } });
+  const routes = {}, requests = [];
+  globalThis.fetch = async (url, init = {}) => {
+    requests.push({ url, body: init.body ? JSON.parse(init.body) : null, headers: init.headers || {} });
+    const { status = 200, body = {} } = await routes[url]();
+    return {
+      ok: status >= 200 && status < 300, status, statusText: status === 403 ? "Forbidden" : "",
+      text: async () => JSON.stringify(body), json: async () => body,
+    };
+  };
+  routes["/api/home/publisher-trust/waiting"] = () => ({ body: { requests: [row], trusted_publishers: [] } });
+  routes["/api/home/cli-mint/waiting"] = () => ({ body: { schema: "elastos.home.cli-mint.waiting.result/v1", requests: [] } });
+  routes["/api/auth/passkey-step-up/begin"] = () => ({
+    body: { schema: "elastos.auth.passkey-step-up.begin.result/v1", ceremony_id: "step-up-1", options: { publicKey: { challenge: "AA" } } },
+  });
+  routes["/api/auth/passkey-step-up/complete"] = () => ({ body: { schema: "elastos.auth.passkey-step-up.complete.result/v1", step_up_token: "proof-1" } });
+  routes["/api/home/publisher-trust/approve"] = () => ({ body: {} });
+
+  const shellAuth = await import("./shell-auth.js");
+  shellAuth.setHomeAuthorityToken("token-before");
+  shellAuth.startHomeCliMintWatch(); await settleFully();
+  const trustButton = element("#home-publisher-trust-rows").querySelector("button");
+  assert.equal(trustButton.textContent, "Trust publisher");
+  let release;
+  credentials.get = () => new Promise((done) => { release = done; });
+  trustButton.click(); await settleFully();
+  assert.equal(requests.some((request) => request.url === "/api/auth/passkey-step-up/begin"), true);
+  shellAuth.setHomeAuthorityToken("token-after"); // refreshHomeSession rotates the token mid-ceremony
+  release({
+    id: "AQ", rawId: new Uint8Array([1]).buffer, type: "public-key",
+    response: { clientDataJSON: new Uint8Array([2]).buffer, authenticatorData: new Uint8Array([3]).buffer, signature: new Uint8Array([4]).buffer, userHandle: null },
+  });
+  await settleFully();
+  const begin = requests.find((request) => request.url === "/api/auth/passkey-step-up/begin");
+  const approve = requests.find((request) => request.url === "/api/home/publisher-trust/approve");
+  assert.equal(begin.headers["x-elastos-home-token"], "token-before");
+  assert.equal(approve.headers["x-elastos-home-token"], "token-before");
+  assert.deepEqual(approve.body, { request_id: row.request_id, step_up_token: "proof-1" });
+  assert.equal(element("#home-publisher-trust-status").textContent, "Publisher approved. Use Undo approval to remove this trust.");
+  shellAuth.stopHomeCliMintWatch();
+});

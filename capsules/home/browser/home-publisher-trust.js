@@ -183,5 +183,5 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
 }
 
 export function publisherTrustPost(fetchJson) {
-  return (action, body) => fetchJson(`${BASE}/${action}`, { method: "POST", body: JSON.stringify(body) });
+  return (action, body, options = {}) => fetchJson(`${BASE}/${action}`, { method: "POST", body: JSON.stringify(body), ...options });
 }

@@ -7,10 +7,23 @@ import {
 
 export { setHomeAuthorityToken };
 import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r3";
+// The passkey ceremony binds to the Home token presented at step-up begin. A
+// session refresh while the prompt is open rotates the current token, so the
+// card captures it before the ceremony and presents the captured token on the
+// approve request; Home accepts the prior same-session token there.
+let publisherTrustStepUpHomeToken = "";
+const publisherTrustPostJson = publisherTrustPost(fetchJson);
 const publisherTrustPrompt = createPublisherTrustPrompt({
   document,
-  post: publisherTrustPost(fetchJson),
-  stepUp: (operation, request) => requestPasskeyStepUp(homeAuthorityToken, operation, request),
+  post: (action, body) => publisherTrustPostJson(action, body,
+    action === "approve" && publisherTrustStepUpHomeToken
+      ? { headers: { "x-elastos-home-token": publisherTrustStepUpHomeToken } }
+      : {}),
+  stepUp: (operation, request) => {
+    const homeToken = homeAuthorityToken;
+    publisherTrustStepUpHomeToken = homeToken;
+    return requestPasskeyStepUp(homeToken, operation, request);
+  },
   schedule: (callback, delay) => window.setInterval(callback, delay),
   unschedule: (timer) => window.clearInterval(timer),
 });
