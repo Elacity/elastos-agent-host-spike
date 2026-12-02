@@ -1,17 +1,25 @@
 //! Core runtime implementation
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
-use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
+use elastos_bundle_identity::{
+    checked_bundle_within, checked_bundle_within_reported, Budget, CheckedBundle, LabCid,
+    WalkReport,
+};
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
-use elastos_compute::providers::{BridgeHostcall, ComponentProvider, STOPPED_BEFORE_RUN};
+use elastos_compute::providers::{
+    component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
+    ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+};
 use elastos_compute::{CapsuleHandle, ComputeProvider};
 use elastos_storage::StorageProvider;
 
@@ -20,6 +28,49 @@ use elastos_runtime::primitives::audit::AuditEvent;
 use elastos_runtime::primitives::SecureTimestamp;
 use elastos_runtime::provider::ProviderRegistry;
 use elastos_runtime::signature::{hash_content, SignatureVerifier};
+
+/// Test only: the next component host call panics inside the guest's call.
+#[cfg(test)]
+static PLANT_HOST_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static HOST_PANIC_HOLD: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static HOST_PANIC_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// Plant one panic in the next host call a guest makes. The flag is consumed
+/// by that call. Release builds do not carry this.
+#[cfg(test)]
+pub(crate) fn plant_host_panic() {
+    PLANT_HOST_PANIC.store(true, Ordering::Release);
+}
+
+/// Keep that panic inside the host call until [`release_planted_host_panic`].
+/// The wait is the host thread, at most 20 seconds, and it is not guest fuel.
+#[cfg(test)]
+pub(crate) fn hold_planted_host_panic() {
+    HOST_PANIC_RELEASE.store(false, Ordering::Release);
+    HOST_PANIC_HOLD.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn release_planted_host_panic() {
+    HOST_PANIC_RELEASE.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+fn take_planted_host_panic() -> bool {
+    let planted = PLANT_HOST_PANIC.swap(false, Ordering::AcqRel);
+    if planted && HOST_PANIC_HOLD.load(Ordering::Acquire) {
+        let started = std::time::Instant::now();
+        while !HOST_PANIC_RELEASE.load(Ordering::Acquire)
+            && started.elapsed() < std::time::Duration::from_secs(20)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        HOST_PANIC_HOLD.store(false, Ordering::Release);
+    }
+    planted
+}
 
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
@@ -32,12 +83,18 @@ pub const CAPSULE_STOPPED: &str = "stopped";
 pub const CAPSULE_FAILED: &str = "failed";
 /// The cause of an activation whose guest's `run` returned success.
 pub const CAUSE_COMPLETED: &str = "completed";
+pub const BOUNDED_V2_REFUSAL: &str =
+    "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
 
 /// How long an ended activation stays listed, so its session, status and cause
 /// can still be read after the response that started it has long gone. The end
 /// hands the entry's removal at this instant to the [`RETENTION_SWEEPER`]; a
 /// listing also prunes an entry this old.
 pub const ENDED_CAPSULE_RETENTION: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Unknown steps kept for one agent. Older names are dropped past this.
+/// Evicting the session row drops that session's names as well.
+pub(crate) const MAX_UNKNOWN_STEPS_PER_AGENT: usize = 32;
 
 /// The registry map the Runtime and every activation's end share.
 type CapsuleRegistry = RwLock<HashMap<String, RunningCapsuleInfo>>;
@@ -49,6 +106,9 @@ struct DueRemoval {
     registry: std::sync::Weak<CapsuleRegistry>,
     id: String,
     ended_at: std::time::Instant,
+    /// The plan book that names this session's unknown steps. The removal
+    /// drops those names once the row is gone.
+    plan_book: Arc<StdMutex<PlanBook>>,
 }
 
 /// The sweeper's deadline queue, ordered by deadline and then by arrival.
@@ -89,6 +149,7 @@ impl RetentionSweeper {
         id: &str,
         ended_at: std::time::Instant,
         deadline: std::time::Instant,
+        plan_book: &Arc<StdMutex<PlanBook>>,
     ) {
         let mut queue = self.queue.lock().unwrap_or_else(|err| err.into_inner());
         let arrival = queue.arrivals;
@@ -99,6 +160,7 @@ impl RetentionSweeper {
                 registry: Arc::downgrade(registry),
                 id: id.to_string(),
                 ended_at,
+                plan_book: Arc::clone(plan_book),
             },
         );
         if !queue.sweeping {
@@ -121,8 +183,13 @@ impl RetentionSweeper {
         loop {
             let due = self.next_due();
             if let Some(registry) = due.registry.upgrade() {
-                let mut capsules = registry.blocking_write();
-                remove_ended_entry(&mut capsules, &due.id, due.ended_at);
+                let removed = {
+                    let mut capsules = registry.blocking_write();
+                    remove_ended_entry(&mut capsules, &due.id, due.ended_at)
+                };
+                if removed {
+                    purge_unknown_session(&mut plan_book(due.plan_book.as_ref()), &due.id);
+                }
             }
         }
     }
@@ -228,6 +295,100 @@ struct AgentModelCeiling {
     key: AgentKey,
 }
 
+/// The start/stop gate for one Runtime: the plane generation and one
+/// generation per agent. Off bumps a generation while it holds the mutex.
+///
+/// Lock order for starting and stopping agents. Every path takes these in
+/// this order, and none waits on an earlier one while it holds a later one:
+///
+/// 1. the gateway's Home locks: `confirm`, then `finish`, then the plane's
+///    `home_gate`;
+/// 2. one agent's launch turn (`launch_turns`);
+/// 3. this gate (`hold_off` takes every gate of one Home in address order);
+/// 4. `agent_launches`, then `stop_marks`, then `live_runs`; the registry;
+///    the agent file lock and the auth lock.
+///
+/// The launch turn comes before this gate because a Start holds its turn
+/// while it loads and takes the gate to register. So the gate is held only
+/// for short steps that wait on nothing above it: reading or raising a
+/// generation, the `refuse_start` read, and registration. Nothing keeps the
+/// gate across a Stop, a record write or a gateway lock. Off, Retire and a
+/// plane stop call `hold_off`, which raises the generation and marks this
+/// Home's Starts refused under the gate, then lets the gate go. The value it
+/// returns keeps new Starts refused until the off flag or the tombstone is
+/// written; it is not a lock, so a Stop under it can wait on a launch turn.
+#[derive(Default)]
+pub(crate) struct StartEpoch {
+    plane: u64,
+    agents: HashMap<String, u64>,
+}
+
+impl StartEpoch {
+    pub(crate) fn bump(&mut self, agent_id: Option<&str>) {
+        match agent_id {
+            Some(agent_id) => {
+                let generation = self.agents.entry(agent_id.to_string()).or_insert(0);
+                *generation = generation.saturating_add(1);
+            }
+            None => {
+                self.plane = self.plane.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// The plane generation and one agent's generation, read under the start gate.
+#[derive(Clone, Copy)]
+struct StartStamp {
+    plane: u64,
+    agent: u64,
+}
+
+/// One admitted Start that has not registered its guest yet.
+struct AdmittedLoad {
+    plane: u64,
+    agent: u64,
+    token: u64,
+}
+
+/// Drops this Start's admitted-load note. A later Start for the same agent
+/// has its own token, so this drop leaves that note in place.
+struct AdmittedLoadGuard<'a> {
+    runtime: &'a Runtime,
+    agent_id: String,
+    token: u64,
+}
+
+impl Drop for AdmittedLoadGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .finish_admitted_load(&self.agent_id, self.token);
+    }
+}
+
+impl<'a> AdmittedLoadGuard<'a> {
+    fn begin(runtime: &'a Runtime, agent_id: &str, stamp: StartStamp) -> Self {
+        static LOAD_TOKENS: AtomicU64 = AtomicU64::new(1);
+        let token = LOAD_TOKENS.fetch_add(1, Ordering::Relaxed);
+        runtime
+            .admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(agent_id.to_string())
+            .or_default()
+            .push(AdmittedLoad {
+                plane: stamp.plane,
+                agent: stamp.agent,
+                token,
+            });
+        Self {
+            runtime,
+            agent_id: agent_id.to_string(),
+            token,
+        }
+    }
+}
+
 /// The main ElastOS runtime
 pub struct Runtime {
     // Keep the storage provider alive for runtime/lifecycle ownership even
@@ -250,6 +411,36 @@ pub struct Runtime {
     /// end holds the same mutex: it puts the start tuple on the one stop
     /// audit, then drops the record.
     agent_launches: Arc<tokio::sync::Mutex<AgentLaunchState>>,
+    /// Live Stop tokens and the committed stop mark. A non-empty token set
+    /// is that agent's stopping mark. Lock order: `agent_launches`, then this
+    /// mutex. It is held for a few instructions and never across an await.
+    /// Drop of a token takes only this mutex. The committed mark is written
+    /// here, in the same hold as the cause, so that write does not await.
+    stop_marks: Arc<StdMutex<AgentStopMarks>>,
+    /// This Runtime's plan instances and the effects that have reached their
+    /// work. Another Runtime has another book, so one end cannot see the
+    /// other's session.
+    pub(crate) plan_book: Arc<StdMutex<PlanBook>>,
+    /// One live run per agent. Set when the run is admitted. Cleared when
+    /// that run's ending releases it, and also when the start is dropped
+    /// before the ending owns it. The token travels with the start that
+    /// admitted it. An effect already in flight keeps it until that effect
+    /// is settled or its record is unknown. `agent_launches` covers the grant
+    /// check and the session record, not the load. `launch_turns` is one turn
+    /// per agent, held from that check until the session record is stored, and
+    /// by the end until it has read the record. Different agents do not share
+    /// a turn.
+    live_runs: Arc<StdMutex<AgentLiveRuns>>,
+    launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
+    /// Off takes this gate, raises the plane or one agent's generation and
+    /// marks new Starts refused, then lets the gate go before it stops. A
+    /// Start reads the generation under the gate, loads outside it, and
+    /// registers under the gate only when that generation and the on flag
+    /// are unchanged. The lock order is at [`StartEpoch`].
+    /// Every in-flight Start for one id keeps its own note. Dropping one
+    /// does not erase the others.
+    start_epoch: Arc<tokio::sync::Mutex<StartEpoch>>,
+    admitted_loads: StdMutex<HashMap<String, Vec<AdmittedLoad>>>,
     /// Reference to the component provider for ABI-specific launch.
     component_provider: Option<Arc<ComponentProvider>>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
@@ -275,6 +466,15 @@ pub struct Runtime {
     /// Launches kept for their page after the program's start is over, by a
     /// launch id of their own (`page_launch.rs`). The bridge never reads them.
     pub(crate) page_launches: crate::page_launch::PageLaunches,
+    /// Test only: which stop-wait bound applies. The key is this token, not
+    /// the heap address of `activation_stops`. Zero is the 40s default.
+    #[cfg(test)]
+    stop_wait_token: std::sync::atomic::AtomicU64,
+    /// Test only: this plant's data folder. Gates, pauses and holds match it.
+    /// Set once, before the first gate. A runtime with no folder keeps its
+    /// own id so two plants still do not share a gate.
+    #[cfg(test)]
+    plant_key: std::sync::OnceLock<String>,
 }
 
 #[derive(Default)]
@@ -286,6 +486,456 @@ struct AgentLaunchState {
     sessions: HashMap<String, AgentSessionRecord>,
 }
 
+/// One Stop's tokens, and the agents whose stop has committed.
+/// The token mark is a non-empty set for that agent. `requested` stays
+/// after the token is cleared, until Start sees no live row.
+#[derive(Default)]
+struct AgentStopMarks {
+    tokens: HashMap<String, HashSet<u64>>,
+    next: u64,
+    /// Set once a stop has committed for this agent. Dropping the Stop
+    /// token does not clear it. Start stays refused while a live row
+    /// remains, and clears it once no live row remains.
+    requested: HashSet<String>,
+}
+
+/// One Runtime's plan instances, and each effect that has reached its work.
+///
+/// Lock order: this mutex is never taken while `agent_launches` or
+/// `stop_marks` is held, and it is never held across an await. Start takes
+/// `agent_launches`, then `stop_marks`. A committed stop writes its mark on
+/// `stop_marks` and does not take `agent_launches` again. The end and
+/// `try_enter` take only this mutex: the check and the mark are one hold of it.
+pub(crate) struct PlanBook {
+    instances: HashMap<String, PlanInstance>,
+    /// Effect id to the session it is working for. Two effects of one session
+    /// are two entries, so the first to finish does not clear the second.
+    inflight: HashMap<u64, PlanFlight>,
+    /// Effects whose record is unknown. Stop names these and then drops them,
+    /// so a run of timeouts does not keep a flight or an instance.
+    unknown: Vec<UnknownPlanStep>,
+    /// Live-run tokens kept while an effect of an ended session is still in
+    /// flight. The last such effect, settled or unknown, drops the token.
+    held_runs: HashMap<String, AgentLiveRun>,
+    next: u64,
+    /// A test's instant. Product reads use the real clock.
+    #[cfg(test)]
+    clock: Option<std::time::Instant>,
+}
+
+struct PlanInstance {
+    agent_id: String,
+    /// The end has taken this lock. A new effect refuses.
+    stopping: bool,
+}
+
+struct PlanFlight {
+    session_id: String,
+    agent_id: String,
+    request_id: String,
+}
+
+struct UnknownPlanStep {
+    session_id: String,
+    agent_id: String,
+    request_id: String,
+    /// Drop this name at this instant. None while the session is live or a
+    /// flight of it is still in progress. The last flight's departure sets it.
+    purge_at: Option<std::time::Instant>,
+}
+
+/// One step Stop can name after its record was stored as unknown.
+pub(crate) struct NamedUnknownStep {
+    pub(crate) session_id: String,
+    pub(crate) request_id: String,
+}
+
+/// What one Stop of a session says, read under one hold of the plan lock.
+pub(crate) struct PlanStopDecision {
+    /// The session is still live, or an effect of it can still land.
+    pub(crate) stopping: bool,
+    /// Request ids whose record is unknown. Copied while `stopping`, removed
+    /// when this Stop is the one that says stopped.
+    pub(crate) unknown_steps: Vec<String>,
+}
+
+pub(crate) struct PlanEffectGuard {
+    book: Option<Arc<StdMutex<PlanBook>>>,
+    id: u64,
+    /// The outcome is known. `Drop` then removes this effect and no other.
+    /// A drop before that leaves the mark until settlement records unknown.
+    release: bool,
+}
+
+impl PlanEffectGuard {
+    pub(crate) fn idle() -> Self {
+        Self {
+            book: None,
+            id: 0,
+            release: true,
+        }
+    }
+
+    /// The effect returned. The mark comes off this effect only.
+    pub(crate) fn release(mut self) {
+        self.release = true;
+    }
+}
+
+impl Drop for PlanEffectGuard {
+    fn drop(&mut self) {
+        let Some(book) = &self.book else {
+            return;
+        };
+        if !self.release {
+            return;
+        }
+        let mut book = plan_book(book);
+        finish_flight(&mut book, self.id, false);
+    }
+}
+
+fn new_plan_book() -> Arc<StdMutex<PlanBook>> {
+    Arc::new(StdMutex::new(PlanBook {
+        instances: HashMap::new(),
+        inflight: HashMap::new(),
+        unknown: Vec::new(),
+        held_runs: HashMap::new(),
+        next: 1,
+        #[cfg(test)]
+        clock: None,
+    }))
+}
+
+type PlanHomeSlot = std::sync::Weak<StdMutex<PlanBook>>;
+
+fn plan_homes() -> &'static StdMutex<HashMap<PathBuf, PlanHomeSlot>> {
+    static HOMES: std::sync::OnceLock<StdMutex<HashMap<PathBuf, PlanHomeSlot>>> =
+        std::sync::OnceLock::new();
+    HOMES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn plan_home_key(home: &Path) -> PathBuf {
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
+}
+
+/// The plan book already wired for this Home, when that book is still alive.
+/// The agent plane is the only caller, and that plane listens on Unix.
+#[cfg(unix)]
+pub(crate) fn wired_plan_book(home: &Path) -> Option<Arc<StdMutex<PlanBook>>> {
+    let homes = plan_homes().lock().unwrap_or_else(|err| err.into_inner());
+    homes
+        .get(&plan_home_key(home))
+        .and_then(PlanHomeSlot::upgrade)
+}
+
+/// Within one process, one Home has one plan book for dispatch and Stop.
+/// A second live book fails.
+/// The installed two-process path runs no agent today and its proof comes with the package.
+pub(crate) fn wire_home_runtime(home: &Path, book: &Arc<StdMutex<PlanBook>>) {
+    let key = plan_home_key(home);
+    let mut homes = plan_homes().lock().unwrap_or_else(|err| err.into_inner());
+    let live = homes.get(&key).and_then(PlanHomeSlot::upgrade);
+    if let Some(found) = live.as_ref() {
+        if !Arc::ptr_eq(found, book) {
+            panic!("one Home runs plan dispatch and Stop on two Runtimes within one process");
+        }
+        return;
+    }
+    homes.insert(key, Arc::downgrade(book));
+}
+
+/// The next id at or after `start` that `occupied` does not already hold.
+fn fresh_id(start: u64, occupied: impl Fn(u64) -> bool) -> u64 {
+    let mut id = start;
+    while occupied(id) {
+        id = id.wrapping_add(1);
+    }
+    id
+}
+
+/// Request id to the book that holds its flight. Settlement of `unknown`
+/// resolves that flight without holding the book across the dispatch.
+fn open_effects() -> &'static StdMutex<HashMap<String, Arc<StdMutex<PlanBook>>>> {
+    static OPEN: std::sync::OnceLock<StdMutex<HashMap<String, Arc<StdMutex<PlanBook>>>>> =
+        std::sync::OnceLock::new();
+    OPEN.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn track_open_effect(request_id: &str, book: &Arc<StdMutex<PlanBook>>) {
+    if request_id.is_empty() {
+        return;
+    }
+    open_effects()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(request_id.to_string(), Arc::clone(book));
+}
+
+fn forget_open_effect(request_id: &str) {
+    if request_id.is_empty() {
+        return;
+    }
+    open_effects()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(request_id);
+}
+
+fn finish_flight(book: &mut PlanBook, id: u64, as_unknown: bool) {
+    let Some(flight) = book.inflight.remove(&id) else {
+        return;
+    };
+    forget_open_effect(&flight.request_id);
+    let session_id = flight.session_id.clone();
+    if as_unknown {
+        push_unknown(
+            book,
+            UnknownPlanStep {
+                session_id: flight.session_id,
+                agent_id: flight.agent_id,
+                request_id: flight.request_id,
+                purge_at: None,
+            },
+        );
+    }
+    reap(book, &session_id);
+    release_held_live_run(book, &session_id);
+}
+
+fn book_now(book: &PlanBook) -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(now) = book.clock {
+        return now;
+    }
+    #[cfg(not(test))]
+    let _ = book;
+    std::time::Instant::now()
+}
+
+fn drop_due_unknown(book: &mut PlanBook) {
+    let now = book_now(book);
+    book.unknown
+        .retain(|step| step.purge_at.is_none_or(|due| now < due));
+}
+
+/// Keeps at most [`MAX_UNKNOWN_STEPS_PER_AGENT`] names for one agent.
+/// The oldest name for that agent is the one that goes.
+fn push_unknown(book: &mut PlanBook, step: UnknownPlanStep) {
+    let agent_id = step.agent_id.clone();
+    book.unknown.push(step);
+    let over = book
+        .unknown
+        .iter()
+        .filter(|step| step.agent_id == agent_id)
+        .count()
+        .saturating_sub(MAX_UNKNOWN_STEPS_PER_AGENT);
+    for _ in 0..over {
+        if let Some(pos) = book
+            .unknown
+            .iter()
+            .position(|step| step.agent_id == agent_id)
+        {
+            book.unknown.remove(pos);
+        }
+    }
+}
+
+/// Drops names whose purge time has come. A name has none while its session
+/// is live or a flight of it is in progress. The registry lock is not held.
+fn purge_unknown_session(book: &mut PlanBook, _session_id: &str) {
+    drop_due_unknown(book);
+}
+
+/// The plan instance is gone or already stopping.
+fn session_has_ended(book: &PlanBook, session_id: &str) -> bool {
+    book.instances
+        .get(session_id)
+        .is_none_or(|inst| inst.stopping)
+}
+
+/// Names of this session with no purge time get one retention from now.
+fn stamp_unknown_retention(book: &mut PlanBook, session_id: &str) {
+    let due = book_now(book) + ENDED_CAPSULE_RETENTION;
+    for step in &mut book.unknown {
+        if step.session_id == session_id && step.purge_at.is_none() {
+            step.purge_at = Some(due);
+        }
+    }
+}
+
+/// The last effect of a session drops the live-run token the end parked.
+/// Settled and unknown take the same path. The plan lock is held, then the
+/// token's drop takes `live_runs`. Nothing takes the plan lock while it holds
+/// `live_runs`.
+fn release_held_live_run(book: &mut PlanBook, session_id: &str) {
+    if book
+        .inflight
+        .values()
+        .any(|flight| flight.session_id == session_id)
+    {
+        return;
+    }
+    book.held_runs.remove(session_id);
+}
+
+/// The record now says unknown. This effect no longer holds its instance.
+/// Stop can answer stopped and name the step. The record is left unknown.
+pub(crate) fn resolve_unknown_plan_effect(request_id: &str) {
+    let book = open_effects()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(request_id)
+        .cloned();
+    let Some(book) = book else {
+        return;
+    };
+    let mut locked = plan_book(&book);
+    let id = locked
+        .inflight
+        .iter()
+        .find(|(_, flight)| flight.request_id == request_id)
+        .map(|(id, _)| *id);
+    if let Some(id) = id {
+        finish_flight(&mut locked, id, true);
+    }
+}
+
+fn plan_book(book: &StdMutex<PlanBook>) -> std::sync::MutexGuard<'_, PlanBook> {
+    book.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn instance_open(book: &PlanBook, session_id: &str, agent_id: &str) -> bool {
+    book.instances
+        .get(session_id)
+        .is_some_and(|inst| !inst.stopping && inst.agent_id == agent_id)
+}
+
+fn reap(book: &mut PlanBook, session_id: &str) {
+    if book
+        .inflight
+        .values()
+        .any(|flight| flight.session_id == session_id)
+    {
+        return;
+    }
+    if session_has_ended(book, session_id) {
+        stamp_unknown_retention(book, session_id);
+    }
+    if book
+        .instances
+        .get(session_id)
+        .is_some_and(|inst| inst.stopping)
+    {
+        book.instances.remove(session_id);
+    }
+}
+
+impl PlanBook {
+    fn mark_stopping(&mut self, session_id: &str) {
+        if let Some(inst) = self.instances.get_mut(session_id) {
+            inst.stopping = true;
+        }
+        reap(self, session_id);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn close_for_test(&mut self, session_id: &str) {
+        self.mark_stopping(session_id);
+    }
+}
+
+#[cfg(test)]
+type PlanDecisionHook = Box<dyn Fn(&mut PlanBook) + Send>;
+
+#[cfg(test)]
+static PLAN_DECISION_HOOK: std::sync::LazyLock<StdMutex<HashMap<String, PlanDecisionHook>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Runs under the plan lock, before the check-and-mark, and only for this
+/// session, so a test can close the instance in the same hold. Each session
+/// keeps its own hook: one test cannot replace another's. The hook is given
+/// `&mut PlanBook` while the caller still holds the lock, so it cannot drop
+/// that lock.
+#[cfg(all(test, unix))]
+pub(crate) fn arm_plan_decision_hook(
+    session_id: &str,
+    hook: impl Fn(&mut PlanBook) + Send + 'static,
+) {
+    PLAN_DECISION_HOOK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(session_id.to_string(), Box::new(hook));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn disarm_plan_decision_hook(session_id: &str) {
+    PLAN_DECISION_HOOK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(session_id);
+}
+
+#[cfg(test)]
+fn take_plan_decision_hook(session_id: &str) -> Option<PlanDecisionHook> {
+    PLAN_DECISION_HOOK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(session_id)
+}
+
+/// Held after the end marks the instance and before `release` drops the
+/// step's admission. A dispatch after that drop cannot see the mark.
+#[cfg(all(test, unix))]
+pub(crate) struct PlanEndPause {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+struct PlanEndGate {
+    session_id: String,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+static PLAN_END_GATES: StdMutex<Vec<PlanEndGate>> = StdMutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+pub(crate) fn arm_after_plan_end_mark(session_id: &str) -> PlanEndPause {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    PLAN_END_GATES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(PlanEndGate {
+            session_id: session_id.to_string(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+    PlanEndPause { entered, release }
+}
+
+#[cfg(all(test, unix))]
+async fn pause_after_plan_end_mark(session_id: &str) {
+    let gate = {
+        let mut gates = PLAN_END_GATES.lock().unwrap_or_else(|err| err.into_inner());
+        let pos = gates.iter().rposition(|gate| gate.session_id == session_id);
+        pos.map(|pos| gates.swap_remove(pos))
+    };
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+}
+
+impl AgentStopMarks {
+    fn holds(&self, agent_id: &str) -> bool {
+        self.tokens.get(agent_id).is_some_and(|set| !set.is_empty())
+    }
+}
+
 /// The facts a Start keeps so the owner's Stop can write the same tuple.
 pub(crate) struct AgentStartFacts<'a> {
     pub(crate) agent_id: &'a str,
@@ -293,6 +943,8 @@ pub(crate) struct AgentStartFacts<'a> {
     pub(crate) host_cid: &'a str,
     pub(crate) launch_id: &'a str,
     pub(crate) expires_at: u64,
+    /// The Home whose plan waits this Start counts against.
+    pub(crate) data_dir: &'a std::path::Path,
 }
 
 /// One agent session's audit tuple, stored at Start and taken at Stop.
@@ -352,39 +1004,151 @@ struct InstanceAuthority {
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
     data_dir: std::path::PathBuf,
+    /// Home writes `capability_store/pending_revocations`. The plane does not.
+    persist_revocations: bool,
+}
+
+impl InstanceAuthority {
+    /// `Some` for Home's runtime. `None` for the agent plane, whose
+    /// revocations stay in the memory store this authority already holds.
+    fn revocation_dir(&self) -> Option<&std::path::Path> {
+        self.persist_revocations.then_some(self.data_dir.as_path())
+    }
+}
+
+/// Settle one instance. `None` revokes nothing and reports success. `Some`
+/// closes that instance's pending plans, revokes its one-use plan token, and
+/// revokes the grants in its store. `guests` hears each revoked grant.
+async fn settle_instance_authority(
+    authority: Option<&InstanceAuthority>,
+    capsule_id: &str,
+    cause: &str,
+    guests: Option<&elastos_compute::providers::ComponentProvider>,
+) -> std::result::Result<(), String> {
+    match authority {
+        Some(authority) => {
+            let _ = crate::api::gateway::close_instance_plans(
+                &authority.data_dir,
+                capsule_id,
+                "instance ended",
+            );
+            crate::resource_bridge::revoke_plan_one_use_tokens(
+                &authority.capability_manager,
+                &authority.data_dir,
+                capsule_id,
+            )
+            .await;
+            crate::api::handlers::settle::settle_and_revoke_guests(
+                &authority.pending_store,
+                &authority.capability_manager,
+                authority.revocation_dir(),
+                capsule_id,
+                cause,
+                guests,
+            )
+            .await
+        }
+        None => Ok(()),
+    }
 }
 
 /// The cause an activation records when the task watching it went away before
 /// the guest's outcome was known.
 const CAUSE_TASK_LOST: &str = "activation task ended before its outcome";
 
-/// One detached activation's stop request (M1-R A10-R). `requested` is the
-/// flag the bridge's wait loop reads, so a guest held inside a call leaves it
-/// within one poll; `cause` is the reason the activation's one end records.
-/// The cause is written before the flag is raised, so an end that sees the
-/// flag always sees its reason.
+/// Open and committed stops. The first cause stays while any caller remains.
+struct StopCalls {
+    cause: Option<String>,
+    open: HashSet<u64>,
+    committed: u64,
+    next: u64,
+}
+
+/// One activation's stop. The cause and the flag are written on commit.
+/// The first commit's cause stays. A ticket that is dropped or fails is withdrawn.
 struct ActivationStop {
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
-    cause: StdMutex<Option<String>>,
+    calls: StdMutex<StopCalls>,
+    settled: tokio::sync::Notify,
+    /// The Home this activation ran on, so its stop wakes only that Home's
+    /// parked plan waits. `None` for a stop that cannot name its Home.
+    data_dir: Option<PathBuf>,
 }
 
 impl ActivationStop {
-    /// Records this stop's reason (`stopped: <reason>`) and raises the flag.
-    /// The first reason recorded is the one the end records: a later stop
-    /// keeps it.
+    fn new(data_dir: Option<PathBuf>) -> Self {
+        Self {
+            flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
+            calls: StdMutex::new(StopCalls {
+                cause: None,
+                open: HashSet::new(),
+                committed: 0,
+                next: 0,
+            }),
+            settled: tokio::sync::Notify::new(),
+            data_dir,
+        }
+    }
+
+    fn open_id(&self) -> u64 {
+        let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
+        let id = fresh_id(calls.next, |id| calls.open.contains(&id));
+        calls.next = id.wrapping_add(1);
+        calls.open.insert(id);
+        id
+    }
+
+    /// The first commit writes the cause. A later commit keeps that cause.
+    fn finish(&self, id: u64, reason: &str) {
+        let quiet = {
+            let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
+            if !calls.open.remove(&id) {
+                return;
+            }
+            calls
+                .cause
+                .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
+            calls.committed = calls.committed.saturating_add(1);
+            self.flag.requested.store(true, Ordering::Release);
+            calls.open.is_empty()
+        };
+        crate::resource_bridge::notify_plan_waiters(self.data_dir.as_deref());
+        if quiet {
+            self.settled.notify_one();
+        }
+    }
+
+    fn any_open(&self) -> bool {
+        let calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
+        !calls.open.is_empty()
+    }
+
+    fn withdraw(&self, id: u64) {
+        let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
+        calls.open.remove(&id);
+        if calls.open.is_empty() && calls.committed == 0 {
+            calls.cause = None;
+            self.flag.requested.store(false, Ordering::Release);
+        }
+        if calls.open.is_empty() {
+            self.settled.notify_one();
+        }
+    }
+
+    /// Records the reason and raises the flag. Tests use this for a stop that
+    /// has no provider call between the two.
+    #[cfg(test)]
     fn request(&self, reason: &str) {
-        self.cause
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
-        self.flag.requested.store(true, Ordering::Release);
+        let id = self.open_id();
+        self.finish(id, reason);
     }
 
     /// The reason this stop was requested with, if any.
     fn cause(&self) -> Option<String> {
-        self.cause
+        self.calls
             .lock()
             .unwrap_or_else(|err| err.into_inner())
+            .cause
             .clone()
     }
 
@@ -392,6 +1156,532 @@ impl ActivationStop {
     /// stop: then the stop, not the call, is what ended the guest.
     fn cancelled(&self) -> bool {
         self.flag.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// One caller's ticket. Drop withdraws it unless `commit` already ran.
+struct OpenStop {
+    stop: Arc<ActivationStop>,
+    id: u64,
+    reason: String,
+    live: bool,
+}
+
+impl Drop for OpenStop {
+    fn drop(&mut self) {
+        if self.live {
+            self.stop.withdraw(self.id);
+        }
+    }
+}
+
+impl OpenStop {
+    fn stage(stop: &Arc<ActivationStop>, reason: &str) -> Self {
+        Self {
+            stop: Arc::clone(stop),
+            id: stop.open_id(),
+            reason: reason.to_string(),
+            live: true,
+        }
+    }
+
+    fn commit(mut self) {
+        self.live = false;
+        self.stop.finish(self.id, &self.reason);
+    }
+}
+
+/// Stop-wait bounds for tests. The key is the plant folder plus the token
+/// stored on that runtime.
+#[cfg(test)]
+static TEST_STOP_WAITS: StdMutex<Vec<(String, u64, std::time::Duration)>> =
+    StdMutex::new(Vec::new());
+
+#[cfg(test)]
+static NEXT_STOP_WAIT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Sessions whose watcher is inside the open-stop wait, and how long that
+/// wait lasted once it returned. Keyed by session id.
+#[cfg(test)]
+static STOP_TICKET_WAIT_NOTES: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+
+#[cfg(test)]
+static STOP_TICKET_WAIT_DONE: StdMutex<Vec<(String, std::time::Duration)>> =
+    StdMutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_stop_ticket_wait(session_id: &str) {
+    let mut notes = STOP_TICKET_WAIT_NOTES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if !notes.iter().any(|id| id == session_id) {
+        notes.push(session_id.to_string());
+    }
+}
+
+#[cfg(test)]
+fn note_stop_ticket_wait_done(session_id: &str, waited: std::time::Duration) {
+    STOP_TICKET_WAIT_DONE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push((session_id.to_string(), waited));
+}
+
+#[cfg(all(test, unix))]
+fn stop_ticket_wait_noted(session_id: &str) -> bool {
+    STOP_TICKET_WAIT_NOTES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .any(|id| id == session_id)
+}
+
+#[cfg(all(test, unix))]
+fn stop_ticket_wait_done(session_id: &str) -> Option<std::time::Duration> {
+    STOP_TICKET_WAIT_DONE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .rev()
+        .find(|(id, _)| id == session_id)
+        .map(|(_, waited)| *waited)
+}
+
+/// First observation of whether Stop had marked this agent before its rows
+/// were read. Keyed by the plant folder and the agent id.
+#[cfg(test)]
+static STOP_MARK_BEFORE_ROWS: StdMutex<Vec<(String, String, Option<bool>)>> =
+    StdMutex::new(Vec::new());
+
+/// Pauses Stop after its token is set and before the registry is read.
+#[cfg(test)]
+struct StopRowsGate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+/// Pauses or panics one admitted Start at a named await, after its live run
+/// is set. Keyed by the live-run map so parallel tests stay apart.
+#[cfg(test)]
+struct LiveRunGate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    panic: bool,
+}
+
+#[cfg(test)]
+static LIVE_RUN_GATES: StdMutex<Vec<(String, &'static str, LiveRunGate)>> =
+    StdMutex::new(Vec::new());
+
+/// Waits when a test armed `point` for this plant. An unarmed point returns
+/// at once. The end uses the same gate as a Start. The key is the data folder.
+#[cfg(test)]
+async fn await_live_run_gate(key: &str, point: &'static str) {
+    let gate = {
+        let mut gates = LIVE_RUN_GATES.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(pos) = gates
+            .iter()
+            .rposition(|(stored, name, _)| stored == key && *name == point)
+        else {
+            return;
+        };
+        gates.swap_remove(pos).2
+    };
+    if gate.panic {
+        panic!("live run panic at {point}");
+    }
+    gate.entered.notify_one();
+    gate.release.notified().await;
+}
+
+#[cfg(test)]
+static REFUSE_AFTER_ADMIT: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+
+#[cfg(test)]
+static STOP_ROWS_GATES: StdMutex<Vec<(String, String, StopRowsGate)>> = StdMutex::new(Vec::new());
+
+#[cfg(test)]
+static STOP_PANIC_AFTER_MARK: StdMutex<Vec<(String, String)>> = StdMutex::new(Vec::new());
+
+/// A capsule stop that fails before the row ends. Keyed by the plant folder
+/// and the session id.
+#[cfg(test)]
+static FAIL_CAPSULE_STOP: StdMutex<Vec<(String, String)>> = StdMutex::new(Vec::new());
+
+/// Provider `stop` calls observed by a test, keyed by the plant folder.
+#[cfg(test)]
+static PROVIDER_STOP_CALLS: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+
+/// Holds provider stops after the reason is staged and before the flag is raised.
+#[cfg(all(test, unix))]
+struct ProviderStopHold {
+    entered: Arc<tokio::sync::Notify>,
+    releases: StdMutex<Vec<Arc<tokio::sync::Notify>>>,
+    arrived: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(all(test, unix))]
+static PROVIDER_STOP_HOLDS: StdMutex<Vec<(String, String, Arc<ProviderStopHold>)>> =
+    StdMutex::new(Vec::new());
+
+/// The await that used to sit between the provider's `Ok` and the commit.
+#[cfg(all(test, unix))]
+struct CommittedStopGate {
+    key: String,
+    session: String,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+static COMMITTED_STOP_GATES: StdMutex<Vec<CommittedStopGate>> = StdMutex::new(Vec::new());
+
+/// The await a test puts between the provider's `Ok` and the commit.
+/// Keyed by the plant folder and the session id.
+#[cfg(all(test, unix))]
+static PRE_COMMIT_GATES: StdMutex<Vec<CommittedStopGate>> = StdMutex::new(Vec::new());
+
+/// One armed pause after a stop has committed. Drop lets the stop continue.
+#[cfg(all(test, unix))]
+pub(crate) struct CommittedStopPause {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+impl CommittedStopPause {
+    pub(crate) async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for CommittedStopPause {
+    fn drop(&mut self) {
+        self.release.notify_one();
+    }
+}
+
+/// One armed hold. Drop releases any stop still waiting on it.
+#[cfg(all(test, unix))]
+pub(crate) struct ProviderStopPause {
+    key: String,
+    session: String,
+    hold: Arc<ProviderStopHold>,
+}
+
+#[cfg(all(test, unix))]
+impl ProviderStopPause {
+    pub(crate) fn arrived(&self) -> usize {
+        self.hold.arrived.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) async fn entered(&self) {
+        self.hold.entered.notified().await;
+    }
+
+    /// Lets the next waiting stop continue. The last to arrive goes first.
+    pub(crate) fn release_one(&self) {
+        let release = self
+            .hold
+            .releases
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .pop();
+        if let Some(release) = release {
+            release.notify_one();
+        }
+    }
+
+    /// Lets the earliest waiting stop continue.
+    pub(crate) fn release_oldest(&self) {
+        let mut releases = self
+            .hold
+            .releases
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if releases.is_empty() {
+            return;
+        }
+        let release = releases.remove(0);
+        drop(releases);
+        release.notify_one();
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ProviderStopPause {
+    fn drop(&mut self) {
+        let mut holds = PROVIDER_STOP_HOLDS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(pos) = holds
+            .iter()
+            .rposition(|(key, session, _)| *key == self.key && session == &self.session)
+        {
+            holds.swap_remove(pos);
+        }
+        drop(holds);
+        let releases = self
+            .hold
+            .releases
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        for release in releases {
+            release.notify_one();
+        }
+    }
+}
+
+/// What a guest does at the first line of its watcher, before it runs.
+/// Keyed by agent id. The launch turn is still held, so the guest's end
+/// cannot pass `hold_launch_turn` until the start returns.
+#[cfg(all(test, unix))]
+pub(crate) enum GuestOpening {
+    /// Tell the test whether the plan instance is open, then run the guest.
+    Dispatch(tokio::sync::oneshot::Sender<bool>),
+    /// End the activation at once, before guest code.
+    Exit,
+}
+
+#[cfg(all(test, unix))]
+static GUEST_OPENING: StdMutex<Vec<(String, GuestOpening)>> = StdMutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+pub(crate) fn arm_guest_opening(agent_id: &str, opening: GuestOpening) {
+    GUEST_OPENING
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push((agent_id.to_string(), opening));
+}
+
+#[cfg(all(test, unix))]
+fn guest_opening_is_armed(agent_id: &str) -> bool {
+    GUEST_OPENING
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .any(|(id, _)| id == agent_id)
+}
+
+#[cfg(all(test, unix))]
+fn take_guest_opening(agent_id: &str) -> Option<GuestOpening> {
+    let mut armed = GUEST_OPENING.lock().unwrap_or_else(|err| err.into_inner());
+    let pos = armed.iter().rposition(|(id, _)| id == agent_id)?;
+    Some(armed.swap_remove(pos).1)
+}
+
+/// Pauses one watcher at a named point. The key is the plant's data folder.
+#[cfg(all(test, unix))]
+struct WatchPause {
+    plant: String,
+    point: &'static str,
+    release: Arc<tokio::sync::Notify>,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+static WATCH_PAUSES: StdMutex<Vec<WatchPause>> = StdMutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+pub(crate) struct WatchHold {
+    pub(crate) release: Arc<tokio::sync::Notify>,
+    pub(crate) entered: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(test, unix))]
+impl Drop for WatchHold {
+    fn drop(&mut self) {
+        let mut pauses = WATCH_PAUSES.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(pos) = pauses
+            .iter()
+            .rposition(|pause| Arc::ptr_eq(&pause.release, &self.release))
+        {
+            pauses.swap_remove(pos);
+        }
+        drop(pauses);
+        self.release.notify_one();
+    }
+}
+
+#[cfg(all(test, unix))]
+fn arm_watch_pause(plant: &str, point: &'static str) -> WatchHold {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    WATCH_PAUSES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(WatchPause {
+            plant: plant.to_string(),
+            point,
+            release: Arc::clone(&release),
+            entered: Arc::clone(&entered),
+        });
+    WatchHold { release, entered }
+}
+
+#[cfg(all(test, unix))]
+async fn pause_watch(plant: &str, point: &'static str) {
+    let pause = {
+        let mut pauses = WATCH_PAUSES.lock().unwrap_or_else(|err| err.into_inner());
+        let pos = pauses
+            .iter()
+            .rposition(|pause| pause.plant == plant && pause.point == point);
+        pos.map(|pos| pauses.swap_remove(pos))
+    };
+    if let Some(pause) = pause {
+        pause.entered.notify_one();
+        pause.release.notified().await;
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StopRowsPause {
+    pub(crate) entered: Arc<tokio::sync::Notify>,
+    pub(crate) release: Arc<tokio::sync::Notify>,
+}
+
+/// Holds one armed live-run await. Drop removes it if the start never reached it.
+#[cfg(test)]
+pub(crate) struct LiveRunPause {
+    pub(crate) entered: Arc<tokio::sync::Notify>,
+    pub(crate) release: Arc<tokio::sync::Notify>,
+    key: String,
+    point: &'static str,
+}
+
+#[cfg(test)]
+impl Drop for LiveRunPause {
+    fn drop(&mut self) {
+        let mut gates = LIVE_RUN_GATES.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(pos) = gates
+            .iter()
+            .rposition(|(stored, name, _)| *stored == self.key && *name == self.point)
+        {
+            gates.swap_remove(pos);
+        }
+    }
+}
+
+/// Holds one armed refusal after admission. Drop removes it if the start never took it.
+#[cfg(test)]
+pub(crate) struct RefuseAfterAdmit {
+    key: String,
+}
+
+#[cfg(test)]
+impl Drop for RefuseAfterAdmit {
+    fn drop(&mut self) {
+        let mut armed = REFUSE_AFTER_ADMIT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(pos) = armed.iter().rposition(|stored| *stored == self.key) {
+            armed.swap_remove(pos);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StopWaitLimit {
+    plant: String,
+    token: u64,
+}
+
+#[cfg(test)]
+impl Drop for StopWaitLimit {
+    fn drop(&mut self) {
+        let mut waits = TEST_STOP_WAITS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        waits.retain(|(plant, token, _)| plant != &self.plant || *token != self.token);
+    }
+}
+
+/// Clears this Stop's token when Stop returns or is dropped. It does not
+/// clear another Stop's token, and it does not clear `stop_requested`.
+pub(crate) struct AgentStopGuard {
+    marks: Arc<StdMutex<AgentStopMarks>>,
+    agent_id: String,
+    token: u64,
+}
+
+impl Drop for AgentStopGuard {
+    fn drop(&mut self) {
+        let mut marks = self.marks.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(set) = marks.tokens.get_mut(&self.agent_id) else {
+            return;
+        };
+        set.remove(&self.token);
+        if set.is_empty() {
+            marks.tokens.remove(&self.agent_id);
+        }
+    }
+}
+
+/// Admitted runs, one set per agent. A non-empty set is that agent's live run.
+/// The mutex is held for a few instructions and never across an await.
+#[derive(Default)]
+struct AgentLiveRuns {
+    tokens: HashMap<String, HashSet<u64>>,
+    next: u64,
+    /// A planted registry row's token, so ending that row removes the same one.
+    #[cfg(test)]
+    planted: HashMap<String, (String, u64)>,
+}
+
+impl AgentLiveRuns {
+    fn holds(&self, agent_id: &str) -> bool {
+        self.tokens.get(agent_id).is_some_and(|set| !set.is_empty())
+    }
+
+    fn admit(&mut self, agent_id: &str) -> u64 {
+        let token = fresh_id(self.next, |id| {
+            self.tokens
+                .get(agent_id)
+                .is_some_and(|set| set.contains(&id))
+        });
+        self.next = token.wrapping_add(1);
+        self.tokens
+            .entry(agent_id.to_string())
+            .or_default()
+            .insert(token);
+        token
+    }
+
+    fn clear(&mut self, agent_id: &str, token: u64) {
+        let Some(set) = self.tokens.get_mut(agent_id) else {
+            return;
+        };
+        set.remove(&token);
+        if set.is_empty() {
+            self.tokens.remove(agent_id);
+        }
+    }
+}
+
+/// One agent's start and its end share this turn. Different agents do not.
+type LaunchTurn = Arc<tokio::sync::Mutex<()>>;
+
+/// Owns one admitted run. Dropping it, by the ending, a cancel, a panic, or a
+/// refusal after admission, removes only this token.
+struct AgentLiveRun {
+    runs: Arc<StdMutex<AgentLiveRuns>>,
+    agent_id: String,
+    token: u64,
+    plane: u64,
+    agent_epoch: u64,
+    data_dir: PathBuf,
+}
+
+impl Drop for AgentLiveRun {
+    fn drop(&mut self) {
+        let mut runs = self.runs.lock().unwrap_or_else(|err| err.into_inner());
+        runs.clear(&self.agent_id, self.token);
     }
 }
 
@@ -431,11 +1721,23 @@ struct ActivationContextHeld {
     /// Start records for agent sessions. The one end reads the tuple onto
     /// its stop audit, then removes the record once `ended_at` is visible.
     agent_sessions: Arc<tokio::sync::Mutex<AgentLaunchState>>,
+    plan_book: Arc<StdMutex<PlanBook>>,
+    /// This activation's live-run token. The ending releases it after the
+    /// plan end is decided and the row records `ended_at`. An effect already
+    /// in flight keeps the token until that effect is settled or its record
+    /// is unknown. A start that never reaches the ending drops it here.
+    live_run: Option<AgentLiveRun>,
+    /// The same turns the start holds until the session record is stored.
+    launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
     /// How long the ended entry stays before the sweeper removes it:
     /// [`ENDED_CAPSULE_RETENTION`], which only a unit row shortens.
     retention: std::time::Duration,
     /// The end is owed until the registry entry records it.
     armed: bool,
+    /// This plant's data folder, copied when the activation is held, so a
+    /// watcher pause matches the plant that armed it.
+    #[cfg(test)]
+    plant_key: String,
     owed: OwedEnd,
     /// The status and cause the session was settled with, so an end run
     /// again after a lost task records and audits the same ones.
@@ -444,7 +1746,12 @@ struct ActivationContextHeld {
 }
 
 impl ActivationContextHeld {
-    fn new(runtime: &Runtime, handle: &CapsuleHandle, component: Arc<ComponentProvider>) -> Self {
+    fn new(
+        runtime: &Runtime,
+        handle: &CapsuleHandle,
+        component: Arc<ComponentProvider>,
+        live_run: Option<AgentLiveRun>,
+    ) -> Self {
         let authority = runtime
             .instance_authority
             .read()
@@ -452,10 +1759,11 @@ impl ActivationContextHeld {
             .clone();
         // The stop request lives as long as the activation: the bridge looks
         // it up by capsule id on every call, and the stop route by instance id.
-        let stop = Arc::new(ActivationStop {
-            flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
-            cause: StdMutex::new(None),
-        });
+        let stop = Arc::new(ActivationStop::new(
+            authority
+                .as_ref()
+                .map(|authority| authority.data_dir.clone()),
+        ));
         runtime
             .activation_stops
             .write()
@@ -474,10 +1782,15 @@ impl ActivationContextHeld {
             stop,
             authority,
             agent_sessions: runtime.agent_launches.clone(),
+            plan_book: Arc::clone(&runtime.plan_book),
+            live_run,
+            launch_turns: Arc::clone(&runtime.launch_turns),
             armed: true,
             owed: OwedEnd::Task,
             settled: None,
             audited: false,
+            #[cfg(test)]
+            plant_key: runtime.plant_key(),
         }
     }
 
@@ -486,9 +1799,58 @@ impl ActivationContextHeld {
         self.stop.cause()
     }
 
+    async fn wait_for_open_stops(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        #[cfg(test)]
+        let mut parked = false;
+        loop {
+            let notified = self.stop.settled.notified();
+            let open = self.stop.any_open();
+            if !open {
+                #[cfg(test)]
+                if parked {
+                    note_stop_ticket_wait_done(&self.id.0, started.elapsed());
+                }
+                return;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                #[cfg(test)]
+                note_stop_ticket_wait_done(&self.id.0, started.elapsed());
+                return;
+            }
+            #[cfg(test)]
+            {
+                parked = true;
+                note_stop_ticket_wait(&self.id.0);
+            }
+            if tokio::time::timeout(left, notified).await.is_err() {
+                #[cfg(test)]
+                note_stop_ticket_wait_done(&self.id.0, started.elapsed());
+                return;
+            }
+        }
+    }
+
     /// Whether the bridge left the guest's call because of its stop.
     fn stop_cancelled_guest(&self) -> bool {
         self.stop.cancelled()
+    }
+
+    /// The turn this agent's start holds until the session record is stored.
+    /// The end takes it before reading that record, so the read cannot pass
+    /// the insert.
+    async fn hold_launch_turn(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let agent_id = self.live_run.as_ref()?.agent_id.clone();
+        let turn = self
+            .launch_turns
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&agent_id)?
+            .clone();
+        Some(turn.lock_owned().await)
     }
 
     /// Takes away what the start put in place: the provider's activation
@@ -499,7 +1861,12 @@ impl ActivationContextHeld {
     /// The stop request is not this method's: the entry's end takes it away
     /// after the write, so a racing stop still finds it.
     async fn release(&mut self) {
-        crate::resource_bridge::forget_agent_plan_dispatch_authority(&self.id.0);
+        crate::resource_bridge::forget_agent_plan_dispatch_authority(
+            self.authority
+                .as_ref()
+                .map(|authority| authority.data_dir.as_path()),
+            &self.id.0,
+        );
         self.component.forget_instance(&self.id).await;
         if let Ok(mut bounds) = self.manifest_capabilities.write() {
             bounds.remove(&self.id.0);
@@ -526,26 +1893,53 @@ impl ActivationContextHeld {
     /// that write: the entry's removal goes to the [`RETENTION_SWEEPER`]
     /// here, so it happens at its 60 s even if nothing lists or registers
     /// again and every tokio runtime has shut down.
+    /// The mark at the start of [`Self::end_instance`] has decided the end.
+    /// An effect already in flight keeps the token on the plan book until
+    /// that effect is settled or its record is unknown. Otherwise the token
+    /// drops now, after the end is visible.
+    fn release_live_run_after_end(&mut self) {
+        let session = self.id.0.clone();
+        let mut book = plan_book(&self.plan_book);
+        if book
+            .inflight
+            .values()
+            .any(|flight| flight.session_id == session)
+        {
+            if let Some(run) = self.live_run.take() {
+                book.held_runs.insert(session, run);
+            }
+            return;
+        }
+        drop(book);
+        drop(self.live_run.take());
+    }
+
     async fn end_instance(mut self, status: &str, cause: &str) {
+        // The end of this session is decided here, under the plan lock, before
+        // the entry records `ended_at`. `begin_agent_stop` does not decide it.
+        plan_book(&self.plan_book).mark_stopping(&self.id.0);
+        // `release` drops a step's admission. A dispatch after that drop
+        // cannot see this mark, so a row reads the refusal in between.
+        #[cfg(all(test, unix))]
+        pause_after_plan_end_mark(&self.id.0).await;
         let (status, cause) = match self.settled.clone() {
             Some(settled) => settled,
             None => {
+                // The instance has ended. Raise the stop flag before any
+                // revoke, so a dispatch that has not minted its one-use token
+                // sees this end and does not mint. The recorded cause stays
+                // the one this end was given: the flag is not that cause.
+                self.stop.flag.requested.store(true, Ordering::Release);
                 // An activation that already ended has no entry to stop; an
                 // ending one keeps it until its worker sees the stop flag.
                 let _ = self.component.stop(&self.handle).await;
-                let settled = match &self.authority {
-                    Some(authority) => {
-                        crate::api::handlers::settle::settle_and_revoke(
-                            &authority.pending_store,
-                            &authority.capability_manager,
-                            &authority.data_dir,
-                            &self.id.0,
-                            cause,
-                        )
-                        .await
-                    }
-                    None => Ok(()),
-                };
+                let settled = settle_instance_authority(
+                    self.authority.as_ref(),
+                    &self.id.0,
+                    cause,
+                    Some(self.component.as_ref()),
+                )
+                .await;
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string()),
                     Err(error) => (
@@ -558,6 +1952,9 @@ impl ActivationContextHeld {
             }
         };
         self.release().await;
+        #[cfg(test)]
+        let ended_key = self.live_run.is_some().then(|| self.plant_key.clone());
+        let _turn = self.hold_launch_turn().await;
         if let (Some(authority), false) = (&self.authority, self.audited) {
             let record = self
                 .agent_sessions
@@ -599,6 +1996,18 @@ impl ActivationContextHeld {
         };
         drop(capsules);
 
+        // Order: `mark_stopping` above decides the end, before this row is
+        // visible and before the token is released. An effect already in
+        // flight keeps the token until that effect is settled or its record
+        // is unknown. With nothing in flight, the token drops here. Clearing
+        // it before this write would admit a second run while this row is
+        // still live. A start that never records a row still drops it here.
+        #[cfg(test)]
+        if let Some(key) = ended_key {
+            await_live_run_gate(&key, "ended").await;
+        }
+        self.release_live_run_after_end();
+
         // The start record goes after `ended_at` is visible. A reader that
         // finds no record also finds the session ended, so a second stop does
         // not treat a live guest as a missing record.
@@ -623,6 +2032,7 @@ impl ActivationContextHeld {
                 &self.id.0,
                 ended_at,
                 ended_at + self.retention,
+                &self.plan_book,
             );
         }
     }
@@ -644,10 +2054,15 @@ impl ActivationContextHeld {
             stop: self.stop.clone(),
             authority: self.authority.clone(),
             agent_sessions: self.agent_sessions.clone(),
+            plan_book: Arc::clone(&self.plan_book),
+            live_run: self.live_run.take(),
+            launch_turns: Arc::clone(&self.launch_turns),
             armed: true,
             owed: self.owed,
             settled: self.settled.take(),
             audited: self.audited,
+            #[cfg(test)]
+            plant_key: self.plant_key.clone(),
         }
     }
 
@@ -677,7 +2092,9 @@ fn stop_reason(status: &str, cause: &str) -> elastos_runtime::primitives::audit:
 fn start_ended_by_stop(err: &ElastosError) -> bool {
     match err {
         ElastosError::CapsuleNotFound(_) => true,
-        ElastosError::Compute(message) => message == STOPPED_BEFORE_RUN,
+        ElastosError::Compute(message) => {
+            message == STOPPED_BEFORE_RUN || message == STOPPED_DURING_START
+        }
         _ => false,
     }
 }
@@ -824,7 +2241,31 @@ pub(crate) struct BridgeTables {
     pub stop: Option<Arc<crate::resource_bridge::ActivationStopFlag>>,
 }
 
+/// The tables both bridge hostcalls read. Built once where those closures
+/// are installed, and captured there. A call looks its own capsule id up
+/// and drops the locks before the bridge runs.
+struct ComponentBridgeTables {
+    registry: Arc<ProviderRegistry>,
+    capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
+    pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
+    data_dir: PathBuf,
+    manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
+    model_token_ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
+    model_budget: Arc<ModelBudget>,
+    model_offer_bounds: Arc<StdRwLock<HashMap<String, crate::resource_bridge::ModelOfferBound>>>,
+    activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
+    launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
+    v2_guests: Option<Arc<ComponentProvider>>,
+    plan_book: Arc<StdMutex<PlanBook>>,
+}
+
 impl Runtime {
+    /// The v2 guests this runtime hosts. The owner's revoke routes tell them,
+    /// and `elastos serve` hands the same view to the Supervisor.
+    pub fn component_guests(&self) -> Option<Arc<ComponentProvider>> {
+        self.component_provider.clone()
+    }
+
     /// Create a new runtime with a single compute provider (backward compatible)
     pub fn new(storage: Arc<dyn StorageProvider>, compute: Arc<dyn ComputeProvider>) -> Self {
         Self {
@@ -835,6 +2276,12 @@ impl Runtime {
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
+            stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            plan_book: new_plan_book(),
+            live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
+            launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
+            admitted_loads: StdMutex::new(HashMap::new()),
             component_provider: None,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -844,6 +2291,10 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            #[cfg(test)]
+            stop_wait_token: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            plant_key: std::sync::OnceLock::new(),
         }
     }
 
@@ -860,6 +2311,12 @@ impl Runtime {
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
             agent_launches: Arc::new(tokio::sync::Mutex::new(AgentLaunchState::default())),
+            stop_marks: Arc::new(StdMutex::new(AgentStopMarks::default())),
+            plan_book: new_plan_book(),
+            live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
+            launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
+            admitted_loads: StdMutex::new(HashMap::new()),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -869,6 +2326,116 @@ impl Runtime {
             activation_stops: Arc::default(),
             launch_contents: Arc::default(),
             page_launches: Default::default(),
+            #[cfg(test)]
+            stop_wait_token: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            plant_key: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Runs one bridge future on `handle`, on this thread. A `spawn_blocking`
+    /// worker whose runtime handle is entered stays on that thread too.
+    pub(crate) fn block_on_component_bridge<T>(
+        handle: &tokio::runtime::Handle,
+        leg: ComponentBridgeLeg,
+        fut: impl std::future::Future<Output = T> + Send,
+    ) -> T
+    where
+        T: Send,
+    {
+        let ComponentBridgeLeg::Caller = leg;
+        handle.block_on(fut)
+    }
+
+    /// The model account a capsule's bridge calls spend. The key is the agent
+    /// admission stored for that capsule, so every session of the agent shares
+    /// one ceiling. A missing entry is not an admitted agent.
+    fn model_dispatch_budget(
+        capsule_id: &str,
+        ceilings: &StdRwLock<HashMap<String, AgentModelCeiling>>,
+        account: &Arc<ModelBudget>,
+        offers: &Arc<StdRwLock<HashMap<String, crate::resource_bridge::ModelOfferBound>>>,
+    ) -> (
+        Option<u64>,
+        Option<crate::resource_bridge::ModelDispatchBudget>,
+    ) {
+        // A test plants the launch release here, after the capability read and
+        // before this ceiling read. The copied capabilities stay; the account does not.
+        #[cfg(test)]
+        if tests::consume_launch_release_plant(capsule_id) {
+            ceilings
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(capsule_id);
+        }
+        let held = ceilings
+            .read()
+            .unwrap_or_else(|it| it.into_inner())
+            .get(capsule_id)
+            .cloned();
+        let ceiling = held.as_ref().map(|held| held.ceiling);
+        let budget = held.map(|held| crate::resource_bridge::ModelDispatchBudget {
+            agent: held.key,
+            account: account.clone(),
+            offers: offers.clone(),
+        });
+        (ceiling, budget)
+    }
+
+    /// The ceiling and the launch content for one bridge call, looked up by
+    /// that caller's own capsule id. Both hostcalls use this. The locks end
+    /// here, before the call.
+    fn component_bridge_context(
+        tables: &ComponentBridgeTables,
+        capsule_id: &str,
+        principal_id: Option<&str>,
+    ) -> crate::resource_bridge::BridgeContext {
+        let manifest_capabilities = tables
+            .manifest_capabilities
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(capsule_id).cloned())
+            .unwrap_or_default();
+        // The content this caller was launched with, if it is the program of
+        // a content launch: looked up by its own id, as its ceiling is, and
+        // nobody else's. A poisoned lock still holds the table. The read
+        // guard ends with this statement: it is not held across the call.
+        let launch = tables
+            .launch_contents
+            .read()
+            .unwrap_or_else(|it| it.into_inner())
+            .get(capsule_id)
+            .cloned();
+        let (model_token_ceiling, model_budget) = Self::model_dispatch_budget(
+            capsule_id,
+            &tables.model_token_ceilings,
+            &tables.model_budget,
+            &tables.model_offer_bounds,
+        );
+        let stop = tables
+            .activation_stops
+            .read()
+            .unwrap_or_else(|it| it.into_inner())
+            .get(capsule_id)
+            .map(|stop| stop.flag.clone());
+        crate::resource_bridge::BridgeContext {
+            provider_registry: tables.registry.clone(),
+            capability_manager: tables.capability_manager.clone(),
+            pending_store: tables.pending_store.clone(),
+            capsule_id: capsule_id.to_string(),
+            // The provider minted this id for the one activation, so the
+            // Runtime session is the activation, taken from the hostcall
+            // and never from the Bus identity field the guest reads.
+            session_id: capsule_id.to_string(),
+            principal_id: principal_id.map(ToOwned::to_owned),
+            manifest_capabilities,
+            data_dir: Some(tables.data_dir.clone()),
+            launch,
+            model_token_ceiling,
+            model_budget,
+            stop,
+            v2_guests: tables.v2_guests.clone(),
+            plan_book: Some(Arc::clone(&tables.plan_book)),
         }
     }
 
@@ -877,6 +2444,32 @@ impl Runtime {
     ///
     /// Also configures the component hostcall so component capsules can
     /// communicate with providers through Runtime-controlled authority.
+    /// The plane's grants live in its memory store. An end does not write
+    /// Home's pending revocation list. The plane's listener is Unix-only, so
+    /// this setter is too.
+    #[cfg(unix)]
+    pub(crate) fn keep_revocations_in_memory(&self) {
+        if let Some(authority) = self
+            .instance_authority
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_mut()
+        {
+            authority.persist_revocations = false;
+        }
+    }
+
+    /// The model answer from the registry this Runtime stored. `None` when
+    /// this Runtime has no registry.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn served_model_answer(
+        &self,
+        body: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let registry = self.provider_registry.read().await.clone()?;
+        registry.send_raw("model", body).await.ok()
+    }
+
     pub async fn set_provider_registry(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -884,6 +2477,10 @@ impl Runtime {
         pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         data_dir: std::path::PathBuf,
     ) {
+        wire_home_runtime(&data_dir, &self.plan_book);
+        #[cfg(test)]
+        self.set_plant_dir_for_test(&data_dir);
+        self.model_budget.bind_home(data_dir.clone());
         // A detached activation's end settles through this pair, so it is held
         // from here rather than read again at the end.
         *self
@@ -893,80 +2490,57 @@ impl Runtime {
             pending_store: pending_store.clone(),
             capability_manager: capability_manager.clone(),
             data_dir: data_dir.clone(),
+            persist_revocations: true,
         });
         if let Some(ref component) = self.component_provider {
-            let host_reg = registry.clone();
-            let host_cap_mgr = capability_manager.clone();
-            let host_pending = pending_store.clone();
-            let host_data_dir = data_dir.clone();
-            let host_manifest_capabilities = self.bridge_manifest_capabilities.clone();
-            let host_model_token_ceilings = self.bridge_model_token_ceilings.clone();
-            let host_model_budget = self.model_budget.clone();
-            let host_model_offer_bounds = self.model_offer_bounds.clone();
-            let host_activation_stops = self.activation_stops.clone();
-            let host_launch_contents = self.launch_contents.clone();
+            let tables = ComponentBridgeTables {
+                registry: registry.clone(),
+                capability_manager: capability_manager.clone(),
+                pending_store: pending_store.clone(),
+                data_dir: data_dir.clone(),
+                manifest_capabilities: self.bridge_manifest_capabilities.clone(),
+                model_token_ceilings: self.bridge_model_token_ceilings.clone(),
+                model_budget: self.model_budget.clone(),
+                model_offer_bounds: self.model_offer_bounds.clone(),
+                activation_stops: self.activation_stops.clone(),
+                launch_contents: self.launch_contents.clone(),
+                v2_guests: Some(component.clone()),
+                plan_book: Arc::clone(&self.plan_book),
+            };
             let host_handle = tokio::runtime::Handle::current();
+            let bridge_call: BridgeHostcallAsync =
+                Arc::new(move |line, capsule_id, principal_id| {
+                    let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
+                    let line = line.to_string();
+                    Box::pin(async move {
+                        let response =
+                            crate::resource_bridge::handle_component_resource_request(&line, ctx)
+                                .await
+                                .map_err(|err| err.to_string())?;
+                        serde_json::to_string(&response).map_err(|err| err.to_string())
+                    })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<
+                                        Output = std::result::Result<String, String>,
+                                    > + Send,
+                            >,
+                        >
+                });
+            let bridge_for_v1 = bridge_call.clone();
+            component.set_bus_hostcall_async(bridge_call);
+            // v1 stays on the caller thread. The leg is Caller, so this does
+            // not start a thread. v2 awaits `bridge_call` and never comes here.
             component.set_bus_hostcall(Arc::new(move |line, capsule_id, principal_id| {
-                let manifest_capabilities = host_manifest_capabilities
-                    .read()
-                    .ok()
-                    .and_then(|guard| guard.get(capsule_id).cloned())
-                    .unwrap_or_default();
-                // The content this caller was launched with, if it is the
-                // program of a content launch: looked up by its own id, as
-                // its ceiling is, and nobody else's. A poisoned lock still
-                // holds the table, as for the guard. The read guard ends with
-                // this statement: it is not held across the call below, so an
-                // activation's end can take the content away while another
-                // guest is inside the bridge.
-                let launch = host_launch_contents
-                    .read()
-                    .unwrap_or_else(|it| it.into_inner())
-                    .get(capsule_id)
-                    .cloned();
-                let model_admission = host_model_token_ceilings
-                    .read()
-                    .unwrap_or_else(|it| it.into_inner())
-                    .get(capsule_id)
-                    .cloned();
-                let model_token_ceiling = model_admission.as_ref().map(|held| held.ceiling);
-                let model_budget =
-                    model_admission.map(|held| crate::resource_bridge::ModelDispatchBudget {
-                        agent: held.key,
-                        account: host_model_budget.clone(),
-                        offers: host_model_offer_bounds.clone(),
-                    });
-                // The stop this activation was asked for, if any: the bridge's
-                // wait loop leaves a long capability wait through it.
-                let stop = host_activation_stops
-                    .read()
-                    .unwrap_or_else(|it| it.into_inner())
-                    .get(capsule_id)
-                    .map(|stop| stop.flag.clone());
-                let ctx = crate::resource_bridge::BridgeContext {
-                    provider_registry: host_reg.clone(),
-                    capability_manager: host_cap_mgr.clone(),
-                    pending_store: host_pending.clone(),
-                    capsule_id: capsule_id.to_string(),
-                    // The provider minted this id for the one activation, so
-                    // the Runtime session is the activation, taken here from
-                    // the Runtime's own hostcall and never from the Bus
-                    // identity field the guest reads.
-                    session_id: capsule_id.to_string(),
-                    principal_id: principal_id.map(ToOwned::to_owned),
-                    manifest_capabilities,
-                    data_dir: Some(host_data_dir.clone()),
-                    launch,
-                    model_token_ceiling,
-                    model_budget,
-                    stop,
-                };
-                let response = host_handle
-                    .block_on(crate::resource_bridge::handle_component_resource_request(
-                        line, ctx,
-                    ))
-                    .map_err(|err| err.to_string())?;
-                serde_json::to_string(&response).map_err(|err| err.to_string())
+                #[cfg(test)]
+                if take_planted_host_panic() {
+                    panic!("planted host panic");
+                }
+                Self::block_on_component_bridge(
+                    &host_handle,
+                    component_bridge_leg(),
+                    bridge_for_v1(line, capsule_id, principal_id),
+                )
             }));
             tracing::info!("Component resource bridge configured");
         }
@@ -1030,7 +2604,10 @@ impl Runtime {
     /// keys and `trusted_keys` verify signed capsules, and an unsigned capsule
     /// is admitted only when setup installed it from that release by CID. Other
     /// Homes admit unsigned capsules only with `dev_mode = true`, which source
-    /// and CI Homes set explicitly.
+    /// and CI Homes set explicitly. `[[trusted_publishers]]` in that Home's
+    /// `config.toml` is the other trust input: a bundle whose signature
+    /// verifies under one of those fingerprints is accepted. Anything else
+    /// keeps today's refusal.
     pub async fn configure_capsule_admission(
         &self,
         data_dir: &Path,
@@ -1047,6 +2624,14 @@ impl Runtime {
             let key = crate::crypto::decode_did_key(did)
                 .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
             verifier.add_trusted_key(key)?;
+        }
+        for publisher in
+            elastos_runtime::bootstrap::RuntimeConfig::read_trusted_publishers(data_dir)
+        {
+            verifier.add_approved_publisher(publisher);
+        }
+        if !verifier.approved_publishers().is_empty() {
+            tracing::info!("{}", crate::bundle_admission::TRUST_INPUT_LINE);
         }
         let trusted_key_count = verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {
@@ -1211,76 +2796,557 @@ impl Runtime {
     /// beside [`Self::start_local_admitted`] because it is the call the launch
     /// route's F-sync falsifier restores, and the agent rows that assert a
     /// whole run use it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(all(test, unix))]
     pub(crate) async fn run_local_admitted(
         &self,
         path: &Path,
         args: Vec<String>,
         admission: crate::agent_admission::AdmissionContext,
     ) -> Result<(CapsuleHandle, Signer)> {
-        self.run_local_admitted_mode(path, args, admission, LaunchMode::Bounded)
+        self.run_local_admitted_mode(path, args, admission, LaunchMode::Bounded, None)
             .await
     }
 
     /// The launch route's admitted start: see [`Self::start_local_with_signer`].
-    pub(crate) async fn start_local_admitted(
+    /// `live_run` is the token this start admitted. It moves into the activation.
+    async fn start_local_admitted(
         &self,
         path: &Path,
         args: Vec<String>,
         admission: crate::agent_admission::AdmissionContext,
+        live_run: Option<AgentLiveRun>,
     ) -> Result<(CapsuleHandle, Signer)> {
-        self.run_local_admitted_mode(path, args, admission, LaunchMode::Detached)
+        self.run_local_admitted_mode(path, args, admission, LaunchMode::Detached, live_run)
             .await
     }
 
-    /// Consume the short grant once. Distinct grants may start independent
-    /// sessions for the same Agent; the gate covers provider start and registry insertion.
-    /// The session record is written before this returns, under the same lock
-    /// as the one-use mark, so a Stop that sees the row can take the tuple.
+    fn finish_admitted_load(&self, agent_id: &str, token: u64) {
+        let mut loads = self
+            .admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(list) = loads.get_mut(agent_id) else {
+            return;
+        };
+        list.retain(|load| load.token != token);
+        if list.is_empty() {
+            loads.remove(agent_id);
+        }
+    }
+
+    pub(crate) fn admitted_load_in_flight(&self) -> bool {
+        self.admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .any(|list| !list.is_empty())
+    }
+
+    /// The plane binds the Home gate before this runtime accepts a Start.
+    #[cfg(unix)]
+    pub(crate) fn bind_home_epoch(&mut self, epoch: Arc<tokio::sync::Mutex<StartEpoch>>) {
+        self.start_epoch = epoch;
+    }
+
+    pub(crate) fn start_epoch_handle(&self) -> Arc<tokio::sync::Mutex<StartEpoch>> {
+        Arc::clone(&self.start_epoch)
+    }
+
+    async fn open_start(&self, agent_id: &str, data_dir: &Path) -> Result<StartStamp> {
+        let epoch = self.start_epoch.lock().await;
+        let stamp = StartStamp {
+            plane: epoch.plane,
+            agent: epoch.agents.get(agent_id).copied().unwrap_or(0),
+        };
+        if let Some(reason) = crate::agents::refuse_start(data_dir, agent_id) {
+            return Err(ElastosError::InvalidManifest(reason));
+        }
+        Ok(stamp)
+    }
+
+    fn admitted_stamp_held(&self, agent_id: &str, plane: u64, agent: u64) -> bool {
+        self.admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(agent_id)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|load| load.plane == plane && load.agent == agent)
+            })
+    }
+
+    async fn claim_agent_register(
+        &self,
+        run: &AgentLiveRun,
+        component: &ComponentProvider,
+        handle: &CapsuleHandle,
+    ) -> Result<tokio::sync::OwnedMutexGuard<StartEpoch>> {
+        let epoch = Arc::clone(&self.start_epoch).lock_owned().await;
+        let current = epoch.agents.get(&run.agent_id).copied().unwrap_or(0);
+        let same = epoch.plane == run.plane && current == run.agent_epoch;
+        let noted = self.admitted_stamp_held(&run.agent_id, run.plane, run.agent_epoch);
+        let off = crate::agents::refuse_start(&run.data_dir, &run.agent_id);
+        if same && noted && off.is_none() {
+            return Ok(epoch);
+        }
+        drop(epoch);
+        let _ = component.stop(handle).await;
+        let reason = off.unwrap_or_else(|| {
+            format!(
+                "agent '{}' cannot start after it was turned off",
+                run.agent_id
+            )
+        });
+        Err(ElastosError::InvalidManifest(reason))
+    }
+
+    /// Consume the short grant once. One live run for this agent refuses
+    /// another start. The run is admitted under `live_runs` before any await
+    /// that follows, and that admission does not read the registry, so a
+    /// registry writer cannot delay the model ceiling. The token travels with
+    /// this call into the activation. This agent's turn is held until the
+    /// session record is stored, so a Stop that sees the row can take the tuple.
     pub(crate) async fn start_agent_once(
         &self,
         path: &Path,
         admission: crate::agent_admission::AdmissionContext,
         facts: AgentStartFacts<'_>,
     ) -> Result<(CapsuleHandle, Signer)> {
-        let mut state = self.agent_launches.lock().await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        state.used.retain(|_, expiry| *expiry > now);
-        if facts.expires_at <= now {
+        if crate::resource_bridge::plan_waits_block_another_start(facts.data_dir) {
             return Err(ElastosError::InvalidManifest(
-                "agent launch grant expired".into(),
+                crate::resource_bridge::PLAN_WAIT_FULL.into(),
             ));
         }
-        if state.used.contains_key(facts.launch_id) {
-            return Err(ElastosError::InvalidManifest(
-                "agent launch grant was already used".into(),
-            ));
-        }
-        state
-            .used
-            .insert(facts.launch_id.to_string(), facts.expires_at);
-        let started = self.start_local_admitted(path, vec![], admission).await?;
+        #[cfg(test)]
+        self.live_run_await("before-epoch").await;
+        let stamp = self.open_start(facts.agent_id, facts.data_dir).await?;
+        let _admitted = AdmittedLoadGuard::begin(self, facts.agent_id, stamp);
+        #[cfg(test)]
+        self.live_run_await("admitted").await;
+        let capsules = &self.running_capsules;
+        let turn = self.launch_turn(facts.agent_id);
+        let _turn = turn.lock().await;
+        // Read the plan book before `agent_launches`. The plan lock is not
+        // taken while that gate is held.
+        let effect_landing = self.ended_flight_is_landing(facts.agent_id);
+        let live_run = {
+            let mut state = self.agent_launches.lock().await;
+            if Self::refuse_start_for_stop(
+                &self.stop_marks,
+                capsules,
+                facts.agent_id,
+                effect_landing,
+            ) {
+                return Err(ElastosError::InvalidManifest(Self::AGENT_STOPPING.into()));
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            state.used.retain(|_, expiry| *expiry > now);
+            if facts.expires_at <= now {
+                return Err(ElastosError::InvalidManifest(
+                    "agent launch grant expired".into(),
+                ));
+            }
+            // A live agent answers "already running" before the used-grant
+            // check, including when the second Start presents the same grant.
+            // A refused second grant is not marked used.
+            if self.live_run_held(facts.agent_id) {
+                return Err(ElastosError::InvalidManifest(
+                    Self::AGENT_ALREADY_RUNNING.into(),
+                ));
+            }
+            if state.used.contains_key(facts.launch_id) {
+                return Err(ElastosError::InvalidManifest(
+                    "agent launch grant was already used".into(),
+                ));
+            }
+            let Some(live_run) = self.admit_live_run(facts.agent_id, stamp, facts.data_dir) else {
+                return Err(ElastosError::InvalidManifest(
+                    Self::AGENT_ALREADY_RUNNING.into(),
+                ));
+            };
+            state
+                .used
+                .insert(facts.launch_id.to_string(), facts.expires_at);
+            #[cfg(test)]
+            if self.take_refuse_after_live_admit() {
+                return Err(ElastosError::InvalidManifest(
+                    "refused after the live run was admitted".into(),
+                ));
+            }
+            live_run
+        };
+        let started = self
+            .start_local_admitted(path, vec![], admission, Some(live_run))
+            .await?;
         let session_id = started.0.id.0.clone();
-        state.sessions.insert(
-            session_id.clone(),
-            AgentSessionRecord {
-                agent_id: facts.agent_id.to_string(),
-                owner: facts.owner.to_string(),
-                host_cid: facts.host_cid.to_string(),
-                launch_id: facts.launch_id.to_string(),
-                session_id,
+        let agent_id = facts.agent_id.to_string();
+        // The plan instance was bound before the guest was spawned. Binding
+        // again would reopen a session whose end already reaped it.
+        #[cfg(all(test, unix))]
+        self.yield_until_guest_opening_runs(facts.agent_id).await;
+        let ended = self
+            .get_capsule(&session_id)
+            .await
+            .is_some_and(|info| info.ended_at.is_some());
+        if !ended {
+            self.agent_launches.lock().await.sessions.insert(
+                session_id.clone(),
+                AgentSessionRecord {
+                    agent_id,
+                    owner: facts.owner.to_string(),
+                    host_cid: facts.host_cid.to_string(),
+                    launch_id: facts.launch_id.to_string(),
+                    session_id,
+                },
+            );
+        }
+        Ok(started)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn plan_book(&self) -> Arc<StdMutex<PlanBook>> {
+        Arc::clone(&self.plan_book)
+    }
+
+    /// The component hostcall this Runtime installed. The plan book in that
+    /// closure is the one a launched guest dispatches against.
+    #[cfg(all(test, unix))]
+    pub(crate) fn call_component_hostcall_for_test(
+        &self,
+        line: &str,
+        capsule_id: &str,
+        principal_id: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        self.component_provider
+            .as_ref()
+            .ok_or_else(|| "component bridge is not configured".to_string())?
+            .call_bus_hostcall_for_test(line, capsule_id, principal_id)
+    }
+
+    /// Remember this running instance. A session already marked stopping is
+    /// not reopened. An absent row is a new instance.
+    pub(crate) fn bind_plan_instance(&self, session_id: &str, agent_id: &str) {
+        let mut book = plan_book(&self.plan_book);
+        drop_due_unknown(&mut book);
+        // A session already marked stopping is not reopened. An absent row
+        // is a new instance: the late bind that used to insert one after the
+        // guest had ended is gone.
+        if book
+            .instances
+            .get(session_id)
+            .is_some_and(|inst| inst.stopping)
+        {
+            return;
+        }
+        book.instances.insert(
+            session_id.to_string(),
+            PlanInstance {
+                agent_id: agent_id.to_string(),
+                stopping: false,
             },
         );
-        Ok(started)
+    }
+
+    /// The end takes the plan lock first and marks the instance stopping.
+    /// An effect either already holds its mark, or `try_enter` refuses.
+    #[cfg(all(test, unix))]
+    pub(crate) fn note_plan_instance_ended(&self, session_id: &str) {
+        plan_book(&self.plan_book).mark_stopping(session_id);
+    }
+
+    pub(crate) fn plan_instance_is_open(
+        book: &Arc<StdMutex<PlanBook>>,
+        session_id: &str,
+        agent_id: &str,
+    ) -> bool {
+        instance_open(&plan_book(book), session_id, agent_id)
+    }
+
+    /// The bound row for `session_id`, or the keys present when it is absent.
+    #[cfg(all(test, unix))]
+    pub(crate) fn plan_book_view(book: &Arc<StdMutex<PlanBook>>, session_id: &str) -> String {
+        let locked = plan_book(book);
+        match locked.instances.get(session_id) {
+            Some(inst) => format!("agent={} stopping={}", inst.agent_id, inst.stopping),
+            None => {
+                let keys: Vec<&String> = locked.instances.keys().collect();
+                format!("absent keys={keys:?}")
+            }
+        }
+    }
+
+    /// Check and mark under one hold of the plan lock. Refuses when the
+    /// instance is unbound, gone, or already stopping.
+    pub(crate) fn try_enter_plan_effect(
+        book: &Arc<StdMutex<PlanBook>>,
+        session_id: &str,
+        agent_id: &str,
+        request_id: &str,
+    ) -> std::result::Result<PlanEffectGuard, ()> {
+        let mut locked = plan_book(book);
+        drop_due_unknown(&mut locked);
+        #[cfg(test)]
+        if let Some(hook) = take_plan_decision_hook(session_id) {
+            hook(&mut locked);
+        }
+        if !instance_open(&locked, session_id, agent_id) {
+            return Err(());
+        }
+        let id = fresh_id(locked.next, |id| locked.inflight.contains_key(&id));
+        locked.next = id.wrapping_add(1);
+        locked.inflight.insert(
+            id,
+            PlanFlight {
+                session_id: session_id.to_string(),
+                agent_id: agent_id.to_string(),
+                request_id: request_id.to_string(),
+            },
+        );
+        drop(locked);
+        track_open_effect(request_id, book);
+        Ok(PlanEffectGuard {
+            book: Some(Arc::clone(book)),
+            id,
+            release: false,
+        })
+    }
+
+    /// Steps whose record is unknown, for this agent. The book drops them.
+    pub(crate) fn take_unknown_plan_steps(&self, agent_id: &str) -> Vec<NamedUnknownStep> {
+        let mut book = plan_book(&self.plan_book);
+        drop_due_unknown(&mut book);
+        let mut taken = Vec::new();
+        book.unknown.retain(|step| {
+            if step.agent_id != agent_id {
+                return true;
+            }
+            taken.push(NamedUnknownStep {
+                session_id: step.session_id.clone(),
+                request_id: step.request_id.clone(),
+            });
+            false
+        });
+        taken
+    }
+
+    /// The same names as [`Self::take_unknown_plan_steps`], still in the book.
+    pub(crate) fn copy_unknown_plan_steps(&self, agent_id: &str) -> Vec<NamedUnknownStep> {
+        let mut book = plan_book(&self.plan_book);
+        drop_due_unknown(&mut book);
+        book.unknown
+            .iter()
+            .filter(|step| step.agent_id == agent_id)
+            .map(|step| NamedUnknownStep {
+                session_id: step.session_id.clone(),
+                request_id: step.request_id.clone(),
+            })
+            .collect()
+    }
+
+    /// One hold of the plan lock. A live session, or an effect still landing,
+    /// is `stopping` and the names are copied. An ended session with nothing
+    /// in flight is not stopping, and this call removes its names.
+    pub(crate) fn plan_stop_decision(&self, session_id: &str, ended: bool) -> PlanStopDecision {
+        let mut book = plan_book(&self.plan_book);
+        drop_due_unknown(&mut book);
+        let effect_open = book
+            .inflight
+            .values()
+            .any(|flight| flight.session_id == session_id);
+        let stopping = !ended || effect_open;
+        let mut unknown_steps = Vec::new();
+        if stopping {
+            for step in book
+                .unknown
+                .iter()
+                .filter(|step| step.session_id == session_id)
+            {
+                unknown_steps.push(step.request_id.clone());
+            }
+        } else {
+            book.unknown.retain(|step| {
+                if step.session_id != session_id {
+                    return true;
+                }
+                unknown_steps.push(step.request_id.clone());
+                false
+            });
+        }
+        PlanStopDecision {
+            stopping,
+            unknown_steps,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn plan_book_is_empty(&self) -> bool {
+        let mut book = plan_book(&self.plan_book);
+        drop_due_unknown(&mut book);
+        book.instances.is_empty()
+            && book.inflight.is_empty()
+            && book.unknown.is_empty()
+            && book.held_runs.is_empty()
+    }
+
+    /// Instances, flights, and parked live-run tokens. Names are separate.
+    #[cfg(all(test, unix))]
+    pub(crate) fn plan_run_state_for_test(&self) -> (usize, usize, usize) {
+        let book = plan_book(&self.plan_book);
+        (
+            book.instances.len(),
+            book.inflight.len(),
+            book.held_runs.len(),
+        )
+    }
+
+    pub(crate) fn plan_effect_inflight(&self, session_id: &str) -> bool {
+        plan_book(&self.plan_book)
+            .inflight
+            .values()
+            .any(|flight| flight.session_id == session_id)
+    }
+
+    pub(crate) fn any_plan_effect_inflight(&self) -> bool {
+        !plan_book(&self.plan_book).inflight.is_empty()
+    }
+
+    // A flight whose session has ended or is stopping. A live run's own
+    // step is not this, so Start says already running. Routes, Start, and
+    // the System list all ask this.
+    fn ended_flight_is_landing(&self, agent_id: &str) -> bool {
+        let book = plan_book(&self.plan_book);
+        book.inflight.values().any(|flight| {
+            flight.agent_id == agent_id && session_has_ended(&book, &flight.session_id)
+        })
+    }
+
+    pub(crate) fn inflight_plan_sessions(&self, agent_id: &str) -> Vec<String> {
+        let mut sessions: Vec<String> = plan_book(&self.plan_book)
+            .inflight
+            .values()
+            .filter(|flight| flight.agent_id == agent_id)
+            .map(|flight| flight.session_id.clone())
+            .collect();
+        sessions.sort();
+        sessions.dedup();
+        sessions
+    }
+
+    /// A dispatch test that has no running row still has to bind one. The
+    /// book is the one on the bridge context, not a second product path.
+    #[cfg(all(test, unix))]
+    pub(crate) fn bind_detached_plan_for_test(
+        ctx: &mut crate::resource_bridge::BridgeContext,
+        session_id: &str,
+        agent_id: &str,
+    ) {
+        if ctx.plan_book.is_none() {
+            ctx.plan_book = Some(new_plan_book());
+        }
+        let book = ctx.plan_book.as_ref().expect("the test book was just set");
+        plan_book(book).instances.insert(
+            session_id.to_string(),
+            PlanInstance {
+                agent_id: agent_id.to_string(),
+                stopping: false,
+            },
+        );
+    }
+
+    fn launch_turn(&self, agent_id: &str) -> LaunchTurn {
+        let mut turns = self
+            .launch_turns
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let runs = self.live_runs.lock().unwrap_or_else(|err| err.into_inner());
+        turns.retain(|id, turn| id == agent_id || Arc::strong_count(turn) > 1 || runs.holds(id));
+        drop(runs);
+        turns
+            .entry(agent_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn live_run_held(&self, agent_id: &str) -> bool {
+        self.live_runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .holds(agent_id)
+    }
+
+    /// `Some` is this start's token. `None` means this agent already has one.
+    fn admit_live_run(
+        &self,
+        agent_id: &str,
+        stamp: StartStamp,
+        data_dir: &Path,
+    ) -> Option<AgentLiveRun> {
+        let mut runs = self.live_runs.lock().unwrap_or_else(|err| err.into_inner());
+        if runs.holds(agent_id) {
+            return None;
+        }
+        let token = runs.admit(agent_id);
+        Some(AgentLiveRun {
+            runs: Arc::clone(&self.live_runs),
+            agent_id: agent_id.to_string(),
+            token,
+            plane: stamp.plane,
+            agent_epoch: stamp.agent,
+            data_dir: data_dir.to_path_buf(),
+        })
+    }
+
+    /// Revoke this agent's grants on this Runtime's own store. The guest is
+    /// still running after this returns; the caller that turns the agent off
+    /// stops it next. `None` authority revokes nothing.
+    pub(crate) async fn revoke_live_agent_grants(&self, agent_id: &str, cause: &str) {
+        let sessions: Vec<String> = {
+            let capsules = self.running_capsules.read().await;
+            capsules
+                .values()
+                .filter(|info| {
+                    info.ended_at.is_none() && info.principal.as_deref() == Some(agent_id)
+                })
+                .map(|info| info.id.clone())
+                .collect()
+        };
+        let authority = self
+            .instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let Some(authority) = authority else {
+            return;
+        };
+        let guests = self.component_guests();
+        for session in sessions {
+            let _ = crate::api::handlers::settle::settle_and_revoke_guests(
+                &authority.pending_store,
+                &authority.capability_manager,
+                authority.revocation_dir(),
+                &session,
+                cause,
+                guests.as_deref(),
+            )
+            .await;
+            crate::resource_bridge::revoke_plan_one_use_tokens(
+                &authority.capability_manager,
+                &authority.data_dir,
+                &session,
+            )
+            .await;
+        }
     }
 
     /// Live session ids whose principal is `agent_id`. The capsule name is
     /// not read: two rows that share a host name stay distinct, and a row
     /// with no principal is not this agent.
     pub(crate) async fn live_sessions_for_agent(&self, agent_id: &str) -> Vec<String> {
+        #[cfg(test)]
+        self.note_stop_mark_before_rows(agent_id);
         let capsules = self.running_capsules.read().await;
         let mut ids: Vec<String> = capsules
             .values()
@@ -1289,6 +3355,121 @@ impl Runtime {
             .collect();
         ids.sort();
         ids
+    }
+
+    pub(crate) const AGENT_STOPPING: &'static str = "this agent is stopping";
+
+    pub(crate) const AGENT_ALREADY_RUNNING: &'static str = "this agent is already running";
+
+    /// Marks the agent with this Stop's token. The guard clears that token
+    /// when Stop returns or the future is dropped, including a panic.
+    ///
+    /// This token is not the end of a session. The end is decided per session,
+    /// under the plan lock, in `end_instance` and in `stop_capsule_with_reason`
+    /// when that call itself removes the row. A Stop that answers 409, 404, or
+    /// 500, or whose request is dropped, has not decided the end, and the run
+    /// can still dispatch.
+    pub(crate) async fn begin_agent_stop(self: &Arc<Self>, agent_id: &str) -> AgentStopGuard {
+        let turn = self.launch_turn(agent_id);
+        let _turn = turn.lock().await;
+        let token = {
+            // A Start that already passed its check holds this agent's turn
+            // until its session is registered.
+            let _gate = self.agent_launches.lock().await;
+            let mut marks = self
+                .stop_marks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let token = fresh_id(marks.next, |id| {
+                marks
+                    .tokens
+                    .get(agent_id)
+                    .is_some_and(|set| set.contains(&id))
+            });
+            marks.next = token.wrapping_add(1);
+            let _ = marks
+                .tokens
+                .entry(agent_id.to_string())
+                .or_default()
+                .insert(token);
+            token
+        };
+        AgentStopGuard {
+            marks: Arc::clone(&self.stop_marks),
+            agent_id: agent_id.to_string(),
+            token,
+        }
+    }
+
+    /// Records that Stop has asked this agent's live rows to end. The drop
+    /// guard does not clear this. The mark is the synchronous one, so this
+    /// does not take the launch gate.
+    pub(crate) fn note_agent_stop_requested(&self, agent_id: &str) {
+        self.stop_marks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .requested
+            .insert(agent_id.to_string());
+    }
+
+    /// `Some` when the registry could be read: true when a row for this agent
+    /// has not ended. `None` when the registry is busy. This does not wait.
+    fn live_row_in(
+        capsules: &RwLock<HashMap<String, RunningCapsuleInfo>>,
+        agent_id: &str,
+    ) -> Option<bool> {
+        let capsules = capsules.try_read().ok()?;
+        Some(
+            capsules
+                .values()
+                .any(|info| info.ended_at.is_none() && info.principal.as_deref() == Some(agent_id)),
+        )
+    }
+
+    #[cfg(test)]
+    fn stop_mark_held(marks: &StdMutex<AgentStopMarks>, agent_id: &str) -> bool {
+        marks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .holds(agent_id)
+    }
+
+    /// While any Stop token is set, or a flight of an ended or stopping
+    /// session is still open, Start is refused and the mark is left set. The row
+    /// test applies only to that mark once nothing is in flight. No signal
+    /// does not read the registry. No live row, and no landing effect,
+    /// clears the mark. Each Stop clears only its own token, in
+    /// [`AgentStopGuard`]. The caller holds `agent_launches`.
+    fn refuse_start_for_stop(
+        marks: &StdMutex<AgentStopMarks>,
+        capsules: &RwLock<HashMap<String, RunningCapsuleInfo>>,
+        agent_id: &str,
+        effect_landing: bool,
+    ) -> bool {
+        let mut marks = marks.lock().unwrap_or_else(|err| err.into_inner());
+        if marks.holds(agent_id) || effect_landing {
+            return true;
+        }
+        // Settled or unknown: `effect_landing` is false, and a later Start
+        // is allowed once no live row remains.
+        if !marks.requested.contains(agent_id) {
+            return false;
+        }
+        match Self::live_row_in(capsules, agent_id) {
+            Some(false) => {
+                marks.requested.remove(agent_id);
+                false
+            }
+            Some(true) | None => true,
+        }
+    }
+
+    pub(crate) async fn agent_is_stopping(&self, agent_id: &str) -> bool {
+        let effect_landing = self.ended_flight_is_landing(agent_id);
+        let capsules = &self.running_capsules;
+        // The launch gate first, then `stop_marks`, the same order as Start.
+        let _gate = self.agent_launches.lock().await;
+        Self::refuse_start_for_stop(&self.stop_marks, capsules, agent_id, effect_landing)
     }
 
     /// The start record for this session, if Start stored one and the
@@ -1304,11 +3485,7 @@ impl Runtime {
     }
 
     /// Test only: plant a start record the launch route did not write.
-    ///
-    /// The caller lives in the agents build's launch tests. This allow keeps
-    /// the helper when that build is off, where those tests are not compiled.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) async fn insert_agent_session_for_test(&self, record: AgentSessionRecord) {
         let session_id = record.session_id.clone();
         self.agent_launches
@@ -1316,6 +3493,484 @@ impl Runtime {
             .await
             .sessions
             .insert(session_id, record);
+    }
+
+    /// Test only: take away a planted start record.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn forget_agent_session_for_test(&self, session_id: &str) {
+        self.agent_launches.lock().await.sessions.remove(session_id);
+    }
+
+    #[cfg(test)]
+    fn note_stop_mark_before_rows(&self, agent_id: &str) {
+        let key = self.stop_rows_key();
+        let marked = Self::stop_mark_held(&self.stop_marks, agent_id);
+        let mut probes = STOP_MARK_BEFORE_ROWS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(slot) = probes
+            .iter_mut()
+            .rev()
+            .find(|(stored, id, seen)| *stored == key && id == agent_id && seen.is_none())
+        {
+            slot.2 = Some(marked);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn agent_stop_flag_is_set(&self, agent_id: &str) -> bool {
+        Self::stop_mark_held(&self.stop_marks, agent_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_stop_mark_probe(&self, agent_id: &str) {
+        STOP_MARK_BEFORE_ROWS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((self.stop_rows_key(), agent_id.to_string(), None));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_mark_seen_before_rows(&self, agent_id: &str) -> Option<bool> {
+        let key = self.stop_rows_key();
+        STOP_MARK_BEFORE_ROWS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .rev()
+            .find(|(stored, id, _)| *stored == key && id == agent_id)
+            .and_then(|(_, _, seen)| *seen)
+    }
+
+    /// This plant's data folder. The first call freezes it. A later set is ignored.
+    #[cfg(test)]
+    pub(crate) fn set_plant_dir_for_test(&self, dir: &Path) {
+        let _ = self
+            .plant_key
+            .set(dir.to_path_buf().to_string_lossy().into_owned());
+    }
+
+    #[cfg(test)]
+    fn plant_key(&self) -> String {
+        self.plant_key
+            .get_or_init(|| format!("rt:{}", Arc::as_ptr(&self.agent_launches) as usize))
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn stop_rows_key(&self) -> String {
+        self.plant_key()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_stop_before_rows(&self, agent_id: &str) -> StopRowsPause {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        STOP_ROWS_GATES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((
+                self.stop_rows_key(),
+                agent_id.to_string(),
+                StopRowsGate {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                },
+            ));
+        StopRowsPause { entered, release }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pause_before_stop_rows(&self, agent_id: &str) {
+        let gate = {
+            let key = self.stop_rows_key();
+            let mut gates = STOP_ROWS_GATES
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let pos = gates
+                .iter()
+                .rposition(|(stored, id, _)| *stored == key && id == agent_id);
+            pos.map(|pos| gates.swap_remove(pos).2)
+        };
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_stop_panic_after_mark(&self, agent_id: &str) {
+        STOP_PANIC_AFTER_MARK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((self.stop_rows_key(), agent_id.to_string()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_stop_panic_after_mark(&self, agent_id: &str) -> bool {
+        let key = self.stop_rows_key();
+        let mut armed = STOP_PANIC_AFTER_MARK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(pos) = armed
+            .iter()
+            .rposition(|(stored, id)| *stored == key && id == agent_id)
+        else {
+            return false;
+        };
+        armed.swap_remove(pos);
+        true
+    }
+
+    /// The next provider stop of this session is reported as a failure.
+    #[cfg(all(test, unix))]
+    pub(crate) fn arm_failing_capsule_stop(&self, session_id: &str) {
+        FAIL_CAPSULE_STOP
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((self.stop_rows_key(), session_id.to_string()));
+    }
+
+    #[cfg(test)]
+    fn take_failing_capsule_stop(&self, session_id: &str) -> bool {
+        let key = self.stop_rows_key();
+        let mut armed = FAIL_CAPSULE_STOP
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(pos) = armed
+            .iter()
+            .rposition(|(stored, id)| *stored == key && id == session_id)
+        else {
+            return false;
+        };
+        armed.swap_remove(pos);
+        true
+    }
+
+    /// Pauses the watcher at `point` until the test releases it.
+    /// The pause matches this plant's data folder.
+    #[cfg(all(test, unix))]
+    pub(crate) fn arm_watch_pause_for_test(&self, point: &'static str) -> WatchHold {
+        arm_watch_pause(&self.plant_key(), point)
+    }
+
+    /// Pauses this session's provider stop after the reason is staged.
+    #[cfg(all(test, unix))]
+    pub(crate) fn arm_provider_stop_hold(&self, session_id: &str) -> ProviderStopPause {
+        let hold = Arc::new(ProviderStopHold {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            releases: StdMutex::new(Vec::new()),
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+        });
+        PROVIDER_STOP_HOLDS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((
+                self.stop_rows_key(),
+                session_id.to_string(),
+                Arc::clone(&hold),
+            ));
+        ProviderStopPause {
+            key: self.stop_rows_key(),
+            session: session_id.to_string(),
+            hold,
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    async fn pause_during_provider_stop(&self, id: &str) {
+        let hold = {
+            let holds = PROVIDER_STOP_HOLDS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let key = self.stop_rows_key();
+            holds
+                .iter()
+                .rev()
+                .find(|(stored, session, _)| *stored == key && session == id)
+                .map(|(_, _, hold)| Arc::clone(hold))
+        };
+        let Some(hold) = hold else {
+            return;
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        hold.releases
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(Arc::clone(&release));
+        hold.arrived
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        hold.entered.notify_one();
+        release.notified().await;
+    }
+
+    /// Pauses after the stop is committed, where the launch lock used to await.
+    #[cfg(all(test, unix))]
+    pub(crate) fn arm_committed_stop_gate(&self, session_id: &str) -> CommittedStopPause {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        COMMITTED_STOP_GATES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(CommittedStopGate {
+                key: self.stop_rows_key(),
+                session: session_id.to_string(),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        CommittedStopPause { entered, release }
+    }
+
+    #[cfg(all(test, unix))]
+    async fn pause_after_committed_stop(&self, id: &str) {
+        let Some(gate) = ({
+            let mut gates = COMMITTED_STOP_GATES
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let key = self.stop_rows_key();
+            gates
+                .iter()
+                .rposition(|gate| gate.key == key && gate.session == id)
+                .map(|pos| gates.swap_remove(pos))
+        }) else {
+            return;
+        };
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+
+    /// Pauses after the provider's `Ok` and before the commit. Unarmed returns
+    /// at once, so the product path in a test build still does not wait.
+    #[cfg(all(test, unix))]
+    pub(crate) fn arm_pre_commit_stop_gate(&self, session_id: &str) -> CommittedStopPause {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        PRE_COMMIT_GATES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(CommittedStopGate {
+                key: self.stop_rows_key(),
+                session: session_id.to_string(),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        CommittedStopPause { entered, release }
+    }
+
+    #[cfg(all(test, unix))]
+    async fn pause_before_stop_commit(&self, id: &str) {
+        let Some(gate) = ({
+            let mut gates = PRE_COMMIT_GATES
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let key = self.stop_rows_key();
+            gates
+                .iter()
+                .rposition(|gate| gate.key == key && gate.session == id)
+                .map(|pos| gates.swap_remove(pos))
+        }) else {
+            return;
+        };
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+
+    /// Await points on an admitted Start, after the live run is set and before
+    /// the guest is running. A test cancels at each one.
+    #[cfg(test)]
+    pub(crate) const LIVE_RUN_AWAIT_POINTS: &[&str] = &[
+        "entrypoint",
+        "providers",
+        "signature",
+        "load",
+        "principal",
+        "register",
+    ];
+
+    #[cfg(test)]
+    fn live_run_key(&self) -> String {
+        self.plant_key()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agent_live_run_held(&self, agent_id: &str) -> bool {
+        self.live_run_held(agent_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_live_run_await(&self, point: &'static str) -> LiveRunPause {
+        self.arm_live_run_gate(point, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_live_run_panic(&self, point: &'static str) -> LiveRunPause {
+        self.arm_live_run_gate(point, true)
+    }
+
+    #[cfg(test)]
+    fn arm_live_run_gate(&self, point: &'static str, panic: bool) -> LiveRunPause {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        LIVE_RUN_GATES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((
+                self.live_run_key(),
+                point,
+                LiveRunGate {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    panic,
+                },
+            ));
+        LiveRunPause {
+            entered,
+            release,
+            key: self.live_run_key(),
+            point,
+        }
+    }
+
+    /// Waits when a test armed this point. An unarmed point returns at once.
+    #[cfg(test)]
+    async fn live_run_await(&self, point: &'static str) {
+        let key = self.live_run_key();
+        await_live_run_gate(&key, point).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_refuse_after_live_admit(&self) -> RefuseAfterAdmit {
+        let key = self.live_run_key();
+        REFUSE_AFTER_ADMIT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(key.clone());
+        RefuseAfterAdmit { key }
+    }
+
+    #[cfg(test)]
+    fn take_refuse_after_live_admit(&self) -> bool {
+        let key = self.live_run_key();
+        let mut armed = REFUSE_AFTER_ADMIT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(pos) = armed.iter().rposition(|stored| *stored == key) else {
+            return false;
+        };
+        armed.swap_remove(pos);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn plant_open_agent_stop_for_test(&self, agent_id: &str, session_id: &str) {
+        self.plant_open_agent_row_for_test(agent_id, session_id)
+            .await;
+        self.bind_plan_instance(session_id, agent_id);
+        self.note_planted_live_run(agent_id, session_id);
+    }
+
+    /// A resident row that does not hold this agent's live-run token. A Start
+    /// is still admitted. The settle-stop row uses this so the Start under
+    /// test can launch beside an earlier row and the stop names only the
+    /// session that Start made.
+    #[cfg(test)]
+    pub(crate) async fn plant_open_agent_row_for_test(&self, agent_id: &str, session_id: &str) {
+        self.register_capsule(RunningCapsuleInfo {
+            id: session_id.to_string(),
+            name: "planted".to_string(),
+            status: CAPSULE_RUNNING.to_string(),
+            capsule_type: CapsuleType::Wasm,
+            handle: None,
+            session_id: session_id.to_string(),
+            principal: Some(agent_id.to_string()),
+            cause: None,
+            ended_at: None,
+        })
+        .await;
+        self.insert_agent_session_for_test(AgentSessionRecord {
+            agent_id: agent_id.to_string(),
+            owner: "person:owner".to_string(),
+            host_cid: "cid".to_string(),
+            launch_id: format!("launch:{session_id}"),
+            session_id: session_id.to_string(),
+        })
+        .await;
+        self.activation_stops
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                session_id.to_string(),
+                Arc::new(ActivationStop::new(
+                    self.instance_authority
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .as_ref()
+                        .map(|authority| authority.data_dir.clone()),
+                )),
+            );
+    }
+
+    /// The planted row and the live-run token are one fact. Ending the row
+    /// removes the token this plant added, and no other.
+    #[cfg(test)]
+    fn note_planted_live_run(&self, agent_id: &str, session_id: &str) {
+        let mut runs = self.live_runs.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((old_agent, old_token)) = runs.planted.remove(session_id) {
+            runs.clear(&old_agent, old_token);
+        }
+        let token = runs.admit(agent_id);
+        runs.planted
+            .insert(session_id.to_string(), (agent_id.to_string(), token));
+    }
+
+    #[cfg(test)]
+    fn clear_planted_live_run(&self, session_id: &str) {
+        let mut runs = self.live_runs.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((agent_id, token)) = runs.planted.remove(session_id) {
+            runs.clear(&agent_id, token);
+        }
+    }
+
+    /// Ends a planted row so it is no longer live. The stopping mark is left
+    /// as it is: a test can see whether Start still treats that mark as a refusal.
+    #[cfg(test)]
+    pub(crate) async fn end_planted_session_for_test(&self, session_id: &str) {
+        let mut capsules = self.running_capsules.write().await;
+        if let Some(info) = capsules.get_mut(session_id) {
+            info.ended_at = Some(std::time::Instant::now());
+            info.status = CAPSULE_STOPPED.to_string();
+        }
+        drop(capsules);
+        self.clear_planted_live_run(session_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit_stop_wait_for_test(&self, bound: std::time::Duration) -> StopWaitLimit {
+        let plant = self.plant_key();
+        let token = NEXT_STOP_WAIT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        TEST_STOP_WAITS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push((plant.clone(), token, bound));
+        self.stop_wait_token.store(token, Ordering::Release);
+        StopWaitLimit { plant, token }
+    }
+
+    #[cfg(test)]
+    fn test_stop_wait_bound(&self) -> std::time::Duration {
+        let token = self.stop_wait_token.load(Ordering::Acquire);
+        if token == 0 {
+            return std::time::Duration::from_secs(40);
+        }
+        let plant = self.plant_key();
+        TEST_STOP_WAITS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .rev()
+            .find(|(stored_plant, stored, _)| stored_plant == &plant && *stored == token)
+            .map(|(_, _, bound)| *bound)
+            .unwrap_or(std::time::Duration::from_secs(40))
     }
 
     /// Both admitted entries derive the same actor and ceiling from the
@@ -1326,6 +3981,7 @@ impl Runtime {
         args: Vec<String>,
         admission: crate::agent_admission::AdmissionContext,
         mode: LaunchMode,
+        live_run: Option<AgentLiveRun>,
     ) -> Result<(CapsuleHandle, Signer)> {
         let actor = crate::resource_bridge::BridgePrincipal::from_admission(&admission);
         let ceiling = admission.model_token_ceiling();
@@ -1347,7 +4003,7 @@ impl Runtime {
             path,
             args,
             (Some(actor), None),
-            Some((manifest, entrypoint, model_admission)),
+            Some((manifest, entrypoint, model_admission, live_run)),
             mode,
             (|_| {}, |_| {}),
         )
@@ -1363,7 +4019,12 @@ impl Runtime {
         path: &Path,
         args: Vec<String>,
         launch: (Option<BridgePrincipal>, Option<&str>),
-        admitted: Option<(CapsuleManifest, Vec<u8>, AgentModelCeiling)>,
+        admitted: Option<(
+            CapsuleManifest,
+            Vec<u8>,
+            AgentModelCeiling,
+            Option<AgentLiveRun>,
+        )>,
         mode: LaunchMode,
         walk_hooks: (
             impl FnOnce(&Path) + Send,
@@ -1381,11 +4042,14 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
-        let (manifest, walked, admitted_model) = match admitted {
-            Some((manifest, entrypoint, model_admission)) => {
-                (Some(manifest), Some(entrypoint), Some(model_admission))
-            }
-            None => (None, None, None),
+        let (manifest, walked, admitted_model, live_run) = match admitted {
+            Some((manifest, entrypoint, model_admission, live_run)) => (
+                Some(manifest),
+                Some(entrypoint),
+                Some(model_admission),
+                live_run,
+            ),
+            None => (None, None, None, None),
         };
         let mut manifest: CapsuleManifest = match manifest {
             Some(manifest) => {
@@ -1448,14 +4112,6 @@ impl Runtime {
             }
         }
 
-        // The server has no owner or stop route for a resident v2 activation.
-        // Refuse it before loading a component or running any guest code.
-        if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
-            return Err(ElastosError::InvalidManifest(
-                "Bus v2 contract not yet runnable".into(),
-            ));
-        }
-
         // Reject entrypoints that escape the capsule directory
         if manifest.entrypoint.contains("..")
             || std::path::Path::new(&manifest.entrypoint).is_absolute()
@@ -1465,6 +4121,8 @@ impl Runtime {
             ));
         }
         // The same rule for what is on disk, before anything opens it.
+        #[cfg(test)]
+        self.live_run_await("entrypoint").await;
         check_entrypoint_file(path, &manifest.entrypoint).await?;
 
         tracing::info!(
@@ -1474,6 +4132,8 @@ impl Runtime {
         );
 
         // Check provider dependencies
+        #[cfg(test)]
+        self.live_run_await("providers").await;
         self.check_provider_dependencies(&manifest).await?;
 
         // A component's entrypoint is one buffer. The signature check, the
@@ -1567,7 +4227,11 @@ impl Runtime {
                 self.load_dev_unsigned_component(component, bytes, manifest)
                     .await?
             }
-            (Some(bytes), Some(component)) => component.load_admitted(bytes, manifest).await?,
+            (Some(bytes), Some(component)) => {
+                #[cfg(test)]
+                self.live_run_await("load").await;
+                component.load_admitted(bytes, manifest).await?
+            }
             (Some(_), None) => {
                 return Err(ElastosError::Compute(
                     "No component compute provider is configured".to_string(),
@@ -1580,7 +4244,7 @@ impl Runtime {
             &mut handle,
             args,
             principal_id.map(crate::resource_bridge::BridgePrincipal::into_bridge_principal_string),
-            admitted_model,
+            admitted_model.map(|ceiling| (ceiling, live_run)),
             mode,
         )
         .await?;
@@ -1806,9 +4470,9 @@ impl Runtime {
         let asked: LabCid = cid
             .parse()
             .map_err(|_| BundleRefusal::CidFormInvalid(cid.to_string()))?;
-        // One budget for the bundle asked for and every bundle pinned below
-        // it: the files and bytes each walk takes in come off what the next
-        // may take.
+        // One start spends one budget over its whole closure. Every listed
+        // entry, a file or a folder, and the file bytes come off what the
+        // next bundle may take.
         let mut left = budget;
         // Who is trusted is read once, here. That one reading judges the
         // bundle asked for and every bundle pinned below it, and it is held
@@ -1826,6 +4490,9 @@ impl Runtime {
             (BundleKind::Program, _) => BundleKind::Program,
             (BundleKind::Content, 1) => BundleKind::Page,
             (BundleKind::Content, pins) => return Err(BundleRefusal::ContentRequiresInvalid(pins)),
+            (BundleKind::Provider, _) => {
+                return Err(bundle_admission::misplaced(BundleKind::Provider, None))
+            }
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
@@ -1849,7 +4516,7 @@ impl Runtime {
                     content.map_err(BundleRefusal::ContentListingTooLong)?,
                 ))
             }
-            BundleKind::Program | BundleKind::Page => None,
+            BundleKind::Program | BundleKind::Page | BundleKind::Provider => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let pins = admitted.take_pins();
@@ -1967,6 +4634,16 @@ impl Runtime {
                 "no program was found under the viewer".to_string(),
             ));
         };
+        // A v2 component is a Home resident: it stays up after its start
+        // returns, and a start by CID gives a resident no lifecycle yet. So
+        // it is refused here, by name, before anything is loaded: asked for
+        // by its own CID or as the core under a page alike.
+        let resident = |it: &VerifiedBundle| {
+            it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        };
+        if resident(&starts) {
+            return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
+        }
         let (manifest, bytes) = starts.into_component();
         let loaded = match manifest.asks.is_empty() {
             true => component.load_admitted_sealed(bytes, manifest).await,
@@ -2009,7 +4686,7 @@ impl Runtime {
     /// the signature beside the slot under `trust` (the start's one reading
     /// of who is trusted), and only then judges the manifest and a program's
     /// imports. Its fields are private to the module that defines the struct.
-    /// What the walk took in comes off `left`.
+    /// Every listed entry and the file bytes come off `left`.
     ///
     /// The walk is not blind to the manifest: to name a bundle it parses
     /// and validates `capsule.json` with the Runtime's reader, before the
@@ -2079,11 +4756,12 @@ impl Runtime {
         }
         // The one walk of the slot. The manifest and the component below
         // come from this value; the slot is not read again.
-        let bundle = checked_bundle_within(&slot, *left).map_err(bundle_admission::walk_refusal)?;
+        let mut report = WalkReport::default();
+        let bundle = checked_bundle_within_reported(&slot, *left, &mut report)
+            .map_err(bundle_admission::walk_refusal)?;
         after_walk(asked);
-        let files = bundle.entries();
-        let bytes: u64 = files.iter().map(|file| file.content.len() as u64).sum();
-        left.max_entries = left.max_entries.saturating_sub(files.len());
+        let bytes = report.bytes;
+        left.max_entries = left.max_entries.saturating_sub(report.entries);
         left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
         let signature = bundle_admission::bundle_signature_path(data_dir, asked);
         VerifiedBundle::check(&bundle, asked, &signature, trust)
@@ -2178,6 +4856,15 @@ impl Runtime {
         }
     }
 
+    /// Test only: the manifest ceilings, so a planted session can copy the
+    /// live run's ceiling. The copy itself lives with the storage rows.
+    #[cfg(test)]
+    pub(crate) fn manifest_ceilings_for_test(
+        &self,
+    ) -> Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>> {
+        Arc::clone(&self.bridge_manifest_capabilities)
+    }
+
     /// Test only: the tables the installed bridge host call reads for a call
     /// from `id`, as it reads them: the manifest ceiling, the launch content,
     /// the model-token ceiling and the stop request. A row builds the context
@@ -2185,7 +4872,7 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn bridge_tables_for_test(&self, id: &str) -> BridgeTables {
         let manifest_capabilities = self
-            .bridge_manifest_capabilities
+            .manifest_ceilings_for_test()
             .read()
             .ok()
             .and_then(|guard| guard.get(id).cloned())
@@ -2234,20 +4921,50 @@ impl Runtime {
         handle: &mut CapsuleHandle,
         args: Vec<String>,
         principal_id: Option<String>,
-        model_admission: Option<AgentModelCeiling>,
+        model_admission: Option<(AgentModelCeiling, Option<AgentLiveRun>)>,
         mode: LaunchMode,
     ) -> Result<()> {
-        let detached_component =
-            if mode == LaunchMode::Detached && handle.manifest.is_component_capsule() {
-                Some(self.component_provider.clone().ok_or_else(|| {
-                    ElastosError::Compute("No component compute provider is configured".to_string())
-                })?)
-            } else {
-                None
-            };
-        let held = detached_component
-            .as_ref()
-            .map(|component| ActivationContextHeld::new(self, handle, component.clone()));
+        let (model_admission, mut live_run) = match model_admission {
+            Some((ceiling, live_run)) => (Some(ceiling), live_run),
+            None => (None, None),
+        };
+        if live_run.is_some() && !handle.manifest.is_component_capsule() {
+            return Err(ElastosError::InvalidManifest(
+                crate::agent_admission::NOT_A_COMPONENT.to_string(),
+            ));
+        }
+        // A v2 component stays up. A folder start uses this detached path,
+        // with the same admission, grants, and limits as a v1 start.
+        let v2_resident = handle.manifest.bus_contract.as_deref()
+            == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let detached_component = if (mode == LaunchMode::Detached || v2_resident)
+            && handle.manifest.is_component_capsule()
+        {
+            Some(self.component_provider.clone().ok_or_else(|| {
+                ElastosError::Compute("No component compute provider is configured".to_string())
+            })?)
+        } else {
+            None
+        };
+        let mut carried = if model_admission.is_some() {
+            live_run.take()
+        } else {
+            None
+        };
+        let register_hold = match (detached_component.as_ref(), carried.as_ref()) {
+            (Some(component), Some(run)) => {
+                Some(self.claim_agent_register(run, component, handle).await?)
+            }
+            _ => None,
+        };
+        // The agent id, copied before the token moves into the watcher.
+        // The instance is bound before that watcher is spawned.
+        let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
+        let held = detached_component.as_ref().map(|component| {
+            ActivationContextHeld::new(self, handle, component.clone(), carried.take())
+        });
+        drop(live_run);
+        drop(carried);
         self.hold_launch_context(handle, principal_id.clone(), model_admission)
             .await;
 
@@ -2268,6 +4985,12 @@ impl Runtime {
                 ended_at: None,
             })
             .await;
+            // Bound before the guest task exists, so a guest that dispatches
+            // or exits at once cannot miss the instance or reopen it later.
+            if let Some(agent_id) = plan_agent {
+                self.bind_plan_instance(&id.0, &agent_id);
+            }
+            drop(register_hold);
             self.watch_activation(
                 id,
                 handle.clone(),
@@ -2306,6 +5029,8 @@ impl Runtime {
         }
         if handle.manifest.is_component_capsule() {
             if let Some(component) = &self.component_provider {
+                #[cfg(test)]
+                self.live_run_await("principal").await;
                 component
                     .set_bridge_principal(&handle.id, principal_id)
                     .await;
@@ -2379,6 +5104,151 @@ impl Runtime {
         stops.get(id)?.cause()
     }
 
+    /// The stop flag is up. A failed provider stop brings it back down.
+    #[cfg(all(test, unix))]
+    pub(crate) fn activation_stop_requested_for_test(&self, id: &str) -> bool {
+        self.activation_stops
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .is_some_and(|stop| stop.flag.requested.load(Ordering::Acquire))
+    }
+
+    /// The flag the bridge's capability poll reads.
+    #[cfg(all(test, unix))]
+    pub(crate) fn activation_stop_flag_for_test(
+        &self,
+        id: &str,
+    ) -> Option<Arc<crate::resource_bridge::ActivationStopFlag>> {
+        self.activation_stops
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .map(|stop| Arc::clone(&stop.flag))
+    }
+
+    /// Gives this session a stop request, so a later stop takes the watcher path.
+    #[cfg(all(test, unix))]
+    pub(crate) fn plant_activation_stop_for_test(&self, id: &str) {
+        self.activation_stops
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                id.to_string(),
+                Arc::new(ActivationStop::new(
+                    self.instance_authority
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .as_ref()
+                        .map(|authority| authority.data_dir.clone()),
+                )),
+            );
+    }
+
+    #[cfg(test)]
+    fn note_provider_stop_call(&self) {
+        PROVIDER_STOP_CALLS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(self.stop_rows_key());
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn provider_stop_count_for_test(&self) -> usize {
+        let key = self.stop_rows_key();
+        PROVIDER_STOP_CALLS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .filter(|stored| **stored == key)
+            .count()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn remember_unknown_for_test(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        request_id: &str,
+    ) {
+        push_unknown(
+            &mut plan_book(&self.plan_book),
+            UnknownPlanStep {
+                session_id: session_id.to_string(),
+                agent_id: agent_id.to_string(),
+                request_id: request_id.to_string(),
+                purge_at: None,
+            },
+        );
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_plan_clock_for_test(&self, now: Option<std::time::Instant>) {
+        plan_book(&self.plan_book).clock = now;
+    }
+
+    /// Names still stored, including ones whose purge time has passed.
+    #[cfg(all(test, unix))]
+    pub(crate) fn unknown_ids_for_test(&self, agent_id: &str) -> Vec<String> {
+        plan_book(&self.plan_book)
+            .unknown
+            .iter()
+            .filter(|step| step.agent_id == agent_id)
+            .map(|step| step.request_id.clone())
+            .collect()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn unknown_count_for_test(&self, agent_id: &str) -> usize {
+        let mut book = plan_book(&self.plan_book);
+        drop_due_unknown(&mut book);
+        book.unknown
+            .iter()
+            .filter(|step| step.agent_id == agent_id)
+            .count()
+    }
+
+    /// Ages this row past retention and prunes it, which drops its unknown names.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn evict_ended_session_for_test(&self, id: &str) {
+        {
+            let mut capsules = self.running_capsules.write().await;
+            if let Some(info) = capsules.get_mut(id) {
+                info.ended_at = Some(
+                    std::time::Instant::now()
+                        .checked_sub(ENDED_CAPSULE_RETENTION + std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now),
+                );
+            }
+        }
+        let _ = self.get_capsule(id).await;
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn stop_requested_for_test(&self, agent_id: &str) -> bool {
+        self.stop_marks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .requested
+            .contains(agent_id)
+    }
+
+    /// Lets the guest task run its opening while this start still holds the
+    /// launch turn. The opening is taken by that task.
+    #[cfg(all(test, unix))]
+    async fn yield_until_guest_opening_runs(&self, agent_id: &str) {
+        let _ = self;
+        if !guest_opening_is_armed(agent_id) {
+            return;
+        }
+        for _ in 0..200 {
+            if !guest_opening_is_armed(agent_id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Starts this activation and waits for its worker to publish its outcome, then ends it
     /// through [`ActivationContextHeld::end_instance`]: the entry is `stopped`
     /// with cause `completed` on a natural return, or `failed` with the
@@ -2401,36 +5271,62 @@ impl Runtime {
         tokio::spawn(async move {
             // A stop that arrived while the activation was still starting: the
             // guest is not run at all, and the stop is its whole end.
+            #[cfg(all(test, unix))]
+            pause_watch(&held.plant_key, "sees-stop").await;
             if let Some(cause) = held.requested_stop() {
                 held.end_instance(CAPSULE_STOPPED, &cause).await;
                 return;
             }
-            let (status, cause) = match component.start_resident(&handle).await {
+            #[cfg(all(test, unix))]
+            if let Some(agent_id) = held.live_run.as_ref().map(|run| run.agent_id.clone()) {
+                if let Some(opening) = take_guest_opening(&agent_id) {
+                    match opening {
+                        GuestOpening::Exit => {
+                            held.end_instance(CAPSULE_STOPPED, CAUSE_COMPLETED).await;
+                            return;
+                        }
+                        GuestOpening::Dispatch(sender) => {
+                            let open = Runtime::plan_instance_is_open(
+                                &held.plan_book,
+                                &held.id.0,
+                                &agent_id,
+                            );
+                            let _ = sender.send(open);
+                        }
+                    }
+                }
+            }
+            let outcome = match component.start_resident(&handle).await {
                 Ok(mut activation) => {
                     // Only the compute worker's `started` moves the entry from
                     // admission's `starting` to `running`.
                     if let Some(info) = registry.write().await.get_mut(&id.0) {
                         info.status = CAPSULE_RUNNING.to_string();
                     }
-                    match activation.ended().await {
-                        ActivationOutcome::Returned => match held.requested_stop() {
-                            Some(cause) => (CAPSULE_STOPPED, cause),
-                            None => (CAPSULE_STOPPED, CAUSE_COMPLETED.to_string()),
-                        },
-                        // A trap is the guest's own ending unless the stop is
-                        // what ended it: the worker's epoch interrupt, or the
-                        // bridge leaving the guest's call for the stop.
-                        ActivationOutcome::Trapped(message) => match held.requested_stop() {
-                            Some(cause) if held.stop_cancelled_guest() => (CAPSULE_STOPPED, cause),
-                            _ => (CAPSULE_FAILED, message),
-                        },
-                        ActivationOutcome::Stopped => (
-                            CAPSULE_STOPPED,
-                            held.requested_stop()
-                                .unwrap_or_else(|| "stopped by request".to_string()),
-                        ),
-                    }
+                    #[cfg(all(test, unix))]
+                    pause_watch(&held.plant_key, "outcome").await;
+                    Ok(activation.ended().await)
                 }
+                Err(err) => Err(err),
+            };
+            held.wait_for_open_stops().await;
+            let (status, cause) = match outcome {
+                Ok(ActivationOutcome::Returned) => match held.requested_stop() {
+                    Some(cause) => (CAPSULE_STOPPED, cause),
+                    None => (CAPSULE_STOPPED, CAUSE_COMPLETED.to_string()),
+                },
+                // A trap is the guest's own ending unless the stop is
+                // what ended it: the worker's epoch interrupt, or the
+                // bridge leaving the guest's call for the stop.
+                Ok(ActivationOutcome::Trapped(message)) => match held.requested_stop() {
+                    Some(cause) if held.stop_cancelled_guest() => (CAPSULE_STOPPED, cause),
+                    _ => (CAPSULE_FAILED, message),
+                },
+                Ok(ActivationOutcome::Stopped) => (
+                    CAPSULE_STOPPED,
+                    held.requested_stop()
+                        .unwrap_or_else(|| "stopped by request".to_string()),
+                ),
                 Err(err) => match held.requested_stop() {
                     Some(cause) if start_ended_by_stop(&err) => (CAPSULE_STOPPED, cause),
                     _ => (CAPSULE_FAILED, err.to_string()),
@@ -2501,6 +5397,8 @@ impl Runtime {
             };
         }
 
+        #[cfg(test)]
+        self.live_run_await("signature").await;
         let verifier = self.signature_verifier.read().await;
 
         if verifier.trusted_key_count() == 0 {
@@ -2561,23 +5459,72 @@ impl Runtime {
     /// This is used by external code (like main.rs for MicroVM capsules) to
     /// register capsules that weren't started through Runtime's run_* methods.
     pub async fn register_capsule(&self, info: RunningCapsuleInfo) {
-        let mut capsules = self.running_capsules.write().await;
-        prune_ended(&mut capsules, std::time::Instant::now());
-        tracing::info!("Registered capsule '{}' with ID: {}", info.name, info.id);
-        capsules.insert(info.id.clone(), info);
+        #[cfg(test)]
+        self.live_run_await("register").await;
+        let removed = {
+            let mut capsules = self.running_capsules.write().await;
+            let removed = prune_ended(&mut capsules, std::time::Instant::now());
+            tracing::info!("Registered capsule '{}' with ID: {}", info.name, info.id);
+            capsules.insert(info.id.clone(), info);
+            removed
+        };
+        self.purge_unknown_sessions(&removed);
     }
 
     /// Unregister a capsule from the runtime
     pub async fn unregister_capsule(&self, id: &str) {
-        let mut capsules = self.running_capsules.write().await;
-        if capsules.remove(id).is_some() {
-            tracing::info!("Unregistered capsule: {}", id);
+        let removed = {
+            let mut capsules = self.running_capsules.write().await;
+            let removed = capsules.remove(id).is_some();
+            if removed {
+                tracing::info!("Unregistered capsule: {}", id);
+            }
+            removed
+        };
+        if removed {
+            self.purge_unknown_sessions(&[id.to_string()]);
         }
+    }
+
+    /// Whether this Runtime was given an instance authority. `None` revokes
+    /// nothing and still reports success from the instance end.
+    #[cfg(test)]
+    pub(crate) fn instance_authority_is_set(&self) -> bool {
+        self.instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
+    /// The plane's own pending store and capability manager, when the
+    /// authority was installed. Startup uses this to see whether a sent
+    /// grant is still live.
+    pub(crate) fn instance_authority_plane(
+        &self,
+    ) -> Option<(
+        Arc<elastos_runtime::capability::pending::PendingRequestStore>,
+        Arc<elastos_runtime::capability::CapabilityManager>,
+        std::path::PathBuf,
+    )> {
+        self.instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|authority| {
+                (
+                    Arc::clone(&authority.pending_store),
+                    Arc::clone(&authority.capability_manager),
+                    authority.data_dir.clone(),
+                )
+            })
     }
 
     /// List all registered capsules, sorted by id. An entry that ended more
     /// than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here.
     pub async fn list_capsules(&self) -> Vec<RunningCapsuleInfo> {
+        if let Some(component) = &self.component_provider {
+            component.reap_joined_residents().await;
+        }
         self.list_capsules_pruning_at(std::time::Instant::now())
             .await
     }
@@ -2592,18 +5539,62 @@ impl Runtime {
     }
 
     async fn list_capsules_pruning_at(&self, now: std::time::Instant) -> Vec<RunningCapsuleInfo> {
-        let mut capsules = self.running_capsules.write().await;
-        prune_ended(&mut capsules, now);
-        let mut listed: Vec<RunningCapsuleInfo> = capsules.values().cloned().collect();
-        listed.sort_by(|left, right| left.id.cmp(&right.id));
+        let (listed, removed) = {
+            let mut capsules = self.running_capsules.write().await;
+            let removed = prune_ended(&mut capsules, now);
+            let mut listed: Vec<RunningCapsuleInfo> = capsules.values().cloned().collect();
+            listed.sort_by(|left, right| left.id.cmp(&right.id));
+            (listed, removed)
+        };
+        self.purge_unknown_sessions(&removed);
         listed
+    }
+
+    /// Whether `id` is still running. A lock that is busy counts as running,
+    /// so a startup pass does not close that instance's plan.
+    pub(crate) fn capsule_is_running(&self, id: &str) -> bool {
+        match self.running_capsules.try_read() {
+            Ok(capsules) => capsules.get(id).is_some_and(|info| info.ended_at.is_none()),
+            Err(_) => true,
+        }
     }
 
     /// Get a specific capsule by ID
     pub async fn get_capsule(&self, id: &str) -> Option<RunningCapsuleInfo> {
-        let mut capsules = self.running_capsules.write().await;
-        prune_ended(&mut capsules, std::time::Instant::now());
-        capsules.get(id).cloned()
+        let (info, removed) = {
+            let mut capsules = self.running_capsules.write().await;
+            let removed = prune_ended(&mut capsules, std::time::Instant::now());
+            let info = capsules.get(id).cloned();
+            (info, removed)
+        };
+        self.purge_unknown_sessions(&removed);
+        info
+    }
+
+    /// Drops names whose purge time has come. A live session's name has none.
+    /// The registry lock is not held.
+    fn purge_unknown_sessions(&self, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let mut book = plan_book(&self.plan_book);
+        for session_id in session_ids {
+            purge_unknown_session(&mut book, session_id);
+        }
+    }
+
+    /// The mark, then the cause. Both land before this returns, and nothing
+    /// here awaits. The provider has already answered `Ok`, or there was no
+    /// provider call.
+    fn commit_staged_stop(&self, ticket: OpenStop, agent_id: Option<String>) {
+        let mut marks = self
+            .stop_marks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(agent_id) = agent_id {
+            marks.requested.insert(agent_id);
+        }
+        ticket.commit();
     }
 
     /// Update a capsule's status
@@ -2655,6 +5646,9 @@ impl Runtime {
             (info, stops.get(id).cloned())
         };
         if info.ended_at.is_some() {
+            // The row has already ended. Close the plan instance if that end
+            // did not. A running row is not closed on the way into this call.
+            plan_book(&self.plan_book).mark_stopping(id);
             return Ok(Some(info));
         }
 
@@ -2670,11 +5664,27 @@ impl Runtime {
 
         let Some(stop) = stop else {
             // No watcher holds this activation: stop it through its provider
-            // and take its entry away, as before.
+            // and take its entry away, as before. A stop that fails still
+            // closes the plan instance: the owner asked to stop, so a later
+            // dispatch cannot run under that failed stop.
             if let Some((handle, provider)) = provider {
                 tracing::info!("Stopping capsule '{}' ({})", info.name, id);
-                provider.stop(handle).await?;
+                #[cfg(test)]
+                self.note_provider_stop_call();
+                let stopped = provider.stop(handle).await;
+                #[cfg(test)]
+                let stopped = if stopped.is_ok() && self.take_failing_capsule_stop(id) {
+                    Err(ElastosError::Compute("provider stop failed".into()))
+                } else {
+                    stopped
+                };
+                if let Err(error) = stopped {
+                    plan_book(&self.plan_book).mark_stopping(id);
+                    return Err(error);
+                }
             }
+            // This call removes the row. The end is decided here, for this session.
+            plan_book(&self.plan_book).mark_stopping(id);
             self.unregister_capsule(id).await;
             return Ok(Some(RunningCapsuleInfo {
                 status: CAPSULE_STOPPED.to_string(),
@@ -2683,14 +5693,48 @@ impl Runtime {
             }));
         };
 
-        // The reason is recorded before the flag is raised, so the end that
-        // sees the flag records this cause.
-        stop.request(reason);
+        // The cause and the flag are written when this caller's provider stop
+        // has succeeded. A drop or a failure before that withdraws only this
+        // ticket. The agent's stop mark is stored in that same commit, before
+        // the cause is published and before the wait for the end.
+        let ticket = OpenStop::stage(&stop, reason);
+        // The session is read before the provider answers. The mark itself is
+        // written after `Ok`, under `stop_marks`, with no await between them.
+        let marked_agent = self
+            .agent_launches
+            .lock()
+            .await
+            .sessions
+            .get(id)
+            .map(|record| record.agent_id.clone());
         if let Some((handle, provider)) = provider {
             tracing::info!("Stopping capsule '{}' ({})", info.name, id);
-            provider.stop(handle).await?;
+            #[cfg(test)]
+            self.note_provider_stop_call();
+            #[cfg(all(test, unix))]
+            self.pause_during_provider_stop(id).await;
+            let stopped = provider.stop(handle).await;
+            #[cfg(test)]
+            let stopped = if stopped.is_ok() && self.take_failing_capsule_stop(id) {
+                Err(ElastosError::Compute("provider stop failed".into()))
+            } else {
+                stopped
+            };
+            stopped?;
         }
-
+        // A test holds the window after the provider's `Ok` and before the
+        // commit. The product path does not await here.
+        #[cfg(all(test, unix))]
+        self.pause_before_stop_commit(id).await;
+        // The stop mark became synchronous: it lives on `stop_marks`, and
+        // this writes it before the cause. Nothing awaits between the
+        // provider's `Ok` and that commit. Start still takes the launch
+        // gate first, then this mutex.
+        self.commit_staged_stop(ticket, marked_agent);
+        // The old await was the launch lock on this line. The pause is that
+        // await, and the commit above has already run.
+        #[cfg(all(test, unix))]
+        self.pause_after_committed_stop(id).await;
         self.wait_ended(id).await;
         // The end happened, whatever its recorded status and cause: the
         // entry the list serves says which, and a stop whose guest ran to its
@@ -2702,6 +5746,9 @@ impl Runtime {
     /// wait bound passes. The worker's own deadline is 10 s; the bridge's
     /// longest wait is 30 s.
     async fn wait_ended(&self, id: &str) {
+        #[cfg(test)]
+        let bound = self.test_stop_wait_bound();
+        #[cfg(not(test))]
         let bound = std::time::Duration::from_secs(40);
         let deadline = std::time::Instant::now() + bound;
         loop {
@@ -2725,12 +5772,15 @@ fn remove_ended_entry(
     capsules: &mut HashMap<String, RunningCapsuleInfo>,
     id: &str,
     ended_at: std::time::Instant,
-) {
+) -> bool {
     if capsules
         .get(id)
         .is_some_and(|info| info.ended_at == Some(ended_at))
     {
         capsules.remove(id);
+        true
+    } else {
+        false
     }
 }
 
@@ -2739,11 +5789,22 @@ fn remove_ended_entry(
 /// removal with the [`RETENTION_SWEEPER`]; a reader still
 /// prunes, so the boundary can be read at an injected instant and an entry
 /// registered already ended cannot outlive its retention either.
-fn prune_ended(capsules: &mut HashMap<String, RunningCapsuleInfo>, now: std::time::Instant) {
-    capsules.retain(|_, info| match info.ended_at {
-        Some(ended_at) => now.duration_since(ended_at) < ENDED_CAPSULE_RETENTION,
+fn prune_ended(
+    capsules: &mut HashMap<String, RunningCapsuleInfo>,
+    now: std::time::Instant,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    capsules.retain(|id, info| match info.ended_at {
+        Some(ended_at) => {
+            let keep = now.duration_since(ended_at) < ENDED_CAPSULE_RETENTION;
+            if !keep {
+                removed.push(id.clone());
+            }
+            keep
+        }
         None => true,
     });
+    removed
 }
 
 /// Whether a table still holds this id. A poisoned lock still holds its map,
@@ -2757,12 +5818,47 @@ fn table_holds<T>(table: &StdRwLock<HashMap<String, T>>, id: &str) -> bool {
 }
 
 #[cfg(test)]
+fn live_thread_count() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/task")
+            .map(|entries| entries.filter(|entry| entry.is_ok()).count() as u32)
+            .unwrap_or(0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn mach_task_self() -> libc::mach_port_t;
+        }
+        // SAFETY: `mach_task_self` is this process. `task_threads` writes a
+        // kernel array that this function releases with `vm_deallocate`.
+        unsafe {
+            let mut list: libc::thread_act_array_t = std::ptr::null_mut();
+            let mut count: libc::mach_msg_type_number_t = 0;
+            let task = mach_task_self();
+            let kr = libc::task_threads(task, &mut list, &mut count);
+            if kr == 0 && !list.is_null() {
+                let bytes =
+                    (count as usize).saturating_mul(std::mem::size_of::<libc::thread_act_t>());
+                libc::vm_deallocate(task, list as libc::vm_address_t, bytes as libc::vm_size_t);
+            }
+            count
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use elastos_common::{
-        elastos_bus_v1_wit_sha256, CapsuleId, CapsuleManifest, CapsuleRole, CapsuleStatus,
-        CapsuleType, Permissions, ResourceLimits, ELASTOS_BUS_V1_CONTRACT, SCHEMA_V1,
+        elastos_bus_v1_wit_sha256, elastos_bus_v2_wit_sha256, CapsuleId, CapsuleManifest,
+        CapsuleRole, CapsuleStatus, CapsuleType, Permissions, ResourceLimits,
+        ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT, SCHEMA_V1,
     };
     use elastos_compute::{CapsuleInfo, ComputeProvider};
     use elastos_runtime::capability::pending::GrantDuration;
@@ -2781,6 +5877,494 @@ pub(crate) mod tests {
         Component, ComponentImportSection, ComponentTypeRef as EncodedComponentTypeRef,
         ComponentTypeSection, InstanceType,
     };
+
+    #[test]
+    fn the_host_panic_plant_starts_clear() {
+        assert!(!PLANT_HOST_PANIC.load(Ordering::Acquire));
+        #[cfg(unix)]
+        {
+            let _served = Runtime::served_model_answer;
+            let _ = _served;
+        }
+        assert!(!HOST_PANIC_HOLD.load(Ordering::Acquire));
+        assert!(!HOST_PANIC_RELEASE.load(Ordering::Acquire));
+        // The planters stay distinct and uncalled. Calling one here would arm
+        // a guest that shares this process. A default test build still names
+        // them, so they are not dead code when the agents feature is off.
+        assert!(!std::ptr::fn_addr_eq(
+            plant_host_panic as fn(),
+            hold_planted_host_panic as fn()
+        ));
+        assert!(!std::ptr::fn_addr_eq(
+            hold_planted_host_panic as fn(),
+            release_planted_host_panic as fn()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_new_runtime_has_no_instance_authority() {
+        let (runtime, _dir) = test_runtime().await;
+        assert!(!runtime.instance_authority_is_set());
+        assert!(runtime.instance_authority_plane().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unset_instance_authority_revokes_nothing_and_succeeds() {
+        let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let store = std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = std::sync::Arc::new(elastos_runtime::capability::CapabilityManager::new(
+            store,
+            audit.clone(),
+            std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = std::sync::Arc::new(
+            elastos_runtime::capability::pending::PendingRequestStore::new(audit),
+        );
+        let session = "capsule:none";
+        let resource =
+            elastos_runtime::capability::ResourceId::new("localhost://UsersAI/notes/journal");
+        let request = pending
+            .create_request_with_reason(
+                elastos_runtime::session::SessionId::from_string(session),
+                resource.clone(),
+                elastos_runtime::capability::Action::Write,
+                "store a note".to_string(),
+            )
+            .await;
+        let token = manager.grant(
+            session,
+            resource,
+            elastos_runtime::capability::Action::Write,
+            elastos_runtime::capability::TokenConstraints::default(),
+            None,
+        );
+        pending
+            .grant_request(
+                request.id.as_str(),
+                token.clone(),
+                elastos_runtime::capability::pending::GrantDuration::Session,
+            )
+            .await
+            .unwrap();
+        let unset = super::settle_instance_authority(None, session, "stopped", None).await;
+        assert!(unset.is_ok(), "{unset:?}");
+        assert!(manager.can_still_validate(&token).await);
+        let dir = tempfile::tempdir().unwrap();
+        let authority = super::InstanceAuthority {
+            pending_store: pending,
+            capability_manager: std::sync::Arc::clone(&manager),
+            data_dir: dir.path().to_path_buf(),
+            persist_revocations: true,
+        };
+        let set =
+            super::settle_instance_authority(Some(&authority), session, "stopped", None).await;
+        assert!(set.is_ok(), "{set:?}");
+        assert!(!manager.can_still_validate(&token).await);
+    }
+
+    static LAUNCH_RELEASE_PLANT: StdMutex<Option<String>> = StdMutex::new(None);
+
+    /// The next ceiling read for `capsule_id` drops that entry first.
+    #[cfg(all(test, unix))]
+    pub(crate) fn arm_launch_release_plant(capsule_id: &str) {
+        *LAUNCH_RELEASE_PLANT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(capsule_id.to_string());
+    }
+
+    pub(crate) fn consume_launch_release_plant(capsule_id: &str) -> bool {
+        let mut planted = LAUNCH_RELEASE_PLANT
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if planted.as_deref() == Some(capsule_id) {
+            *planted = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A ceiling held for `capsule_id`, so a later read can release it.
+    #[cfg(all(test, unix))]
+    pub(crate) struct PlantedModelLaunch {
+        capsule_id: String,
+        ceilings: Arc<StdRwLock<HashMap<String, AgentModelCeiling>>>,
+        account: Arc<ModelBudget>,
+        offers: Arc<StdRwLock<HashMap<String, crate::resource_bridge::ModelOfferBound>>>,
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn plant_held_model_launch(
+        capsule_id: &str,
+        agent_id: &str,
+        ceiling: u64,
+    ) -> PlantedModelLaunch {
+        let ceilings = Arc::new(StdRwLock::new(HashMap::new()));
+        ceilings
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                capsule_id.to_string(),
+                AgentModelCeiling {
+                    ceiling,
+                    key: AgentKey::for_test(agent_id),
+                },
+            );
+        PlantedModelLaunch {
+            capsule_id: capsule_id.to_string(),
+            ceilings,
+            account: Arc::new(ModelBudget::new()),
+            offers: Arc::new(StdRwLock::new(HashMap::new())),
+        }
+    }
+
+    /// The account read the hostcall uses, including a planted release.
+    #[cfg(all(test, unix))]
+    pub(crate) fn read_planted_model_launch(
+        planted: &PlantedModelLaunch,
+    ) -> (
+        Option<u64>,
+        Option<crate::resource_bridge::ModelDispatchBudget>,
+    ) {
+        Runtime::model_dispatch_budget(
+            &planted.capsule_id,
+            &planted.ceilings,
+            &planted.account,
+            &planted.offers,
+        )
+    }
+
+    /// The registry setup stores the Home on the budget. The budget rows bind
+    /// a home themselves, so this row is the one that reads that setup.
+    #[tokio::test]
+    async fn set_provider_registry_binds_the_model_budget_to_the_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("home");
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Runtime::with_providers_and_component(storage, Vec::new(), None);
+        let audit_log = Arc::new(AuditLog::new());
+        let capability_manager = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit_log.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending_store =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit_log));
+        runtime
+            .set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capability_manager,
+                pending_store,
+                data_dir.clone(),
+            )
+            .await;
+        assert_eq!(runtime.model_budget.bound_home_for_test(), Some(data_dir));
+    }
+
+    /// Within one process, one Home has one plan book for dispatch and Stop.
+    /// A second live book fails. The installed two-process path runs no agent
+    /// today and its proof comes with the package.
+    #[tokio::test]
+    async fn one_home_refuses_a_second_runtime_for_plan_dispatch_and_stop() {
+        let bridge = include_str!("resource_bridge.rs");
+        assert!(
+            bridge.contains("wire_home_runtime(data_dir, book)"),
+            "plan dispatch does not use this process's plan book"
+        );
+        let server = include_str!("api/server.rs");
+        assert!(
+            server.contains("wire_home_runtime(home, &runtime.plan_book)"),
+            "Stop's router does not use this process's plan book"
+        );
+        let gateway = include_str!("api/gateway_server.rs");
+        assert!(
+            !gateway.contains("wire_home_runtime"),
+            "the gateway process wires a Home runtime"
+        );
+        let limit = "The installed two-process path runs no agent today and its proof comes with the package.";
+        let notes = include_str!("api/routes/tests/instance_storage_rows.rs");
+        assert!(notes.contains(limit) && notes.contains("Within one process"));
+        assert!(!notes.contains("gateway's one Runtime"));
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("home");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let storage = |name: &str| {
+            let path = temp.path().join(name);
+            async move { Arc::new(LocalFSProvider::new(path).await.unwrap()) }
+        };
+        let first =
+            Runtime::with_providers_and_component(storage("storage-a").await, Vec::new(), None);
+        let second =
+            Runtime::with_providers_and_component(storage("storage-b").await, Vec::new(), None);
+        let audit_log = Arc::new(AuditLog::new());
+        let capability_manager = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            Arc::clone(&audit_log),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending_store =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit_log));
+        first
+            .set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capability_manager,
+                pending_store,
+                data_dir.clone(),
+            )
+            .await;
+        wire_home_runtime(&data_dir, &first.plan_book);
+        let split = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wire_home_runtime(&data_dir, &second.plan_book);
+        }));
+        let err = split.expect_err("a second Runtime was accepted for one Home");
+        let message = err.downcast_ref::<&str>().copied().unwrap_or("");
+        assert!(message.contains("within one process"), "{message}");
+    }
+
+    /// A counter that wraps does not reuse an id a hung call still holds.
+    #[tokio::test]
+    async fn wrapping_ids_skip_occupied_slots() {
+        let stop = ActivationStop::new(Some(std::path::PathBuf::from("/plan-wait-unit-test")));
+        {
+            let mut calls = stop.calls.lock().unwrap_or_else(|err| err.into_inner());
+            calls.next = 0;
+            calls.open.insert(0);
+            calls.open.insert(1);
+        }
+        let ticket = stop.open_id();
+        assert_eq!(ticket, 2);
+        stop.withdraw(ticket);
+        {
+            let calls = stop.calls.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(calls.open.contains(&0) && calls.open.contains(&1));
+            assert!(!calls.open.contains(&ticket));
+        }
+
+        let mut runs = AgentLiveRuns {
+            next: 0,
+            ..Default::default()
+        };
+        {
+            let held = runs.tokens.entry("agent".to_string()).or_default();
+            held.insert(0);
+            held.insert(1);
+        }
+        let token = runs.admit("agent");
+        assert_eq!(token, 2);
+        runs.clear("agent", token);
+        let set = runs
+            .tokens
+            .get("agent")
+            .expect("the hung live-run tokens stay");
+        assert!(set.contains(&0) && set.contains(&1));
+        assert!(!set.contains(&token));
+
+        let book = new_plan_book();
+        {
+            let mut locked = plan_book(&book);
+            locked.next = 0;
+            locked.instances.insert(
+                "session".to_string(),
+                PlanInstance {
+                    agent_id: "agent".to_string(),
+                    stopping: false,
+                },
+            );
+            for id in [0_u64, 1] {
+                locked.inflight.insert(
+                    id,
+                    PlanFlight {
+                        session_id: "session".to_string(),
+                        agent_id: "agent".to_string(),
+                        request_id: format!("hung-{id}"),
+                    },
+                );
+            }
+        }
+        let guard = Runtime::try_enter_plan_effect(&book, "session", "agent", "fresh-wrap-r12")
+            .expect("the session is open");
+        let fresh = guard.id;
+        assert_eq!(fresh, 2);
+        guard.release();
+        {
+            let locked = plan_book(&book);
+            assert_eq!(
+                locked
+                    .inflight
+                    .get(&0)
+                    .map(|flight| flight.request_id.as_str()),
+                Some("hung-0")
+            );
+            assert_eq!(
+                locked
+                    .inflight
+                    .get(&1)
+                    .map(|flight| flight.request_id.as_str()),
+                Some("hung-1")
+            );
+            assert!(!locked.inflight.contains_key(&fresh));
+        }
+
+        let (runtime, _dir) = test_runtime().await;
+        let runtime = Arc::new(runtime);
+        {
+            let mut marks = runtime
+                .stop_marks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            marks.next = 0;
+            let set = marks.tokens.entry("agent".to_string()).or_default();
+            set.insert(0);
+            set.insert(1);
+        }
+        let guard = runtime.begin_agent_stop("agent").await;
+        assert_eq!(guard.token, 2);
+        drop(guard);
+        let marks = runtime
+            .stop_marks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let set = marks
+            .tokens
+            .get("agent")
+            .expect("the hung stop tokens stay");
+        assert!(set.contains(&0) && set.contains(&1));
+        assert!(!set.contains(&2));
+    }
+
+    impl Runtime {
+        /// How many per-agent turns this runtime still holds.
+        pub(crate) fn launch_turn_count_for_test(&self) -> usize {
+            self.launch_turns
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .len()
+        }
+
+        /// Gives `planted_id` the model account and manifest ceiling `live_id`
+        /// already holds. This does not Start the planted session and does not
+        /// admit a live run.
+        pub(crate) fn share_agent_model_account_for_test(&self, live_id: &str, planted_id: &str) {
+            let held = self
+                .bridge_model_token_ceilings
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(live_id)
+                .cloned()
+                .expect("the live run holds this agent's model account");
+            self.bridge_model_token_ceilings
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(planted_id.to_string(), held);
+            let bounds = self
+                .bridge_manifest_capabilities
+                .read()
+                .ok()
+                .and_then(|guard| guard.get(live_id).cloned())
+                .unwrap_or_default();
+            if let Ok(mut guard) = self.bridge_manifest_capabilities.write() {
+                guard.insert(planted_id.to_string(), bounds);
+            }
+        }
+
+        /// What a spend by `other_principal` does on the model account this
+        /// session holds. No account is `UnknownAgent`. An account whose key
+        /// is a different agent is `RunForOtherAgent`. The caller is a Unix
+        /// launch test.
+        #[cfg(unix)]
+        pub(crate) fn other_agent_model_spend(
+            &self,
+            session_id: &str,
+            other_principal: &str,
+        ) -> std::result::Result<(), crate::model_budget::Refusal> {
+            use crate::model_budget::{Refusal, RunKey};
+            use elastos_model_contract::RuntimeCreateBinding;
+            let held = self
+                .bridge_model_token_ceilings
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(session_id)
+                .cloned();
+            let Some(admission) = held else {
+                return Err(Refusal::UnknownAgent);
+            };
+            let binding = RuntimeCreateBinding {
+                schema: elastos_model_contract::RUNTIME_CREATE_BINDING_SCHEMA.to_string(),
+                principal_id: other_principal.to_string(),
+                session_id: session_id.to_string(),
+                capsule_id: "capsule:probe".to_string(),
+                grant_id: "grant:cross".to_string(),
+                request_id: format!("request:{other_principal}"),
+                offer_id: "offer:fixture".to_string(),
+                operation: "text.generate".to_string(),
+                input_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_string(),
+            };
+            let run = RunKey::of(&binding, "rev-test");
+            self.model_budget
+                .reserve(&admission.key, &run, 1)
+                .map(|_| ())
+        }
+
+        /// The account [`Self::model_dispatch_budget`] would hand this capsule.
+        pub(crate) fn model_dispatch_for_test(
+            &self,
+            capsule_id: &str,
+        ) -> (
+            Option<u64>,
+            Option<crate::resource_bridge::ModelDispatchBudget>,
+        ) {
+            Self::model_dispatch_budget(
+                capsule_id,
+                &self.bridge_model_token_ceilings,
+                &self.model_budget,
+                &self.model_offer_bounds,
+            )
+        }
+
+        /// The bridge context the hostcall builds for `capsule_id`, including the
+        /// model account from [`Self::model_dispatch_budget`].
+        pub(crate) async fn bridge_context_for_test(
+            &self,
+            capsule_id: &str,
+            principal_id: Option<String>,
+        ) -> crate::resource_bridge::BridgeContext {
+            let registry = self
+                .provider_registry
+                .read()
+                .await
+                .clone()
+                .expect("the runtime has a provider registry");
+            let authority = self
+                .instance_authority
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone()
+                .expect("the runtime has its capability plane");
+            let tables = self.bridge_tables_for_test(capsule_id);
+            let (model_token_ceiling, model_budget) = self.model_dispatch_for_test(capsule_id);
+            crate::resource_bridge::BridgeContext {
+                provider_registry: registry,
+                capability_manager: authority.capability_manager,
+                pending_store: authority.pending_store,
+                capsule_id: capsule_id.to_string(),
+                session_id: capsule_id.to_string(),
+                principal_id,
+                manifest_capabilities: tables.manifest_capabilities,
+                data_dir: Some(authority.data_dir),
+                launch: tables.launch,
+                model_token_ceiling,
+                model_budget,
+                stop: tables.stop,
+                v2_guests: None,
+                plan_book: Some(Arc::clone(&self.plan_book)),
+            }
+        }
+    }
 
     pub(crate) struct NoopComputeProvider;
 
@@ -3316,7 +6900,7 @@ pub(crate) mod tests {
             "the attached bridge reads the active manifest ceiling"
         );
 
-        let held = ActivationContextHeld::new(&runtime, &handle, component);
+        let held = ActivationContextHeld::new(&runtime, &handle, component, None);
         let mut filled = runtime.context_left_for_test(&id).await;
         filled.sort_unstable();
         assert_eq!(
@@ -3386,8 +6970,8 @@ pub(crate) mod tests {
                 ended_at: None,
             })
             .await;
-        let held =
-            ActivationContextHeld::new(runtime, &handle, component).retained_for(ROW_RETENTION);
+        let held = ActivationContextHeld::new(runtime, &handle, component, None)
+            .retained_for(ROW_RETENTION);
         (held, id)
     }
 
@@ -3557,6 +7141,96 @@ pub(crate) mod tests {
         );
         let compute = Arc::new(NoopComputeProvider);
         (Runtime::new(storage, compute), temp_dir)
+    }
+
+    #[tokio::test]
+    async fn an_unused_turn_is_removed_and_a_live_agents_turn_stays() {
+        let (runtime, _dir) = test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let live = "agent:v2:0123456789abcdef0123456789abcdef";
+        let idle = "not-an-agent";
+        let other = "also-not";
+        runtime
+            .plant_open_agent_stop_for_test(live, "session-held")
+            .await;
+        drop(runtime.begin_agent_stop(live).await);
+        drop(runtime.begin_agent_stop(idle).await);
+        assert_eq!(runtime.launch_turn_count_for_test(), 2);
+        drop(runtime.begin_agent_stop(other).await);
+        assert_eq!(
+            runtime.launch_turn_count_for_test(),
+            2,
+            "the live turn was dropped or the idle turn stayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_loaded_refuses_a_non_component_on_the_token_path() {
+        let (runtime, dir) = test_runtime().await;
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        let token = runtime
+            .admit_live_run(agent, StartStamp { plane: 0, agent: 0 }, dir.path())
+            .expect("the token path has a token");
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("plain-wasm")).unwrap();
+        manifest.runtime_abi = None;
+        manifest.bus_contract = None;
+        manifest.execution = None;
+        assert!(
+            !manifest.is_component_capsule(),
+            "the fixture is still a component"
+        );
+        let mut handle = CapsuleHandle {
+            id: CapsuleId::new("plain-wasm"),
+            manifest,
+            args: Vec::new(),
+        };
+        let err = runtime
+            .start_loaded(
+                Arc::new(NoopComputeProvider),
+                &mut handle,
+                Vec::new(),
+                Some(agent.to_string()),
+                Some((
+                    AgentModelCeiling {
+                        ceiling: 0,
+                        key: AgentKey::for_test(agent),
+                    },
+                    Some(token),
+                )),
+                LaunchMode::Detached,
+            )
+            .await
+            .expect_err("a non-component on the token path was started");
+        assert!(
+            err.to_string()
+                .contains(crate::agent_admission::NOT_A_COMPONENT),
+            "{err}"
+        );
+        assert!(
+            !runtime.agent_live_run_held(agent),
+            "the refused start left the token held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_wait_limit_stays_on_the_runtime_that_set_it() {
+        let (first, _first_dir) = test_runtime().await;
+        let (second, _second_dir) = test_runtime().await;
+        let limit = first.limit_stop_wait_for_test(std::time::Duration::from_millis(20));
+        assert_eq!(
+            first.test_stop_wait_bound(),
+            std::time::Duration::from_millis(20)
+        );
+        assert_eq!(
+            second.test_stop_wait_bound(),
+            std::time::Duration::from_secs(40)
+        );
+        drop(limit);
+        assert_eq!(
+            first.test_stop_wait_bound(),
+            std::time::Duration::from_secs(40)
+        );
     }
 
     /// Row 5d at the folder entrance: an agent's own principal is refused by
@@ -3984,6 +7658,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(Arc::new(ComponentProvider::new())),
         );
+        runtime.set_plant_dir_for_test(temp_dir.path());
         (runtime, temp_dir)
     }
 
@@ -5001,6 +8676,38 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+        // The model path is not available in this journey: the fixture denies
+        // the guest's model asks, so the guest falls back to its fixed
+        // planner and still submits the plan it asked to submit.
+        let pending_store = fx.pending_store.clone();
+        let deny_model_asks = tokio::spawn(async move {
+            for _ in 0..500 {
+                if let Some(pending) = pending_store
+                    .list_pending()
+                    .await
+                    .into_iter()
+                    .find(|pending| pending.resource.as_str().starts_with("elastos://model/"))
+                {
+                    pending_store
+                        .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
+                        .await
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the guest did not ask for a model grant");
+        });
+        deny_model_asks.await.unwrap();
+        // The guest now waits for the owner's decision on its plan. The owner
+        // refuses it, which needs no passkey and has no document effect.
+        let request_id = agent_host_plan_request(&fx).await;
+        crate::api::gateway::deny_agent_plan_request(
+            &fx.data_dir,
+            &fx._home.owner.principal_id,
+            &request_id,
+        )
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), launch)
             .await
             .expect("the agent host must finish after its grants")
@@ -5045,6 +8752,41 @@ pub(crate) mod tests {
             outcomes.contains(&("read".to_string(), "ok".to_string())),
             "{outcomes:?}"
         );
+        let block = crate::api::gateway::agent_plan_approval_block(&fx.data_dir, &request_id)
+            .expect("the refused plan cannot be approved");
+        assert!(block.contains("denied"), "{block}");
+        let document = format!("{root}/Documents/note.txt");
+        let document =
+            elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &document).unwrap();
+        assert!(!document.exists(), "a refused plan writes no document");
+    }
+
+    /// The request id of the guest's submitted plan, read from the owner's
+    /// Inbox card once the guest has submitted it.
+    #[cfg(unix)]
+    async fn agent_host_plan_request(fx: &AgentHostRuntime) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let cards = crate::api::gateway::inbox_request_entries_for_test(
+                    &fx.data_dir,
+                    &fx._home.owner.principal_id,
+                    Some(&fx._home.owner.proof_binding_id),
+                    crate::auth::PrincipalKind::Human,
+                )
+                .await;
+                let card = cards.iter().find_map(|(id, kind, _)| {
+                    (kind == "agent_plan")
+                        .then(|| id.strip_prefix("agent-plan-request:"))
+                        .flatten()
+                });
+                if let Some(request_id) = card {
+                    break request_id.to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the agent host must submit its plan to the owner")
     }
 
     /// A journal written by the agent host's format 1 encoder (examples/
@@ -5215,7 +8957,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -5407,7 +9151,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry.clone(),
@@ -5612,6 +9358,8 @@ pub(crate) mod tests {
             model_token_ceiling: None,
             model_budget: None,
             stop: None,
+            v2_guests: None,
+            plan_book: None,
         };
         let line = serde_json::json!({
             "id": 99,
@@ -5673,7 +9421,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -5807,7 +9557,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -5969,10 +9721,7 @@ pub(crate) mod tests {
     /// records; a later stop raises the same flag and changes nothing else.
     #[test]
     fn a_later_stop_keeps_the_first_cause() {
-        let stop = ActivationStop {
-            flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
-            cause: StdMutex::new(None),
-        };
+        let stop = ActivationStop::new(Some(std::path::PathBuf::from("/plan-wait-unit-test")));
         assert_eq!(stop.cause(), None);
         stop.request("first");
         assert!(stop.flag.requested.load(Ordering::Acquire));
@@ -6007,6 +9756,262 @@ pub(crate) mod tests {
             own.to_string()
         )));
     }
+
+    fn v2_home_bytes(kind: &str) -> Vec<u8> {
+        let source = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+        let source = match kind {
+            "trap" => source.replacen(
+                "call $new global.set $set\n      call $next)",
+                "call $new global.set $set\n      unreachable)",
+                1,
+            ),
+            "spin" => source.replacen(
+                "call $new global.set $set\n      call $next)",
+                "call $new global.set $set\n      (loop $spin br $spin) i32.const 0)",
+                1,
+            ),
+            _ => source.to_string(),
+        };
+        wat::parse_str(source).expect("v2 home guest")
+    }
+
+    /// Loads a v2 guest, registers it, and lets the watcher start it.
+    async fn start_v2_home(
+        bytes: Vec<u8>,
+        name: &str,
+        panic_start: bool,
+    ) -> (
+        Runtime,
+        Arc<ComponentProvider>,
+        CapsuleHandle,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json(name)).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let handle = component.load_admitted(bytes, manifest).await.unwrap();
+        let id = handle.id.0.clone();
+        runtime
+            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .await;
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                id: id.clone(),
+                name: name.to_string(),
+                status: CAPSULE_STARTING.to_string(),
+                capsule_type: handle.manifest.capsule_type.clone(),
+                handle: Some(handle.clone()),
+                session_id: id.clone(),
+                principal: Some("person:local:resident".into()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        if panic_start {
+            component.panic_next_v2.store(true, Ordering::Release);
+        }
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        (runtime, component, handle, temp)
+    }
+
+    async fn wait_v2_status(runtime: &Runtime, id: &str, running: bool) -> RunningCapsuleInfo {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(entry) = runtime.get_capsule(id).await {
+                    if running && entry.status == CAPSULE_RUNNING {
+                        return entry;
+                    }
+                    if entry.ended_at.is_some() {
+                        return entry;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("v2 resident did not reach its status: {id}"))
+    }
+
+    async fn assert_v2_home_cleared(
+        runtime: &Runtime,
+        component: &ComponentProvider,
+        handle: &CapsuleHandle,
+    ) {
+        assert!(
+            runtime
+                .context_left_for_test(handle.id.as_str())
+                .await
+                .is_empty(),
+            "tokens stay after the end"
+        );
+        assert!(!runtime.provider_entry_for_test(handle).await);
+        assert!(runtime.provider_principal_for_test(handle).await.is_none());
+        assert!(component
+            .read_v2_frame(Some("person:local:resident"), handle.id.as_str())
+            .await
+            .is_none());
+    }
+
+    /// A detached v2 guest stays up, answers stop, and the end clears its
+    /// tokens, frame, and events. The launch record names that stop.
+    #[tokio::test]
+    async fn a_v2_home_resident_stays_up_and_stops() {
+        let (runtime, component, handle, _temp) =
+            start_v2_home(v2_home_bytes("stay"), "stays", false).await;
+        let running = wait_v2_status(&runtime, handle.id.as_str(), true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        assert_eq!(running.session_id, handle.id.0);
+        assert!(running.cause.is_none());
+        assert!(running.ended_at.is_none());
+        assert_eq!(
+            component.status(&handle).await.unwrap(),
+            CapsuleStatus::Running
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            component.status(&handle).await.unwrap(),
+            CapsuleStatus::Running,
+            "the guest stays up"
+        );
+        let ended = runtime
+            .stop_capsule_by_id(handle.id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.status, CAPSULE_STOPPED);
+        assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+        assert!(ended.ended_at.is_some());
+        assert_eq!(ended.session_id, handle.id.0);
+        assert_v2_home_cleared(&runtime, &component, &handle).await;
+    }
+
+    /// A start task that panics, with no stop requested, is the guest's failure.
+    #[tokio::test]
+    async fn a_panic_in_the_v2_start_task_is_recorded_failed() {
+        let (runtime, _component, handle, _temp) =
+            start_v2_home(v2_home_bytes("stay"), "panics", true).await;
+        let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+        assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
+        let cause = ended.cause.unwrap_or_default();
+        assert!(cause.contains("ended without answering"), "{cause}");
+        assert!(!cause.contains(STOPPED_DURING_START), "{cause}");
+    }
+
+    /// A stop while start is still in the publish gap is recorded stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_in_the_v2_publish_gap_is_recorded_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("gap")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let handle = component
+            .load_admitted(v2_home_bytes("stay"), manifest)
+            .await
+            .unwrap();
+        let hold = component.testing_hold_publish(&handle.id).await;
+        let id = handle.id.0.clone();
+        runtime
+            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .await;
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                id: id.clone(),
+                name: "gap".into(),
+                status: CAPSULE_STARTING.to_string(),
+                capsule_type: handle.manifest.capsule_type.clone(),
+                handle: Some(handle.clone()),
+                session_id: id.clone(),
+                principal: Some("person:local:resident".into()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component.clone(), held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), hold.0.notified())
+            .await
+            .expect("start did not reach the publish gap");
+        let stopping = tokio::spawn(async move { runtime.stop_capsule_by_id(&id).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if component.status(&handle).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stop did not take the guest out of the publish gap");
+        hold.1.notify_one();
+        let ended = stopping
+            .await
+            .expect("stop task")
+            .expect("stop")
+            .expect("entry");
+        assert_eq!(ended.status, CAPSULE_STOPPED);
+        assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+    }
+
+    /// A trap finishes the resident and clears its tokens, frame, and provider entry.
+    #[tokio::test]
+    async fn a_v2_home_resident_trap_end_clears_it() {
+        let (runtime, component, handle, _temp) =
+            start_v2_home(v2_home_bytes("trap"), "traps", false).await;
+        let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+        assert_eq!(ended.status, CAPSULE_FAILED);
+        let cause = ended.cause.unwrap();
+        assert!(cause.contains("unreachable"), "{cause}");
+        assert_eq!(ended.session_id, handle.id.0);
+        assert_v2_home_cleared(&runtime, &component, &handle).await;
+    }
+
+    /// Dropping the runtime that watches the guest is a server shutdown. The
+    /// owed end still runs, and it clears the same state.
+    #[test]
+    fn a_v2_home_resident_shutdown_ends_and_clears() {
+        let local = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (runtime, component, handle, _temp) = local.block_on(async {
+            let started = start_v2_home(v2_home_bytes("stay"), "shutdown", false).await;
+            let running = wait_v2_status(&started.0, started.2.id.as_str(), true).await;
+            assert_eq!(running.status, CAPSULE_RUNNING);
+            started
+        });
+        drop(local);
+        let poll = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        poll.block_on(async {
+            let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+            assert_eq!(ended.status, CAPSULE_FAILED);
+            assert_eq!(ended.cause.as_deref(), Some(CAUSE_TASK_LOST));
+            assert_v2_home_cleared(&runtime, &component, &handle).await;
+        });
+    }
+
     #[cfg(unix)]
     /// A3-R S3 fix 1. A guard dropped with its end owed hands the end to a
     /// task, and the runtime shuts down before it runs that task, as a
@@ -6097,7 +10102,9 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
 
-                drop(ActivationContextHeld::new(&runtime, &handle, component));
+                drop(ActivationContextHeld::new(
+                    &runtime, &handle, component, None,
+                ));
                 (
                     runtime,
                     audit_log,
@@ -6163,5 +10170,750 @@ pub(crate) mod tests {
                 "{stops:?}"
             );
         });
+    }
+
+    /// A v1 bridge future runs on the `spawn_blocking` thread that called it.
+    /// That thread has a runtime handle entered, so a choice made by
+    /// `Handle::try_current` would add a thread for the call.
+    ///
+    /// The thread count is for the whole process, and other tests start
+    /// threads at any time. So the measurement runs in a fresh process of
+    /// this test binary with only this test selected: every thread there
+    /// belongs to this test, and any thread the bridge starts is counted.
+    #[test]
+    fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+        const CHILD: &str = "ELASTOS_TEST_V1_BRIDGE_THREAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let qualified = concat!(
+                module_path!(),
+                "::v1_bridge_on_a_blocking_thread_adds_no_thread"
+            );
+            let name = qualified.split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--color", "never"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "the measuring process failed or did not run the test\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(v1_bridge_on_a_blocking_thread_measured());
+    }
+
+    async fn v1_bridge_on_a_blocking_thread_measured() {
+        let handle = tokio::runtime::Handle::current();
+        let joined = tokio::task::spawn_blocking(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_ok(),
+                "a spawn_blocking worker has a runtime handle entered"
+            );
+            let caller = std::thread::current().id();
+            let before = super::live_thread_count();
+            let (ran_on, during) = Runtime::block_on_component_bridge(
+                &handle,
+                elastos_compute::providers::ComponentBridgeLeg::Caller,
+                async move {
+                    tokio::task::yield_now().await;
+                    (std::thread::current().id(), super::live_thread_count())
+                },
+            );
+            assert_eq!(
+                during, before,
+                "a v1 bridge on a blocking thread adds no thread"
+            );
+            assert_eq!(ran_on, caller, "a v1 bridge future stays on the caller");
+        })
+        .await;
+        assert!(
+            joined.is_ok(),
+            "the blocking bridge call panicked: {joined:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn start_unsigned_quiet(runtime: &Runtime, dir: &std::path::Path) -> String {
+        runtime
+            .configure_capsule_admission(dir, &[], true)
+            .await
+            .unwrap();
+        let folder = dir.join("quiet");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("capsule.json"),
+            component_manifest_json("quiet"),
+        )
+        .unwrap();
+        std::fs::write(folder.join("app.component.wasm"), quiet_component()).unwrap();
+        let (handle, _) = runtime
+            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .await
+            .expect("the quiet guest starts");
+        handle.id.0
+    }
+
+    #[cfg(unix)]
+    async fn wait_capsule_cause(runtime: &Runtime, id: &str) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                if let Some(cause) = runtime.get_capsule(id).await.and_then(|info| info.cause) {
+                    return cause;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the guest did not record an end")
+    }
+
+    /// The guest has already returned. A stop dropped inside the provider stop
+    /// leaves no cause, so the watcher records the natural end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_dropped_in_the_provider_records_a_natural_end() {
+        let (runtime, dir) = component_runtime().await;
+        let runtime = Arc::new(runtime);
+        let pause = runtime.arm_watch_pause_for_test("outcome");
+        let id = start_unsigned_quiet(&runtime, dir.path()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), pause.entered.notified())
+            .await
+            .expect("the watcher did not reach the outcome");
+        let hold = runtime.arm_provider_stop_hold(&id);
+        let stopping = Arc::clone(&runtime);
+        let stop_id = id.clone();
+        let task =
+            tokio::spawn(async move { stopping.stop_capsule_with_reason(&stop_id, "owner").await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the stop did not reach the provider");
+        assert!(runtime.requested_stop_for_test(&id).is_none());
+        task.abort();
+        let _ = task.await;
+        assert!(
+            runtime.requested_stop_for_test(&id).is_none(),
+            "the dropped stop left a cause"
+        );
+        pause.release.notify_one();
+        assert_eq!(wait_capsule_cause(&runtime, &id).await, CAUSE_COMPLETED);
+    }
+
+    /// A stop that fails while the watcher has not started the guest does not
+    /// become the guest's end. The guest still records a natural return.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_stop_during_start_does_not_end_the_run() {
+        let (runtime, dir) = component_runtime().await;
+        let runtime = Arc::new(runtime);
+        let pause = runtime.arm_watch_pause_for_test("sees-stop");
+        let id = start_unsigned_quiet(&runtime, dir.path()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), pause.entered.notified())
+            .await
+            .expect("the watcher did not reach the start");
+        let hold = runtime.arm_provider_stop_hold(&id);
+        runtime.arm_failing_capsule_stop(&id);
+        let stopping = Arc::clone(&runtime);
+        let stop_id = id.clone();
+        let task =
+            tokio::spawn(async move { stopping.stop_capsule_with_reason(&stop_id, "owner").await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the stop did not reach the provider");
+        assert!(runtime.requested_stop_for_test(&id).is_none());
+        pause.release.notify_one();
+        assert_eq!(wait_capsule_cause(&runtime, &id).await, CAUSE_COMPLETED);
+        hold.release_one();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the stop did not return")
+            .expect("the stop task");
+        assert!(
+            stopped.is_err(),
+            "the failed stop ended the run: {stopped:?}"
+        );
+        let info = runtime.get_capsule(&id).await.expect("the ended row");
+        assert_eq!(info.cause.as_deref(), Some(CAUSE_COMPLETED));
+    }
+
+    /// A component whose `run` loops until a stop interrupts it.
+    #[cfg(unix)]
+    fn spin_component() -> Vec<u8> {
+        wat::parse_str(
+            r#"(component
+              (import "elastos:bus/types@1.0.0" (instance $types
+                (type $error (variant
+                  (case "denied" string) (case "not-found" string) (case "invalid" string)
+                  (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+                (export "bus-error" (type (eq $error)))))
+              (alias export $types "bus-error" (type $bus-error))
+              (core module $m
+                (memory (export "memory") 1)
+                (func $spin (loop $again (br $again)))
+                (func (export "run") (result i32) (call $spin) (i32.const 0)))
+              (core instance $i (instantiate $m))
+              (func $run (result (result (error $bus-error)))
+                (canon lift (core func $i "run") (memory $i "memory")))
+              (instance $lifecycle (export "run" (func $run)))
+              (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
+        )
+        .expect("component text")
+    }
+
+    #[cfg(unix)]
+    async fn start_guest(
+        runtime: &Runtime,
+        dir: &std::path::Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> String {
+        runtime
+            .configure_capsule_admission(dir, &[], true)
+            .await
+            .unwrap();
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("capsule.json"), component_manifest_json(name)).unwrap();
+        std::fs::write(folder.join("app.component.wasm"), bytes).unwrap();
+        let (handle, _) = runtime
+            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .await
+            .expect("the guest starts");
+        handle.id.0
+    }
+
+    #[cfg(unix)]
+    async fn component_entry_is_loaded(runtime: &Runtime, id: &str) -> bool {
+        let provider = runtime
+            .component_provider
+            .as_ref()
+            .expect("component provider");
+        let manifest = serde_json::from_str(&component_manifest_json("guest")).unwrap();
+        provider
+            .status(&CapsuleHandle {
+                id: CapsuleId(id.to_string()),
+                manifest,
+                args: Vec::new(),
+            })
+            .await
+            .is_ok()
+    }
+
+    #[cfg(unix)]
+    enum StopGuest {
+        Loading,
+        V1,
+        V2,
+    }
+
+    /// Starts the guest, stops it as the owner, and parks the stop at the
+    /// await that used to sit between the provider's `Ok` and the commit.
+    /// The returned watch hold is the one the caller releases so the watcher
+    /// can record the end: `sees-stop` for a loading guest, `outcome` for a
+    /// running one.
+    #[cfg(unix)]
+    async fn owner_stop_at_the_old_await(
+        kind: StopGuest,
+    ) -> (
+        Arc<Runtime>,
+        tempfile::TempDir,
+        String,
+        &'static str,
+        CommittedStopPause,
+        tokio::task::JoinHandle<Result<Option<RunningCapsuleInfo>>>,
+        WatchHold,
+    ) {
+        let (runtime, dir) = component_runtime().await;
+        let runtime = Arc::new(runtime);
+        let (agent, bytes, name) = match kind {
+            StopGuest::Loading => ("agent:r8-loading", quiet_component(), "quiet"),
+            StopGuest::V1 => ("agent:r8-v1", spin_component(), "spin"),
+            StopGuest::V2 => ("agent:r8-v2", spin_component(), "spin"),
+        };
+        let early = runtime.arm_watch_pause_for_test("sees-stop");
+        let outcome = if matches!(kind, StopGuest::Loading) {
+            None
+        } else {
+            Some(runtime.arm_watch_pause_for_test("outcome"))
+        };
+        let id = start_guest(&runtime, dir.path(), name, &bytes).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), early.entered.notified())
+            .await
+            .expect("the watcher did not reach the start");
+        if let Some(outcome) = outcome {
+            assert!(
+                runtime
+                    .component_provider
+                    .as_ref()
+                    .expect("component provider")
+                    .prepare_stop_target_for_test(&CapsuleId(id.clone()), false)
+                    .await,
+                "the loading entry was already gone"
+            );
+            drop(early);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                outcome.entered.notified(),
+            )
+            .await
+            .expect("the watcher did not reach the outcome");
+            if matches!(kind, StopGuest::V2) {
+                assert!(
+                    runtime
+                        .component_provider
+                        .as_ref()
+                        .expect("component provider")
+                        .prepare_stop_target_for_test(&CapsuleId(id.clone()), true)
+                        .await,
+                    "the running entry was already gone"
+                );
+            }
+            stop_parked(runtime, dir, id, agent, outcome).await
+        } else {
+            stop_parked(runtime, dir, id, agent, early).await
+        }
+    }
+
+    #[cfg(unix)]
+    async fn stop_parked(
+        runtime: Arc<Runtime>,
+        dir: tempfile::TempDir,
+        id: String,
+        agent: &'static str,
+        watch: WatchHold,
+    ) -> (
+        Arc<Runtime>,
+        tempfile::TempDir,
+        String,
+        &'static str,
+        CommittedStopPause,
+        tokio::task::JoinHandle<Result<Option<RunningCapsuleInfo>>>,
+        WatchHold,
+    ) {
+        runtime
+            .insert_agent_session_for_test(AgentSessionRecord {
+                agent_id: agent.to_string(),
+                owner: "person:owner".to_string(),
+                host_cid: "cid".to_string(),
+                launch_id: format!("launch:{id}"),
+                session_id: id.clone(),
+            })
+            .await;
+        let gate = runtime.arm_committed_stop_gate(&id);
+        let stopping = Arc::clone(&runtime);
+        let stop_id = id.clone();
+        let task =
+            tokio::spawn(async move { stopping.stop_capsule_with_reason(&stop_id, "owner").await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), gate.entered())
+            .await
+            .expect("the stop did not reach the old await");
+        assert_eq!(
+            runtime.requested_stop_for_test(&id).as_deref(),
+            Some("stopped: owner"),
+            "the cause was not committed before the old await"
+        );
+        assert!(
+            runtime.stop_requested_for_test(agent),
+            "the mark was not set before the old await"
+        );
+        (runtime, dir, id, agent, gate, task, watch)
+    }
+
+    #[cfg(unix)]
+    async fn release_and_read_owner_stop(
+        runtime: &Runtime,
+        id: &str,
+        watch: WatchHold,
+        gate: CommittedStopPause,
+    ) -> RunningCapsuleInfo {
+        watch.release.notify_one();
+        gate.release();
+        let info = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Some(info) = runtime.get_capsule(id).await {
+                    if info.ended_at.is_some() {
+                        return info;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the guest did not record an end");
+        assert_eq!(info.status, CAPSULE_STOPPED, "{info:?}");
+        assert_eq!(info.cause.as_deref(), Some("stopped: owner"), "{info:?}");
+        info
+    }
+
+    /// A loading guest the owner stops is recorded `stopped: owner`, even
+    /// while the stop is parked at the old await.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_loading_guest_the_owner_stops_is_recorded_stopped_owner() {
+        let (runtime, _dir, id, _agent, gate, task, watch) =
+            owner_stop_at_the_old_await(StopGuest::Loading).await;
+        assert!(
+            !component_entry_is_loaded(&runtime, &id).await,
+            "stop left the loading entry"
+        );
+        release_and_read_owner_stop(&runtime, &id, watch, gate).await;
+        task.await.expect("the stop task").expect("the stop");
+    }
+
+    /// A running v1 guest the owner stops is recorded `stopped: owner`.
+    /// The provider leaves the entry for the worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_v1_guest_the_owner_stops_is_recorded_stopped_owner() {
+        let (runtime, _dir, id, _agent, gate, task, watch) =
+            owner_stop_at_the_old_await(StopGuest::V1).await;
+        assert!(
+            component_entry_is_loaded(&runtime, &id).await,
+            "the v1 stop removed the running entry"
+        );
+        release_and_read_owner_stop(&runtime, &id, watch, gate).await;
+        task.await.expect("the stop task").expect("the stop");
+    }
+
+    /// A running v2 guest the owner stops is recorded `stopped: owner`.
+    /// The provider removes that entry before the old await.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_v2_guest_the_owner_stops_is_recorded_stopped_owner() {
+        let (runtime, _dir, id, _agent, gate, task, watch) =
+            owner_stop_at_the_old_await(StopGuest::V2).await;
+        assert!(
+            !component_entry_is_loaded(&runtime, &id).await,
+            "the v2 stop left the running entry"
+        );
+        release_and_read_owner_stop(&runtime, &id, watch, gate).await;
+        task.await.expect("the stop task").expect("the stop");
+    }
+
+    /// A caller dropped at the old await has already committed. The guest
+    /// ends and the mark stays set.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_dropped_at_the_old_await_ends_the_guest_and_keeps_the_mark() {
+        let (runtime, _dir, id, agent, gate, task, watch) =
+            owner_stop_at_the_old_await(StopGuest::Loading).await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            runtime.stop_requested_for_test(agent),
+            "the dropped caller cleared the mark"
+        );
+        assert_eq!(
+            runtime.requested_stop_for_test(&id).as_deref(),
+            Some("stopped: owner"),
+            "the dropped caller withdrew the cause"
+        );
+        release_and_read_owner_stop(&runtime, &id, watch, gate).await;
+        assert!(
+            runtime.stop_requested_for_test(agent),
+            "the ended guest cleared the mark"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn start_named(runtime: &Runtime, dir: &Path, name: &str, bytes: &[u8]) -> String {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("capsule.json"), component_manifest_json(name)).unwrap();
+        std::fs::write(folder.join("app.component.wasm"), bytes).unwrap();
+        runtime
+            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .await
+            .expect("the guest starts")
+            .0
+            .id
+            .0
+    }
+
+    #[cfg(unix)]
+    async fn wait_running(runtime: &Runtime, id: &str) {
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Some(info) = runtime.get_capsule(id).await {
+                    if info.status == CAPSULE_RUNNING {
+                        return None;
+                    }
+                    if info.ended_at.is_some() {
+                        return Some(format!(
+                            "{} {}",
+                            info.status,
+                            info.cause.unwrap_or_default()
+                        ));
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not reach running"));
+        if let Some(ended) = ended {
+            panic!("{id} ended before it stayed running: {ended}");
+        }
+    }
+
+    /// The spin's default fuel is gone before a busy runtime can publish
+    /// `running` and record the owner stop. Hold each watcher before
+    /// `start_resident` copies that fuel, give it the stop-target budget,
+    /// then wait until the row is actually `running`.
+    #[cfg(unix)]
+    async fn start_spins_running(
+        runtime: &Arc<Runtime>,
+        folder: &Path,
+        bytes: &Arc<Vec<u8>>,
+        names: &[String],
+    ) -> Vec<String> {
+        let mut holds = Vec::new();
+        for _ in names {
+            holds.push(runtime.arm_watch_pause_for_test("sees-stop"));
+        }
+        let mut starts = Vec::new();
+        for name in names {
+            let runtime = Arc::clone(runtime);
+            let bytes = Arc::clone(bytes);
+            let folder = folder.to_path_buf();
+            let name = name.clone();
+            starts.push(tokio::spawn(async move {
+                start_named(&runtime, &folder, &name, &bytes).await
+            }));
+        }
+        let mut ids = Vec::new();
+        for start in starts {
+            ids.push(start.await.expect("the spin start task"));
+        }
+        for hold in &holds {
+            tokio::time::timeout(std::time::Duration::from_secs(30), hold.entered.notified())
+                .await
+                .expect("the watcher did not reach the start");
+        }
+        let provider = runtime
+            .component_provider
+            .as_ref()
+            .expect("component provider");
+        for id in &ids {
+            assert!(
+                provider
+                    .prepare_stop_target_for_test(&CapsuleId(id.clone()), false)
+                    .await,
+                "{id} was gone before its fuel was set"
+            );
+        }
+        for hold in &holds {
+            hold.release.notify_one();
+        }
+        for id in &ids {
+            wait_running(runtime, id).await;
+        }
+        ids
+    }
+
+    /// The watcher has entered the open-stop wait, and the row has no cause yet.
+    #[cfg(unix)]
+    async fn noted_while_the_stop_is_open(runtime: &Runtime, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if super::stop_ticket_wait_noted(id) {
+                    let cause = runtime.get_capsule(id).await.and_then(|info| info.cause);
+                    assert!(
+                        cause.is_none(),
+                        "{id} classified before the stop committed: {cause:?}"
+                    );
+                    return;
+                }
+                if let Some(cause) = runtime.get_capsule(id).await.and_then(|info| info.cause) {
+                    panic!("{id} classified before the stop committed: {cause}");
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not wait for its open stop"));
+    }
+
+    #[cfg(unix)]
+    async fn cause_is_owner_stop(runtime: &Runtime, id: &str) {
+        let cause = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(info) = runtime.get_capsule(id).await {
+                    if info.ended_at.is_some() {
+                        return info.cause.unwrap_or_default();
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not record an end"));
+        assert_eq!(cause, "stopped: owner", "{id}");
+    }
+
+    /// 4 starts overlap, 4 stops overlap, and each stop races its own watcher.
+    /// The watcher is not paused after the outcome. Every end is
+    /// `stopped: owner`. A ticket dropped before commit releases the wait.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overlapping_owner_stops_record_stopped_owner() {
+        const STOPS: usize = 200;
+        const WAVE: usize = 4;
+        let (runtime, dir) = component_runtime().await;
+        let runtime = Arc::new(runtime);
+        runtime
+            .configure_capsule_admission(dir.path(), &[], true)
+            .await
+            .unwrap();
+        let quiet = Arc::new(quiet_component());
+        let spin = Arc::new(spin_component());
+        let folder = dir.path().to_path_buf();
+
+        for wave in 0..(STOPS / WAVE) {
+            let mut holds = Vec::new();
+            for _ in 0..WAVE {
+                holds.push(runtime.arm_watch_pause_for_test("sees-stop"));
+            }
+            let mut starts = Vec::new();
+            for slot in 0..WAVE {
+                let runtime = Arc::clone(&runtime);
+                let bytes = Arc::clone(&quiet);
+                let folder = folder.clone();
+                let name = format!("load-{wave}-{slot}");
+                starts.push(tokio::spawn(async move {
+                    start_named(&runtime, &folder, &name, &bytes).await
+                }));
+            }
+            let mut ids = Vec::new();
+            for start in starts {
+                ids.push(start.await.expect("the loading start task"));
+            }
+            for hold in &holds {
+                tokio::time::timeout(std::time::Duration::from_secs(30), hold.entered.notified())
+                    .await
+                    .expect("the watcher did not reach the start");
+            }
+            let mut gates = Vec::new();
+            let mut stops = Vec::new();
+            for id in &ids {
+                gates.push(runtime.arm_pre_commit_stop_gate(id));
+                let stopping = Arc::clone(&runtime);
+                let stop_id = id.clone();
+                stops.push(tokio::spawn(async move {
+                    stopping.stop_capsule_with_reason(&stop_id, "owner").await
+                }));
+            }
+            for gate in &gates {
+                tokio::time::timeout(std::time::Duration::from_secs(15), gate.entered())
+                    .await
+                    .expect("the loading stop did not pass the provider");
+            }
+            for hold in &holds {
+                hold.release.notify_one();
+            }
+            for id in &ids {
+                noted_while_the_stop_is_open(&runtime, id).await;
+            }
+            for gate in &gates {
+                gate.release();
+            }
+            for (id, stop) in ids.iter().zip(stops) {
+                cause_is_owner_stop(&runtime, id).await;
+                stop.await
+                    .expect("the loading stop task")
+                    .expect("the stop");
+            }
+        }
+
+        for wave in 0..(STOPS / WAVE) {
+            let names: Vec<String> = (0..WAVE).map(|slot| format!("run-{wave}-{slot}")).collect();
+            let ids = start_spins_running(&runtime, &folder, &spin, &names).await;
+            let mut tasks = Vec::new();
+            for id in ids {
+                let runtime = Arc::clone(&runtime);
+                tasks.push(tokio::spawn(async move {
+                    let gate = runtime.arm_pre_commit_stop_gate(&id);
+                    let stopping = Arc::clone(&runtime);
+                    let stop_id = id.clone();
+                    let stop = tokio::spawn(async move {
+                        stopping.stop_capsule_with_reason(&stop_id, "owner").await
+                    });
+                    tokio::time::timeout(std::time::Duration::from_secs(15), gate.entered())
+                        .await
+                        .expect("the running stop did not pass the provider");
+                    noted_while_the_stop_is_open(&runtime, &id).await;
+                    gate.release();
+                    cause_is_owner_stop(&runtime, &id).await;
+                    stop.await
+                        .expect("the running stop task")
+                        .expect("the stop");
+                }));
+            }
+            for task in tasks {
+                task.await.expect("a running stop overlapped");
+            }
+        }
+
+        let id = start_spins_running(&runtime, &folder, &spin, &[String::from("drop-ticket")])
+            .await
+            .into_iter()
+            .next()
+            .expect("the drop guest");
+        let gate = runtime.arm_pre_commit_stop_gate(&id);
+        let stopping = Arc::clone(&runtime);
+        let stop_id = id.clone();
+        let task =
+            tokio::spawn(async move { stopping.stop_capsule_with_reason(&stop_id, "owner").await });
+        tokio::time::timeout(std::time::Duration::from_secs(15), gate.entered())
+            .await
+            .expect("the dropped stop did not pass the provider");
+        noted_while_the_stop_is_open(&runtime, &id).await;
+        task.abort();
+        let _ = task.await;
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(waited) = super::stop_ticket_wait_done(&id) {
+                    return waited;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped ticket did not release the wait");
+        assert!(
+            waited < std::time::Duration::from_millis(1800),
+            "the dropped ticket left the watcher on the 2s bound: {waited:?}"
+        );
+        let cause = cause_after_drop(&runtime, &id).await;
+        assert_ne!(
+            cause, "stopped: owner",
+            "{id} recorded a stop that did not commit"
+        );
+        assert_eq!(cause, "stopped by request", "{id} {cause}");
+        drop(gate);
+    }
+
+    #[cfg(unix)]
+    async fn cause_after_drop(runtime: &Runtime, id: &str) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(info) = runtime.get_capsule(id).await {
+                    if let Some(cause) = info.cause {
+                        return cause;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} did not record an end after the drop"))
     }
 }

@@ -14,6 +14,7 @@ use elastos_identity::{AuthenticationResponse, CredentialDescriptor, RequestOpti
 use elastos_runtime::auth::{PasskeyWebAuthnBinding, ProofBinding, RuntimeAuditEventV1};
 
 use super::*;
+use anyhow::Context as _;
 
 const PASSKEY_STEP_UP_SCHEMA: &str = "elastos.auth.passkey-step-up/v1";
 const PASSKEY_STEP_UP_DOMAIN: &str = "elastos.auth.passkey-step-up.v1";
@@ -33,7 +34,7 @@ const PASSKEY_STEP_UP_CEREMONY_TTL_SECS: u64 = 120;
 const PASSKEY_STEP_UP_PENDING_CAPACITY: usize = 64;
 const PASSKEY_STEP_UP_CONSUMED_CAPACITY: usize = 1024;
 const PASSKEY_STEP_UP_MAX_OPERATION_BYTES: usize = 128;
-const PASSKEY_STEP_UP_MAX_REQUEST_BYTES: usize = 64 * 1024;
+const PASSKEY_STEP_UP_MAX_REQUEST_BYTES: usize = crate::provider_install::MAX_REQUEST_BYTES;
 const PASSKEY_STEP_UP_MAX_TOKEN_BYTES: usize = 32 * 1024;
 const PASSKEY_STEP_UP_STAGING_PREFIX: &str = ".passkey-step-up-stage-";
 const PASSKEY_STEP_UP_STAGING_SUFFIX: &str = ".tmp";
@@ -201,6 +202,7 @@ pub(super) async fn passkey_step_up_cancel(
     }
 }
 
+#[rustfmt::skip]
 async fn passkey_step_up_begin_inner(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -226,6 +228,12 @@ async fn passkey_step_up_begin_inner(
             input.request == stored,
             "Browser internet request has changed; review the current request"
         );
+        stored
+    } else if operation == crate::provider_install::APPROVE {
+        super::gateway_inbox::provider_install_owner(&state.data_dir, &launch)?;
+        let cid = input.request["bundle_cid"].as_str().context("provider install request is not pending")?;
+        let stored = crate::provider_install::pending_step_up_request(&state.data_dir, cid)?;
+        anyhow::ensure!(input.request == stored, "passkey step-up install request changed");
         stored
     } else {
         input.request
@@ -480,7 +488,7 @@ fn step_up_validation_now(_data_dir: &Path) -> u64 {
     now_ts() + offset
 }
 
-fn consume_passkey_step_up_for_effect(
+pub(in crate::api) fn consume_passkey_step_up_for_effect(
     data_dir: &Path,
     token: &str,
     launch: &RequiredHomeLaunchToken,
@@ -714,6 +722,15 @@ fn issue_step_up_token(
     issued_at: u64,
 ) -> anyhow::Result<IssuedPasskeyStepUp> {
     let step_up_id = format!("step-up:{}", gateway_home_token::uuid_like_token());
+    let ttl = PASSKEY_STEP_UP_TTL_SECS;
+    let grant_exp = gateway_home_token::grant_bound_expiry(
+        data_dir,
+        &pending.principal_id,
+        &pending.session_id,
+        Some(&pending.proof_binding_id),
+        &pending.grant_id,
+        pending.launch_context.authority_actor.as_str(),
+    )?;
     let payload = PasskeyStepUpPayload {
         schema: PASSKEY_STEP_UP_SCHEMA.to_string(),
         step_up_id: step_up_id.clone(),
@@ -726,15 +743,7 @@ fn issue_step_up_token(
         operation: pending.operation.clone(),
         request_sha256: pending.request_sha256.clone(),
         iat: issued_at,
-        exp: gateway_home_token::grant_bound_expiry(
-            data_dir,
-            &pending.principal_id,
-            &pending.session_id,
-            Some(&pending.proof_binding_id),
-            &pending.grant_id,
-            issued_at,
-            PASSKEY_STEP_UP_TTL_SECS,
-        )?,
+        exp: issued_at.saturating_add(ttl).min(grant_exp),
         non_delegatable: true,
     };
     payload.validate(issued_at, PASSKEY_STEP_UP_TTL_SECS)?;
@@ -1554,6 +1563,62 @@ mod tests {
             context,
             credential_id,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_install_step_up_begin_uses_the_server_pending_request() {
+        let fixture = fixture();
+        let request = crate::provider_install::InstallRequest {
+            bundle_cid: "provider-test-cid".into(),
+            publisher_did: "did:key:publisher".into(),
+            scheme: "example".into(),
+            operations: vec!["get".into()],
+            asks: vec![],
+            rights: vec![],
+        };
+        let canonical = serde_json::to_value(&request).unwrap();
+        crate::provider_install::plant_pending_install_for_test(fixture.data_dir.path(), request);
+        let begin = |request| PasskeyStepUpBeginRequest {
+            schema: PASSKEY_STEP_UP_BEGIN_REQUEST_SCHEMA.into(),
+            app_token: fixture.app_token.clone(),
+            operation: crate::provider_install::APPROVE.into(),
+            request,
+        };
+        let mut tampered = canonical.clone();
+        tampered["scheme"] = "substitution".into();
+        let error =
+            passkey_step_up_begin_inner(&fixture.state, &fixture.host_headers, begin(tampered))
+                .await
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("install request changed"),
+            "{error}"
+        );
+        let started = passkey_step_up_begin_inner(
+            &fixture.state,
+            &fixture.host_headers,
+            begin(canonical.clone()),
+        )
+        .await
+        .unwrap();
+        // The ceremony's persisted digest is the canonical admitted request.
+        let pending: PendingPasskeyStepUp = serde_json::from_slice(
+            &std::fs::read(pending_path(fixture.data_dir.path(), &started.ceremony_id).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            pending.request_sha256,
+            canonical_request_sha256(&canonical).unwrap()
+        );
+        let mut missing = canonical;
+        missing["bundle_cid"] = "absent".into();
+        let error =
+            passkey_step_up_begin_inner(&fixture.state, &fixture.host_headers, begin(missing))
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("is not pending"), "{error}");
     }
 
     fn begin_request(fixture: &StepUpFixture) -> PasskeyStepUpBeginRequest {

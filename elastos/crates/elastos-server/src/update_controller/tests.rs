@@ -1274,18 +1274,21 @@ fn browser_home_refuses_a_port_another_program_holds_on_either_loopback() {
         )
     };
 
-    let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = v4.local_addr().unwrap().port();
-    let error = refuse_browser_home_port_in_use(data.path(), port).unwrap_err();
-    assert_eq!(error.to_string(), expected(port));
-    drop(v4);
-    refuse_browser_home_port_in_use(data.path(), port).unwrap();
-
-    // `localhost` would still bind 127.0.0.1 here while browsers reach the other program.
-    if let Ok(v6) = std::net::TcpListener::bind("[::1]:0") {
-        let port = v6.local_addr().unwrap().port();
+    let check = |listener: std::net::TcpListener| {
+        // Keep the port owned until its refusal is checked.
+        let address = listener.local_addr().unwrap();
+        let port = address.port();
         let error = refuse_browser_home_port_in_use(data.path(), port).unwrap_err();
-        assert_eq!(error.to_string(), expected(port));
+        assert_eq!(error.to_string(), expected(port), "held {address}");
+        drop(listener);
+        // Port 0 lets the real bind probe choose and hold a free port itself.
+        // Reusing the released number would race another test's listener.
+        refuse_browser_home_port_in_use(data.path(), 0)
+            .expect("Home accepts a free port after the other program releases its listener");
+    };
+    check(std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    if let Ok(listener) = std::net::TcpListener::bind("[::1]:0") {
+        check(listener);
     }
 }
 
@@ -5863,4 +5866,153 @@ async fn first_home_start_notes_progress_while_it_waits() {
     let mut quick = Vec::new();
     note_while_starting(async {}, |seconds| quick.push(seconds)).await;
     assert!(quick.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn a_copied_or_damaged_receipt_is_not_an_update_and_the_check_does_not_hash() {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    let runtime = fixture.controller();
+    fs::remove_file(&runtime).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    assert!(
+        !update_can_roll_back(&fixture.data),
+        "a receipt whose controller file cannot be hashed trapped local apps"
+    );
+    fs::write(fixture.directory.join(ACTIVE_REQUEST), b"{}").unwrap();
+    assert!(
+        !update_can_roll_back(&fixture.data),
+        "an orphaned request trapped local apps"
+    );
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(fixture.directory.join("controller.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(
+        update_can_roll_back(&fixture.data),
+        "a held lease was not an update"
+    );
+    drop(lock);
+    assert!(!update_can_roll_back(&fixture.data));
+    fs::write(
+        fixture
+            .binary
+            .parent()
+            .unwrap()
+            .join(".elastos.update-journal.json"),
+        b"{}",
+    )
+    .unwrap();
+    assert!(update_can_roll_back(&fixture.data), "a journal was missed");
+    let copy_root = tempfile::tempdir().unwrap();
+    let copy = fs::canonicalize(copy_root.path()).unwrap();
+    fs::create_dir(copy.join(DIRECTORY)).unwrap();
+    let copied = copy.join(DIRECTORY).join(RECEIPT);
+    fs::copy(fixture.directory.join(RECEIPT), &copied).unwrap();
+    fs::set_permissions(&copied, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        !update_can_roll_back(&copy),
+        "a copied receipt trapped local apps"
+    );
+    let src = include_str!("../update_controller.rs");
+    let start = src.find("pub fn update_can_roll_back").unwrap();
+    let end = src.find("pub(crate) fn installed_writer_binary").unwrap();
+    let body = &src[start..end];
+    assert!(!body.contains("controller_file_digest"), "{body}");
+    assert!(!body.contains("validate_retained_receipt"), "{body}");
+    assert!(!body.contains("installed_writer_binary"), "{body}");
+}
+
+#[test]
+fn file_move_claim_refuses_a_hard_linked_lock_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let identity = data.join("identity");
+    fs::create_dir(&identity).unwrap();
+    let lock = identity.join(FILE_MOVE_LOCK);
+    fs::write(&lock, b"lock").unwrap();
+    fs::hard_link(&lock, identity.join("alias.lock")).unwrap();
+    match try_claim_file_move(&data) {
+        Err(err) => assert!(
+            err.to_string()
+                .contains("localhost file-move lock is linked from another path"),
+            "{err}"
+        ),
+        Ok(_) => panic!("a hard-linked file-move lock was claimed"),
+    }
+}
+
+/// `Controller::serve` leaves `request.json` in place while the file-move claim
+/// is held, and renames it once that claim is released.
+#[tokio::test]
+async fn serve_does_not_rename_request_json_while_the_file_move_claim_is_held() {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    let (_, request, _) = choice_fixture();
+    write_private(&fixture.directory.join(REQUEST), &request).unwrap();
+    let claim = try_claim_file_move(&fixture.data)
+        .unwrap()
+        .expect("this test holds the file-move claim");
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    let mut controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: Some(child::OwnedChild::spawn(&mut command).unwrap()),
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: "b".repeat(32),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        test_readiness: None,
+    };
+    let request_path = fixture.directory.join(REQUEST);
+    let active_path = fixture.directory.join(ACTIVE_REQUEST);
+    struct AbortServe(tokio::task::JoinHandle<Result<()>>);
+    impl Drop for AbortServe {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut serve = AbortServe(tokio::spawn(async move { controller.serve().await }));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline {
+        assert!(
+            request_path.is_file(),
+            "request.json was renamed while the file-move claim was held"
+        );
+        assert!(
+            !active_path.exists(),
+            "active-request.json appeared while the file-move claim was held"
+        );
+        assert!(
+            !serve.0.is_finished(),
+            "serve stopped while the file-move claim was held"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    drop(claim);
+    let joined = tokio::time::timeout(Duration::from_secs(3), &mut serve.0).await;
+    assert!(
+        joined.is_ok(),
+        "serve did not finish after the file-move claim was released"
+    );
+    assert!(
+        !request_path.exists(),
+        "request.json remained after the file-move claim was released"
+    );
+    assert!(
+        active_path.is_file(),
+        "active-request.json was missing after the file-move claim was released"
+    );
+    let active: UpdateRequest = read_private_json(&active_path).unwrap();
+    assert_eq!(active.id, request.id);
 }

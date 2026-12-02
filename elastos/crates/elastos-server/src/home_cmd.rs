@@ -2017,7 +2017,7 @@ async fn dispatch_capsule_action(
     if !catalog_capsule_has_cli_projection(capsule) {
         anyhow::bail!("Capsule {} is not a Home CLI launch action.", capsule_name);
     }
-    run_capsule_action(capsule_name).await
+    run_capsule_action(Path::new(&snapshot.data_dir), capsule_name).await
 }
 
 fn action_spec(action_id: &str) -> Option<ActionSpec> {
@@ -2091,10 +2091,15 @@ async fn run_action(action: ActionSpec, snapshot: &HomeSnapshot) -> anyhow::Resu
         }
         ActionLaunch::External(args) => {
             let exe = std::env::current_exe().context("current exe unavailable")?;
-            let status = Command::new(exe)
-                .args(args)
-                .env("ELASTOS_PARENT_SURFACE", "home")
-                .status()?;
+            let admitted = elastos_server::binaries::checked_running_runtime(
+                Path::new(&snapshot.data_dir),
+                &exe,
+            )?;
+            let prepared = admitted.prepare()?;
+            let mut command = Command::new(prepared.exec_path());
+            command.args(args).env("ELASTOS_PARENT_SURFACE", "home");
+            prepared.attach_std(&mut command, false)?;
+            let status = command.status()?;
             let exit = status
                 .code()
                 .map(|code| code.to_string())
@@ -2112,9 +2117,12 @@ async fn run_action(action: ActionSpec, snapshot: &HomeSnapshot) -> anyhow::Resu
 }
 
 /// Launch a dynamically discovered capsule by name.
-async fn run_capsule_action(capsule_name: &str) -> anyhow::Result<String> {
+async fn run_capsule_action(data_dir: &Path, capsule_name: &str) -> anyhow::Result<String> {
     let exe = std::env::current_exe().context("current exe unavailable")?;
-    let status = Command::new(exe)
+    let admitted = elastos_server::binaries::checked_running_runtime(data_dir, &exe)?;
+    let prepared = admitted.prepare()?;
+    let mut command = Command::new(prepared.exec_path());
+    command
         .args([
             "capsule",
             capsule_name,
@@ -2122,8 +2130,9 @@ async fn run_capsule_action(capsule_name: &str) -> anyhow::Result<String> {
             "interactive",
             "--interactive",
         ])
-        .env("ELASTOS_PARENT_SURFACE", "home")
-        .status()?;
+        .env("ELASTOS_PARENT_SURFACE", "home");
+    prepared.attach_std(&mut command, false)?;
+    let status = command.status()?;
     if status.success() {
         Ok(format!("Returned home from {}.", capsule_name))
     } else {
@@ -3642,7 +3651,7 @@ pub(crate) mod tests {
     /// that temp dir, or `temp.path()` directly. Every caller that derives it
     /// from `default_data_dir()` asserts it is under the temp dir before its
     /// first write, so this writes nothing outside the temp tree.
-    fn store_home_cmd_test_principal(data_dir: &Path, principal_id: &str) {
+    fn store_home_cmd_test_principal(data_dir: &Path, principal_id: &str) -> String {
         fs::create_dir_all(data_dir).unwrap();
         let now = elastos_server::auth::now_ts();
         let binding = elastos_runtime::auth::ProofBinding::passkey_webauthn(
@@ -3668,6 +3677,31 @@ pub(crate) mod tests {
         )
         .expect("fixture principal must be stored through the production store");
         assert_eq!(stored.principal_id, principal_id);
+        stored.proof_binding_id
+    }
+
+    fn store_home_cmd_live_grant(
+        data_dir: &Path,
+        principal_id: &str,
+        session_id: &str,
+        grant_id: &str,
+        proof_binding_id: &str,
+    ) {
+        let now = elastos_server::auth::now_ts();
+        elastos_server::auth::store_session_grant(
+            data_dir,
+            elastos_runtime::auth::AuthSessionGrantV1 {
+                schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+                grant_id: grant_id.to_string(),
+                session_id: session_id.to_string(),
+                principal_id: principal_id.to_string(),
+                proof_binding_id: proof_binding_id.to_string(),
+                issued_at: now,
+                expires_at: now + 300,
+                apps: vec!["home".to_string()],
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3682,7 +3716,7 @@ pub(crate) mod tests {
             "fixture data_dir {} escapes the test temp dir",
             data_dir.display()
         );
-        store_home_cmd_test_principal(&data_dir, "principal-a");
+        let proof_binding_id = store_home_cmd_test_principal(&data_dir, "principal-a");
         let _owned =
             ScopedEnvVar::set(crate::runtime_control::GATEWAY_OWNED_HOME_TERMINAL_ENV, "1");
         let _principal = ScopedEnvVar::set(
@@ -3707,6 +3741,31 @@ pub(crate) mod tests {
         );
 
         assert!(
+            !elastos_server::api::gateway::gateway_owned_home_cli_authority_available(&data_dir)
+        );
+        let missing = gather_home_cli_session_status();
+        assert_eq!(missing.mode, "browser_pty");
+        assert_eq!(
+            missing.passkey_state,
+            "browser Home terminal missing launch authority"
+        );
+        assert_eq!(
+            gateway_home_cli_api_url().as_deref(),
+            Some("http://localhost:61180")
+        );
+
+        store_home_cmd_live_grant(
+            &data_dir,
+            "principal-a",
+            "session-a",
+            "grant-a",
+            &proof_binding_id,
+        );
+        let _proof_live = ScopedEnvVar::set(
+            elastos_server::api::gateway::HOME_CLI_AUTH_CONTEXT_PROOF_BINDING_ID_ENV,
+            proof_binding_id,
+        );
+        assert!(
             elastos_server::api::gateway::gateway_owned_home_cli_authority_available(&data_dir)
         );
         let status = gather_home_cli_session_status();
@@ -3714,10 +3773,6 @@ pub(crate) mod tests {
         assert_eq!(
             status.passkey_state,
             "launch-token authorized browser Home session"
-        );
-        assert_eq!(
-            gateway_home_cli_api_url().as_deref(),
-            Some("http://localhost:61180")
         );
     }
 
@@ -3798,6 +3853,15 @@ pub(crate) mod tests {
                     Err(err) => return Err(err),
                 }
             };
+            // macOS inherits the listener's nonblocking mode. Wait for HTTP
+            // bytes even when accept wins the race with the client's first write;
+            // the read timeout keeps a silent client from hanging past the deadline.
+            socket.set_nonblocking(false)?;
+            socket.set_read_timeout(Some(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .max(std::time::Duration::from_millis(1)),
+            ))?;
             let mut request = [0u8; 1024];
             let mut read = 0;
             while !request[..read]
@@ -3888,7 +3952,14 @@ pub(crate) mod tests {
             "fixture data_dir {} escapes the test temp dir",
             data_dir.display()
         );
-        store_home_cmd_test_principal(&data_dir, "person:v07-admin");
+        let proof_binding_id = store_home_cmd_test_principal(&data_dir, "person:v07-admin");
+        store_home_cmd_live_grant(
+            &data_dir,
+            "person:v07-admin",
+            "session-v07-admin",
+            "grant-v07-admin",
+            &proof_binding_id,
+        );
         let _principal = ScopedEnvVar::set(
             elastos_server::api::gateway::HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID_ENV,
             "person:v07-admin",
@@ -3899,7 +3970,7 @@ pub(crate) mod tests {
         );
         let _proof = ScopedEnvVar::set(
             elastos_server::api::gateway::HOME_CLI_AUTH_CONTEXT_PROOF_BINDING_ID_ENV,
-            "",
+            proof_binding_id,
         );
         let _grant = ScopedEnvVar::set(
             elastos_server::api::gateway::HOME_CLI_AUTH_CONTEXT_GRANT_ID_ENV,
@@ -4634,6 +4705,7 @@ pub(crate) mod tests {
             policy_sha256: String::new(),
             dependency_sha256: String::new(),
             generation: String::new(),
+            process_start: String::new(),
             home_url: String::new(),
         };
 
@@ -5343,5 +5415,38 @@ pub(crate) mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("Ticket:"), "{rendered}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_action_refuses_a_changed_runtime_before_exec() {
+        let home = crate::own_runtime_fixture::substituted_runtime_home();
+        let mut snapshot = sample_snapshot_with_components(&[]);
+        snapshot.data_dir = home.data.display().to_string();
+        let action = ActionSpec {
+            id: "chat",
+            label: "Chat",
+            description: "Open chat",
+            args: &["chat"],
+            core: true,
+        };
+        let error = run_action(action, &snapshot).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Installed artifact differs from its signed checksum"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_capsule_action_refuses_a_changed_runtime_before_exec() {
+        let home = crate::own_runtime_fixture::substituted_runtime_home();
+        let error = run_capsule_action(&home.data, "demo").await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Installed artifact differs from its signed checksum"),
+            "{message}"
+        );
     }
 }

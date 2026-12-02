@@ -1004,7 +1004,7 @@ fn missing_manifest_message() -> String {
 
 /// The owner's explicit opt-in: `dev_mode = true` (a TOML bool) in a regular,
 /// non-symlink `{data_dir}/config.toml`. Read-only; anything else is no opt-in.
-fn source_home_dev_mode(data_dir: &Path) -> bool {
+pub(crate) fn source_home_dev_mode(data_dir: &Path) -> bool {
     const MAX_CONFIG: u64 = 64 * 1024;
     #[cfg(windows)]
     {
@@ -1030,12 +1030,12 @@ fn source_home_dev_mode(data_dir: &Path) -> bool {
     read().unwrap_or(false)
 }
 
-fn missing_trusted_source_error() -> anyhow::Error {
+pub(crate) fn missing_trusted_source_error() -> anyhow::Error {
     anyhow::anyhow!(
         "No trusted source configured.\n\
          `elastos setup` installs first-party artifacts from a trusted source over Carrier.\n\
          For a published install, run the stamped installer first.\n\
-         For a source checkout, create your own trusted source or add one with `elastos source add ...`."
+         For a source checkout, set `dev_mode = true` in config.toml, or create your own trusted source or add one with `elastos source add ...`."
     )
 }
 
@@ -1542,7 +1542,6 @@ async fn ensure_browser_vm_image_in_context_for_platform(
             Err(error) => return Err(BrowserVmImageInvalid::new(error).into()),
         }
         let dest = data_dir.join(browser_vm_image::INSTALL_PATH);
-        let existing_image = dest.is_dir();
         if browser_vm_image::verify_installed(data_dir, info, &platform).is_ok() {
             return Ok(());
         }
@@ -1553,15 +1552,7 @@ async fn ensure_browser_vm_image_in_context_for_platform(
             browser_vm_image::NAME,
             info,
         )?;
-        return download_component(data_dir, &row, &dest, context)
-            .await
-            .map_err(|error| {
-                if existing_image {
-                    BrowserVmImageInvalid::new(error).into()
-                } else {
-                    error
-                }
-            });
+        return download_component(data_dir, &row, &dest, context).await;
     }
     let check_dir = data_dir.to_path_buf();
     let check_platform = platform.clone();
@@ -4959,6 +4950,12 @@ async fn download_component(
     install_first_party_component_via_carrier(data_dir, row, dest, carrier_context)
         .await
         .map_err(|err| {
+            // An invalid-image refusal keeps its typed error so the gateway's
+            // Engine gate reports ArtifactInvalid; only a fetch-phase failure
+            // is reported as a Carrier fetch failure.
+            if err.downcast_ref::<BrowserVmImageInvalid>().is_some() {
+                return err;
+            }
             anyhow::anyhow!(
                 "Trusted source Carrier fetch failed for {} ({}): {}",
                 name,
@@ -5984,14 +5981,10 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        // The data dir is injected rather than resolved from HOME/XDG env so
-        // this test can never write into the live user installation and never
-        // poisons concurrently running tests through process-global env.
+        // The explicit data directory keeps installation writes in this fixture.
         let data_dir = xdg_data_home.join("elastos");
         let original_manifest = std::env::var_os(COMPONENTS_MANIFEST_ENV);
-        let original_path = std::env::var_os("PATH");
         std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
-        std::env::set_var("PATH", "");
 
         let result = run_with_data_dir(
             data_dir.clone(),
@@ -6008,12 +6001,12 @@ pub(crate) mod tests {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
             None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
         }
-        match original_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-
-        assert!(result.unwrap_err().to_string().contains("media-tools"));
+        // The manifest omits media-tools, so prerequisite admission fails before
+        // tool discovery. Keep PATH intact for concurrent image preflight tests.
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Home media-tools component is missing; run the installer again"
+        );
         assert!(!data_dir.join("bin/effect").exists());
     }
 
@@ -6828,6 +6821,7 @@ pub(crate) mod tests {
         let err = missing_trusted_source_error();
         let message = err.to_string();
         assert!(message.contains("elastos setup"));
+        assert!(message.contains("dev_mode = true"));
         assert!(message.contains("elastos source add"));
     }
 

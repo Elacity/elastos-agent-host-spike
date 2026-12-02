@@ -1,8 +1,4 @@
-pub(super) use super::gateway_home_system_ai_provider::{
-    clear_hosted_ai_validate_doubles, install_openrouter_key_response,
-    install_openrouter_models_double, install_venice_validate_double, OpenRouterModelsDouble,
-    VeniceAuthDouble,
-};
+pub(super) use super::gateway_home_system_ai_provider::install_openrouter_key_response;
 use super::*;
 use crate::sources::{save_trusted_sources, TrustedSource, TrustedSourcesConfig};
 use axum::body::Body;
@@ -302,12 +298,16 @@ async fn local_store_state(
         .await
         .unwrap();
     let holder = Arc::new(HolderFixture::default());
-    registry.register(holder.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", holder.clone())
+        .await
+        .expect("test provider claim");
     let content = Arc::new(crate::content::ContentProvider::new(
         dir.join("content-data"),
         Arc::downgrade(&registry),
     ));
-    registry.register(content.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", content.clone())
+        .await
+        .expect("test provider claim");
     registry
         .register_sub_provider("content", content)
         .await
@@ -363,12 +363,16 @@ async fn gateway_allows_opaque_capsule_preflight_without_granting_unrelated_orig
 async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
-    registry
-        .register(Arc::new(crate::documents::DocumentsProvider::new(
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(crate::documents::DocumentsProvider::new(
             cache_dir.to_path_buf(),
             Arc::downgrade(&registry),
-        )))
-        .await;
+        )),
+    )
+    .await
+    .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -431,15 +435,27 @@ async fn library_webspace_test_state(cache_dir: &std::path::Path) -> GatewayStat
         )
         .await
         .unwrap();
-    registry
-        .register(Arc::new(MockWebSpaceProvider::default()))
-        .await;
-    registry
-        .register(Arc::new(MockWebSpaceAdapterProvider))
-        .await;
-    registry
-        .register(Arc::new(MockOperatorWebSpaceAdapterProvider))
-        .await;
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockWebSpaceProvider::default()),
+    )
+    .await
+    .expect("test provider claim");
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockWebSpaceAdapterProvider),
+    )
+    .await
+    .expect("test provider claim");
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockOperatorWebSpaceAdapterProvider),
+    )
+    .await
+    .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -506,7 +522,9 @@ impl Provider for UnmountedWebSpaceProvider {
 async fn library_unmounted_operator_webspace_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
-    registry.register(Arc::new(UnmountedWebSpaceProvider)).await;
+    crate::provider_claims::replace_builtin(&registry, "test", Arc::new(UnmountedWebSpaceProvider))
+        .await
+        .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -1184,10 +1202,28 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
 include!("support_providers.rs");
 include!("support_runtime.rs");
 
-#[cfg(feature = "prototype-agents")]
+#[cfg(all(unix, feature = "prototype-agents"))]
+mod agent_host_wait;
+
+/// A consumed passkey step-up leaves a file under the auth root. Absent means unspent.
+fn step_up_was_spent(data_dir: &std::path::Path) -> bool {
+    let root = crate::auth::auth_state_path(data_dir)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("passkey-step-up")
+        .join("consumed");
+    root.is_dir() && std::fs::read_dir(root).unwrap().any(|entry| entry.is_ok())
+}
+
+#[cfg(all(unix, feature = "prototype-agents"))]
 mod agent_launch;
 mod agent_plan;
+#[cfg(all(unix, feature = "prototype-agents"))]
+mod agent_plane;
 mod agent_routes;
+#[cfg(all(unix, feature = "prototype-agents"))]
+mod agent_same_id;
 mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
@@ -1213,6 +1249,8 @@ mod marketplace;
 mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
+#[cfg(unix)]
+mod provider_install;
 mod r3_stored_roots;
 mod r8c_child_rows;
 pub(in crate::api) mod r8d_passkey_rows;
@@ -1222,11 +1260,15 @@ mod remote_engine;
 mod remote_model;
 mod room;
 mod s5_fences;
+#[cfg(test)]
+pub(crate) mod seams;
 mod site_publication;
 mod wallet;
 
 #[path = "../gateway_home_update/tests.rs"]
 mod home_update;
+#[cfg(unix)]
+mod tests;
 
 /// Each of the three mappers answers the held-root refusal with 403 and the
 /// bare text, including under the path context `home_state_write_error` puts
@@ -1273,3 +1315,12 @@ async fn inbox_kept_elsewhere_refusal_answers_403() {
         "protected record is kept only on the Runtime this person signed in on"
     );
 }
+
+/// The mint counter starts at zero for a new Home, in every test build.
+#[test]
+fn a_new_home_has_minted_no_agent_launch_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(agent_launch_grants_minted_for_test(dir.path()), 0);
+}
+
+mod publisher_trust;

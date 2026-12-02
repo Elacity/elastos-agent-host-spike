@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
+use elastos_server::protected_content_runtime::ENABLED_CONFIG_KEY;
 use elastos_server::sources::default_data_dir;
 
 pub fn run_config(cmd: crate::ConfigCommand) -> anyhow::Result<()> {
@@ -18,22 +19,23 @@ pub fn run_config(cmd: crate::ConfigCommand) -> anyhow::Result<()> {
             }
         }
         crate::ConfigCommand::Set { key, value } => {
-            let contents = if config_path.exists() {
-                std::fs::read_to_string(&config_path)?
-            } else {
-                let _ = std::fs::create_dir_all(&data_dir);
-                String::new()
-            };
-            let updated = updated_config(&contents, &key, &value)?;
-            std::fs::write(&config_path, updated)?;
+            set_config(&data_dir, &key, &value)?;
             println!("Set {} in {}", key, config_path.display());
         }
     }
     Ok(())
 }
 
+fn set_config(data_dir: &Path, key: &str, value: &str) -> anyhow::Result<()> {
+    elastos_server::config_file::update(data_dir, |table| {
+        let updated = updated_config(&toml::to_string(table)?, key, value)?;
+        *table = updated.parse()?;
+        Ok(())
+    })
+}
+
 fn updated_config(contents: &str, key: &str, value: &str) -> anyhow::Result<String> {
-    if key == "developer_mode" || key == "protected_content" {
+    if key == "developer_mode" || key == ENABLED_CONFIG_KEY {
         value
             .parse::<bool>()
             .with_context(|| format!("{key} requires true or false"))?;
@@ -97,6 +99,36 @@ fn render_config_show(path: &Path, contents: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn config_writer_uses_the_shared_publisher_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.path().join(".config.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        assert!(super::set_config(dir.path(), "developer_mode", "true").is_err());
+        assert!(!dir.path().join("config.toml").exists());
+        lock.unlock().unwrap();
+        super::set_config(dir.path(), "developer_mode", "true").unwrap();
+        assert_eq!(
+            elastos_server::config_file::read(dir.path()).unwrap()["developer_mode"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_exported_host_key_requires_a_boolean() {
+        assert!(super::updated_config("", super::ENABLED_CONFIG_KEY, "yes").is_err());
+        let updated = super::updated_config("", super::ENABLED_CONFIG_KEY, "true").unwrap();
+        let table: toml::Table = updated.parse().unwrap();
+        assert_eq!(table[super::ENABLED_CONFIG_KEY].as_bool(), Some(true));
+    }
+
     #[test]
     fn developer_mode_update_requires_a_boolean_and_preserves_settings() {
         for enabled in [true, false] {

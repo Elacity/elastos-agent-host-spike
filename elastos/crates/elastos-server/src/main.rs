@@ -11,7 +11,10 @@ mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
 mod init_cmd;
+mod localhost_file_migration;
 mod node_cmd;
+#[cfg(all(test, unix))]
+mod own_runtime_fixture;
 mod provider_host;
 mod publish;
 mod release_cmd;
@@ -464,6 +467,16 @@ enum Commands {
         /// When --key is provided, the file MUST exist (no auto-generation).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
+    },
+
+    /// Sign a bundle's CID with this Home's publisher key
+    #[command(name = "sign-bundle", hide = true)]
+    SignBundle {
+        /// The bundle's folder
+        folder: PathBuf,
+        /// Signature file to write. It must sit outside the folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 
     /// Put a signed bundle into this Home's store of bundles named by CID
@@ -1574,6 +1587,10 @@ async fn run() -> anyhow::Result<()> {
             trust_cmd::run_sign_payload(domain, key)?;
         }
 
+        Commands::SignBundle { folder, out } => {
+            trust_cmd::run_sign_bundle(folder, out)?;
+        }
+
         Commands::StageBundle {
             folder,
             signature: None,
@@ -1599,8 +1616,15 @@ async fn run() -> anyhow::Result<()> {
                     "cid": staged.cid,
                     "signer_did": staged.signer_did,
                     "files_written": staged.files_written,
+                    "empty_folders": staged.empty_folders,
                 })
             );
+            if !staged.empty_folders.is_empty() {
+                eprintln!(
+                    "Empty folders are not part of a bundle's name or its stored bytes: {}.",
+                    staged.empty_folders.join(", ")
+                );
+            }
         }
 
         Commands::PublishRelease {
@@ -1898,7 +1922,8 @@ async fn get_content_registry_with_local_ipfs_backend(
         sources::default_data_dir(),
         Arc::downgrade(&registry),
     ));
-    registry.register(content.clone()).await;
+    elastos_server::provider_claims::register_builtin(&registry, "content", content.clone())
+        .await?;
     registry.register_sub_provider("content", content).await?;
     Ok((registry, ipfs_bridge))
 }
@@ -2075,6 +2100,7 @@ async fn serve_web_capsule(
     } else if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
         println!("  (remote session — use port forwarding or open on the device itself)");
     }
+    // Bind first; apply() prints the health or refusal line when the file check finishes.
     println!();
 
     if auto_open_browser {
@@ -2095,11 +2121,14 @@ async fn serve_web_capsule(
         addr: addr.to_string(),
         capsule_dir: Some(serve_dir),
         data_dir,
+        local_apps_dir: Some(elastos_server::sources::default_data_dir()),
         tls_config: None,
         supervisor: None,
         ready_tx: None,
         attach_secret: None,
         host_helpers: infra.host_helpers,
+        agents_only: false,
+        listener: None,
     })
     .await;
 
@@ -2998,4 +3027,51 @@ mod tests {
             "{error}"
         );
     }
+}
+
+/// The DID helper's init JSON carries the signing seed and the storage key.
+///
+/// The function name is the test name, so `--exact` selects this test and no other.
+#[cfg(test)]
+#[test]
+fn did_provider_config_omits_raw_device_key() {
+    let device_key = [0x5a; 32];
+    let temp = tempfile::TempDir::new().unwrap();
+    let identity = temp.path().join("identity");
+    std::fs::create_dir_all(&identity).unwrap();
+    std::fs::write(identity.join("device.key"), device_key).unwrap();
+    assert_eq!(
+        std::fs::read(temp.path().join("identity/device.key")).unwrap(),
+        device_key
+    );
+    let signing_seed = elastos_identity::derive_did_seed(&device_key);
+    let storage_key = elastos_identity::derive_storage_key(&device_key);
+    let (derived_key, _) = elastos_identity::derive_did(&device_key);
+    assert_eq!(derived_key.to_bytes().as_slice(), signing_seed.as_slice());
+    assert_ne!(signing_seed, device_key);
+    assert_ne!(storage_key, device_key);
+    assert_ne!(signing_seed, storage_key);
+    let config = server_infra::did_provider_bridge_config(temp.path(), &device_key);
+    assert_eq!(config.encryption_key, hex::encode(storage_key));
+    assert_eq!(config.extra["signing_seed"], hex::encode(signing_seed));
+    let init = serde_json::to_value(provider::bridge::ProviderRequest::Init { config }).unwrap();
+    assert_eq!(init["op"], "init");
+    let serialized = serde_json::to_string(&init).unwrap();
+    assert!(serialized.contains(&hex::encode(signing_seed)));
+    assert!(serialized.contains(&hex::encode(storage_key)));
+    assert!(
+        !serialized.contains(&hex::encode(device_key)),
+        "init JSON contains the device private key: {serialized}"
+    );
+    let source = include_str!("server_infra.rs");
+    let body = source
+        .split_once("\nasync fn start_did_provider(")
+        .unwrap()
+        .1
+        .split_once("\nasync fn start_did_provider_for_server(")
+        .unwrap()
+        .0;
+    assert!(body.contains("did_provider_bridge_config("));
+    assert!(!body.contains("device_key_hex"));
+    assert!(!body.contains("encryption_key"));
 }

@@ -87,6 +87,10 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
             (false, "Opaque origin check only"),
         ),
         (
+            "require_grant_proof_binding_owner",
+            (false, "Mint-side grant binding ownership check"),
+        ),
+        (
             "require_exact_home_browser_origin",
             (false, "Same-origin check only"),
         ),
@@ -237,6 +241,13 @@ fn rows() -> Vec<AuthorityRow> {
     };
     vec![
         row(
+            "elastos-server/src/api/gateway_home_publisher_trust.rs",
+            "approve_request",
+            "require_home_launch_grant",
+            1,
+            "runtime-admin:home_admin_context+require_hosted_step_up_launch+fresh intent-bound passkey",
+        ),
+        row(
             AUTH,
             "require_passkey_add_launch",
             "require_home_token_context",
@@ -382,6 +393,13 @@ fn rows() -> Vec<AuthorityRow> {
             "require_home_token_context",
             1,
             "home-own",
+        ),
+        row(
+            HOME_SYSTEM,
+            "home_v2_frame",
+            "require_home_token_context",
+            1,
+            "home-own: /api/apps/home/frame admits the owner Home token; /api/residents/frame admits one attach shell on the managed Runtime",
         ),
         row(
             HOME_SYSTEM,
@@ -1360,7 +1378,9 @@ async fn home_session_cannot_invoke_an_app_only_documents_operation() {
     let mut state = test_state(dir.path());
     let registry = Arc::new(ProviderRegistry::new());
     let provider = Arc::new(CountedDocumentsProvider::default());
-    registry.register(provider.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+        .await
+        .expect("test provider claim");
     state.provider_registry = Some(registry);
     let app = gateway_router(state);
     let token = issue_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();

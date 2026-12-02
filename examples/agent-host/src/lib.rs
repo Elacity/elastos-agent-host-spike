@@ -3934,20 +3934,27 @@ fn request_journal_grants(
     }
     let mut ask = |action: &str| -> (Option<JournalGrant>, Option<&'static str>) {
         let what = format!("{action} {}", cursor.resource);
-        match bus.request_grant(&cursor.resource, action, "Agent Host task journal") {
-            Ok(id) => match JournalGrant::new(&id) {
-                Some(grant) => (Some(grant), None),
-                None => {
-                    record_grant_refusal(journal, "grant invalid", &what);
-                    (None, Some("grant invalid"))
+        // Each ask still waits 30s. An unknown outcome is a new ask, not a longer lock.
+        for _ in 0..8 {
+            match bus.request_grant(&cursor.resource, action, "Agent Host task journal") {
+                Ok(id) => match JournalGrant::new(&id) {
+                    Some(grant) => return (Some(grant), None),
+                    None => {
+                        record_grant_refusal(journal, "grant invalid", &what);
+                        return (None, Some("grant invalid"));
+                    }
+                },
+                Err(failure) => {
+                    let reason = grant_failure_reason(failure);
+                    if reason != "grant outcome unknown" {
+                        record_grant_refusal(journal, reason, &what);
+                        return (None, Some(reason));
+                    }
                 }
-            },
-            Err(failure) => {
-                let reason = grant_failure_reason(failure);
-                record_grant_refusal(journal, reason, &what);
-                (None, Some(reason))
             }
         }
+        record_grant_refusal(journal, "grant outcome unknown", &what);
+        (None, Some("grant outcome unknown"))
     };
     let (write, write_reason) = ask("write");
     let (read, read_reason) = ask("read");
@@ -3992,6 +3999,239 @@ trait ResourceBus {
     ) -> Result<Vec<u8>, BusFailure>;
 }
 
+/// Runtime owns request ids, model authority, and the park between polls.
+/// The guest creates once and keeps the returned run id through a bounded
+/// wait: a small fixed number of polls of the same run, each read through
+/// one grant. Runtime stamps the guest's empty request id and parks each
+/// run read (slice 1, PR #1905), so the guest repeats the same read instead
+/// of backing off, and reads again when a park expires before its limit.
+#[cfg(any(test, target_arch = "wasm32"))]
+const MODEL_POLL_LIMIT: usize = 8;
+
+/// Ask for one model grant and refuse an empty admission.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn ask_model_grant(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    action: &str,
+) -> Result<String, &'static str> {
+    let grant = bus
+        .request_grant(resource, action, "Complete the agent's document task")
+        .map_err(|_| "model grant refused")?;
+    if grant.is_empty() {
+        return Err("model grant invalid");
+    }
+    Ok(grant)
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_call(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    action: &str,
+    operation: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    let grant = ask_model_grant(bus, resource, action)?;
+    model_invoke(bus, resource, operation, body, &grant)
+}
+
+/// Invoke one model operation through a grant the guest already holds and
+/// unwrap the provider reply. Reusing a grant keeps repeated reads of the
+/// same run inside the admission the owner already gave.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_invoke(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    operation: &str,
+    body: serde_json::Value,
+    grant: &str,
+) -> Result<serde_json::Value, &'static str> {
+    let bytes = serde_json::to_vec(&body).map_err(|_| "model request invalid")?;
+    let reply = bus
+        .invoke(resource, operation, &bytes, grant)
+        .map_err(|_| "model invoke refused")?;
+    let reply: serde_json::Value =
+        serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
+    if reply["status"] != "ok" || !reply["data"].is_object() {
+        return Err("model provider refused");
+    }
+    Ok(reply["data"].clone())
+}
+
+/// The offer the guest's model turn runs on.
+#[cfg(any(test, target_arch = "wasm32"))]
+const MODEL_OFFER: &str = "model:openrouter";
+
+/// Ask for the offers read, list the offers, and return the openrouter runs
+/// resource. This is the only step before a run is dispatched: a refused
+/// grant or an unlisted offer means the model path never opened.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_offers_open(bus: &mut impl ResourceBus) -> Result<String, &'static str> {
+    let offers = model_call(
+        bus,
+        "elastos://model/offers",
+        "read",
+        "offers_list",
+        serde_json::json!({}),
+    )?;
+    if !offers["offers"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|offer| offer["id"] == MODEL_OFFER))
+    {
+        return Err("model offer unavailable");
+    }
+    Ok(format!(
+        "elastos://model/offers/sha256/{}/runs",
+        hex_digest(&sha256(MODEL_OFFER.as_bytes()))
+    ))
+}
+
+/// Ask for the run's single read grant at the first poll, then reuse it for
+/// every later poll of the same run.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn poll_read_grant(
+    bus: &mut impl ResourceBus,
+    resource: &str,
+    held: &mut Option<String>,
+) -> Result<String, &'static str> {
+    match held {
+        Some(grant) => Ok(grant.clone()),
+        None => {
+            let grant = ask_model_grant(bus, resource, "read")?;
+            *held = Some(grant.clone());
+            Ok(grant)
+        }
+    }
+}
+
+/// The dispatched half of the turn: create one run on the opened offers
+/// resource and poll it to completion. Everything here happens after the
+/// model path opened, so every failure is named and fails closed.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_turn_after_offers(
+    bus: &mut impl ResourceBus,
+    journal: &mut Journal,
+    prompt: &str,
+    offers_runs: &str,
+) -> Result<String, &'static str> {
+    let mut run = model_call(
+        bus,
+        offers_runs,
+        "execute",
+        "runs_create",
+        serde_json::json!({
+            "offer_id": MODEL_OFFER,
+            "operation": "text.generate",
+            "input": {"schema": "elastos.model.input.text/v1", "prompt": prompt},
+            "request_id": "",
+        }),
+    )?;
+    let run_id = run["run_id"]
+        .as_str()
+        .ok_or("model run id missing")?
+        .to_string();
+    let digest = run_id
+        .strip_prefix("run:sha256:")
+        .ok_or("model run id invalid")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("model run id invalid");
+    }
+    let resource = format!("elastos://model/runs/sha256/{digest}");
+    // One read grant covers every poll of this run. Runtime parks the plan
+    // between polls and re-reads the same run, so the guest stays inside the
+    // admission the owner already gave instead of asking again per poll.
+    // The read is asked lazily at the first poll: a run that completes
+    // inside `runs_create` never polls and never needs it.
+    let mut poll_grant: Option<String> = None;
+    for poll in 0..=MODEL_POLL_LIMIT {
+        if run["run_id"] != run_id || run["offer_id"] != MODEL_OFFER {
+            return Err("model run binding changed");
+        }
+        match run["status"].as_str() {
+            Some("completed") => {
+                if run["terminal"]["status"] != "completed" {
+                    return Err("model terminal invalid");
+                }
+                let text = run["terminal"]["output"]["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty() && text.len() <= 4096)
+                    .ok_or("model answer invalid")?
+                    // Trim before the emptiness verdict and before the note
+                    // cap, so leading whitespace can never survive into a
+                    // blank preview prefix.
+                    .trim()
+                    .to_string();
+                admit_assistant(journal, &text);
+                return Ok(text);
+            }
+            Some("prepared" | "running" | "reconciling") if run["terminal"].is_null() => {}
+            _ => return Err("model run failed"),
+        }
+        if poll == MODEL_POLL_LIMIT {
+            return Err("model wait limit reached");
+        }
+        let grant = poll_read_grant(bus, &resource, &mut poll_grant)?;
+        // The Runtime stamps the empty request id and parks this read while
+        // the provider works. An expired park leaves the run active and
+        // names the retry, so the same grant reads the same run again.
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "run_id": run_id,
+            "request_id": "",
+        }))
+        .map_err(|_| "model request invalid")?;
+        let reply = bus
+            .invoke(&resource, "runs_get", &bytes, &grant)
+            .map_err(|_| "model invoke refused")?;
+        let reply: serde_json::Value =
+            serde_json::from_slice(&reply).map_err(|_| "model reply invalid")?;
+        if reply["status"] == "ok" && reply["data"].is_object() {
+            run = reply["data"].clone();
+        } else if reply["code"] == "model_run_wait_timeout" {
+            continue;
+        } else {
+            return Err("model provider refused");
+        }
+    }
+    Err("model wait limit reached")
+}
+
+/// The task and answer stay in the guest journal. Runtime receives the same
+/// one-step preview as the planner; the owner still approves the document write.
+/// `Ok(None)` means the model path never opened — the offers read was refused
+/// or the offer is unlisted — and the caller may fall back to the fixed
+/// planner. An `Err` is a failure after the run dispatched: it is named and
+/// submits no plan.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn model_document_plan(
+    bus: &mut impl ResourceBus,
+    journal: &mut Journal,
+) -> Result<Option<serde_json::Value>, &'static str> {
+    const TASK: &str = "Write a short useful note for the owner. Return only the note text.";
+    const DOCUMENT: &str = "localhost://UsersAI/self/Documents/note.txt";
+    admit_user(journal, TASK);
+    let resource = match model_offers_open(bus) {
+        Ok(resource) => resource,
+        // No run was dispatched and no answer was admitted, so the fixed
+        // planner's prepared step is the caller's fallback.
+        Err(_) => return Ok(None),
+    };
+    let answer = model_turn_after_offers(bus, journal, TASK, &resource)?;
+    // The full answer stays in the journal; only the note the preview
+    // carries is capped to the Runtime's binding budget.
+    let note = cap_note_to_preview(&answer, DOCUMENT);
+    let mut document = empty_journal();
+    if !observe(&mut document, DOCUMENT, 2, "two lines") {
+        return Err("document observation refused");
+    }
+    let edit = propose_edit(&mut document, DOCUMENT, "two lines", &note, Some(2))?;
+    preview_document_plan(bus, &document, edit).map(Some)
+}
+
 /// The prepared document edit becomes one typed provider step. The observed
 /// whole file supplies the write bytes; the proposal supplies the path and
 /// replacement. Building this preview has no Bus call and changes no step.
@@ -4018,22 +4258,82 @@ fn preview_document_plan(
         return Err("document observation changed");
     }
     let content = observed.replacen(&step.old, &step.new, 1).into_bytes();
-    Ok(serde_json::json!({
-        "steps": [{
-            "scheme": "localhost",
-            "operation": "write",
-            "request": {"path": step.resource, "content": content},
-        }],
-    }))
+    Ok(serde_json::json!({ "steps": [document_plan_step(&step.resource, &content)] }))
 }
 
-/// Submit only a one-step plan through the granted Bus invoke. The Runtime
-/// owns the pending record, the owner, and the later approval decision.
+/// The one typed document step a plan preview carries. The Runtime binds
+/// this step — together with the owner, requester, and session identities it
+/// supplies — into a binding envelope and refuses anything over its
+/// 1024-byte limit instead of cutting it (esp_request_binding, and the
+/// agent plan's "refused rather than cut" check).
 #[cfg(any(test, target_arch = "wasm32"))]
-fn submit_document_plan(
-    bus: &mut impl ResourceBus,
-    plan: &serde_json::Value,
-) -> Result<serde_json::Value, &'static str> {
+fn document_plan_step(path: &str, content: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "scheme": "localhost",
+        "operation": "write",
+        "request": {"path": path, "content": content},
+    })
+}
+
+/// The Runtime refuses a binding over 1024 bytes rather than cutting it. The
+/// guest never sees the identities in that envelope, so it budgets a fixed
+/// allowance for them: a minted person id is 45 bytes (`person:local:` plus
+/// 32 hex), an admitted agent id is 41 (`agent:v2:` plus 32 hex), the session
+/// is the capsule id, and the envelope's keys wrap them.
+#[cfg(any(test, target_arch = "wasm32"))]
+const SERVER_PREVIEW_LIMIT: usize = 1024;
+#[cfg(any(test, target_arch = "wasm32"))]
+const PREVIEW_IDENTITY_ALLOWANCE: usize = 320;
+
+/// Cap the note a plan preview carries so the submitted step fits the
+/// Runtime's binding budget before the guest asks for the owner's approval.
+/// The longest prefix whose step encoding fits wins; the full answer stays
+/// in the journal.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn cap_note_to_preview(answer: &str, path: &str) -> String {
+    let budget = SERVER_PREVIEW_LIMIT - PREVIEW_IDENTITY_ALLOWANCE;
+    let fits = |note: &str| {
+        serde_json::to_vec(&document_plan_step(path, note.as_bytes()))
+            .is_ok_and(|encoded| encoded.len() <= budget)
+    };
+    if fits(answer) {
+        return answer.to_string();
+    }
+    // Each dropped note byte removes at least two encoded bytes, so the
+    // fitting prefixes are downward closed and a binary search over the
+    // answer's own char boundaries finds the longest one.
+    let boundaries: Vec<usize> = answer
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(answer.len()))
+        .collect();
+    let mut low = 0;
+    let mut high = boundaries.len() - 1;
+    let mut best = 0;
+    while low <= high {
+        let mid = (low + high) / 2;
+        if fits(&answer[..boundaries[mid]]) {
+            best = boundaries[mid];
+            low = mid + 1;
+        } else {
+            high = mid.saturating_sub(1);
+        }
+    }
+    answer[..best].to_string()
+}
+
+/// A document inside the root the Runtime gives this agent. `UsersAI/self`
+/// is that root. The guest does not derive an id.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn document_in_own_root(path: &str) -> bool {
+    match path.strip_prefix("localhost://UsersAI/self/") {
+        Some(rest) if !rest.is_empty() => path_refusal(path).is_none(),
+        _ => false,
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn validate_document_plan(plan: &serde_json::Value) -> Result<(), &'static str> {
     let [step] = plan
         .get("steps")
         .and_then(serde_json::Value::as_array)
@@ -4050,6 +4350,22 @@ fn submit_document_plan(
     {
         return Err("document write step required");
     }
+    let path = step
+        .get("request")
+        .and_then(|request| request.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !document_in_own_root(path) {
+        return Err("document is outside the agent root");
+    }
+    Ok(())
+}
+
+/// The submit grant is the plan request. The guest asks for it before it
+/// builds a plan: a refused ask means the owner never asked for one, so no
+/// model tokens are spent and no plan is built.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn ask_submit_grant(bus: &mut impl ResourceBus) -> Result<String, &'static str> {
     const RESOURCE: &str = "elastos://inspect/submit_agent_plan";
     let grant = bus
         .request_grant(
@@ -4061,19 +4377,77 @@ fn submit_document_plan(
     if grant.is_empty() {
         return Err("submit grant invalid");
     }
+    Ok(grant)
+}
+
+/// Submit an already-validated plan with a grant the guest already holds.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn submit_document_plan_using_grant(
+    bus: &mut impl ResourceBus,
+    plan: &serde_json::Value,
+    grant: &str,
+) -> Result<serde_json::Value, &'static str> {
+    validate_document_plan(plan)?;
+    const RESOURCE: &str = "elastos://inspect/submit_agent_plan";
     let body = serde_json::to_vec(plan).map_err(|_| "plan encoding failed")?;
     let reply = bus
-        .invoke(RESOURCE, "submit_agent_plan", &body, &grant)
+        .invoke(RESOURCE, "submit_agent_plan", &body, grant)
         .map_err(|_| "plan submission failed")?;
     let result: serde_json::Value =
         serde_json::from_slice(&reply).map_err(|_| "submit reply invalid")?;
     if result["status"] != "ok"
         || result["data"]["status"] != "pending"
-        || result["data"]["request"] != *step
+        || result["data"]["request"] != plan["steps"][0]
     {
         return Err("submit reply did not bind the proposed step");
     }
     Ok(result)
+}
+
+/// How many times the guest repeats the parked status read. Each park is 30s
+/// on the host and spends no guest fuel. Ten parks cover the plan's 300s life.
+#[cfg(any(test, target_arch = "wasm32"))]
+const PLAN_DECISION_PARKS: usize = 10;
+#[cfg(any(test, target_arch = "wasm32"))]
+const PLAN_UNSETTLED: &[u8] = b"agent plan has no settled result";
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn plan_reply_is_unsettled(reply: &[u8]) -> bool {
+    reply
+        .windows(PLAN_UNSETTLED.len())
+        .any(|window| window == PLAN_UNSETTLED)
+}
+
+/// Read the plan again until the owner decides, the instance ends, or the
+/// plan's own life runs out. Only the unsettled sentence is another read.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn wait_for_plan_decision(
+    bus: &mut impl ResourceBus,
+    grant: &str,
+    request_id: &str,
+) -> Result<serde_json::Value, &'static str> {
+    const RESOURCE: &str = "elastos://inspect/submit_agent_plan";
+    for _ in 0..PLAN_DECISION_PARKS {
+        let body = serde_json::to_vec(&serde_json::json!({ "request_id": request_id }))
+            .map_err(|_| "plan encoding failed")?;
+        let reply = bus
+            .invoke(RESOURCE, "submit_agent_plan", &body, grant)
+            .map_err(|_| "plan decision was not a result")?;
+        if plan_reply_is_unsettled(&reply) {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&reply).map_err(|_| "plan decision was not a result")?;
+        if value
+            .pointer("/data/schema")
+            .and_then(serde_json::Value::as_str)
+            == Some("elastos.agent-plan.result/v1")
+        {
+            return Ok(value);
+        }
+        return Err("plan decision was not a result");
+    }
+    Err("the plan decision expired")
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -4191,6 +4565,50 @@ fn reply_revision(data: &serde_json::Value) -> Option<String> {
         .as_str()
         .filter(|revision| !revision.is_empty())
         .map(str::to_string)
+}
+
+/// A v1 read sends a JSON array of bytes. A v2 read sends `{"b64": ...}`.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn reply_content(content: &serde_json::Value) -> Option<Vec<u8>> {
+    match content.as_object() {
+        Some(object) if object.len() == 1 => decode_standard_base64(object.get("b64")?.as_str()?),
+        Some(_) => None,
+        None => serde_json::from_value(content.clone()).ok(),
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn decode_standard_base64(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let count = bytes.len() / 4;
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let pad = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        if pad > 2 || (pad > 0 && index + 1 != count) {
+            return None;
+        }
+        let mut bits = 0u32;
+        for (place, byte) in chunk.iter().copied().enumerate() {
+            let value = if place < 4 - pad {
+                let index = ALPHABET.iter().position(|item| *item == byte)?;
+                u32::from(u8::try_from(index).ok()?)
+            } else if byte == b'=' {
+                0
+            } else {
+                return None;
+            };
+            bits |= value << [18, 12, 6, 0][place];
+        }
+        if (bits & [0u32, 0xc0, 0xf000][pad]) != 0 {
+            return None;
+        }
+        out.extend_from_slice(&bits.to_be_bytes()[1..4 - pad]);
+    }
+    Some(out)
 }
 
 /// The grant is needed only to dispatch. After that the step drops it, so
@@ -4333,10 +4751,7 @@ fn read_stored_journal(
     let Some(ProviderReply::Ok(data)) = provider_reply(&reply) else {
         return Err(None);
     };
-    let content: Vec<u8> = data
-        .get("content")
-        .and_then(|content| serde_json::from_value(content.clone()).ok())
-        .ok_or(None)?;
+    let content = data.get("content").and_then(reply_content).ok_or(None)?;
     let revision = reply_revision(&data).ok_or(None)?;
     // The checked decoder is the one decode path for a stored journal.
     let (stored, _, head) = decode_checked(&content).map_err(|miss| match miss {
@@ -4545,6 +4960,7 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
         }
         let epoch = journal.epoch;
         let before_read = model_bytes(&journal.events);
+        // This read check stays on the owner-area path. It is not the submitted plan.
         let read_resource = "localhost://Users/self/Documents/note.txt";
         let read_id = propose_read(&mut journal, read_resource);
         if authorize(&mut journal, read_id, None).is_ok()
@@ -5004,7 +5420,8 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
                 "a model summary was not recorded once".to_string(),
             ));
         }
-        let resource = "localhost://Users/self/Documents/note.txt";
+        // The submitted document. UsersAI/self is the root the Runtime gives this agent.
+        let resource = "localhost://UsersAI/self/Documents/note.txt";
         let mut seen = empty_journal();
         if !observe(&mut seen, resource, 1, "one line")
             || observe(&mut seen, "", 1, "one line")
@@ -5071,7 +5488,9 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
         let edit = propose_edit(&mut seen, resource, "two", "three", Some(2)).map_err(|_| {
             elastos::bus::types::BusError::Invalid("a current edit was refused".to_string())
         })?;
-        let plan = preview_document_plan(&mut WasmBus, &seen, edit)
+        // The fixed planner's prepared step is also this run's fallback plan:
+        // when the model path is unavailable the guest submits this step.
+        let fixed_plan = preview_document_plan(&mut WasmBus, &seen, edit)
             .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
         let step = seen
             .steps
@@ -5129,6 +5548,7 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
             ));
         }
         let mut writes = empty_journal();
+        // Write checks stay on the owner-area path. They are not the submitted plan.
         let file = "localhost://Users/self/Documents/note.txt";
         if !observe(&mut writes, file, 1, "alpha beta") {
             return Err(elastos::bus::types::BusError::Invalid(
@@ -5349,6 +5769,7 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
             ));
         }
         let mut restored = empty_journal();
+        // Restore checks stay on the owner-area path. They are not the submitted plan.
         let file = "localhost://Users/self/Documents/note.txt";
         if propose_restore(&mut restored, file, 1).is_ok() || !restored.steps.is_empty() {
             return Err(elastos::bus::types::BusError::Invalid(
@@ -8342,9 +8763,60 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
             ));
         }
         if journal_written {
+            // The submit grant is the plan request: the guest asks for it
+            // before it spends model tokens. A refused ask ends the run with
+            // no model turn and no plan, and the guest stays up.
+            let submit_grant = match ask_submit_grant(&mut WasmBus) {
+                Ok(grant) => grant,
+                Err(_) => return Ok(()),
+            };
+            // The model turn runs on a scratch journal: a failed turn must
+            // not leave the activation journal half-told. A succeeded turn
+            // hands its task-and-answer records back for the append.
+            let mut scratch = journal.clone();
+            let plan = match model_document_plan(&mut WasmBus, &mut scratch) {
+                Ok(Some(plan)) => {
+                    journal = scratch;
+                    if !matches!(
+                        append_journal(
+                            &mut WasmBus,
+                            &mut journal,
+                            &mut cursor,
+                            grants.write.as_ref()
+                        ),
+                        AppendOutcome::Written
+                    ) {
+                        return Err(elastos::bus::types::BusError::Invalid(
+                            "model answer journal write failed".to_string(),
+                        ));
+                    }
+                    plan
+                }
+                // The model path never opened: the offers read was refused or
+                // the offer is unlisted. The fixed planner's prepared step is
+                // the fallback plan; it adds no journal record.
+                Ok(None) => fixed_plan.clone(),
+                // A failure after the run dispatched is named and submits no
+                // plan: the guest stays up without proposing a default edit.
+                Err(reason) => {
+                    return Err(elastos::bus::types::BusError::Invalid(reason.to_string()));
+                }
+            };
             // An admitted agent proposes only after its activation journal is
-            // stored and read back. A refused submit ask leaves it running.
-            let _ = submit_document_plan(&mut WasmBus, &plan);
+            // stored and read back. It stays up and reads the owner's decision
+            // through the same grant. The host parks that read. The submit
+            // grant was asked before the plan existed, so every refusal here
+            // is a real failure and is named.
+            let submitted = submit_document_plan_using_grant(&mut WasmBus, &plan, &submit_grant)
+                .map_err(|reason| elastos::bus::types::BusError::Invalid(reason.to_string()))?;
+            let Some(request_id) = submitted["data"]["request_id"].as_str() else {
+                return Err(elastos::bus::types::BusError::Invalid(
+                    "submit reply did not bind the proposed step".to_string(),
+                ));
+            };
+            if let Err(error) = wait_for_plan_decision(&mut WasmBus, &submit_grant, request_id) {
+                return Err(elastos::bus::types::BusError::Invalid(error.to_string()));
+            }
         }
         Ok(())
     }
@@ -8352,6 +8824,53 @@ impl exports::elastos::bus::lifecycle::Guest for AgentHost {
 
 #[cfg(target_arch = "wasm32")]
 export!(AgentHost);
+
+/// One model turn against the real bridge contract: the guest sends an empty
+/// request id for the Runtime to stamp, creates one run, and polls it to
+/// completion through one read grant.
+#[cfg(test)]
+fn model_turn(
+    bus: &mut impl ResourceBus,
+    journal: &mut Journal,
+    prompt: &str,
+) -> Result<String, &'static str> {
+    let resource = model_offers_open(bus)?;
+    model_turn_after_offers(bus, journal, prompt, &resource)
+}
+
+#[cfg(test)]
+fn submit_document_plan_with_grant(
+    bus: &mut impl ResourceBus,
+    plan: &serde_json::Value,
+) -> Result<(serde_json::Value, String), &'static str> {
+    validate_document_plan(plan)?;
+    let grant = ask_submit_grant(bus)?;
+    let result = submit_document_plan_using_grant(bus, plan, &grant)?;
+    Ok((result, grant))
+}
+
+#[cfg(test)]
+fn submit_document_plan_and_wait(
+    bus: &mut impl ResourceBus,
+    plan: &serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    let (submitted, grant) = submit_document_plan_with_grant(bus, plan)?;
+    let Some(request_id) = submitted["data"]["request_id"].as_str() else {
+        return Err("submit reply did not bind the proposed step");
+    };
+    wait_for_plan_decision(bus, &grant, request_id)
+}
+
+/// Submit only a one-step plan through the granted Bus invoke. The Runtime
+/// owns the pending record, the owner, and the later approval decision.
+/// A document outside this agent's root is refused before any Bus call.
+#[cfg(test)]
+fn submit_document_plan(
+    bus: &mut impl ResourceBus,
+    plan: &serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    submit_document_plan_with_grant(bus, plan).map(|(result, _grant)| result)
+}
 
 /// The format the rendering table belongs to. A test fails when this is not
 /// `JOURNAL_FORMAT`.
@@ -8588,7 +9107,15 @@ struct ManifestDeclaredAsk {
 
 #[cfg(test)]
 fn manifest_resource_refusal(resource: &str) -> Option<&'static str> {
-    if resource == "elastos://inspect/submit_agent_plan" {
+    if resource == "elastos://inspect/submit_agent_plan"
+        || resource == "elastos://model/offers"
+        || resource == "elastos://model/runs/sha256/*"
+        || resource
+            == format!(
+                "elastos://model/offers/sha256/{}/runs",
+                hex_digest(&sha256(b"model:openrouter"))
+            )
+    {
         return None;
     }
     let Some(path) = resource.strip_prefix("localhost://") else {
@@ -9708,6 +10235,560 @@ mod sparks_http {
 mod tests {
     use super::*;
 
+    struct ModelBus {
+        manifest: serde_json::Value,
+        replies: std::collections::VecDeque<serde_json::Value>,
+        calls: Vec<(String, serde_json::Value)>,
+        grants: Vec<(String, String)>,
+    }
+
+    fn model_run(status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": format!("run:sha256:{}", "a".repeat(64)),
+            "offer_id": "model:openrouter", "status": status,
+        })
+    }
+
+    fn model_answer(text: &str) -> serde_json::Value {
+        let mut run = model_run("completed");
+        run["terminal"] = serde_json::json!({
+            "status": "completed", "output": {"text": text},
+        });
+        run
+    }
+
+    fn model_bus(runs: Vec<serde_json::Value>) -> ModelBus {
+        let mut replies = std::collections::VecDeque::from([
+            serde_json::json!({"offers": [{"id": "model:openrouter"}]}),
+        ]);
+        replies.extend(runs);
+        ModelBus {
+            manifest: serde_json::from_str(include_str!("../capsule.json")).unwrap(),
+            replies,
+            calls: Vec::new(),
+            grants: Vec::new(),
+        }
+    }
+
+    impl ResourceBus for ModelBus {
+        fn request_grant(
+            &mut self,
+            resource: &str,
+            action: &str,
+            _: &str,
+        ) -> Result<String, BusFailure> {
+            self.grants.push((resource.into(), action.into()));
+            let allowed = self.manifest["asks"].as_array().unwrap().iter().any(|ask| {
+                let scope = ask["resource"].as_str().unwrap();
+                (scope == resource
+                    || scope
+                        .strip_suffix('*')
+                        .is_some_and(|prefix| resource.starts_with(prefix)))
+                    && ask["actions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == action)
+            });
+            if !allowed {
+                return Err(BusFailure::Denied);
+            }
+            Ok(format!("grant:{resource}:{action}"))
+        }
+
+        fn invoke(
+            &mut self,
+            resource: &str,
+            operation: &str,
+            body: &[u8],
+            grant: &str,
+        ) -> Result<Vec<u8>, BusFailure> {
+            assert!(grant.starts_with(&format!("grant:{resource}:")));
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            self.calls.push((operation.into(), body));
+            let reply = self
+                .replies
+                .pop_front()
+                .unwrap_or_else(|| model_run("running"));
+            // The bridge hands the guest the provider's own envelope: a
+            // finished read carries status ok, and a bridge refusal carries
+            // the error status itself.
+            if reply["status"] == "error" {
+                Ok(serde_json::to_vec(&reply).unwrap())
+            } else {
+                Ok(serde_json::to_vec(&serde_json::json!({"status":"ok", "data":reply})).unwrap())
+            }
+        }
+    }
+
+    #[test]
+    fn a4r_manifest_has_model_authority_and_two_run_ceiling() {
+        let mut bus = model_bus(vec![model_run("running"), model_answer("A useful note.")]);
+        assert!(model_document_plan(&mut bus, &mut empty_journal())
+            .unwrap()
+            .is_some());
+        assert_eq!(bus.manifest["resources"]["model_tokens"], 100352);
+        let ceiling = bus.manifest["resources"]["model_tokens"].as_u64().unwrap();
+        assert!(2 * (32768 + 1024 + 65536 / 4) <= ceiling);
+        assert!(3 * (32768 + 1024 + 65536 / 4) > ceiling);
+        assert_eq!(
+            bus.grants
+                .iter()
+                .map(|(_, action)| action.as_str())
+                .collect::<Vec<_>>(),
+            ["read", "execute", "read"]
+        );
+    }
+
+    #[test]
+    fn a4r_model_turn_lists_creates_polls_admits_and_previews_answer() {
+        let mut journal = one_turn();
+        let head = journal.events[0].clone();
+        let mut bus = model_bus(vec![
+            model_run("running"),
+            model_run("running"),
+            model_answer("A useful note."),
+        ]);
+        let plan = model_document_plan(&mut bus, &mut journal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bus.calls
+                .iter()
+                .map(|(op, _)| op.as_str())
+                .collect::<Vec<_>>(),
+            ["offers_list", "runs_create", "runs_get", "runs_get"]
+        );
+        assert_eq!(bus.calls[1].1["offer_id"], "model:openrouter");
+        assert_eq!(bus.calls[1].1["operation"], "text.generate");
+        assert_eq!(
+            bus.calls[1].1["input"]["schema"],
+            "elastos.model.input.text/v1"
+        );
+        assert!(bus.calls[1].1["input"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("note"));
+        assert_eq!(bus.calls[2].1["run_id"], model_run("running")["run_id"]);
+        assert_eq!(bus.calls[3].1, bus.calls[2].1);
+        // The poll grant is asked exactly once, right before the first
+        // `runs_get`, and the full ordered list shows no further grant even
+        // though this turn polls twice.
+        assert_eq!(
+            bus.grants
+                .iter()
+                .map(|(resource, action)| (resource.as_str(), action.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("elastos://model/offers", "read"),
+                (
+                    "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs",
+                    "execute"
+                ),
+                (
+                    "elastos://model/runs/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "read"
+                ),
+            ]
+        );
+        assert_eq!(journal.events[0], head);
+        assert_eq!(journal.events.last().unwrap().role, Role::Assistant);
+        assert_eq!(journal.events.last().unwrap().text, "A useful note.");
+        assert_eq!(
+            plan["steps"][0]["request"]["content"],
+            serde_json::json!(b"A useful note.")
+        );
+        assert_eq!(
+            plan["steps"][0]["request"]["path"],
+            "localhost://UsersAI/self/Documents/note.txt"
+        );
+        assert_eq!(plan["steps"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a4r_model_poll_stops_at_the_limit_without_an_answer() {
+        let mut bus = model_bus(vec![model_run("running")]);
+        let mut journal = one_turn();
+        let before = journal.clone();
+        assert_eq!(
+            model_turn(&mut bus, &mut journal, "task"),
+            Err("model wait limit reached")
+        );
+        assert_eq!(bus.calls.len(), 2 + MODEL_POLL_LIMIT);
+        // One read grant covers every poll: offers read, run execute, and the
+        // single runs read the polls reuse.
+        assert_eq!(
+            bus.grants
+                .iter()
+                .map(|(resource, action)| (resource.as_str(), action.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("elastos://model/offers", "read"),
+                (
+                    "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs",
+                    "execute"
+                ),
+                ("elastos://model/runs/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "read"),
+            ]
+        );
+        assert_eq!(journal, before);
+    }
+
+    /// The bridge parks each runs_get and reports an expired park as its own
+    /// named error status. The run stays active, so the same grant reads the
+    /// same stamped run again instead of failing the turn.
+    #[test]
+    fn a4r_model_poll_reads_again_after_the_bridge_park_timeout() {
+        let timeout = serde_json::json!({
+            "status": "error",
+            "code": "model_run_wait_timeout",
+            "message": "The model run wait timed out. Read the run again.",
+        });
+        let mut bus = model_bus(vec![
+            model_run("running"),
+            timeout,
+            model_answer("A useful note."),
+        ]);
+        assert_eq!(
+            model_turn(&mut bus, &mut one_turn(), "task").unwrap(),
+            "A useful note."
+        );
+        assert_eq!(
+            bus.calls
+                .iter()
+                .map(|(op, _)| op.as_str())
+                .collect::<Vec<_>>(),
+            ["offers_list", "runs_create", "runs_get", "runs_get"]
+        );
+        // The guest sends the empty request id the Runtime stamps, and the
+        // retry reads the same stamped run through the same grant.
+        assert_eq!(bus.calls[1].1["request_id"], "");
+        assert_eq!(bus.calls[2].1["request_id"], "");
+        assert_eq!(bus.calls[3].1["request_id"], "");
+        assert_eq!(bus.calls[3].1["run_id"], bus.calls[2].1["run_id"]);
+        assert_eq!(bus.grants.len(), 3);
+    }
+
+    #[test]
+    fn a4r_model_accepts_an_immediate_answer_and_refuses_bad_create_ids() {
+        let mut bus = model_bus(vec![model_answer("Immediate answer.")]);
+        assert_eq!(
+            model_turn(&mut bus, &mut one_turn(), "task").unwrap(),
+            "Immediate answer."
+        );
+        assert_eq!(bus.calls.len(), 2);
+        for id in [
+            "bad",
+            "run:sha256:abc",
+            &format!("run:sha256:{}", "A".repeat(64)),
+        ] {
+            let mut run = model_answer("answer");
+            run["run_id"] = serde_json::json!(id);
+            let mut bus = model_bus(vec![run]);
+            let mut journal = one_turn();
+            let before = journal.clone();
+            assert_eq!(
+                model_turn(&mut bus, &mut journal, "task"),
+                Err("model run id invalid")
+            );
+            assert_eq!(journal, before);
+            assert_eq!(bus.calls.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a4r_manifest_model_patterns_stay_on_the_three_declared_resources() {
+        for resource in [
+            "elastos://model/*",
+            "elastos://model/runs/*",
+            "elastos://model/runs/sha256/*/other",
+            "elastos://model/offers/sha256/other/runs",
+            "https://api.example.com/model",
+        ] {
+            let manifest = asks_document(
+                &serde_json::json!({
+                    "resource": resource, "actions": ["read"],
+                })
+                .to_string(),
+            );
+            assert!(parse_manifest_asks(&manifest).is_err(), "{resource}");
+        }
+    }
+
+    #[test]
+    fn a4r_model_denied_grants_stop_before_the_protected_operation() {
+        for (index, calls) in [(3, 0), (4, 1), (5, 2)] {
+            let mut bus = model_bus(vec![model_run("running"), model_answer("answer")]);
+            bus.manifest["asks"].as_array_mut().unwrap().remove(index);
+            let mut journal = one_turn();
+            let before = journal.clone();
+            assert_eq!(
+                model_turn(&mut bus, &mut journal, "task"),
+                Err("model grant refused")
+            );
+            assert_eq!(bus.calls.len(), calls);
+            assert_eq!(journal, before);
+        }
+    }
+
+    #[test]
+    fn a4r_model_refuses_unlisted_offer_and_invalid_provider_reply() {
+        for reply in [serde_json::json!({"offers": []}), serde_json::Value::Null] {
+            let mut bus = model_bus(vec![]);
+            bus.replies[0] = reply;
+            assert!(model_turn(&mut bus, &mut one_turn(), "task").is_err());
+            assert_eq!(bus.calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a4r_model_refuses_failed_malformed_or_rebound_runs_without_admission() {
+        let mut changed = model_answer("answer");
+        changed["run_id"] = serde_json::json!(format!("run:sha256:{}", "b".repeat(64)));
+        let mut other_offer = model_answer("answer");
+        other_offer["offer_id"] = serde_json::json!("other");
+        let mut bad_terminal = model_answer("answer");
+        bad_terminal["terminal"]["status"] = serde_json::json!("failed");
+        for run in [
+            model_run("failed"),
+            model_run("cancelled"),
+            model_run("settlement_unknown"),
+            model_run("unknown"),
+            model_run("completed"),
+            model_answer(""),
+            model_answer(&"x".repeat(4097)),
+            changed,
+            other_offer,
+            bad_terminal,
+            serde_json::json!({"run_id":"bad"}),
+        ] {
+            let mut bus = model_bus(vec![model_run("running"), run]);
+            let mut journal = one_turn();
+            let before = journal.clone();
+            assert!(model_turn(&mut bus, &mut journal, "task").is_err());
+            assert_eq!(journal, before);
+            assert_eq!(bus.calls.len(), 3);
+        }
+    }
+
+    /// Falsifier for the task admission: the journal must carry the asked
+    /// task before the model's answer, or the activation story is half-told.
+    #[test]
+    fn a4r_model_turn_admits_the_task_before_the_answer() {
+        let mut bus = model_bus(vec![model_answer("Immediate answer.")]);
+        let mut journal = one_turn();
+        assert!(model_document_plan(&mut bus, &mut journal)
+            .unwrap()
+            .is_some());
+        let told = without_refusal_records(&journal.events);
+        let second_last = told.len() - 2;
+        assert_eq!(told[second_last].role, Role::User);
+        assert_eq!(
+            told[second_last].text,
+            "Write a short useful note for the owner. Return only the note text."
+        );
+        assert_eq!(journal.events.last().unwrap().role, Role::Assistant);
+        assert_eq!(journal.events.last().unwrap().text, "Immediate answer.");
+    }
+
+    /// Falsifier for the in-flight guard: a run that reports a terminal while
+    /// still naming a waiting status is a rebound run, not a pollable one.
+    #[test]
+    fn a4r_model_refuses_a_running_run_that_already_carries_a_terminal() {
+        let mut rebound = model_run("running");
+        rebound["terminal"] =
+            serde_json::json!({"status": "completed", "output": {"text": "early"}});
+        let mut bus = model_bus(vec![rebound]);
+        let mut journal = one_turn();
+        let before = journal.clone();
+        assert_eq!(
+            model_turn(&mut bus, &mut journal, "task"),
+            Err("model run failed")
+        );
+        assert_eq!(journal, before);
+    }
+
+    /// Falsifier for the trim guard: a blank answer must not become a note.
+    #[test]
+    fn a4r_model_refuses_a_whitespace_only_answer() {
+        let mut bus = model_bus(vec![model_answer("   ")]);
+        let mut journal = one_turn();
+        let before = journal.clone();
+        assert_eq!(
+            model_turn(&mut bus, &mut journal, "task"),
+            Err("model answer invalid")
+        );
+        assert_eq!(journal, before);
+    }
+
+    /// Falsifier for the post-offers split: once the model path opens, every
+    /// failure is a named error that submits no plan. It must never fall
+    /// back to the fixed planner, whose prepared step the owner never shaped
+    /// around the model's answer.
+    #[test]
+    fn a4r_model_refusal_after_the_offers_open_is_named_and_fails_closed() {
+        let mut bus = model_bus(vec![serde_json::json!({
+            "status": "error",
+            "code": "model_budget_exceeded",
+            "message": "The provider refused the run.",
+        })]);
+        assert_eq!(
+            model_document_plan(&mut bus, &mut one_turn()),
+            Err("model provider refused")
+        );
+        assert_eq!(bus.calls.len(), 2);
+    }
+
+    #[test]
+    fn a4r_model_wait_limit_and_poll_refusal_fail_closed_after_the_offers_open() {
+        let mut bus = model_bus(vec![model_run("running")]);
+        assert_eq!(
+            model_document_plan(&mut bus, &mut one_turn()),
+            Err("model wait limit reached")
+        );
+        assert_eq!(bus.calls.len(), 2 + MODEL_POLL_LIMIT);
+        let mut bus = model_bus(vec![
+            model_run("running"),
+            serde_json::json!({
+                "status": "error",
+                "code": "model_provider_down",
+                "message": "The provider stopped answering.",
+            }),
+        ]);
+        assert_eq!(
+            model_document_plan(&mut bus, &mut one_turn()),
+            Err("model provider refused")
+        );
+    }
+
+    /// The offers refusal is the only fallback: no run dispatched and no
+    /// answer admitted, so the caller may still use the fixed planner.
+    #[test]
+    fn a4r_model_unlisted_offer_falls_back_to_the_fixed_planner() {
+        for reply in [serde_json::json!({"offers": []}), serde_json::Value::Null] {
+            let mut bus = model_bus(vec![]);
+            bus.replies[0] = reply;
+            let mut journal = empty_journal();
+            assert_eq!(model_document_plan(&mut bus, &mut journal), Ok(None));
+            assert_eq!(bus.calls.len(), 1);
+        }
+    }
+
+    /// Falsifier for the preview cap: a 4000-byte answer is admitted in full
+    /// to the journal, the preview carries a fitting prefix, and the capped
+    /// plan still submits and lands pending the owner's approval.
+    #[test]
+    fn a4r_model_oversized_answer_is_capped_to_a_preview_that_fits_the_binding() {
+        let answer = "x".repeat(4000);
+        let mut bus = model_bus(vec![model_answer(&answer)]);
+        let mut journal = one_turn();
+        let plan = model_document_plan(&mut bus, &mut journal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal.events.last().unwrap().text, answer);
+        // The run completed inside `runs_create`, so the poll read was never
+        // asked: the whole grant list is exactly the offers read and the run
+        // execute, with no trailing poll read.
+        assert_eq!(
+            bus.grants
+                .iter()
+                .map(|(_, action)| action.as_str())
+                .collect::<Vec<_>>(),
+            ["read", "execute"]
+        );
+        let content: Vec<u8> =
+            serde_json::from_value(plan["steps"][0]["request"]["content"].clone()).unwrap();
+        let note = std::str::from_utf8(&content).unwrap();
+        assert!(!note.is_empty() && answer.starts_with(note) && note.len() < answer.len());
+        // Even with the largest minted identity shapes in the Runtime's
+        // binding envelope, the submitted step stays inside the 1024-byte
+        // refusal.
+        let body = serde_json::json!({
+            "owner": format!("person:local:{}", "0".repeat(32)),
+            "requester": format!("agent:v2:{}", "0".repeat(32)),
+            "session": "capsule:agent-host",
+            "step": plan["steps"][0],
+        });
+        assert!(serde_json::to_vec(&body).unwrap().len() <= SERVER_PREVIEW_LIMIT);
+        bus.replies.push_back(serde_json::json!({
+            "status": "pending",
+            "request": plan["steps"][0],
+            "request_id": "plan-1",
+        }));
+        let grant = ask_submit_grant(&mut bus).unwrap();
+        let result = submit_document_plan_using_grant(&mut bus, &plan, &grant).unwrap();
+        assert_eq!(result["data"]["status"], "pending");
+        assert_eq!(result["data"]["request"], plan["steps"][0]);
+    }
+
+    /// Falsifier for the empty-grant guard: an empty admission must be
+    /// refused before any invoke goes out.
+    #[test]
+    fn a4r_model_refuses_an_empty_grant_before_any_invoke() {
+        struct EmptyGrantBus;
+        impl ResourceBus for EmptyGrantBus {
+            fn request_grant(&mut self, _: &str, _: &str, _: &str) -> Result<String, BusFailure> {
+                Ok(String::new())
+            }
+            fn invoke(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &str,
+            ) -> Result<Vec<u8>, BusFailure> {
+                Ok(Vec::new())
+            }
+        }
+        let mut bus = EmptyGrantBus;
+        assert_eq!(
+            model_call(
+                &mut bus,
+                "elastos://model/offers",
+                "read",
+                "offers_list",
+                serde_json::json!({}),
+            ),
+            Err("model grant invalid")
+        );
+    }
+
+    /// Falsifier for the envelope guard: a failing provider reply that still
+    /// carries a data object must be refused, not unwrapped.
+    #[test]
+    fn a4r_model_refuses_a_non_ok_provider_envelope() {
+        struct ErrorEnvelopeBus;
+        impl ResourceBus for ErrorEnvelopeBus {
+            fn request_grant(&mut self, _: &str, _: &str, _: &str) -> Result<String, BusFailure> {
+                Ok("grant:elastos://model/offers:read".to_string())
+            }
+            fn invoke(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &str,
+            ) -> Result<Vec<u8>, BusFailure> {
+                Ok(serde_json::to_vec(&serde_json::json!({
+                    "status": "error",
+                    "data": {"offers": []},
+                }))
+                .unwrap())
+            }
+        }
+        let mut bus = ErrorEnvelopeBus;
+        assert_eq!(
+            model_call(
+                &mut bus,
+                "elastos://model/offers",
+                "read",
+                "offers_list",
+                serde_json::json!({}),
+            ),
+            Err("model provider refused")
+        );
+    }
+
     #[derive(Default)]
     struct PlanBus {
         asks: Vec<(String, String)>,
@@ -9742,6 +10823,38 @@ mod tests {
                 "data": {"status": "pending", "request": plan["steps"][0]},
             }))
             .map_err(|_| BusFailure::Other)
+        }
+    }
+
+    struct DecisionBus {
+        replies: Vec<Vec<u8>>,
+        calls: usize,
+    }
+
+    impl ResourceBus for DecisionBus {
+        fn request_grant(
+            &mut self,
+            _resource: &str,
+            _action: &str,
+            _reason: &str,
+        ) -> Result<String, BusFailure> {
+            Ok("submit-grant".to_string())
+        }
+
+        fn invoke(
+            &mut self,
+            _resource: &str,
+            _operation: &str,
+            _body: &[u8],
+            _grant: &str,
+        ) -> Result<Vec<u8>, BusFailure> {
+            let reply = self
+                .replies
+                .get(self.calls)
+                .cloned()
+                .unwrap_or_else(|| self.replies.last().cloned().unwrap_or_default());
+            self.calls += 1;
+            Ok(reply)
         }
     }
 
@@ -9809,6 +10922,91 @@ mod tests {
             Err("one step required")
         );
         assert!(bus.asks.is_empty() && bus.invokes.is_empty());
+    }
+
+    #[test]
+    fn the_guest_stays_up_and_reads_the_plan_decision() {
+        let plan = serde_json::json!({
+            "steps": [{
+                "scheme": "localhost",
+                "operation": "write",
+                "request": {"path": "localhost://UsersAI/self/Documents/note.txt"}
+            }]
+        });
+        let step = plan["steps"][0].clone();
+        let pending = serde_json::json!({
+            "status": "ok",
+            "data": {"status": "pending", "request": step, "request_id": "plan-1"}
+        });
+        let waiting = serde_json::json!({
+            "type": "error",
+            "message": "agent plan has no settled result"
+        });
+        let decided = serde_json::json!({
+            "status": "ok",
+            "data": {
+                "schema": "elastos.agent-plan.result/v1",
+                "status": "instance ended",
+                "request_id": "plan-1"
+            }
+        });
+        let mut bus = DecisionBus {
+            replies: vec![
+                serde_json::to_vec(&pending).unwrap(),
+                serde_json::to_vec(&waiting).unwrap(),
+                serde_json::to_vec(&decided).unwrap(),
+            ],
+            calls: 0,
+        };
+        let result = submit_document_plan_and_wait(&mut bus, &plan).unwrap();
+        assert_eq!(result["data"]["status"], "instance ended");
+        assert_eq!(bus.calls, 3);
+    }
+
+    /// The owner-area path used to be the submitted document. It stays here as
+    /// the plan the guest must refuse. `UsersAI/self` is the root the Runtime
+    /// gives this agent, so one plan there is submitted and its edit dispatches
+    /// once.
+    #[test]
+    fn a_plan_outside_the_agent_root_is_refused_and_one_inside_dispatches_once() {
+        let mut outside_journal = empty_journal();
+        let outside = "localhost://Users/self/Documents/note.txt";
+        assert!(observe(&mut outside_journal, outside, 2, "two lines"));
+        let outside_edit =
+            propose_edit(&mut outside_journal, outside, "two", "three", Some(2)).unwrap();
+        let mut outside_bus = PlanBus::default();
+        let outside_plan =
+            preview_document_plan(&mut outside_bus, &outside_journal, outside_edit).unwrap();
+        assert_eq!(
+            submit_document_plan(&mut outside_bus, &outside_plan),
+            Err("document is outside the agent root")
+        );
+        assert!(outside_bus.asks.is_empty() && outside_bus.invokes.is_empty());
+
+        let other = "localhost://UsersAI/other/Documents/note.txt";
+        let mut other_journal = empty_journal();
+        assert!(observe(&mut other_journal, other, 2, "two lines"));
+        let other_edit = propose_edit(&mut other_journal, other, "two", "three", Some(2)).unwrap();
+        let mut other_bus = PlanBus::default();
+        let other_plan = preview_document_plan(&mut other_bus, &other_journal, other_edit).unwrap();
+        assert_eq!(
+            submit_document_plan(&mut other_bus, &other_plan),
+            Err("document is outside the agent root")
+        );
+        assert!(other_bus.asks.is_empty() && other_bus.invokes.is_empty());
+
+        let mut journal = empty_journal();
+        let inside = "localhost://UsersAI/self/Documents/note.txt";
+        assert!(observe(&mut journal, inside, 2, "two lines"));
+        let edit = propose_edit(&mut journal, inside, "two", "three", Some(2)).unwrap();
+        let mut bus = PlanBus::default();
+        let plan = preview_document_plan(&mut bus, &journal, edit).unwrap();
+        submit_document_plan(&mut bus, &plan).unwrap();
+        assert_eq!(bus.invokes.len(), 1);
+        assert!(authorize(&mut journal, edit, Some("grant")).is_ok());
+        assert!(dispatch(&mut journal, edit));
+        assert!(!dispatch(&mut journal, edit));
+        assert_eq!(step_state(&journal, edit), Some(StepState::Dispatched));
     }
 
     // Sweep gaps (reports/guard-sweep.md): the child and grant checks.
@@ -16553,6 +17751,8 @@ mod tests {
         drop_write: bool,
         /// Refuse every grant request.
         refuse_grants: bool,
+        /// A v2 read: `content` is standard base64. A v1 read sends a byte array.
+        binary_content: bool,
     }
 
     impl ResourceBus for FakeRuntime {
@@ -16628,14 +17828,21 @@ mod tests {
                         return Err(BusFailure::Denied);
                     }
                     match &self.stored {
-                        Some(bytes) => serde_json::json!({
-                            "status": "ok",
-                            "data": {
-                                "content": bytes,
-                                "size": bytes.len(),
-                                "revision": fake_revision(bytes),
-                            },
-                        }),
+                        Some(bytes) => {
+                            let content = if self.binary_content {
+                                serde_json::json!({ "b64": encode_standard_base64(bytes) })
+                            } else {
+                                serde_json::json!(bytes)
+                            };
+                            serde_json::json!({
+                                "status": "ok",
+                                "data": {
+                                    "content": content,
+                                    "size": bytes.len(),
+                                    "revision": fake_revision(bytes),
+                                },
+                            })
+                        }
                         None => serde_json::json!({ "status": "error", "code": "read_failed" }),
                     }
                 }
@@ -16654,6 +17861,7 @@ mod tests {
             lose_reply: false,
             drop_write: false,
             refuse_grants: false,
+            binary_content: false,
         };
         (runtime, cursor)
     }
@@ -17318,7 +18526,8 @@ mod tests {
     }
 
     /// The guest's request and reply shapes are the ones the bridge reads and
-    /// writes. A rename on either side fails here.
+    /// writes. A rename on either side fails here. The read body is the fixture
+    /// that `read_content_value`'s own test checks, and `reply_content` decodes it.
     #[test]
     fn the_write_body_is_what_the_bridge_reads() {
         assert_eq!(
@@ -17334,7 +18543,10 @@ mod tests {
             r#"request.get("content")"#,
             r#"request.get("create_only")"#,
             r#"request.get("if_revision")"#,
-            r#""content": bytes,"#,
+            r#""content": read_content_value(&bytes, binary),"#,
+            r#""content": read_content_value(&bytes, check_revision),"#,
+            r#""b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)"#,
+            r#"serde_json::json!(bytes)"#,
             r#""revision": revision,"#,
             r#""revision": crate::auth::principal_root_object_revision("#,
             r#""data": data,"#,
@@ -17346,6 +18558,98 @@ mod tests {
         let host =
             include_str!("../../../elastos/crates/elastos-compute/src/providers/component.rs");
         assert!(host.contains("let body = serde_json::to_vec(&result)"));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../bridge-read-content.json"))
+                .expect("bridge read fixture");
+        for row in fixture.as_array().expect("bridge read rows") {
+            let bytes: Vec<u8> = serde_json::from_value(row["bytes"].clone()).expect("bytes");
+            assert_eq!(reply_content(&row["content"]), Some(bytes));
+        }
+    }
+
+    fn encode_standard_base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let mut bits = 0u32;
+            for (place, byte) in chunk.iter().copied().enumerate() {
+                bits |= u32::from(byte) << [16, 8, 0][place];
+            }
+            let symbols = chunk.len() + 1;
+            for shift in [18, 12, 6, 0].into_iter().take(symbols) {
+                let index = usize::try_from((bits >> shift) & 0x3f).expect("digit");
+                out.push(char::from(ALPHABET[index]));
+            }
+            for _ in symbols..4 {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    /// A stored read accepts a byte array and canonical standard base64.
+    /// Padding only in the final chunk, nothing after `=`, a multiple of four
+    /// characters, and zero unused bits. Anything else is not a journal.
+    #[test]
+    fn a_stored_read_accepts_the_byte_array_and_the_base64_body() {
+        assert_eq!(encode_standard_base64(&[0, 255]), "AP8=");
+        assert_eq!(encode_standard_base64(b"a"), "YQ==");
+        let rows: [(&str, Option<&[u8]>); 5] = [
+            ("YQ==YQ==", None),
+            ("YQ==", Some(b"a".as_slice())),
+            ("YWI=", Some(b"ab".as_slice())),
+            ("", Some(b"".as_slice())),
+            ("YR==", None),
+        ];
+        for (text, want) in rows {
+            assert_eq!(
+                reply_content(&serde_json::json!({"b64": text})),
+                want.map(ToOwned::to_owned),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            reply_content(&serde_json::json!([0, 255])),
+            Some(vec![0, 255])
+        );
+        assert_eq!(
+            reply_content(&serde_json::json!({"b64": "AP8="})),
+            Some(vec![0, 255])
+        );
+        assert_eq!(reply_content(&serde_json::json!({"b64": "AP9="})), None);
+        assert_eq!(reply_content(&serde_json::json!({"b64": "YQ"})), None);
+        assert_eq!(
+            reply_content(&serde_json::json!({"b64": "AP8=", "n": 1})),
+            None
+        );
+        for binary in [false, true] {
+            let (mut runtime, mut cursor) = fake_runtime();
+            runtime.binary_content = binary;
+            runtime.lose_reply = true;
+            let mut journal = two_turns();
+            assert_eq!(
+                append_journal(
+                    &mut runtime,
+                    &mut journal,
+                    &mut cursor,
+                    Some(&write_grant())
+                ),
+                AppendOutcome::Unknown,
+                "{binary}"
+            );
+            assert_eq!(
+                resume_journal(&mut runtime, &mut journal, &mut cursor, Some(&read_grant())),
+                ResumeOutcome::Written,
+                "{binary}"
+            );
+            let stored = runtime.stored.clone().unwrap();
+            assert_eq!(
+                cursor.revision.as_deref(),
+                Some(fake_revision(&stored).as_str()),
+                "{binary}"
+            );
+            assert!(cursor.pending.is_none(), "{binary}");
+        }
     }
 
     /// Gives one fixed reply to every call, after the write it was asked for.
@@ -17478,6 +18782,7 @@ mod tests {
     struct SplitGrantBus {
         write: Result<String, BusFailure>,
         read: Result<String, BusFailure>,
+        asks: Vec<String>,
     }
 
     impl ResourceBus for SplitGrantBus {
@@ -17487,6 +18792,7 @@ mod tests {
             action: &str,
             _reason: &str,
         ) -> Result<String, BusFailure> {
+            self.asks.push(action.to_string());
             match action {
                 "write" => self.write.clone(),
                 "read" => self.read.clone(),
@@ -17582,12 +18888,26 @@ mod tests {
         let mut bus = SplitGrantBus {
             write: Err(BusFailure::Invalid),
             read: Err(BusFailure::Denied),
+            asks: Vec::new(),
         };
         let grants = request_journal_grants(&mut bus, &mut journal, &cursor);
         assert!(grants.write.is_none() && grants.read.is_none());
         assert_eq!(grants.write_reason, Some("grant invalid"));
         assert_eq!(grants.read_reason, Some("grant denied"));
         assert_ne!(grants.write_reason, grants.read_reason);
+        assert_eq!(
+            bus.asks
+                .iter()
+                .filter(|ask| ask.as_str() == "write")
+                .count(),
+            1,
+            "a grant the provider calls invalid is one ask"
+        );
+        assert_eq!(
+            bus.asks.iter().filter(|ask| ask.as_str() == "read").count(),
+            1,
+            "a grant the provider denies is one ask"
+        );
         assert_eq!(
             refusal_records(&journal),
             vec![
@@ -17605,6 +18925,7 @@ mod tests {
         let mut bus = SplitGrantBus {
             write: Err(BusFailure::Other),
             read: Ok(String::new()),
+            asks: Vec::new(),
         };
         let grants = request_journal_grants(&mut bus, &mut journal, &cursor);
         assert_eq!(grants.write_reason, Some("grant outcome unknown"));
@@ -17616,11 +18937,25 @@ mod tests {
                 format!("refused: grant invalid (read {})", cursor.resource),
             ]
         );
+        assert_eq!(
+            bus.asks
+                .iter()
+                .filter(|ask| ask.as_str() == "write")
+                .count(),
+            8,
+            "an unknown grant outcome asks eight times and then stops"
+        );
+        assert_eq!(
+            bus.asks.iter().filter(|ask| ask.as_str() == "read").count(),
+            1,
+            "a grant the provider returns empty is one ask"
+        );
 
         let mut journal = empty_journal();
         let mut bus = SplitGrantBus {
             write: Ok("write-grant".to_string()),
             read: Ok("read-grant".to_string()),
+            asks: Vec::new(),
         };
         let grants = request_journal_grants(&mut bus, &mut journal, &cursor);
         assert_eq!(
@@ -20877,13 +22212,25 @@ mod tests {
             .unwrap_or_else(|reason| panic!("the manifest asks are refused: {reason}"));
         assert_eq!(
             asks.len(),
-            3,
-            "the manifest lists journal, submit and document asks"
+            6,
+            "the manifest lists journal, submit, document and three model asks"
         );
         assert_eq!(asks[1].resource, "elastos://inspect/submit_agent_plan");
         assert_eq!(asks[1].actions, ["write"]);
         assert_eq!(asks[2].resource, "localhost://UsersAI/self/Documents/*");
         assert_eq!(asks[2].actions, ["write"]);
+        assert_eq!(asks[3].resource, "elastos://model/offers");
+        assert_eq!(asks[3].actions, ["read"]);
+        assert_eq!(
+            asks[4].resource,
+            format!(
+                "elastos://model/offers/sha256/{}/runs",
+                hex_digest(&sha256(b"model:openrouter"))
+            )
+        );
+        assert_eq!(asks[4].actions, ["execute"]);
+        assert_eq!(asks[5].resource, "elastos://model/runs/sha256/*");
+        assert_eq!(asks[5].actions, ["read"]);
         let ask = &asks[0];
         (ask.resource.clone(), ask.actions.clone())
     }

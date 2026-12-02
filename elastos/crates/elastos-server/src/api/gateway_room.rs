@@ -2082,7 +2082,17 @@ pub(super) async fn room_service_objects_send(
             Err(err) => return room_service_error_response(err),
         },
     };
-    let now = now_ts();
+    let now = {
+        #[cfg(test)]
+        if let Some(frozen) = crate::api::gateway::gateway_tests::seams::chat_send_clock(&data_dir)
+        {
+            frozen
+        } else {
+            now_ts()
+        }
+        #[cfg(not(test))]
+        now_ts()
+    };
     match tokio::task::spawn_blocking(move || match (port, context, profile) {
         (Some(port), Some(context), Some(profile)) => {
             let operation = crate::collaboration_product::chat_message_request_binding(
@@ -2303,10 +2313,15 @@ pub(super) async fn chat_room_attach_library(
     // happens: another file under the same id, or a publication withdrawn
     // since, is refused; a saved publication is posted as it was published;
     // a new one passes the send rate limit before it is published.
+    let library =
+        match crate::object_store::LibraryContext::existing(&data_dir, context.principal_id()) {
+            Ok(library) => library,
+            Err(err) => return attach_library_publish_error(err),
+        };
     let publication = match crate::library::chat_attach_publication(
         &data_dir,
         &registry,
-        context.principal_id(),
+        &library,
         &request_id,
         &uri,
         if_revision.as_deref(),

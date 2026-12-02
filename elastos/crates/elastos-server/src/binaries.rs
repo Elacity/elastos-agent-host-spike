@@ -6,6 +6,86 @@ use elastos_runtime::provider::CheckedExecutable;
 
 use crate::{setup, sources::default_data_dir};
 
+/// The running runtime has been admitted. Call `prepare` immediately before spawn.
+#[derive(Debug)]
+pub struct AdmittedRuntime {
+    path: PathBuf,
+    checksum: Option<String>,
+}
+
+/// Canonical install path and lowercase sha256. `Ok(None)` with no release.
+pub(crate) fn signed_runtime_install(data_dir: &Path) -> anyhow::Result<Option<(PathBuf, String)>> {
+    let Some(source) = setup::installed_release_source(data_dir)? else {
+        return Ok(None);
+    };
+    let path = std::fs::canonicalize(&source.install_path)
+        .map_err(|error| anyhow::anyhow!("installed release binary: {error}"))?;
+    let (release_bytes, _) =
+        crate::installed_release::read_signed_release(data_dir, &path, &source, false, true)?;
+    let release: serde_json::Value = serde_json::from_slice(&release_bytes)?;
+    let sha256 = release["payload"]["platforms"][crate::update::detect_release_platform()]
+        ["binary"]["sha256"]
+        .as_str()
+        .filter(|sha| sha.len() == 64)
+        .ok_or_else(|| anyhow::anyhow!("signed runtime digest is malformed"))?
+        .to_ascii_lowercase();
+    Ok(Some((path, sha256)))
+}
+
+impl AdmittedRuntime {
+    /// Hold the admitted bytes. A `dev_mode` source Home holds that path unchecked.
+    pub fn prepare(&self) -> anyhow::Result<setup::verified_executable::VerifiedExecutable> {
+        if self.checksum.is_none() {
+            return setup::verified_executable::VerifiedExecutable::unchecked(&self.path);
+        }
+        setup::verified_executable::VerifiedExecutable::prepare(&self.path, self.signed_checksum()?)
+    }
+
+    pub fn signed_checksum(&self) -> anyhow::Result<&str> {
+        self.checksum.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("no signed release digest (dev_mode start is unchecked)")
+        })
+    }
+}
+
+/// Admit the running Runtime before this process starts it again.
+/// An installed Home admits only bytes that match its signed release.
+/// A source Home with no release continues only through `dev_mode = true`.
+pub fn checked_running_runtime(data_dir: &Path, exe: &Path) -> anyhow::Result<AdmittedRuntime> {
+    let Some((install, sha256)) = signed_runtime_install(data_dir)? else {
+        if !setup::source_home_dev_mode(data_dir) {
+            return Err(setup::missing_trusted_source_error());
+        }
+        return Ok(AdmittedRuntime {
+            path: exe.to_path_buf(),
+            checksum: None,
+        });
+    };
+    let running =
+        std::fs::canonicalize(exe).map_err(|error| anyhow::anyhow!("running binary: {error}"))?;
+    let checksum = format!("sha256:{sha256}");
+    // A different path is admitted only when that file's own bytes match.
+    if running != install {
+        anyhow::ensure!(
+            running_file_matches_digest(&running, &checksum)?,
+            "running binary is not the installed release"
+        );
+    }
+    Ok(AdmittedRuntime {
+        path: install,
+        checksum: Some(checksum),
+    })
+}
+
+fn running_file_matches_digest(path: &Path, checksum: &str) -> anyhow::Result<bool> {
+    let expected = checksum
+        .strip_prefix("sha256:")
+        .filter(|hex_digits| hex_digits.len() == 64)
+        .ok_or_else(|| anyhow::anyhow!("signed runtime digest is malformed"))?;
+    let (actual, _) = crate::installed_release::file_digest(path)?;
+    Ok(actual == expected.to_ascii_lowercase())
+}
+
 /// Bind a native provider start to the current publisher-signed release.
 /// A failed admission stays a refused executable until the bridge reports it.
 pub fn checked_native_provider(path: &Path) -> CheckedExecutable {
@@ -260,13 +340,73 @@ pub struct AdmittedProvider {
     authority: ProviderAuthority,
 }
 
+/// Manifest bytes compiled into this Runtime. The fence binding is the
+/// template match in `rights`, not a second signature on these bytes. These
+/// three helpers have no separate signed manifest: the binary is the
+/// authority. Every other provider still reads `capsules/<key>/capsule.json`
+/// from the data directory.
+fn embedded_helper_manifest(key: &str) -> Option<&'static str> {
+    match key {
+        "localhost-provider" => Some(include_str!(
+            "../../../capsules/localhost-provider/capsule.json"
+        )),
+        "object-provider" => Some(include_str!(
+            "../../../../capsules/object-provider/capsule.json"
+        )),
+        "chain-provider" => Some(include_str!(
+            "../../../../capsules/chain-provider/capsule.json"
+        )),
+        _ => None,
+    }
+}
+
+/// A file in the data folder is not authority. The signed binary is the
+/// authority against `capsules/<key>/capsule.json`. An owner who installs
+/// another signed source is outside this check. A missing file is normal.
+/// Anything else is logged and ignored.
+fn note_on_disk_helper_manifest(key: &str, path: &Path, embedded: &str) {
+    match elastos_common::capsule_manifest_file::read(path) {
+        Ok(on_disk) if on_disk == embedded.as_bytes() => {}
+        Ok(_) => tracing::warn!(
+            "{key} on-disk capsule.json differs from the signed binary; ignoring {}",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::warn!(
+            "{key} on-disk capsule.json at {} is ignored ({err}); the signed binary is the authority",
+            path.display()
+        ),
+    }
+}
+
 impl AdmittedProvider {
     /// `Ok(None)` when no row resolves for `key` here; `Err` when a resolved
-    /// row or the manifest beside it does not verify.
+    /// row or its manifest does not verify. Localhost, object, and chain read
+    /// the manifest compiled into this binary. Every other provider still
+    /// reads `capsules/<key>/capsule.json`.
     pub fn admit(data_dir: &Path, key: &str) -> anyhow::Result<Option<Self>> {
         let bin_dir = std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(PathBuf::from);
         let signers = setup::installed_release_signers(data_dir)?;
         Self::admit_with_bin_dir(data_dir, key, bin_dir.as_deref(), &signers)
+    }
+
+    /// Admit exact `binary_path` (name must be `key`) against this Home's signed release.
+    pub fn admit_path(
+        data_dir: &Path,
+        key: &str,
+        binary_path: &Path,
+    ) -> anyhow::Result<Option<Self>> {
+        anyhow::ensure!(
+            binary_path.file_name().and_then(|n| n.to_str()) == Some(key) && binary_path.is_file(),
+            "component '{key}' path {} is refused by name",
+            binary_path.display()
+        );
+        Self::admit_with_bin_dir(
+            data_dir,
+            key,
+            binary_path.parent(),
+            &setup::installed_release_signers(data_dir)?,
+        )
     }
 
     fn admit_with_bin_dir(
@@ -280,8 +420,13 @@ impl AdmittedProvider {
         };
         let manifest_path = data_dir.join("capsules").join(key).join("capsule.json");
         let invalid = |err: String| anyhow::anyhow!("cannot admit '{}': {}", key, err);
-        let bytes = elastos_common::capsule_manifest_file::read(&manifest_path)
-            .map_err(|err| invalid(format!("read {}: {err}", manifest_path.display())))?;
+        let bytes = if let Some(embedded) = embedded_helper_manifest(key) {
+            note_on_disk_helper_manifest(key, &manifest_path, embedded);
+            embedded.as_bytes().to_vec()
+        } else {
+            elastos_common::capsule_manifest_file::read(&manifest_path)
+                .map_err(|err| invalid(format!("read {}: {err}", manifest_path.display())))?
+        };
         let manifest: CapsuleManifest = serde_json::from_slice(&bytes)
             .map_err(|err| invalid(format!("{}: {err}", manifest_path.display())))?;
         manifest.validate().map_err(invalid)?;
@@ -354,10 +499,144 @@ impl AdmittedProvider {
     }
 }
 
+/// A file `open_regular` will admit. The running test binary is used when it
+/// already has one link and a private mode; otherwise a byte copy is signed.
+#[cfg(all(test, unix))]
+pub(crate) struct InstallableRuntime {
+    _hold: Option<tempfile::TempDir>,
+    pub path: PathBuf,
+}
+
+#[cfg(all(test, unix))]
+impl InstallableRuntime {
+    pub(crate) fn of(exe: &Path) -> InstallableRuntime {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::metadata(exe).expect("running binary metadata");
+        let installable = meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o7022 == 0;
+        if installable {
+            return InstallableRuntime {
+                _hold: None,
+                path: exe.to_path_buf(),
+            };
+        }
+        let hold = tempfile::tempdir().unwrap();
+        let path = hold.path().join("runtime");
+        std::fs::copy(exe, &path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        InstallableRuntime {
+            _hold: Some(hold),
+            path,
+        }
+    }
+}
+
+/// Runs `test_name` in a child when this process is the parallel test gate.
+/// The child is the only place a case may set `TMPDIR` or `ELASTOS_*`.
+#[cfg(all(test, unix))]
+pub(crate) fn run_isolated(test_name: &str) -> bool {
+    if std::env::var_os("ELASTOS_TEST_ISOLATED").is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .arg("--exact")
+        .arg(test_name)
+        .env("ELASTOS_TEST_ISOLATED", "1")
+        .output()
+        .expect("isolated test process");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "isolated {test_name} failed: {:?}\n{text}",
+        output.status
+    );
+    false
+}
+
+#[cfg(all(test, unix))]
+pub(crate) struct ReadonlyTemp {
+    _root: tempfile::TempDir,
+    previous: Option<std::ffi::OsString>,
+}
+
+#[cfg(all(test, unix))]
+impl ReadonlyTemp {
+    pub(crate) fn enter() -> ReadonlyTemp {
+        assert!(
+            std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+            "TMPDIR is process-global; run this case in an isolated child"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ro");
+        std::fs::create_dir(&dir).unwrap();
+        let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o500);
+        std::fs::set_permissions(&dir, permissions).unwrap();
+        let previous = std::env::var_os("TMPDIR");
+        std::env::set_var("TMPDIR", &dir);
+        ReadonlyTemp {
+            _root: root,
+            previous,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+struct RuntimePathEnv;
+
+#[cfg(all(test, unix))]
+impl RuntimePathEnv {
+    fn point_at(path: &std::path::Path) -> RuntimePathEnv {
+        assert!(
+            std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+            "ELASTOS_* is process-global; run this case in an isolated child"
+        );
+        for key in [
+            "ELASTOS_BIN",
+            "ELASTOS_RUNTIME_BINARY",
+            "ELASTOS_RUNTIME_PATH",
+        ] {
+            std::env::set_var(key, path);
+        }
+        RuntimePathEnv
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for RuntimePathEnv {
+    fn drop(&mut self) {
+        for key in [
+            "ELASTOS_BIN",
+            "ELASTOS_RUNTIME_BINARY",
+            "ELASTOS_RUNTIME_PATH",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ReadonlyTemp {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("TMPDIR", value),
+            None => std::env::remove_var("TMPDIR"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::Digest;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn current_platform() -> &'static str {
         match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -725,6 +1004,193 @@ mod tests {
         let error = admit(&data_dir, &BTreeMap::new()).err().expect("refused");
         assert!(error.to_string().contains("capsule.json"), "{error}");
     }
+
+    #[cfg(unix)]
+    fn helper_home(key: &str, provides: &str) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bytes = format!("{key}-binary").into_bytes();
+        let path = bin_dir.join(key);
+        std::fs::write(&path, &bytes).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
+        write_components_manifest(&data_dir, key, &checksum, Some(native_runtime(provides)));
+        (temp, data_dir)
+    }
+
+    #[cfg(unix)]
+    fn capture_warn<T>(body: impl FnOnce() -> T) -> (T, String) {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct WarningWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for WarningWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writer = WarningWriter(log.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let value = body();
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        (value, text)
+    }
+
+    #[cfg(unix)]
+    /// The three first-party helpers admit from the manifest in the binary.
+    #[test]
+    fn embedded_helpers_admit_when_no_capsule_file_exists() {
+        for (key, raw) in [
+            (
+                "localhost-provider",
+                include_str!("../../../capsules/localhost-provider/capsule.json"),
+            ),
+            (
+                "object-provider",
+                include_str!("../../../../capsules/object-provider/capsule.json"),
+            ),
+            (
+                "chain-provider",
+                include_str!("../../../../capsules/chain-provider/capsule.json"),
+            ),
+        ] {
+            let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
+            let provides = manifest.provides.clone().unwrap();
+            let (_temp, data_dir) = helper_home(key, &provides);
+            let manifest_path = data_dir.join("capsules").join(key).join("capsule.json");
+            assert!(!manifest_path.exists(), "{key}");
+            let (admitted, log) = capture_warn(|| {
+                AdmittedProvider::admit_with_bin_dir(&data_dir, key, None, &BTreeMap::new())
+                    .unwrap()
+            });
+            assert_eq!(
+                admitted.unwrap().authority(),
+                manifest.authority.as_ref().unwrap(),
+                "{key}"
+            );
+            assert!(log.is_empty(), "{key} logged about a missing file: {log}");
+        }
+    }
+
+    #[cfg(unix)]
+    /// A different file in the data directory is not authority and does not stop admission.
+    #[test]
+    fn a_tampered_helper_manifest_on_disk_changes_nothing() {
+        let raw = include_str!("../../../capsules/localhost-provider/capsule.json");
+        let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
+        let (_temp, data_dir) =
+            helper_home("localhost-provider", manifest.provides.as_deref().unwrap());
+        let path = data_dir.join("capsules/localhost-provider/capsule.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{\"name\":\"wider-than-the-binary\"}\n").unwrap();
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "localhost-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            admitted.unwrap().authority(),
+            manifest.authority.as_ref().unwrap()
+        );
+        assert!(
+            log.contains("differs from the signed binary") && log.contains("ignoring"),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_helper_manifest_on_disk_is_ignored() {
+        let raw = include_str!("../../../../capsules/object-provider/capsule.json");
+        let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
+        let (_temp, data_dir) =
+            helper_home("object-provider", manifest.provides.as_deref().unwrap());
+        let dir = data_dir.join("capsules/object-provider");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("capsule.json")).unwrap();
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "object-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            admitted.unwrap().authority(),
+            manifest.authority.as_ref().unwrap()
+        );
+        assert!(
+            log.contains("is ignored") && log.contains("signed binary is the authority"),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_equal_helper_manifest_on_disk_is_silent() {
+        let raw = include_str!("../../../../capsules/chain-provider/capsule.json");
+        let manifest: CapsuleManifest = serde_json::from_str(raw).unwrap();
+        let (_temp, data_dir) =
+            helper_home("chain-provider", manifest.provides.as_deref().unwrap());
+        let path = data_dir.join("capsules/chain-provider/capsule.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, raw.as_bytes()).unwrap();
+        let (admitted, log) = capture_warn(|| {
+            AdmittedProvider::admit_with_bin_dir(
+                &data_dir,
+                "chain-provider",
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            admitted.unwrap().authority(),
+            manifest.authority.as_ref().unwrap()
+        );
+        assert!(log.is_empty(), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_uninstalled_chain_or_object_helper_is_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(
+            data_dir.join("components.json"),
+            br#"{"external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        for key in ["chain-provider", "object-provider"] {
+            let admitted =
+                AdmittedProvider::admit_with_bin_dir(&data_dir, key, None, &BTreeMap::new())
+                    .unwrap();
+            assert!(admitted.is_none(), "{key}");
+        }
+    }
+
     #[cfg(unix)]
     /// R4 ADMIT-BAD-CHECKSUM stays the resolver's row.
     #[test]
@@ -811,18 +1277,23 @@ mod tests {
         // The two heads; an alias or a free function over the type adds one.
         assert_eq!(code.matches(&type_name).count(), 2);
         let maker_name = ["admit_with", "_bin_dir"].concat();
-        // The maker stays private and has one caller, `admit`.
+        // The maker stays private and has two callers, `admit` and `admit_path`.
         let maker_line = format!("\n    fn {maker_name}(\n");
         assert_eq!(code.matches(&maker_line).count(), 1);
-        assert_eq!(code.matches(&maker_name).count(), 2);
-        let admit_at = code.find("fn admit(").unwrap();
-        let admit_body = &code[admit_at..][..code[admit_at..].find("\n    }\n").unwrap()];
-        assert!(admit_body.contains(&format!("Self::{maker_name}(")));
+        assert_eq!(code.matches(&maker_name).count(), 3);
+        for name in ["admit", "admit_path"] {
+            let at = code.find(&format!("fn {name}(")).unwrap();
+            let body = &code[at..][..code[at..].find("\n    }\n").unwrap()];
+            assert!(
+                body.contains(&format!("Self::{maker_name}(")),
+                "{name} must call the maker"
+            );
+        }
         // No `mut self`, `&mut self` or `&mut Self`: nothing changes a made value.
         let impl_at = code.find(&impl_head).unwrap();
         let impl_block = &code[impl_at..][..code[impl_at..].find("\n}\n").unwrap()];
         assert!(!impl_block.contains("mut"), "{impl_block}");
-        for accessor in ["admit", "key", "path", "authority"] {
+        for accessor in ["admit", "admit_path", "key", "path", "authority"] {
             assert!(impl_block.contains(&format!("pub fn {accessor}(")));
         }
         for accessor in ["checksum", "signer_did"] {
@@ -840,6 +1311,18 @@ mod tests {
             "a Self literal outside the maker"
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn admit_path_refuses_a_mismatched_file_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("not-chain-provider");
+        std::fs::write(&path, b"x").unwrap();
+        let err = AdmittedProvider::admit_path(temp.path(), "chain-provider", &path)
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("refused by name"), "{err}");
+    }
+
     #[cfg(unix)]
     /// R7 VALIDATE: a manifest that `validate()` refuses is not admitted.
     #[test]
@@ -864,5 +1347,359 @@ mod tests {
             error.to_string().contains("No trusted source configured"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_home_running_runtime_keeps_the_named_dev_opt_in() {
+        if !run_isolated("binaries::tests::source_home_running_runtime_keeps_the_named_dev_opt_in")
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("dev-runtime");
+        std::fs::write(&exe, b"source runtime").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = checked_running_runtime(temp.path(), &exe).unwrap_err();
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("No trusted source configured"),
+            "{message}"
+        );
+        assert!(message.contains("dev_mode = true"), "{message}");
+        std::fs::write(temp.path().join("config.toml"), "dev_mode = true\n").unwrap();
+        let _readonly = ReadonlyTemp::enter();
+        let admitted = checked_running_runtime(temp.path(), &exe).expect("dev admit must not copy");
+        drop(_readonly);
+        assert!(admitted.signed_checksum().is_err());
+        let held = admitted.prepare().unwrap();
+        assert_eq!(held.held_content_sha256().len(), 64);
+        assert!(held.exec_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_running_runtime_holds_the_release_bytes() {
+        if !run_isolated("binaries::tests::signed_running_runtime_holds_the_release_bytes") {
+            return;
+        }
+        let fixture = crate::installed_release::tests::Fixture::new();
+        let binary = fixture.data.join("runtime");
+        let digest = hex::encode(sha2::Sha256::digest(b"installed signed runtime"));
+        let _readonly = ReadonlyTemp::enter();
+        let admitted =
+            checked_running_runtime(&fixture.data, &binary).expect("admit must not copy");
+        drop(_readonly);
+        assert_eq!(
+            admitted.signed_checksum().unwrap(),
+            format!("sha256:{digest}")
+        );
+        let held = admitted.prepare().unwrap();
+        assert_eq!(held.signed_checksum().unwrap(), format!("sha256:{digest}"));
+        assert!(held.exec_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_bytes_at_another_path_are_admitted_without_a_copy() {
+        if !run_isolated("binaries::tests::same_bytes_at_another_path_are_admitted_without_a_copy")
+        {
+            return;
+        }
+        let fixture = crate::installed_release::tests::Fixture::new();
+        let binary = fixture.data.join("runtime");
+        let same = fixture.data.join("runtime-copy");
+        std::fs::copy(&binary, &same).unwrap();
+        std::fs::set_permissions(&same, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = RuntimePathEnv::point_at(&binary);
+        let _readonly = ReadonlyTemp::enter();
+        let admitted = checked_running_runtime(&fixture.data, &same).unwrap();
+        drop(_readonly);
+        drop(_env);
+        std::fs::write(&same, b"tampered caller path").unwrap();
+        let held = admitted.prepare().unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(b"installed signed runtime"));
+        assert_eq!(held.signed_checksum().unwrap(), format!("sha256:{digest}"));
+        assert_eq!(held.held_content_sha256(), digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn different_bytes_are_refused_even_when_environment_names_the_release() {
+        if !run_isolated(
+            "binaries::tests::different_bytes_are_refused_even_when_environment_names_the_release",
+        ) {
+            return;
+        }
+        let fixture = crate::installed_release::tests::Fixture::new();
+        let binary = fixture.data.join("runtime");
+        let other = fixture.data.join("other-runtime");
+        std::fs::write(&other, b"not the signed runtime").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = RuntimePathEnv::point_at(&binary);
+        let error = checked_running_runtime(&fixture.data, &other).unwrap_err();
+        drop(_env);
+        assert!(
+            error
+                .to_string()
+                .contains("running binary is not the installed release"),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_hold_fingerprint_is_the_held_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime");
+        std::fs::write(&path, b"held-bytes").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = setup::verified_executable::VerifiedExecutable::unchecked(&path).unwrap();
+        std::fs::write(&path, b"replaced-path").unwrap();
+        let digest = held.held_content_sha256();
+        assert_eq!(digest, hex::encode(sha2::Sha256::digest(b"held-bytes")));
+    }
+
+    /// Parent admits the test binary, `prepare` makes the macOS private copy,
+    /// and the child started from that copy admits its own bytes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_child_of_private_copy_readmits() {
+        if std::env::var_os("ELASTOS_S5A_READMIT").is_some() {
+            let data = std::env::var("ELASTOS_S5A_DATA").unwrap();
+            let install = std::env::var("ELASTOS_S5A_INSTALL").unwrap();
+            let exe = std::env::current_exe().unwrap();
+            if exe.as_path() == std::path::Path::new(&install) {
+                eprintln!("child current_exe is still the install path");
+                std::process::exit(3);
+            }
+            match checked_running_runtime(std::path::Path::new(&data), &exe) {
+                Ok(admitted) => {
+                    if admitted.signed_checksum().is_err() {
+                        eprintln!("child admission has no signed digest");
+                        std::process::exit(4);
+                    }
+                    std::fs::write(std::env::var("ELASTOS_S5A_MARKER").unwrap(), b"admitted")
+                        .unwrap();
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("child readmit refused: {error:#}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let exe = std::env::current_exe().unwrap();
+        let install = InstallableRuntime::of(&exe);
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
+        let marker = fixture.data.join("child-admitted");
+        let admitted = checked_running_runtime(&fixture.data, &exe).unwrap();
+        let prepared = admitted.prepare().unwrap();
+        let output = std::process::Command::new(prepared.exec_path())
+            .arg("--exact")
+            .arg("binaries::tests::macos_child_of_private_copy_readmits")
+            .env("ELASTOS_S5A_READMIT", "1")
+            .env("ELASTOS_S5A_DATA", &fixture.data)
+            .env("ELASTOS_S5A_INSTALL", &install.path)
+            .env("ELASTOS_S5A_MARKER", &marker)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "status {:?} stdout {} stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"admitted");
+    }
+
+    /// The parent drops `prepared` while this child is still running. The child
+    /// holds the private copy the way `run_serve` does, and the production
+    /// supersession watch follows the signed install.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_detached_copy_outlives_prepared_and_yields_when_the_install_changes() {
+        const TEST_NAME: &str = "binaries::tests::macos_detached_copy_outlives_prepared_and_yields_when_the_install_changes";
+        if std::env::var_os("ELASTOS_S5A_GRANDCHILD").is_some() {
+            let data = std::env::var("ELASTOS_S5A_DATA").unwrap();
+            let exe = std::env::current_exe().unwrap();
+            match checked_running_runtime(std::path::Path::new(&data), &exe) {
+                Ok(admitted) => {
+                    if admitted.signed_checksum().is_err() {
+                        eprintln!("grandchild admission has no signed digest");
+                        std::process::exit(4);
+                    }
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("grandchild readmit refused: {error:#}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        if std::env::var_os("ELASTOS_S5A_DETACHED").is_some() {
+            macos_detached_serve();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        // `InstallableRuntime::of` can return the running test binary. This test
+        // replaces the install, so the signed file is always a separate copy.
+        let install_hold = tempfile::tempdir().unwrap();
+        let install_path = install_hold.path().join("runtime");
+        std::fs::copy(&exe, &install_path).unwrap();
+        std::fs::set_permissions(&install_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(
+            std::fs::canonicalize(&install_path).unwrap(),
+            std::fs::canonicalize(&exe).unwrap(),
+            "the signed install must not be the running test binary"
+        );
+        let fixture = crate::installed_release::tests::Fixture::bound_to(&install_path);
+        let ready = fixture.data.join("detached-ready");
+        let go = fixture.data.join("detached-go");
+        let grand = fixture.data.join("grandchild-admitted");
+        let admitted = checked_running_runtime(&fixture.data, &exe).unwrap();
+        let mut prepared = admitted.prepare().unwrap();
+        let exec_path = prepared.exec_path().to_path_buf();
+        assert!(
+            exec_path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("elastos-exec-")),
+            "private copy path {}",
+            exec_path.display()
+        );
+        let mut command = std::process::Command::new(&exec_path);
+        command
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .env("ELASTOS_S5A_DETACHED", "1")
+            .env("ELASTOS_S5A_DATA", &fixture.data)
+            .env("ELASTOS_S5A_READY", &ready)
+            .env("ELASTOS_S5A_GO", &go)
+            .env("ELASTOS_S5A_MARKER", &grand)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().unwrap();
+        let _kill = KillProcessGroup(child.id() as i32);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        while !ready.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("detached child exited before ready: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached child did not become ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        prepared.persist_private_copy();
+        drop(prepared);
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "detached child died after the parent dropped its private copy"
+        );
+        assert!(
+            exec_path.exists(),
+            "private copy was removed while the child was running"
+        );
+        std::fs::write(&go, b"go").unwrap();
+        let grand_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        while !grand.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("detached child exited before its child re-admitted: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < grand_deadline,
+                "child of the detached runtime did not re-admit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read(&grand).unwrap(), b"ok");
+        let replacement = install_path.with_extension("next");
+        std::fs::write(&replacement, b"a different installed runtime").unwrap();
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&replacement, &install_path).unwrap();
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "detached child did not exit 75 after the installed binary changed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert_eq!(status.code(), Some(75), "{status}");
+        assert!(
+            !exec_path.exists(),
+            "private copy remained after the stale host exited"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_detached_serve() {
+        let data = std::path::PathBuf::from(std::env::var("ELASTOS_S5A_DATA").unwrap());
+        let ready = std::path::PathBuf::from(std::env::var("ELASTOS_S5A_READY").unwrap());
+        let go = std::path::PathBuf::from(std::env::var("ELASTOS_S5A_GO").unwrap());
+        let grand = std::path::PathBuf::from(std::env::var("ELASTOS_S5A_MARKER").unwrap());
+        let held = crate::host_lock::hold_running_exec_copy().unwrap_or_else(|error| {
+            eprintln!("adopt failed: {error:#}");
+            std::process::exit(2);
+        });
+        if held.is_none() {
+            eprintln!("detached process was not started from a private exec copy");
+            std::process::exit(3);
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            crate::host_lock::spawn_installed_binary_supersession_watch(&data, "serve");
+            std::fs::write(&ready, b"ready").unwrap();
+            while !go.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("binaries::tests::macos_detached_copy_outlives_prepared_and_yields_when_the_install_changes")
+                .env("ELASTOS_S5A_GRANDCHILD", "1")
+                .env("ELASTOS_S5A_DATA", &data)
+                .env_remove("ELASTOS_S5A_DETACHED")
+                .status()
+                .unwrap();
+            std::fs::write(
+                &grand,
+                if status.success() {
+                    &b"ok"[..]
+                } else {
+                    &b"bad"[..]
+                },
+            )
+            .unwrap();
+            std::future::pending::<()>().await
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    struct KillProcessGroup(i32);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for KillProcessGroup {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
     }
 }

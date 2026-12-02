@@ -5,9 +5,11 @@
 //! The security-critical runtime logic lives in `elastos-runtime`.
 
 pub(crate) mod agent_admission;
+pub(crate) mod agent_record_audit;
 pub(crate) mod agents;
 pub mod api;
 pub mod auth;
+pub(crate) mod auth_state_files;
 pub mod binaries;
 pub mod browser_app_hosts;
 pub mod bundle_admission;
@@ -48,7 +50,10 @@ pub mod collaboration_startup;
 pub(crate) mod collaboration_transport;
 pub(crate) mod component;
 #[cfg(test)]
+mod confine_helper_tests;
+#[cfg(test)]
 mod loader_census_tests;
+pub(crate) mod provider_install;
 #[cfg(test)]
 mod start_census_tests;
 // The Runtime's component admission check and its import table, for callers
@@ -69,15 +74,19 @@ pub(crate) mod installed_release;
 pub mod ipfs;
 pub(crate) mod jev_approval_lens;
 pub mod library;
+pub mod local_apps;
 pub mod local_http;
 pub(crate) mod model_budget;
 pub mod notifications;
+pub mod object_authority;
+pub(crate) mod object_store;
 pub mod operator_control;
 pub mod ownership;
 pub(crate) mod page_launch;
 pub mod protected_content_config;
 pub mod protected_content_runtime;
 pub mod provider_resource;
+pub mod publisher_key;
 #[cfg(unix)]
 pub mod release_publication;
 #[cfg(windows)]
@@ -105,3 +114,10 @@ pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
+
+pub mod provider_claims;
+
+#[cfg(test)]
+pub mod provider_claims_tests;
+
+pub mod config_file;

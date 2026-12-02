@@ -54,7 +54,7 @@ pub(crate) use reconstruct::reconstruct_content_key_from_authenticated_operation
 pub use reconstruct::{
     reconstruct_content_key_into_decrypt_session, DecryptSessionReconstructionInputsV1,
 };
-pub use replay_store::DurableReplayClaimStoreV1;
+pub use replay_store::{DurableReplayClaimStoreV1, NodeContributionInputsV1};
 pub use secrets::{
     ContentEncryptionKeyV1, NodeCustodySecretKeyV1, RecipientPublicKeyV1, RecipientSecretKeyV1,
 };

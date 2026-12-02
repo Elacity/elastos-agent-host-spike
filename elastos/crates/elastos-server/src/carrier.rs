@@ -825,6 +825,16 @@ impl CarrierRuntimeService {
         self.node.as_ref().map(|node| node.endpoint.clone())
     }
 
+    #[cfg(unix)]
+    #[cfg(test)]
+    pub(crate) fn gossip_state(&self) -> Arc<Mutex<GossipState>> {
+        self.node
+            .as_ref()
+            .expect("carrier node")
+            .gossip_state
+            .clone()
+    }
+
     pub(crate) async fn configure_browser_exit_network(
         &self,
         network: crate::collaboration_network::VerifiedCollaborationNetworkProfile,
@@ -2201,13 +2211,21 @@ pub async fn start_carrier_node_with_registry_bound(
         did,
         data_dir,
         provider_registry,
-        network,
-        bind_addr,
+        CarrierNodeAttach {
+            network,
+            bind_addr,
+            lan_discovery: carrier_mdns_enabled(),
+        },
         community_bootstrap_node_ids,
     )
     .await
 }
 
+/// A test node: Isolated, on a free port, reached only through the tickets
+/// and addresses its test hands out. It runs no mDNS. Test keys are fixed
+/// seeds, so another run of the same test on this LAN (a second machine, or
+/// another process) would publish the same endpoint id and answer dials meant
+/// for this node.
 #[cfg(test)]
 pub(crate) async fn start_isolated_carrier_node_with_registry(
     signing_key: &ed25519_dalek::SigningKey,
@@ -2220,11 +2238,22 @@ pub(crate) async fn start_isolated_carrier_node_with_registry(
         did,
         data_dir,
         provider_registry,
-        CarrierNodeNetwork::Isolated,
-        Some("0.0.0.0:0".parse()?),
+        CarrierNodeAttach {
+            network: CarrierNodeNetwork::Isolated,
+            bind_addr: Some("0.0.0.0:0".parse()?),
+            lan_discovery: false,
+        },
         &[],
     )
     .await
+}
+
+/// How a starting Carrier node attaches to the network.
+struct CarrierNodeAttach {
+    network: CarrierNodeNetwork,
+    bind_addr: Option<std::net::SocketAddr>,
+    /// mDNS LAN discovery: operator nodes follow `ELASTOS_CARRIER_MDNS`.
+    lan_discovery: bool,
 }
 
 async fn start_carrier_node_with_network(
@@ -2232,10 +2261,14 @@ async fn start_carrier_node_with_network(
     did: &str,
     data_dir: PathBuf,
     provider_registry: Option<Weak<ProviderRegistry>>,
-    network: CarrierNodeNetwork,
-    bind_addr: Option<std::net::SocketAddr>,
+    attach: CarrierNodeAttach,
     community_bootstrap_node_ids: &[String],
 ) -> Result<CarrierNode> {
+    let CarrierNodeAttach {
+        network,
+        bind_addr,
+        lan_discovery,
+    } = attach;
     let expected_did = crate::crypto::encode_signing_key_did(signing_key);
     let decoded_did =
         decode_did_key(did).context("Carrier DID must be one canonical Ed25519 did:key")?;
@@ -2261,7 +2294,7 @@ async fn start_carrier_node_with_network(
 
     // LAN discovery exchanges IP addresses for direct connections.
     // The endpoint's IP-only policy also filters the published addresses.
-    if carrier_mdns_enabled() {
+    if lan_discovery {
         if let Ok(mdns) = MdnsAddressLookup::builder().build(endpoint.id()) {
             endpoint
                 .address_lookup()
@@ -2269,7 +2302,7 @@ async fn start_carrier_node_with_network(
                 .add(mdns);
         }
     } else {
-        info!("carrier: mDNS discovery disabled by ELASTOS_CARRIER_MDNS");
+        info!("carrier: mDNS LAN discovery off");
     }
 
     // Add MemoryLookup for explicit peer addresses (--connect tickets)
@@ -9323,6 +9356,17 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
     }
 }
 
+/// App-facing name when a service peer cannot be dialed.
+pub(crate) const SERVICE_PROVIDER_UNREACHABLE: &str = "service_provider_unreachable";
+
+/// Dial budget strictly inside `remaining`. A peer that never answers then
+/// fails before an outer deadline of the same length, so the caller can return
+/// [`SERVICE_PROVIDER_UNREACHABLE`] instead of that deadline's text.
+fn connect_budget_inside(remaining: Duration) -> Duration {
+    const MARGIN: Duration = Duration::from_millis(200);
+    remaining.saturating_sub(MARGIN)
+}
+
 pub async fn open_browser_carrier_stream(
     _request: &BrowserCarrierStreamRequest,
 ) -> Result<BrowserCarrierStream> {
@@ -9345,37 +9389,51 @@ pub async fn open_browser_carrier_stream_on_endpoint(
                 .filter(|key| key.to_string() == peer)
         })
         .context("Browser Exit provider identity is invalid")?;
-    let endpoints = decode_ticket_endpoints(&request.connect_ticket)
-        .into_iter()
-        .filter(|address| address.id == peer_key)
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        !endpoints.is_empty(),
-        "Browser Exit ticket does not match provider identity"
-    );
-    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
-        for address in endpoints {
-            let Ok(client) =
-                CarrierClient::connect_known_endpoint(endpoint, address, timeout_ms.div_ceil(1000))
-                    .await
-            else {
-                continue;
-            };
-            // Once a stream request is sent, its outcome may be uncertain. Do not replay on another route.
-            let (send, recv) = client
-                .open_browser_exit_stream(request)
-                .await
-                .map_err(|_| anyhow::anyhow!("Runtime Exit did not admit the stream"))?;
-            return Ok(BrowserCarrierStream {
-                send,
-                recv,
-                _client: client,
-            });
+    let endpoints = if request.connect_ticket.is_empty() {
+        vec![iroh::EndpointAddr::from(peer_key)]
+    } else {
+        let endpoints = decode_ticket_endpoints(&request.connect_ticket)
+            .into_iter()
+            .filter(|address| address.id == peer_key)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            !endpoints.is_empty(),
+            "Browser Exit ticket does not match provider identity"
+        );
+        endpoints
+    };
+    // The dial finishes inside the request deadline. A peer that never answers
+    // is `service_provider_unreachable`. "Browser Carrier stream deadline" is
+    // only a peer that connected and then stalled while the stream opened.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    for address in endpoints {
+        let budget =
+            connect_budget_inside(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if budget.is_zero() {
+            break;
         }
-        anyhow::bail!("Runtime Exit provider is unavailable")
-    })
-    .await
-    .context("Browser Carrier stream deadline")?
+        let Ok(client) = CarrierClient::connect_known_endpoint_for(endpoint, address, budget).await
+        else {
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("Browser Carrier stream deadline");
+        }
+        // Once a stream request is sent, its outcome may be uncertain. Do not replay on another route.
+        match tokio::time::timeout(remaining, client.open_browser_exit_stream(request)).await {
+            Ok(Ok((send, recv))) => {
+                return Ok(BrowserCarrierStream {
+                    send,
+                    recv,
+                    _client: client,
+                });
+            }
+            Ok(Err(_)) => anyhow::bail!("Runtime Exit did not admit the stream"),
+            Err(_) => anyhow::bail!("Browser Carrier stream deadline"),
+        }
+    }
+    anyhow::bail!("{SERVICE_PROVIDER_UNREACHABLE}: Runtime Exit provider is unavailable")
 }
 
 fn carrier_route_timeout_secs(route: &ProviderCarrierRoute) -> u64 {
@@ -9602,14 +9660,19 @@ impl CarrierClient {
         addr: iroh::EndpointAddr,
         timeout_secs: u64,
     ) -> Result<Self> {
+        Self::connect_known_endpoint_for(endpoint, addr, Duration::from_secs(timeout_secs)).await
+    }
+
+    pub(crate) async fn connect_known_endpoint_for(
+        endpoint: &Endpoint,
+        addr: iroh::EndpointAddr,
+        timeout: Duration,
+    ) -> Result<Self> {
         let peer = addr.id;
-        let conn = tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            endpoint.connect(addr, CARRIER_ALPN),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("connect timed out"))?
-        .context("connect failed")?;
+        let conn = tokio::time::timeout(timeout, endpoint.connect(addr, CARRIER_ALPN))
+            .await
+            .map_err(|_| anyhow::anyhow!("connect timed out"))?
+            .context("connect failed")?;
         if conn.remote_id() != peer {
             anyhow::bail!("resolved Carrier endpoint identity does not match the requested peer");
         }
@@ -10564,9 +10627,10 @@ pub(crate) mod tests {
     async fn test_carrier_gossip_leave_rejoin_and_shutdown_finish_receiver_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let (sk, did) = elastos_identity::derive_did(&[73u8; 32]);
-        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/tracker-handle-teardown";
 
@@ -10627,9 +10691,10 @@ pub(crate) mod tests {
     async fn test_carrier_tracker_leave_rejoin_and_shutdown_finish_receiver_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let (sk, did) = elastos_identity::derive_did(&[74u8; 32]);
-        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/tracker-auto-discovery-handle-teardown";
 
@@ -13951,13 +14016,13 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        let consumer_invoker =
+            Arc::new(CarrierProviderInvoker::with_carrier_endpoint_and_registry(
+                consumer_node.endpoint.clone(),
+                Arc::downgrade(&consumer_registry),
+            ));
         consumer_registry
-            .set_carrier_invoker(Arc::new(
-                CarrierProviderInvoker::with_carrier_endpoint_and_registry(
-                    consumer_node.endpoint.clone(),
-                    Arc::downgrade(&consumer_registry),
-                ),
-            ))
+            .set_carrier_invoker(consumer_invoker.clone())
             .await;
         consumer_registry
             .register_sub_provider("ipfs", Arc::new(EmptyIpfsBackend))
@@ -13977,7 +14042,9 @@ pub(crate) mod tests {
             consumer_node.gossip_state.clone(),
             Arc::downgrade(&consumer_registry),
         ));
-        consumer_registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&consumer_registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         // Holders: one that announced and is gone, one that oversizes, one real.
         let dead = start_holder_runtime(81, Arc::new(EmptyIpfsBackend), None).await;
@@ -14253,6 +14320,8 @@ pub(crate) mod tests {
         )
         .await;
         silent.publish(cid);
+        wait_for_verified_peer_route(&consumer_invoker, &consumer_node.endpoint, &silent.addr)
+            .await;
         // A fresh consumer has no history, so the newest announcement is tried first.
         availability.peer_reputation.lock().await.clear();
         seed_content_availability_announcements(
@@ -14272,7 +14341,19 @@ pub(crate) mod tests {
                 .unwrap();
         let waited = started.elapsed();
         assert_eq!(piece, weights[..4]);
-        assert_eq!(silent_requests.lock().unwrap().len(), 1);
+        let logged_by = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count = silent_requests.lock().unwrap().len();
+            assert!(count <= 1, "expected 1 silent request, got {count}");
+            if count == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < logged_by,
+                "silent request was not recorded"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         assert_eq!(holder_requests.lock().unwrap().len(), before + 1);
         assert!(
             waited >= std::time::Duration::from_secs(5)
@@ -16598,9 +16679,14 @@ pub(crate) mod tests {
     async fn test_peer_did_self_route_requires_a_live_loopback_registry_before_provider_effect() {
         let local_dir = tempfile::tempdir().unwrap();
         let (local_sk, local_did) = elastos_identity::derive_did(&[92; 32]);
-        let node = start_carrier_node(&local_sk, &local_did, local_dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &local_sk,
+            &local_did,
+            local_dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let requests = Arc::new(StdMutex::new(Vec::new()));
 
         let absent_registry = Arc::new(ProviderRegistry::new());
@@ -17102,6 +17188,55 @@ pub(crate) mod tests {
         );
         shutdown_test_carrier_node(local_node).await;
         shutdown_test_carrier_node(remote_node).await;
+    }
+
+    #[tokio::test]
+    async fn unreachable_exit_peer_is_named_not_the_stream_deadline() {
+        // Empty ticket, one address that swallows UDP. The dial must finish
+        // as service_provider_unreachable, not "Browser Carrier stream deadline".
+        let dir = tempfile::tempdir().unwrap();
+        let (key, did) = elastos_identity::derive_did(&[0xD1; 32]);
+        let node =
+            start_isolated_carrier_node_with_registry(&key, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent = iroh::SecretKey::from_bytes(&[0xD2; 32]).public();
+        node.memory_lookup.add_endpoint_info(
+            iroh::EndpointAddr::from(silent)
+                .with_addrs([iroh::TransportAddr::Ip(blackhole.local_addr().unwrap())]),
+        );
+        let endpoint = node.endpoint.clone();
+        let request = BrowserCarrierStreamRequest {
+            connect_ticket: String::new(),
+            peer_did: Some(silent.to_string()),
+            carrier_service: "elastos://exit/open_stream".into(),
+            grant_id: "grant-silent".into(),
+            stream_id: "stream-silent".into(),
+            target: "tls://example.com:443".into(),
+            principal_id: Some("person:local:alice".into()),
+            reason: None,
+            timeout_ms: Some(1_500),
+        };
+        let dial = tokio::spawn(async move {
+            open_browser_carrier_stream_on_endpoint(&endpoint, &request).await
+        });
+        let mut packet = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(3), blackhole.recv(&mut packet))
+            .await
+            .expect("silent Exit peer received no dial")
+            .unwrap();
+        let err = match dial.await.unwrap() {
+            Ok(_) => panic!("silent Exit peer opened a stream"),
+            Err(err) => err,
+        };
+        let shown = format!("{err:#}");
+        assert!(shown.contains(SERVICE_PROVIDER_UNREACHABLE), "{shown}");
+        assert!(
+            !shown.contains("Browser Carrier stream deadline"),
+            "{shown}"
+        );
+        shutdown_test_carrier_node(node).await;
     }
 
     #[tokio::test]
@@ -21748,9 +21883,14 @@ pub(crate) mod tests {
     async fn test_gossip_join_exact_rejects_ambiguous_peer_sets_without_state_changes() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[13u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let configured_peer = iroh::SecretKey::from_bytes(&[14u8; 32]).public();
         node.gossip_state
@@ -21831,9 +21971,14 @@ pub(crate) mod tests {
     async fn test_gossip_join_exact_uses_only_explicit_peers_while_direct_join_uses_global_peers() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[16u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let configured_peer = iroh::SecretKey::from_bytes(&[17u8; 32]).public();
         let exact_peer = iroh::SecretKey::from_bytes(&[18u8; 32]).public();
@@ -21959,9 +22104,14 @@ pub(crate) mod tests {
 
         let key = [7u8; 32];
         let (signing_key, did) = elastos_identity::derive_did(&key);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let state = node.gossip_state.lock().await;
 
         assert!(state.joined_topics.contains(CHAT_DISCOVERY_TOPIC_GENERAL));
@@ -22301,12 +22451,14 @@ pub(crate) mod tests {
 
         assert_ne!(did1, did2, "different keys must produce different DIDs");
 
-        let node1 = start_carrier_node(&sk1, &did1, dir1.path().to_path_buf())
-            .await
-            .unwrap();
-        let node2 = start_carrier_node(&sk2, &did2, dir2.path().to_path_buf())
-            .await
-            .unwrap();
+        let node1 =
+            start_isolated_carrier_node_with_registry(&sk1, &did1, dir1.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let node2 =
+            start_isolated_carrier_node_with_registry(&sk2, &did2, dir2.path().to_path_buf(), None)
+                .await
+                .unwrap();
 
         // Add node1's address to node2's address book
         let addr1 = wait_for_direct_endpoint_addr(&node1.endpoint).await;
@@ -22417,12 +22569,14 @@ pub(crate) mod tests {
 
         let (sk1, did1) = elastos_identity::derive_did(&[11u8; 32]);
         let (sk2, did2) = elastos_identity::derive_did(&[22u8; 32]);
-        let node1 = start_carrier_node(&sk1, &did1, dir1.path().to_path_buf())
-            .await
-            .unwrap();
-        let node2 = start_carrier_node(&sk2, &did2, dir2.path().to_path_buf())
-            .await
-            .unwrap();
+        let node1 =
+            start_isolated_carrier_node_with_registry(&sk1, &did1, dir1.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let node2 =
+            start_isolated_carrier_node_with_registry(&sk2, &did2, dir2.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let provider1 = CarrierGossipProvider::new(node1.gossip_state.clone());
         let provider2 = CarrierGossipProvider::new(node2.gossip_state.clone());
         let topic = "__test/chat-bootstrap-provider-delivery";
@@ -22532,12 +22686,14 @@ pub(crate) mod tests {
         let dir2 = tempfile::tempdir().unwrap();
         let (sk1, did1) = elastos_identity::derive_did(&[41u8; 32]);
         let (sk2, did2) = elastos_identity::derive_did(&[42u8; 32]);
-        let node1 = start_carrier_node(&sk1, &did1, dir1.path().to_path_buf())
-            .await
-            .unwrap();
-        let node2 = start_carrier_node(&sk2, &did2, dir2.path().to_path_buf())
-            .await
-            .unwrap();
+        let node1 =
+            start_isolated_carrier_node_with_registry(&sk1, &did1, dir1.path().to_path_buf(), None)
+                .await
+                .unwrap();
+        let node2 =
+            start_isolated_carrier_node_with_registry(&sk2, &did2, dir2.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let provider1 = CarrierGossipProvider::new(node1.gossip_state.clone());
         let provider2 = CarrierGossipProvider::new(node2.gossip_state.clone());
         let topic = "__test/community-link-recovery";
@@ -22627,9 +22783,14 @@ pub(crate) mod tests {
     async fn test_gossip_wire_bound_rejects_send_and_ingress_before_effect() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[34u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/gossip-wire-bound";
         assert_eq!(
@@ -22727,9 +22888,14 @@ pub(crate) mod tests {
     async fn test_gossip_buffer_byte_eviction_preserves_cursor_and_ack_replay() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[35u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/gossip-byte-eviction";
         let small_message_bytes = GOSSIP_WIRE_MESSAGE_MAX_BYTES / 3;
@@ -22821,9 +22987,10 @@ pub(crate) mod tests {
     async fn test_carrier_peers_cannot_create_or_read_gossip_buffers() {
         let dir = tempfile::tempdir().unwrap();
         let (sk, did) = elastos_identity::derive_did(&[33u8; 32]);
-        let node = start_carrier_node(&sk, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node =
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None)
+                .await
+                .unwrap();
         let buffers = node.gossip_state.lock().await.buffers.clone();
         let before = buffers.lock().await.len();
         let node_addr = wait_for_direct_endpoint_addr(&node.endpoint).await;
@@ -22904,9 +23071,14 @@ pub(crate) mod tests {
     async fn test_gossip_peek_is_repeatable_and_ack_advances_exactly_once() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[61u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/gossip-peek-repeatable";
         install_cursor_test_topic(&node, topic, 0, 0..3).await;
@@ -23051,9 +23223,14 @@ pub(crate) mod tests {
     async fn test_gossip_peek_enforces_aggregate_encoded_batch_bound() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[64u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let bounded_topic = "__test/gossip-peek-byte-bound";
         let oversized_topic = "__test/gossip-peek-oversized-first";
@@ -23165,9 +23342,14 @@ pub(crate) mod tests {
     async fn test_gossip_empty_peek_requires_exact_empty_ack() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[65u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/gossip-empty-peek";
         install_cursor_test_topic(&node, topic, 0, std::iter::empty()).await;
@@ -23222,9 +23404,14 @@ pub(crate) mod tests {
     async fn test_gossip_peek_normalizes_evicted_prefix_without_crossing_consumers_or_topics() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[62u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic_a = "__test/gossip-peek-isolation-a";
         let topic_b = "__test/gossip-peek-isolation-b";
@@ -23313,9 +23500,14 @@ pub(crate) mod tests {
     async fn test_gossip_peek_ack_inputs_and_cursor_capacity_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[63u8; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/gossip-peek-bounds";
         install_cursor_test_topic(&node, topic, 0, 0..1).await;
@@ -23780,6 +23972,30 @@ pub(crate) mod tests {
             .expect("direct Carrier shutdown deadline");
     }
 
+    #[tokio::test]
+    async fn test_isolated_test_node_runs_no_mdns() {
+        // Test keys are fixed seeds: with mDNS on, a run of the same test
+        // elsewhere on the LAN answers this node's dials. The test helper
+        // keeps mDNS off whatever ELASTOS_CARRIER_MDNS says, unset included.
+        let dir = tempfile::tempdir().unwrap();
+        let (sk, did) = elastos_identity::derive_did(&[57u8; 32]);
+        let node = tokio::time::timeout(
+            Duration::from_secs(10),
+            start_isolated_carrier_node_with_registry(&sk, &did, dir.path().to_path_buf(), None),
+        )
+        .await
+        .expect("isolated Carrier startup deadline")
+        .unwrap();
+        assert_eq!(
+            node.endpoint.address_lookup().unwrap().len(),
+            2,
+            "an isolated test node registers only the memory and gossip lookups, no LAN mDNS"
+        );
+        tokio::time::timeout(Duration::from_secs(5), shutdown_test_carrier_node(node))
+            .await
+            .expect("isolated Carrier shutdown deadline");
+    }
+
     /// iroh-gossip's own membership state machine on a deterministic
     /// in-memory network: Homes sit behind NAT and reach only the hub (the
     /// seed's Community node), except Homes on one LAN, which also reach
@@ -24154,8 +24370,8 @@ mod gossip_visible_sender {
 
     use super::tests::shutdown_test_carrier_node;
     use super::{
-        gossip_checked_sender, handle_gossip_event, public_key_to_did, start_carrier_node,
-        CarrierGossipProvider, GossipMessage,
+        gossip_checked_sender, handle_gossip_event, public_key_to_did,
+        start_isolated_carrier_node_with_registry, CarrierGossipProvider, GossipMessage,
     };
 
     fn forged_frame(forged: &str, content: &str) -> GossipMessage {
@@ -24175,9 +24391,14 @@ mod gossip_visible_sender {
     async fn gossip_visible_sender_is_transport_or_none() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[0x61; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/gossip-visible-sender";
         assert_eq!(
@@ -24414,9 +24635,14 @@ mod gossip_visible_sender {
     async fn service_decision_accepted_direct_and_forwarded_forged_signer_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::load_or_create_did(dir.path()).unwrap();
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/service-decision";
         assert_eq!(
@@ -24556,9 +24782,14 @@ mod gossip_visible_sender {
     async fn forwarded_chat_and_presence_deliver_signed_author() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[0x71; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/forwarded-chat";
         assert_eq!(
@@ -24825,9 +25056,14 @@ mod gossip_visible_sender {
     async fn gossip_peek_hides_payload_sender_id() {
         let dir = tempfile::tempdir().unwrap();
         let (signing_key, did) = elastos_identity::derive_did(&[0x81; 32]);
-        let node = start_carrier_node(&signing_key, &did, dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let node = start_isolated_carrier_node_with_registry(
+            &signing_key,
+            &did,
+            dir.path().to_path_buf(),
+            None,
+        )
+        .await
+        .unwrap();
         let provider = CarrierGossipProvider::new(node.gossip_state.clone());
         let topic = "__test/peek-hides-sender";
         assert_eq!(

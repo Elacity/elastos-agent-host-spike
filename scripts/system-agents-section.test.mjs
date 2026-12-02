@@ -51,6 +51,7 @@ function element(tag) {
       (this.handlers[type] ||= []).push(fn);
     },
     click() {
+      if (this.disabled) return;
       for (const fn of this.handlers.click || []) fn();
     },
   };
@@ -103,13 +104,16 @@ function mount(request, confirmStepUp) {
     "#agent-retry": Object.assign(element("button"), { hidden: true }),
   };
   for (const [id, node] of Object.entries(nodes)) node.id = id.slice(1);
+  const agentsNav = element("a");
   const doc = {
     defaultView: { crypto: { randomUUID: () => "11111111-1111-4111-8111-111111111111" } },
     createElement: element,
     querySelector: (selector) => nodes[selector] || query({ children: Object.values(nodes) }, selector),
+    querySelectorAll: (selector) => (selector === '[data-settings="agents"]' ? [agentsNav] : []),
   };
   const bound = bindAgents(doc, request, confirmStepUp);
   return {
+    nav: agentsNav,
     status: nodes["#agents-status"],
     name: nodes["#agent-name"],
     host: nodes["#agent-host"],
@@ -268,6 +272,7 @@ test("a Runtime without agents says so and offers no create or retry", async () 
   });
   await ui.load();
   assert.equal(ui.status.textContent, "Agents are not built into this Runtime");
+  assert.equal(ui.nav.hidden, true, "a default build hides the Agents entry");
   assert.equal(ui.form.hidden, true);
   assert.equal(ui.allow.hidden, true);
   assert.equal(ui.retry.hidden, true);
@@ -279,6 +284,73 @@ test("a Runtime without agents says so and offers no create or retry", async () 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "GET");
   assert.equal(calls[0].path, "/api/apps/system/agents");
+});
+
+test("Agents stays hidden until the list says this build has them", async () => {
+  const html = readFileSync(new URL("../capsules/system/browser/index.html", import.meta.url), "utf8");
+  const tags = html.match(/<[^>]*data-settings="agents"[^>]*>/g) || [];
+  assert.equal(tags.length, 2, "the sidebar entry and the section");
+  for (const tag of tags) assert.match(tag, /\shidden(?:[\s>]|$)/);
+
+  const hidden = mount(() => Promise.reject(new Error(`request failed: 409 ${NOT_BUILT}`)));
+  assert.equal(hidden.nav.hidden, true, "the first paint hides Agents");
+  await hidden.load();
+  assert.equal(hidden.nav.hidden, true, "a default build stays hidden");
+
+  const shown = mount(() => Promise.resolve({ agents: [] }));
+  await shown.load();
+  assert.equal(shown.nav.hidden, false, "a build with agents shows the entry after the probe");
+});
+
+test("a missing agents gate returns System to Accounts", async () => {
+  function track(settings, active) {
+    const names = new Set(active ? ["active"] : []);
+    return {
+      dataset: { settings },
+      hidden: settings === "agents",
+      classList: {
+        toggle(name, on) {
+          if (on) names.add(name);
+          else names.delete(name);
+        },
+        has: (name) => names.has(name),
+      },
+    };
+  }
+  const accountNav = track("account", false);
+  const agentsNav = track("agents", true);
+  const accountPane = track("account", false);
+  const agentsPane = track("agents", true);
+  const nodes = {
+    "#agents-list": element("div"),
+    "#agents-status": element("p"),
+    "#agent-form": Object.assign(element("div"), { hidden: true }),
+    "#agent-name": element("input"),
+    "#agent-host": element("input"),
+    "#agent-create": element("button"),
+    "#agent-allow": Object.assign(element("button"), { hidden: true }),
+    "#agent-retry": Object.assign(element("button"), { hidden: true }),
+  };
+  const tabs = [accountNav, agentsNav, accountPane, agentsPane];
+  const doc = {
+    defaultView: { crypto: { randomUUID: () => "11111111-1111-4111-8111-111111111111" } },
+    createElement: element,
+    querySelector: (selector) => nodes[selector]
+      || (selector === '.settings-sidebar-item[data-settings="account"]' ? accountNav : null),
+    querySelectorAll: (selector) => {
+      if (selector === '[data-settings="agents"]') return [agentsNav, agentsPane];
+      if (selector === ".settings-sidebar-item, .settings-content") return tabs;
+      return [];
+    },
+  };
+  const bound = bindAgents(doc, () => Promise.reject(new Error(`request failed: 409 ${NOT_BUILT}`)));
+  await bound.load();
+  assert.equal(agentsNav.hidden, true);
+  assert.equal(agentsPane.hidden, true);
+  assert.equal(accountNav.classList.has("active"), true);
+  assert.equal(accountPane.classList.has("active"), true);
+  assert.equal(agentsNav.classList.has("active"), false);
+  assert.equal(agentsPane.classList.has("active"), false);
 });
 
 test("agents off offers allow, and allow calls the enable route before create", async () => {
@@ -307,6 +379,7 @@ test("agents off offers allow, and allow calls the enable route before create", 
   });
   await ui.load();
   assert.equal(ui.status.textContent, "Agents are off for this Home");
+  assert.equal(ui.nav.hidden, false, "a Home that can allow agents keeps the entry");
   assert.equal(ui.allow.hidden, false);
   assert.equal(ui.form.hidden, true);
   assert.equal(ui.retry.hidden, true);
@@ -498,6 +571,365 @@ test("stop posts the agent id and does not ask for the passkey", async () => {
   assert.equal(steps, 0);
 });
 
+test("a stop shows each unknown step by request id and outcome", async () => {
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return Promise.resolve({
+      agent_id: AGENT_ID,
+      stopped: [{ session_id: "session-1", status: "stopped" }],
+      unknown: [
+        { session_id: "session-1", request_id: "step-9", outcome: "unknown" },
+        { session_id: "session-1", request_id: "step-10", outcome: "unknown" },
+      ],
+    });
+  });
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Unknown step: step-9 unknown, step-10 unknown");
+});
+
+test("a stop keeps the unknown names when the reload fails or comes back empty", async () => {
+  let failedGets = 0;
+  const failed = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      failedGets += 1;
+      if (failedGets > 1) return Promise.reject(new Error("request failed: 500 the list failed"));
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return Promise.resolve({
+      agent_id: AGENT_ID,
+      stopped: [{ session_id: "session-1", status: "stopped" }],
+      unknown: [{ session_id: "session-1", request_id: "step-9", outcome: "unknown" }],
+    });
+  });
+  await failed.load();
+  failed.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(failed.state(AGENT_ID), "Unknown step: step-9 unknown");
+
+  let emptyGets = 0;
+  const empty = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      emptyGets += 1;
+      return Promise.resolve({
+        agents: emptyGets > 1 ? [] : [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return Promise.resolve({
+      agent_id: AGENT_ID,
+      stopped: [{ session_id: "session-1", status: "stopped" }],
+      unknown: [{ session_id: "session-1", request_id: "step-9", outcome: "unknown" }],
+    });
+  });
+  await empty.load();
+  empty.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(empty.state(AGENT_ID), "Unknown step: step-9 unknown");
+});
+
+test("a stop that is still stopping keeps that mark when the reload throws", async () => {
+  let gets = 0;
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      gets += 1;
+      if (gets > 1) return Promise.reject(new Error("request failed: 500 the list failed"));
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return Promise.resolve({
+      agent_id: AGENT_ID,
+      stopped: [],
+      stopping: [{ session_id: "session-1", status: "stopping" }],
+      unknown: [{ session_id: "session-1", request_id: "step-9", outcome: "unknown" }],
+    });
+  });
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping. Unknown step: step-9 unknown");
+  assert.equal(ui.button("Start").disabled, true);
+});
+
+test("a stop that is still stopping names the unknown step as well", async () => {
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return Promise.resolve({
+      agent_id: AGENT_ID,
+      stopped: [],
+      stopping: [{ session_id: "session-1", status: "stopping" }],
+      unknown: [{ session_id: "session-1", request_id: "step-9", outcome: "unknown" }],
+    });
+  });
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping. Unknown step: step-9 unknown");
+});
+
+test("a stop that is still stopping stays Stopping and Start is disabled", async () => {
+  const calls = [];
+  const ui = mount((path, init = {}) => {
+    calls.push(callOf(path, init));
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return Promise.resolve({
+      agent_id: AGENT_ID,
+      stopped: [],
+      stopping: [{ session_id: "session-1", status: "stopping" }],
+    });
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  assert.equal(ui.button("Start").disabled, true);
+  ui.button("Start").click();
+  await flush();
+  assert.equal(calls.some((call) => call.path.endsWith("/launch")), false);
+});
+
+function refusal(code, sentence) {
+  return Promise.reject(new Error(`request failed: 409 ${JSON.stringify({ code, reason: sentence })}`));
+}
+
+test("Stopping clears from the already-stopped refusal code, not its sentence", async () => {
+  let stops = 0;
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    stops += 1;
+    if (stops === 1) {
+      return Promise.resolve({
+        agent_id: AGENT_ID,
+        stopped: [],
+        stopping: [{ session_id: "session-1", status: "stopping" }],
+      });
+    }
+    return refusal("agent_already_stopped", "the agent is idle");
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  assert.equal(ui.button("Start").disabled, true);
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "On");
+  assert.equal(ui.button("Start").disabled, false);
+  assert.equal(ui.status.textContent, "the agent is idle");
+});
+
+test("Stopping clears from the no-session refusal code", async () => {
+  let stops = 0;
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    stops += 1;
+    if (stops === 1) {
+      return Promise.resolve({
+        agent_id: AGENT_ID,
+        stopped: [],
+        stopping: [{ session_id: "session-1", status: "stopping" }],
+      });
+    }
+    return refusal("agent_no_session", "this agent has no running session");
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "On");
+  assert.equal(ui.button("Start").disabled, false);
+  assert.equal(ui.status.textContent, "this agent has no running session");
+});
+
+test("Stopping stays when Stop's sentence has no refusal code", async () => {
+  let stops = 0;
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    stops += 1;
+    if (stops === 1) {
+      return Promise.resolve({
+        agent_id: AGENT_ID,
+        stopped: [],
+        stopping: [{ session_id: "session-1", status: "stopping" }],
+      });
+    }
+    return Promise.reject(new Error("request failed: 409 this agent is already stopped"));
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  assert.equal(ui.button("Start").disabled, true);
+});
+
+test("a refused Start with the already-running code stays Running and does not offer Retry", async () => {
+  let launches = 0;
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    launches += 1;
+    return refusal("agent_already_running", "this agent is already running");
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Start").click();
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Running");
+  assert.equal(ui.button("Start").disabled, true);
+  assert.equal(ui.status.textContent, "this agent is already running");
+  assert.equal(ui.retry.hidden, true);
+  ui.button("Start").click();
+  await flush();
+  assert.equal(launches, 1);
+  await ui.load();
+  assert.equal(ui.state(AGENT_ID), "On");
+  assert.equal(ui.button("Start").disabled, false);
+});
+
+test("a refresh drops a running id when the row is not active", async () => {
+  let active = true;
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active }],
+      });
+    }
+    return refusal("agent_already_running", "this agent is already running");
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Start").click();
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Running");
+  active = false;
+  await ui.load();
+  assert.equal(ui.state(AGENT_ID), OFF);
+  assert.equal(ui.button("Start"), null);
+});
+
+test("a live step labels the agent Running and a landing step labels it Stopping", async () => {
+  let landing = false;
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return landing
+      ? refusal("agent_stopping", "this agent is stopping")
+      : refusal("agent_already_running", "this agent is already running");
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Start").click();
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Running");
+  assert.equal(ui.status.textContent, "this agent is already running");
+  assert.equal(ui.button("Start").disabled, true);
+  landing = true;
+  await ui.load();
+  ui.button("Start").click();
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  assert.equal(ui.status.textContent, "this agent is stopping");
+  assert.equal(ui.button("Start").disabled, true);
+});
+
+test("a refused Start with the stopping code stays Stopping", async () => {
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return refusal("agent_stopping", "this agent is stopping");
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Start").click();
+  await flush();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  assert.equal(ui.button("Start").disabled, true);
+  assert.equal(ui.status.textContent, "this agent is stopping");
+});
+
+test("a reload clears Stopping because the list has no session", async () => {
+  const ui = mount((path, init = {}) => {
+    if ((init.method || "GET") === "GET") {
+      return Promise.resolve({
+        agents: [{ agent_id: AGENT_ID, display_name: "Helper", active: true }],
+      });
+    }
+    return Promise.resolve({
+      agent_id: AGENT_ID,
+      stopped: [],
+      stopping: [{ session_id: "session-1", status: "stopping" }],
+    });
+  }, () => Promise.resolve("step-token"));
+  await ui.load();
+  ui.button("Stop").click();
+  await flush();
+  await flush();
+  assert.equal(ui.state(AGENT_ID), "Stopping");
+  assert.equal(ui.button("Start").disabled, true);
+  await ui.load();
+  assert.equal(ui.state(AGENT_ID), "On");
+  assert.equal(ui.button("Start").disabled, false);
+});
+
 test("an agent that is off has Stop and no Start", async () => {
   const calls = [];
   const ui = mount((path, init = {}) => {
@@ -523,6 +955,25 @@ test("an agent that is off has Stop and no Start", async () => {
   const stopped = calls.filter((call) => call.path.endsWith("/stop"));
   assert.equal(stopped.length, 1);
   assert.deepEqual(stopped[0].body, { agent_id: AGENT_ID });
+});
+
+test("an empty list says agents stay on the Home where they were created", async () => {
+  const ui = mount(() => Promise.resolve({ agents: [] }));
+  await ui.load();
+  assert.equal(ui.list.children.length, 1);
+  assert.equal(
+    ui.list.children[0].textContent,
+    "You have no agents on this Home. Agents created on another Home stay there.",
+  );
+});
+
+test("a build without agents does not show that sentence", async () => {
+  const ui = mount(() => Promise.reject(new Error(`request failed: 409 ${NOT_BUILT}`)));
+  await ui.load();
+  assert.equal(ui.status.textContent, "Agents are not built into this Runtime");
+  assert.equal(ui.list.children.length, 0);
+  const shown = JSON.stringify(ui.list.children) + ui.status.textContent;
+  assert.equal(shown.includes("another Home"), false);
 });
 
 test("the page's two refusal sentences are the server's", () => {

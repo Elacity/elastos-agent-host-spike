@@ -65,6 +65,122 @@ fn protected_owner(data_dir: &std::path::Path) -> TestPasskeyAuthority {
 mod off {
     use super::*;
 
+    /// A default build leaves agents off. Start returns the feature refusal
+    /// before it binds or writes, so this process gains no listener and the
+    /// data folder gains no coordinates file and no attach secret.
+    #[tokio::test]
+    async fn a_default_build_starts_no_agent_listener_secret_or_coordinates() {
+        let source = include_str!("../agent_plane.rs");
+        let start = source.find("pub(crate) async fn start(").expect("start");
+        let end = source[start..]
+            .find("\npub(crate) fn ")
+            .map(|at| start + at)
+            .unwrap_or(source.len());
+        let body = &source[start..end];
+        let gate = body.find("build_allows()").expect("the build gate");
+        let owned = body
+            .find("start_owned(")
+            .expect("start reaches the owned runtime");
+        assert!(
+            gate < owned,
+            "the build gate runs after the owned runtime can bind"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let _lock =
+            crate::host_lock::acquire_host_process_lock(&data, "gateway", "127.0.0.1:0").unwrap();
+        let before = tcp_listeners();
+        let result = crate::api::agent_plane::start(&data, None).await;
+        let after = tcp_listeners();
+        let coords = crate::api::agent_plane::coords_path(&data);
+        let refused = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains(crate::agents::FEATURE_OFF));
+        assert!(
+            refused && !coords.exists() && before == after,
+            "a default build started the agent runtime: refused={refused} coords={} before={before:?} after={after:?} result={result:?}",
+            coords.exists()
+        );
+        if let Ok(plane) = result {
+            plane.shutdown().await;
+        }
+    }
+
+    fn tcp_listeners() -> Vec<String> {
+        if let Some(rows) = linux_listening_sockets() {
+            return rows;
+        }
+        let output = std::process::Command::new("lsof")
+            .args([
+                "-nP",
+                "-a",
+                "-p",
+                &std::process::id().to_string(),
+                "-iTCP",
+                "-sTCP:LISTEN",
+            ])
+            .output()
+            .expect("lsof");
+        let mut rows: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// Linux has no fixed path for `lsof`. The process's own listening
+    /// sockets are in `/proc/net/tcp`. Other systems use `lsof` on `PATH`.
+    fn linux_listening_sockets() -> Option<Vec<String>> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut by_inode = std::collections::HashMap::<String, String>::new();
+            for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                for line in text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() > 9 && cols[3] == "0A" {
+                        by_inode.insert(cols[9].to_string(), cols[1].to_string());
+                    }
+                }
+            }
+            if by_inode.is_empty() && std::fs::read_to_string("/proc/net/tcp").is_err() {
+                return None;
+            }
+            let mut rows = Vec::new();
+            let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+                return None;
+            };
+            for entry in fds.flatten() {
+                let Ok(link) = std::fs::read_link(entry.path()) else {
+                    continue;
+                };
+                let text = link.to_string_lossy();
+                let Some(inode) = text
+                    .strip_prefix("socket:[")
+                    .and_then(|rest| rest.strip_suffix(']'))
+                else {
+                    continue;
+                };
+                if let Some(address) = by_inode.get(inode) {
+                    rows.push(address.clone());
+                }
+            }
+            rows.sort();
+            Some(rows)
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn feature_off_has_no_agent_surface() {
@@ -101,6 +217,7 @@ mod off {
                 Some(json!({ "agent_id": &agent_id, "step_up_token": "step-up" })),
             ),
             (STOP, Some(json!({ "agent_id": &agent_id }))),
+            (STOP, Some(json!({ "agent_id": "agent-host" }))),
         ];
         for (path, body) in routes {
             assert_eq!(
@@ -111,6 +228,608 @@ mod off {
         }
         assert_eq!(std::fs::read(agent_file(dir.path())).unwrap(), written);
         assert_eq!(audit_len(dir.path()), events);
+    }
+
+    struct OwnerHome {
+        dir: tempfile::TempDir,
+        state: crate::api::gateway::GatewayState,
+        home_token: String,
+        proof_binding_id: String,
+        principal_id: String,
+        localhost_root: String,
+    }
+
+    fn owner_home() -> OwnerHome {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let owner = protected_owner(dir.path());
+        let principal =
+            crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id)
+                .unwrap();
+        OwnerHome {
+            dir,
+            state,
+            home_token: owner.home_token,
+            proof_binding_id: owner.proof_binding_id,
+            principal_id: principal.principal_id,
+            localhost_root: principal.localhost_root,
+        }
+    }
+
+    fn different_key(home: &OwnerHome) -> elastos_runtime::auth::RecoveryKitV1 {
+        let current = crate::auth::load_principal_root_protection(
+            home.dir.path(),
+            &home.principal_id,
+            &home.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        let replacement =
+            crate::auth::store_test_principal_root_protection(home.dir.path(), &home.principal_id);
+        let kit = crate::auth::recovery_kit_from_archive(
+            home.dir.path(),
+            replacement.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_ne!(kit.data_key_id, current.data_key_id);
+        crate::auth::store_principal_root_protection(home.dir.path(), current).unwrap();
+        kit
+    }
+
+    async fn import_kit(
+        home: &OwnerHome,
+        kit: elastos_runtime::auth::RecoveryKitV1,
+        reassign: bool,
+    ) -> anyhow::Result<crate::api::auth_gateway::RecoveryKitImportResponse> {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-elastos-home-token", home.home_token.parse().unwrap());
+        headers.insert("host", "localhost:61180".parse().unwrap());
+        headers.insert("origin", "http://localhost:61180".parse().unwrap());
+        crate::api::auth_gateway::recovery_kit_import_inner(
+            &home.state,
+            &headers,
+            crate::api::auth_gateway::RecoveryKitMaterialImport {
+                principal_id: home.principal_id.clone(),
+                localhost_root: home.localhost_root.clone(),
+                reassign_to_current_principal: reassign,
+                kit,
+                did_recovery_proof: None,
+            },
+        )
+        .await
+    }
+
+    fn auth_bytes(dir: &std::path::Path) -> Vec<u8> {
+        std::fs::read(crate::auth::auth_state_path(dir).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn root_key_change_refuses_when_the_file_holds_an_opening_agent() {
+        let home = owner_home();
+        crate::agents::tests::plant_enabled_home_with_one_agent(
+            home.dir.path(),
+            &home.principal_id,
+            &home.proof_binding_id,
+        );
+        let kit = different_key(&home);
+        let auth = auth_bytes(home.dir.path());
+        let agents = std::fs::read(agent_file(home.dir.path())).unwrap();
+        let err = import_kit(&home, kit, false)
+            .await
+            .expect_err("a root-key change must be refused while an agent's data opens")
+            .to_string();
+        assert_eq!(err, crate::agents::agents_would_stop_opening(1));
+        assert_eq!(auth_bytes(home.dir.path()), auth);
+        assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), agents);
+    }
+
+    #[tokio::test]
+    async fn root_key_change_with_no_agents_file_stores_the_kit() {
+        let home = owner_home();
+        let kit = different_key(&home);
+        let new_key = kit.data_key_id.clone();
+        assert!(
+            std::fs::symlink_metadata(agent_file(home.dir.path()))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "this owner has no agents file"
+        );
+        let before = data_root_entries(home.dir.path());
+        let response = import_kit(&home, kit, false)
+            .await
+            .expect("an owner with no agents file imports as before");
+        assert_eq!(response.status, "imported");
+        assert_person_without_agents_leaves_no_agent_file(
+            &before,
+            &data_root_entries(home.dir.path()),
+        );
+        let stored = crate::auth::load_principal_root_protection(
+            home.dir.path(),
+            &home.principal_id,
+            &home.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.data_key_id, new_key);
+        assert!(
+            std::fs::symlink_metadata(agent_file(home.dir.path()))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "the import does not create an agents file"
+        );
+    }
+
+    #[tokio::test]
+    async fn root_key_change_names_an_agents_file_this_build_cannot_read() {
+        let home = owner_home();
+        std::fs::write(agent_file(home.dir.path()), b"not an agent file").unwrap();
+        let kit = different_key(&home);
+        let auth = auth_bytes(home.dir.path());
+        let err = import_kit(&home, kit, false)
+            .await
+            .expect_err("an unreadable agents file refuses the root-key change")
+            .to_string();
+        assert_eq!(err, crate::agents::AGENTS_FILE_UNREADABLE);
+        assert_eq!(auth_bytes(home.dir.path()), auth);
+        assert_eq!(
+            std::fs::read(agent_file(home.dir.path())).unwrap(),
+            b"not an agent file"
+        );
+    }
+
+    /// The whole data root, before and after. The key store leaves its own
+    /// lifecycle lock. The agents file and its lock stay absent.
+    fn assert_person_without_agents_leaves_no_agent_file(before: &[String], after: &[String]) {
+        let added: Vec<_> = after
+            .iter()
+            .filter(|entry| !before.contains(entry))
+            .cloned()
+            .collect();
+        let removed: Vec<_> = before
+            .iter()
+            .filter(|entry| !after.contains(entry))
+            .cloned()
+            .collect();
+        assert!(removed.is_empty(), "the import removed {removed:?}");
+        assert!(
+            added
+                .iter()
+                .all(|entry| { entry == "ElastOS/System/Auth/principal-root-lifecycle.lock" }),
+            "the whole data root gained {added:?}"
+        );
+        assert!(
+            after.iter().all(|entry| {
+                !entry.ends_with("agent-records.json")
+                    && !entry.ends_with("agent-records.json.lock")
+            }),
+            "a person without agents leaves no agents file"
+        );
+    }
+
+    fn data_root_entries(root: &std::path::Path) -> Vec<String> {
+        let mut entries = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                entries.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    fn write_0600(path: &std::path::Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the fixture is mode 0600"
+        );
+    }
+
+    /// A fixed agent file at mode 0600. The default build reads it as plain
+    /// JSON and does not open a key.
+    #[tokio::test]
+    async fn root_key_change_reads_a_0600_fixture_without_a_key() {
+        let home = owner_home();
+        let naming_owner = serde_json::to_vec(&json!({
+            "schema": crate::agents::AGENT_RECORDS_SCHEMA,
+            "agents": [{ "record": { "owner": home.principal_id } }]
+        }))
+        .unwrap();
+        write_0600(&agent_file(home.dir.path()), &naming_owner);
+        let kit = different_key(&home);
+        let auth = auth_bytes(home.dir.path());
+        let err = import_kit(&home, kit, false)
+            .await
+            .expect_err("a record that names this owner refuses the root-key change")
+            .to_string();
+        assert_eq!(err, crate::agents::agents_would_stop_opening(1));
+        assert_eq!(auth_bytes(home.dir.path()), auth);
+        assert_eq!(
+            std::fs::read(agent_file(home.dir.path())).unwrap(),
+            naming_owner
+        );
+
+        let home = owner_home();
+        let other_owners = serde_json::to_vec(&json!({
+            "schema": crate::agents::AGENT_RECORDS_SCHEMA,
+            "agents": [{ "record": { "owner": "person:local:someone-else" } }]
+        }))
+        .unwrap();
+        write_0600(&agent_file(home.dir.path()), &other_owners);
+        let kit = different_key(&home);
+        let new_key = kit.data_key_id.clone();
+        let response = import_kit(&home, kit, false)
+            .await
+            .expect("a file that names only other owners leaves this owner free");
+        assert_eq!(response.status, "imported");
+        let stored = crate::auth::load_principal_root_protection(
+            home.dir.path(),
+            &home.principal_id,
+            &home.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.data_key_id, new_key);
+        assert_eq!(
+            std::fs::read(agent_file(home.dir.path())).unwrap(),
+            other_owners
+        );
+
+        let home = owner_home();
+        write_0600(&agent_file(home.dir.path()), b"not json");
+        let kit = different_key(&home);
+        let auth = auth_bytes(home.dir.path());
+        let err = import_kit(&home, kit, false)
+            .await
+            .expect_err("an unreadable file refuses with its own reason")
+            .to_string();
+        assert_eq!(err, crate::agents::AGENTS_FILE_UNREADABLE);
+        assert_eq!(auth_bytes(home.dir.path()), auth);
+
+        let home = owner_home();
+        let oversized = serde_json::to_vec(&json!({
+            "schema": crate::agents::AGENT_RECORDS_SCHEMA,
+            "agents": [{ "record": { "owner": home.principal_id } }],
+            "pad": " ".repeat(crate::agents::MAX_AGENT_FILE_BYTES as usize)
+        }))
+        .unwrap();
+        assert!(oversized.len() as u64 > crate::agents::MAX_AGENT_FILE_BYTES);
+        write_0600(&agent_file(home.dir.path()), &oversized);
+        let kit = different_key(&home);
+        let err = import_kit(&home, kit, false)
+            .await
+            .expect_err("a file past the read bound refuses as unreadable")
+            .to_string();
+        assert_eq!(err, crate::agents::AGENTS_FILE_UNREADABLE);
+    }
+
+    /// A retired record does not stop a root-key change. An unretired one
+    /// does, and that refusal opens no key and creates no key file.
+    #[tokio::test]
+    async fn root_key_change_counts_unretired_records_and_creates_no_key_file() {
+        let home = owner_home();
+        let retired = serde_json::to_vec(&json!({
+            "schema": crate::agents::AGENT_RECORDS_SCHEMA,
+            "agents": [{ "record": { "owner": home.principal_id, "retired_at": 4 } }]
+        }))
+        .unwrap();
+        write_0600(&agent_file(home.dir.path()), &retired);
+        let kit = different_key(&home);
+        let response = import_kit(&home, kit, false)
+            .await
+            .expect("a retired record does not stop a root-key change");
+        assert_eq!(response.status, "imported");
+        assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), retired);
+
+        let home = owner_home();
+        let mixed = serde_json::to_vec(&json!({
+            "schema": crate::agents::AGENT_RECORDS_SCHEMA,
+            "agents": [
+                { "record": { "owner": home.principal_id, "retired_at": 4 } },
+                { "record": { "owner": home.principal_id, "retired_at": null } }
+            ]
+        }))
+        .unwrap();
+        write_0600(&agent_file(home.dir.path()), &mixed);
+        let kit = different_key(&home);
+        let key_file = home
+            .dir
+            .path()
+            .join("ElastOS/System/Auth/recovery-archive.key");
+        assert!(
+            key_file.is_file(),
+            "building the kit writes the archive key, so the import can be checked for creating one"
+        );
+        std::fs::remove_file(&key_file).unwrap();
+        let err = import_kit(&home, kit, false)
+            .await
+            .expect_err(
+                "one unretired record refuses, and the retired one does not add to the count",
+            )
+            .to_string();
+        assert_eq!(err, crate::agents::agents_would_stop_opening(1));
+        assert!(
+            !key_file.exists(),
+            "the decision opens no key and creates no key file"
+        );
+        assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), mixed);
+    }
+
+    /// The kit import route, with reassignment asked for. A record that names
+    /// this owner, retired or not, refuses: the recovery would leave that
+    /// agent belonging to nobody.
+    #[tokio::test]
+    async fn reassignment_refuses_when_a_record_names_this_owner() {
+        let home = owner_home();
+        crate::agents::tests::plant_enabled_home_with_one_agent(
+            home.dir.path(),
+            &home.principal_id,
+            &home.proof_binding_id,
+        );
+        let other = passkey_authority_with_name_role_credential(
+            home.dir.path(),
+            None,
+            crate::auth::RuntimePrincipalRole::Guest,
+            "feature-off-reassign",
+        );
+        let other_protection =
+            crate::auth::store_test_principal_root_protection(home.dir.path(), &other.principal_id);
+        let kit = crate::auth::recovery_kit_from_archive(
+            home.dir.path(),
+            other_protection.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_ne!(kit.principal_id, home.principal_id);
+        let auth = auth_bytes(home.dir.path());
+        let agents = std::fs::read(agent_file(home.dir.path())).unwrap();
+        let err = import_kit(&home, kit, true)
+            .await
+            .expect_err("a reassignment that changes the owner id a record names")
+            .to_string();
+        assert_eq!(err, crate::agents::agents_would_belong_to_nobody(1));
+        assert_eq!(auth_bytes(home.dir.path()), auth);
+        assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), agents);
+    }
+
+    /// A retired record alone still names this owner. Changing `false` to
+    /// `true` in the plain count would let this reassignment through.
+    #[tokio::test]
+    async fn reassignment_refuses_when_only_a_retired_record_names_this_owner() {
+        let home = owner_home();
+        let retired = serde_json::to_vec(&json!({
+            "schema": crate::agents::AGENT_RECORDS_SCHEMA,
+            "agents": [{ "record": { "owner": home.principal_id, "retired_at": 4 } }]
+        }))
+        .unwrap();
+        write_0600(&agent_file(home.dir.path()), &retired);
+        let other = passkey_authority_with_name_role_credential(
+            home.dir.path(),
+            None,
+            crate::auth::RuntimePrincipalRole::Guest,
+            "feature-off-retired-reassign",
+        );
+        let other_protection =
+            crate::auth::store_test_principal_root_protection(home.dir.path(), &other.principal_id);
+        let kit = crate::auth::recovery_kit_from_archive(
+            home.dir.path(),
+            other_protection.protectors[0].archive.as_ref().unwrap(),
+        )
+        .unwrap();
+        let auth = auth_bytes(home.dir.path());
+        let err = import_kit(&home, kit, true)
+            .await
+            .expect_err("a retired record still names the owner this recovery changes")
+            .to_string();
+        assert_eq!(err, crate::agents::agents_would_belong_to_nobody(1));
+        assert_eq!(auth_bytes(home.dir.path()), auth);
+        assert_eq!(std::fs::read(agent_file(home.dir.path())).unwrap(), retired);
+    }
+
+    /// Create Recovery Kit through the export route. A protection with no
+    /// archive, and an unretired record of this owner, is refused by the
+    /// kit sentence. The step-up is still unused.
+    #[tokio::test]
+    async fn create_recovery_kit_refuses_when_an_unarchived_key_would_seal_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_router(wallet_test_state(dir.path()).await);
+        let owner = protected_owner(dir.path());
+        let principal =
+            crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id)
+                .unwrap();
+        crate::agents::tests::plant_enabled_home_with_one_agent(
+            dir.path(),
+            &owner.principal_id,
+            &owner.proof_binding_id,
+        );
+        let mut stored = crate::auth::load_principal_root_protection(
+            dir.path(),
+            &owner.principal_id,
+            &principal.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        let key_before = stored.data_key_id.clone();
+        stored.protectors[0].archive = None;
+        crate::auth::store_principal_root_protection(dir.path(), stored).unwrap();
+        let agents = std::fs::read(agent_file(dir.path())).unwrap();
+        let intent = json!({
+            "principal_id": owner.principal_id,
+            "localhost_root": principal.localhost_root,
+            "label": "Kit",
+            "download_password": null,
+        });
+        let token = step_up_token_for_app_context(
+            dir.path(),
+            SYSTEM_CAPSULE_ID,
+            &owner.system_token,
+            "auth.full-recovery-bundle.export",
+            &intent,
+        );
+        let mut request = intent.clone();
+        request["schema"] = json!("elastos.full-recovery-bundle.export.request/v1");
+        request["step_up_token"] = json!(token);
+        let (status, body) = call(
+            &app,
+            "/api/auth/recovery/full-export",
+            &owner.system_token,
+            Some(request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, crate::agents::agents_use_a_key_not_in_a_kit(1));
+        assert!(
+            !super::step_up_was_spent(dir.path()),
+            "hold_unarchived's refusal leaves the step-up unspent"
+        );
+        let after = crate::auth::load_principal_root_protection(
+            dir.path(),
+            &owner.principal_id,
+            &principal.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(after.data_key_id, key_before);
+        assert!(after.protectors[0].archive.is_none());
+        assert_eq!(std::fs::read(agent_file(dir.path())).unwrap(), agents);
+    }
+
+    /// Create Recovery Kit through full-export, with the archive removed so
+    /// `hold_unarchived` runs. `prepare` may write the agents file first.
+    async fn export_unarchived(
+        prepare: impl FnOnce(&std::path::Path, &str),
+    ) -> (StatusCode, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_router(wallet_test_state(dir.path()).await);
+        let owner = protected_owner(dir.path());
+        let principal =
+            crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id)
+                .unwrap();
+        prepare(dir.path(), &owner.principal_id);
+        let mut stored = crate::auth::load_principal_root_protection(
+            dir.path(),
+            &owner.principal_id,
+            &principal.localhost_root,
+        )
+        .unwrap()
+        .unwrap();
+        stored.protectors[0].archive = None;
+        crate::auth::store_principal_root_protection(dir.path(), stored).unwrap();
+        let intent = json!({
+            "principal_id": owner.principal_id,
+            "localhost_root": principal.localhost_root,
+            "label": "Kit",
+            "download_password": null,
+        });
+        let token = step_up_token_for_app_context(
+            dir.path(),
+            SYSTEM_CAPSULE_ID,
+            &owner.system_token,
+            "auth.full-recovery-bundle.export",
+            &intent,
+        );
+        let mut request = intent;
+        request["schema"] = json!("elastos.full-recovery-bundle.export.request/v1");
+        request["step_up_token"] = json!(token);
+        let (status, body) = call(
+            &app,
+            "/api/auth/recovery/full-export",
+            &owner.system_token,
+            Some(request),
+        )
+        .await;
+        (status, body, dir)
+    }
+
+    #[tokio::test]
+    async fn full_export_with_no_agents_file_still_saves_the_kit() {
+        let (status, body, dir) = export_unarchived(|_, _| {}).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("elastos.full-recovery-bundle/v1"), "{body}");
+        assert!(!agent_file(dir.path()).exists());
+        assert!(super::step_up_was_spent(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn full_export_with_only_a_retired_record_still_saves_the_kit() {
+        let (status, body, dir) = export_unarchived(|path, owner| {
+            let retired = serde_json::to_vec(&json!({
+                "schema": crate::agents::AGENT_RECORDS_SCHEMA,
+                "agents": [{ "record": { "owner": owner, "retired_at": 4 } }]
+            }))
+            .unwrap();
+            write_0600(&agent_file(path), &retired);
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("elastos.full-recovery-bundle/v1"), "{body}");
+        let saved = std::fs::read(agent_file(dir.path())).unwrap();
+        assert!(String::from_utf8_lossy(&saved).contains("retired_at"));
+        assert!(super::step_up_was_spent(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn full_export_of_a_damaged_agents_file_names_the_refusal_and_leaves_the_step_up() {
+        let (status, body, dir) = export_unarchived(|path, _| {
+            write_0600(&agent_file(path), b"{");
+        })
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, crate::agents::AGENTS_FILE_UNREADABLE);
+        assert!(
+            !super::step_up_was_spent(dir.path()),
+            "hold_unarchived's refusal leaves the step-up unspent"
+        );
+        assert_eq!(std::fs::read(agent_file(dir.path())).unwrap(), b"{");
+    }
+
+    /// A default build with an agent file: demote and revoke answer as they
+    /// did before agents, and the chain gains no stop row.
+    #[tokio::test]
+    async fn admin_loss_in_a_default_build_answers_success_and_signs_no_stop() {
+        for route in ["demote-guest", "revoke"] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = gateway_router(test_state(dir.path()));
+            let owner = passkey_authority_with_name_role_credential(
+                dir.path(),
+                Some("Owner"),
+                crate::auth::RuntimePrincipalRole::Admin,
+                &format!("r15-off-{route}-owner"),
+            );
+            crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id);
+            let other = passkey_authority_with_name_role_credential(
+                dir.path(),
+                Some("Other"),
+                crate::auth::RuntimePrincipalRole::Admin,
+                &format!("r15-off-{route}-other"),
+            );
+            crate::agents::tests::plant_enabled_home_with_one_agent(
+                dir.path(),
+                &owner.principal_id,
+                &owner.proof_binding_id,
+            );
+            let path = format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id);
+            let (status, body) = call(&app, &path, &other.system_token, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            let stops: Vec<_> = crate::auth::load_auth_state(dir.path())
+                .unwrap()
+                .audit
+                .into_iter()
+                .filter(|event| event.event_type.starts_with("agent.stop"))
+                .collect();
+            assert!(stops.is_empty(), "{route}: {stops:?}");
+        }
     }
 }
 
@@ -263,12 +982,9 @@ mod on {
         let installed = installed_home();
         let agent_id = create_agent(&installed, "u3-agent-caller-setup").await;
         let data = &installed.home.data;
-        let root = crate::auth::principal_kind_localhost_root(
-            &agent_id,
-            crate::auth::PrincipalKind::Agent,
-        );
-        let binding = crate::agents::stored_agent_for_root(data, &agent_id, &root)
-            .unwrap()
+        // A new agent is off. The on-only lookup returns none, so the binding
+        // comes from the stored record.
+        let binding = crate::agents::agent_record(data, &agent_id)
             .unwrap()
             .record
             .proof_binding_id;
@@ -328,7 +1044,7 @@ mod on {
     async fn enable_needs_the_admin_passkey_owner() {
         let dir = tempfile::tempdir().unwrap();
         let app = gateway_router(test_state(dir.path()));
-        // A session with no passkey proof behind it, and a guest's passkey.
+        // A stored guest, and a second guest's passkey.
         let unproved = system_app_token(dir.path());
         let owner = protected_owner(dir.path());
         let guest = passkey_authority_with_name_role(
@@ -583,6 +1299,12 @@ mod on {
             body(json!({"agent_id": "a", "display_name": "Helper 2"})),
         );
         assert_eq!(answer(renamed.await).await, not_the_home);
+        let stopped = agents_stop(
+            state(),
+            headers.clone(),
+            body(json!({"agent_id": "agent-host"})),
+        );
+        assert_eq!(answer(stopped.await).await, not_the_home);
         assert_eq!(std::fs::read(agent_file(&home.data)).unwrap(), written);
     }
 
@@ -809,12 +1531,9 @@ mod on {
         let installed = installed_home();
         let agent_id = create_agent(&installed, "self-1").await;
         let data = &installed.home.data;
-        let root = crate::auth::principal_kind_localhost_root(
-            &agent_id,
-            crate::auth::PrincipalKind::Agent,
-        );
-        let binding = crate::agents::stored_agent_for_root(data, &agent_id, &root)
-            .unwrap()
+        // A new agent is off. The on-only lookup returns none, so the binding
+        // comes from the stored record.
+        let binding = crate::agents::agent_record(data, &agent_id)
             .unwrap()
             .record
             .proof_binding_id;
