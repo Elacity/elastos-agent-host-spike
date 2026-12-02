@@ -11,7 +11,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
 // On Linux only the linux module runs host programs (crosvm, its backend).
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "macos", test))]
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicI32, Ordering},
@@ -3426,7 +3426,6 @@ fn validate_unix_socket_path_budget(label: &str, path: &Path) -> Result<(), Stri
 #[derive(Debug)]
 struct PreparedLaunchRootfs {
     path: PathBuf,
-    _lock: Option<LifetimeFileLock>,
     boot: PreparedBootFiles,
     /// A Linux launch overlay: removed when the launch ends, before its lease
     /// is released, so a free lease beside an overlay marks a crashed launch.
@@ -3435,6 +3434,9 @@ struct PreparedLaunchRootfs {
     /// crosvm child reopens it through `/proc/self/fd`.
     #[cfg(target_os = "linux")]
     overlay_file: Option<File>,
+    /// Dropped last so the overlay and boot copies are unlinked and their
+    /// descriptors closed before releasing the flock.
+    _lock: Option<LifetimeFileLock>,
 }
 
 #[derive(Debug)]
@@ -3772,6 +3774,13 @@ fn confirm_copied_name(dir: &File, name: &CStr, file: &File, path: &Path) -> Res
 }
 
 fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, String> {
+    prepare_launch_rootfs_with_available(paths, launch_available_bytes)
+}
+
+fn prepare_launch_rootfs_with_available(
+    paths: &LaunchPaths,
+    available_bytes: impl Fn(&Path) -> Result<u64, String>,
+) -> Result<PreparedLaunchRootfs, String> {
     require_private_rootfs_setting(&browser_data_dir())?;
     let verified = paths
         .verified_rootfs
@@ -3794,6 +3803,10 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
         .as_ref()
         .ok_or_else(|| "Browser launch requires signed initrd path".to_string())?;
     let session = open_private_session(&paths.session_dir)?;
+    #[cfg(target_os = "linux")]
+    if let Some(session_root) = paths.session_dir.parent() {
+        remove_stale_rootfs_overlays(session_root);
+    }
     let rootfs_bytes = fs::metadata(&paths.rootfs_path)
         .map_err(|e| e.to_string())?
         .len();
@@ -3813,12 +3826,24 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
     } else {
         0
     });
-    if let Some(refusal) = rootfs_overlay_space_refusal(
-        required_before_floor,
-        launch_available_bytes(&paths.session_dir)?,
-    ) {
+    if let Some(refusal) =
+        rootfs_overlay_space_refusal(required_before_floor, available_bytes(&paths.session_dir)?)
+    {
         return Err(refusal);
     }
+    // Hold the overlay lease before creating any boot copy so a crash mid-copy
+    // leaves an unlocked lease beside partial files that the next launch cleans.
+    #[cfg(target_os = "linux")]
+    let overlay_lock = {
+        if webrtc_send_overlay_requested() {
+            return Err(
+                "Browser webrtc send overlay edits a rootfs copy; a Linux launch boots an overlay of the read-only seed"
+                    .to_string(),
+            );
+        }
+        let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
+        LifetimeFileLock::acquire_disk_sidecar(&overlay, "Browser VM rootfs overlay")?
+    };
     let mut boot = PreparedBootFiles {
         rootfs_copy_path: paths.session_dir.join("verified-rootfs.ext4"),
         kernel_path: paths.session_dir.join("verified-vmlinux"),
@@ -3889,7 +3914,7 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
     // Every Linux launch boots an overlay, so no guest can write the seed.
     #[cfg(target_os = "linux")]
     {
-        prepare_launch_rootfs_overlay(paths, boot)
+        prepare_launch_rootfs_overlay(paths, overlay_lock, boot, &available_bytes)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3901,9 +3926,9 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
         overlay_guest_webrtc_send_diagnostic(&launch_rootfs)?;
         Ok(PreparedLaunchRootfs {
             path: launch_rootfs,
-            _lock: None,
             boot,
             overlay: false,
+            _lock: None,
         })
     }
 }
@@ -3911,6 +3936,15 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
 /// The per-launch qcow2 overlay in the launch's session directory.
 #[cfg(target_os = "linux")]
 const ROOTFS_OVERLAY_NAME: &str = "rootfs.qcow2";
+
+/// Session boot artifacts owned by the overlay lease on Linux.
+#[cfg(target_os = "linux")]
+const STALE_SESSION_FILES: [&str; 4] = [
+    ROOTFS_OVERLAY_NAME,
+    "verified-rootfs.ext4",
+    "verified-vmlinux",
+    "verified-initrd",
+];
 
 /// Free space a launch keeps beyond its overlay's worst case (every block of
 /// the seed rewritten): the room the Home keeps for update staging.
@@ -3938,27 +3972,19 @@ fn rootfs_overlay_space_refusal(seed_bytes: u64, available: u64) -> Option<Strin
 #[cfg(target_os = "linux")]
 fn prepare_launch_rootfs_overlay(
     paths: &LaunchPaths,
+    lock: LifetimeFileLock,
     boot: PreparedBootFiles,
+    available_bytes: &impl Fn(&Path) -> Result<u64, String>,
 ) -> Result<PreparedLaunchRootfs, String> {
-    if webrtc_send_overlay_requested() {
-        return Err(
-            "Browser webrtc send overlay edits a rootfs copy; a Linux launch boots an overlay of the read-only seed"
-                .to_string(),
-        );
-    }
-    if let Some(session_root) = paths.session_dir.parent() {
-        remove_stale_rootfs_overlays(session_root);
-    }
     let seed_bytes = fs::metadata(&boot.rootfs_copy_path)
         .map_err(|error| format!("Browser VM rootfs seed: {error}"))?
         .len();
     if let Some(refusal) =
-        rootfs_overlay_space_refusal(seed_bytes, linux::available_bytes(&paths.session_dir)?)
+        rootfs_overlay_space_refusal(seed_bytes, available_bytes(&paths.session_dir)?)
     {
         return Err(refusal);
     }
     let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
-    let lock = LifetimeFileLock::acquire_disk_sidecar(&overlay, "Browser VM rootfs overlay")?;
     let seed_fd = boot
         .rootfs_copy_file
         .as_ref()
@@ -3966,10 +3992,10 @@ fn prepare_launch_rootfs_overlay(
         .as_raw_fd();
     let mut prepared = PreparedLaunchRootfs {
         path: overlay,
-        _lock: Some(lock),
         boot,
         overlay: true,
         overlay_file: None,
+        _lock: Some(lock),
     };
     let held_overlay = linux::create_rootfs_overlay(
         &linux::crosvm_binary(),
@@ -3984,9 +4010,9 @@ fn prepare_launch_rootfs_overlay(
     Ok(prepared)
 }
 
-/// Removes the overlays that crashed launches left in other session
-/// directories. A live launch holds its overlay's lease; a launch that ended
-/// removed its overlay before releasing the lease.
+/// Removes the overlays and boot copies that crashed launches left in other
+/// session directories. A live launch holds its overlay's lease from before
+/// boot-file copy until after cleanup removes the files.
 #[cfg(target_os = "linux")]
 fn remove_stale_rootfs_overlays(session_root: &Path) {
     let Ok(entries) = fs::read_dir(session_root) else {
@@ -3995,32 +4021,40 @@ fn remove_stale_rootfs_overlays(session_root: &Path) {
     for entry in entries.flatten() {
         let is_session = entry.file_name().to_string_lossy().starts_with("vz-")
             && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        let overlay = entry.path().join(ROOTFS_OVERLAY_NAME);
-        if !is_session || fs::symlink_metadata(&overlay).is_err() {
+        if !is_session {
             continue;
         }
+        let session = entry.path();
+        let has_stale_file = STALE_SESSION_FILES
+            .iter()
+            .any(|name| fs::symlink_metadata(session.join(name)).is_ok());
+        if !has_stale_file {
+            continue;
+        }
+        let overlay = session.join(ROOTFS_OVERLAY_NAME);
         let Ok(lease) = open_lifetime_lock(&disk_lifetime_lock_path(&overlay), false) else {
             continue;
         };
-        if try_lock_exclusive(&lease) == Ok(true) && fs::remove_file(&overlay).is_ok() {
-            for name in [
-                "verified-rootfs.ext4",
-                "verified-vmlinux",
-                "verified-initrd",
-            ] {
-                let _ = fs::remove_file(entry.path().join(name));
+        if try_lock_exclusive(&lease) == Ok(true) {
+            let mut removed_any = false;
+            for name in STALE_SESSION_FILES {
+                if fs::remove_file(session.join(name)).is_ok() {
+                    removed_any = true;
+                }
             }
-            trace_stage(
-                "stale_rootfs_overlay_removed",
-                overlay.display().to_string(),
-            );
+            if removed_any {
+                trace_stage(
+                    "stale_rootfs_overlay_removed",
+                    overlay.display().to_string(),
+                );
+            }
         }
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
 const GUEST_SELKIES_CONTROL_SERVICE: &str = "/opt/elastos/bin/browser-selkies-control-service.mjs";
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "macos", test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
     if let Ok(explicit) = std::env::var("ELASTOS_DEBUGFS_BIN") {
         let path = PathBuf::from(explicit);
@@ -9312,6 +9346,135 @@ mod tests {
         assert!(!crashed.exists());
         assert!(live.exists());
         assert!(other.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stale_cleanup_reclaims_crashed_copies_before_free_space_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let _crosvm = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
+        std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let crosvm = tmp.path().join("crosvm");
+        fs::write(
+            &crosvm,
+            "#!/bin/sh\nbacking=\"$3\"\nsize=${#backing}\nprintf 'QFI\\373' > \"$4\"\nprintf '\\000\\000\\000\\003' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\000\\064' >> \"$4\"\nprintf '\\000\\000\\000' >> \"$4\"\nprintf \"\\\\$(printf '%03o' \"$size\")\" >> \"$4\"\ndd if=/dev/zero bs=1 count=16 >> \"$4\" 2>/dev/null\nprintf '\\000\\000\\000\\001' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\020\\000' >> \"$4\"\nprintf '\\000\\000\\000\\000' >> \"$4\"\nprintf '%s' \"$backing\" >> \"$4\"\ndd if=/dev/zero bs=1 count=8 seek=4096 of=\"$4\" conv=notrunc 2>/dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&crosvm, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
+
+        let seed = tmp.path().join("rootfs.ext4");
+        let kernel = tmp.path().join("kernel");
+        let initrd = tmp.path().join("initrd");
+        let seed_bytes = vec![0x5a; 64 * 1024];
+        fs::write(&seed, &seed_bytes).unwrap();
+        fs::write(&kernel, b"kernel-bytes").unwrap();
+        fs::write(&initrd, b"initrd-bytes").unwrap();
+
+        let session_root = tmp.path().join("bvm");
+        let next_session = session_root.join("vz-next");
+        create_private_session(&next_session);
+
+        // Crashed post-overlay launch: overlay and boot copies beside a free lease.
+        let crashed_overlay = session_root.join("vz-crashed-overlay");
+        fs::create_dir(&crashed_overlay).unwrap();
+        let crashed_overlay_disk = crashed_overlay.join(ROOTFS_OVERLAY_NAME);
+        let lease =
+            LifetimeFileLock::acquire_disk_sidecar(&crashed_overlay_disk, "crashed").unwrap();
+        drop(lease);
+        fs::write(&crashed_overlay_disk, b"QFI\xfb").unwrap();
+        fs::write(crashed_overlay.join("verified-rootfs.ext4"), &seed_bytes).unwrap();
+        fs::write(crashed_overlay.join("verified-vmlinux"), b"stale-kernel").unwrap();
+        fs::write(crashed_overlay.join("verified-initrd"), b"stale-initrd").unwrap();
+
+        // Crashed mid-copy launch: partial boot copies without an overlay file,
+        // beside the lease acquired before boot-file copy started.
+        let crashed_copy = session_root.join("vz-crashed-copy");
+        fs::create_dir(&crashed_copy).unwrap();
+        let crashed_copy_disk = crashed_copy.join(ROOTFS_OVERLAY_NAME);
+        let lease =
+            LifetimeFileLock::acquire_disk_sidecar(&crashed_copy_disk, "crashed copy").unwrap();
+        drop(lease);
+        fs::write(crashed_copy.join("verified-rootfs.ext4"), &seed_bytes).unwrap();
+        fs::write(crashed_copy.join("verified-vmlinux"), b"partial-kernel").unwrap();
+
+        // Live mid-copy launch: holds its lease and has no overlay yet; must survive.
+        let live_copy = session_root.join("vz-live-copy");
+        fs::create_dir(&live_copy).unwrap();
+        let live_overlay = live_copy.join(ROOTFS_OVERLAY_NAME);
+        let _live_copy_lease =
+            LifetimeFileLock::acquire_disk_sidecar(&live_overlay, "live copy").unwrap();
+        fs::write(live_copy.join("verified-rootfs.ext4"), &seed_bytes).unwrap();
+
+        let mut paths = launch_paths_for(tmp.path(), next_session);
+        paths.verified_rootfs = Some(admitted_boot_set(&seed, &kernel, &initrd));
+        paths.kernel_path = kernel.clone();
+        paths.rootfs_path = seed.clone();
+        paths.initramfs_path = Some(initrd.clone());
+
+        let needed = (seed_bytes.len() as u64) * 2
+            + fs::metadata(&kernel).unwrap().len()
+            + fs::metadata(&initrd).unwrap().len()
+            + ROOTFS_OVERLAY_FREE_FLOOR;
+
+        // Only fits if both crashed sessions' files are reclaimed before the
+        // free-space check runs.
+        let prepared = prepare_launch_rootfs_with_available(&paths, |_| {
+            let mut stale = 0u64;
+            for path in [
+                crashed_overlay.join(ROOTFS_OVERLAY_NAME),
+                crashed_overlay.join("verified-rootfs.ext4"),
+                crashed_overlay.join("verified-vmlinux"),
+                crashed_overlay.join("verified-initrd"),
+                crashed_copy.join("verified-rootfs.ext4"),
+                crashed_copy.join("verified-vmlinux"),
+            ] {
+                if let Ok(meta) = fs::metadata(&path) {
+                    stale += meta.len();
+                }
+            }
+            Ok(needed.saturating_sub(stale))
+        })
+        .expect("stale overlay and partial boot copies must be reclaimed before space check");
+        drop(prepared);
+
+        for name in STALE_SESSION_FILES {
+            assert!(
+                !crashed_overlay.join(name).exists(),
+                "stale {name} left in crashed overlay session"
+            );
+            assert!(
+                !crashed_copy.join(name).exists(),
+                "stale {name} left in crashed copy session"
+            );
+        }
+        assert!(
+            live_copy.join("verified-rootfs.ext4").exists(),
+            "live mid-copy session was removed"
+        );
+
+        // The overlay lease must be acquired before copying any boot file:
+        // holding it blocks the launch with resources_in_use even when the
+        // seed has been tampered with, and writes no verified-rootfs.ext4.
+        let locked_session = session_root.join("vz-locked");
+        create_private_session(&locked_session);
+        let locked_disk = locked_session.join(ROOTFS_OVERLAY_NAME);
+        let _held = LifetimeFileLock::acquire_disk_sidecar(&locked_disk, "held overlay").unwrap();
+        fs::write(&seed, vec![0x78; seed_bytes.len()]).unwrap();
+        let mut locked_paths = launch_paths_for(tmp.path(), locked_session.clone());
+        locked_paths.verified_rootfs = paths.verified_rootfs.clone();
+        locked_paths.kernel_path = kernel;
+        locked_paths.rootfs_path = seed;
+        locked_paths.initramfs_path = Some(initrd);
+        let error =
+            prepare_launch_rootfs_with_available(&locked_paths, |_| Ok(u64::MAX)).unwrap_err();
+        assert!(
+            error.contains("resources_in_use"),
+            "expected lease check before boot-file copy, got: {error}"
+        );
+        assert!(!locked_session.join("verified-rootfs.ext4").exists());
     }
 
     #[test]

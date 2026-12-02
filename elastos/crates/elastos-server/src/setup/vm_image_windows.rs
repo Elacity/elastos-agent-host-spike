@@ -8,6 +8,7 @@ use std::path::Path;
 pub struct CheckedVmImage {
     pub rootfs: File,
     pub rootfs_sha256: String,
+    pub rootfs_size: u64,
     pub kernel: File,
 }
 

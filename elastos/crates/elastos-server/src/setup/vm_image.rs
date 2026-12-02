@@ -147,7 +147,7 @@ fn open_signed_image(
     })
 }
 
-fn directory_available_bytes(path: &Path) -> Result<u64> {
+fn directory_available_bytes(path: &Path) -> Result<u128> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .context("VM kernel private copy refused: directory path")?;
@@ -159,8 +159,7 @@ fn directory_available_bytes(path: &Path) -> Result<u64> {
     let stats = unsafe { stats.assume_init() };
     // f_bavail is u32 on macOS and u64 on Linux; widening through u128 keeps
     // the product exact and gives neither platform a cast to its own type.
-    let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
-    Ok(u64::try_from(available).unwrap_or(u64::MAX))
+    Ok(u128::from(stats.f_bavail) * u128::from(stats.f_frsize))
 }
 
 /// Copy the opened kernel into an unnamed file, hashing the bytes written.
@@ -175,10 +174,8 @@ fn private_kernel_copy(
     expected_sha256: &str,
 ) -> Result<File> {
     let available = directory_available_bytes(directory)?;
-    ensure!(
-        available >= expected_size,
-        "VM kernel private copy refused: {expected_size} bytes required, {available} bytes free"
-    );
+    elastos_common::require_free_space(available, u128::from(expected_size))
+        .map_err(|error| anyhow::anyhow!("VM kernel private copy refused: {error}"))?;
     let mut private =
         elastos_crosvm::open_private_file(directory).context("VM kernel private copy refused")?;
     let mut written = Sha256::new();
@@ -602,17 +599,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let kernel_path = temp.path().join("vmlinux");
         fs::write(&kernel_path, KERNEL).unwrap();
-        let mut source = File::open(&kernel_path).unwrap();
-        let error = private_kernel_copy(
-            temp.path(),
-            &mut source,
-            &kernel_path,
-            u64::MAX,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("bytes free"), "{error}");
-        assert_eq!(source.stream_position().unwrap(), 0);
+        let available = directory_available_bytes(temp.path()).unwrap();
+        let half_reserve = u128::from(elastos_common::FREE_SPACE_RESERVE_BYTES) / 2;
+        let inside_reserve =
+            u64::try_from(available.saturating_sub(half_reserve)).unwrap_or(u64::MAX);
+        for size in [inside_reserve, u64::MAX] {
+            let mut source = File::open(&kernel_path).unwrap();
+            let error = private_kernel_copy(
+                temp.path(),
+                &mut source,
+                &kernel_path,
+                size,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            .unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains("not enough free space"), "{text}");
+            assert!(text.contains("2 GB kept free"), "{text}");
+            assert_eq!(source.stream_position().unwrap(), 0);
+        }
     }
 
     #[tokio::test]

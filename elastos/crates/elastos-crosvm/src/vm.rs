@@ -178,6 +178,7 @@ impl RunningVm {
             ElastosError::Compute(format!("Failed to start crosvm: {}", e))
         })?;
         self.verified_rootfs.take();
+        self.verified_kernel.take();
 
         // Forward VM serial output through tracing.
         if !self.config.interactive_stdio {
@@ -279,6 +280,7 @@ impl RunningVm {
         self.pid = None;
         self.status = CapsuleStatus::Stopped;
         self.verified_rootfs.take();
+        self.verified_kernel.take();
 
         // Clean up socket
         let _ = tokio::fs::remove_file(&self.socket_path).await;
@@ -306,6 +308,7 @@ impl RunningVm {
         self.pid = None;
         self.status = CapsuleStatus::Stopped;
         self.verified_rootfs.take();
+        self.verified_kernel.take();
 
         // Clean up socket
         let _ = tokio::fs::remove_file(&self.socket_path).await;
@@ -410,6 +413,32 @@ mod tests {
         let mut vm = RunningVm::new(config, manifest, temp.path().join("vm.sock"), Some(rootfs));
         let error = vm.start(&temp.path().join("crosvm")).await.unwrap_err();
         assert!(error.to_string().contains("Unverified VM kernel refused"));
+    }
+
+    #[tokio::test]
+    async fn stop_releases_held_verified_kernel_and_rootfs() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest: CapsuleManifest = serde_json::from_value(serde_json::json!({
+            "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "test-vm",
+            "role": "app", "type": "microvm", "entrypoint": "rootfs.ext4"
+        }))
+        .unwrap();
+        let config = VmConfig::from_manifest(&manifest, temp.path(), &temp.path().join("vmlinux"));
+        let rootfs_path = temp.path().join("rootfs.ext4");
+        let kernel_path = temp.path().join("vmlinux");
+        std::fs::write(&rootfs_path, b"rootfs").unwrap();
+        std::fs::write(&kernel_path, b"kernel").unwrap();
+        let mut vm = RunningVm::new(
+            config,
+            manifest,
+            temp.path().join("vm.sock"),
+            Some(File::open(&rootfs_path).unwrap()),
+        )
+        .with_verified_kernel(File::open(&kernel_path).unwrap());
+        assert!(vm.verified_kernel.is_some());
+        vm.stop().await.unwrap();
+        assert!(vm.verified_rootfs.is_none());
+        assert!(vm.verified_kernel.is_none());
     }
 
     #[test]

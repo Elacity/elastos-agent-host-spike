@@ -83,19 +83,6 @@ fn executable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Bytes an unprivileged writer can still use on the filesystem of `path`.
-pub(super) fn available_bytes(path: &Path) -> Result<u64, String> {
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: a NUL-terminated path and a statvfs the call fills on success.
-    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return Err(format!("free space: {}", io::Error::last_os_error()));
-    }
-    // SAFETY: statvfs returned 0, so it initialized `stats`.
-    let stats = unsafe { stats.assume_init() };
-    Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
-}
-
 /// The crosvm this owner runs: the admitted one under the Home data root.
 pub(super) fn crosvm_binary() -> PathBuf {
     super::env_path("ELASTOS_BROWSER_VM_CROSVM_BIN")
