@@ -99,11 +99,15 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
     let core_artifact = name.replace('-', "_");
     if bus2 {
         println!("Bus v2 is a draft; a hash change needs a rebuild and reinstall");
-        let targets = std::process::Command::new("rustup")
-            .args(["target", "list", "--installed"])
-            .output();
-        let installed = targets.ok().filter(|output| output.status.success());
-        if let Some(line) = wasm_target_hint(installed.as_ref().map(|o| o.stdout.as_slice())) {
+        let sysroot = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok());
+        if let Some(line) = wasm_target_hint(sysroot.as_deref().map(str::trim).map(Path::new)) {
             println!("{line}");
         }
         println!("The first Cargo build fetches crates unless they are cached locally.");
@@ -111,23 +115,36 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
     println!("Created capsule '{}'", name);
     println!();
     println!("  cd {}", name);
-    println!("  cargo build --release --target wasm32-unknown-unknown");
-    println!(
-        "  cargo run --quiet --manifest-path ../elastos/tools/componentize/Cargo.toml -- target/wasm32-unknown-unknown/release/{}.wasm {}.component.wasm",
-        core_artifact, name
-    );
-    println!("  elastos run .");
+    if bus2 {
+        println!("  # Set ELASTOS_SOURCE to your Runtime source checkout.");
+        println!("  cargo generate-lockfile");
+        println!("  \"$ELASTOS_SOURCE/scripts/build-component-capsule.sh\" .");
+        println!(
+            "The builder compiles with --locked --lib --target wasm32-unknown-unknown --release,"
+        );
+        println!("then runs this componentize step inside the script (shown for reference):");
+        println!(
+            "  # cargo run --quiet --locked --manifest-path \"$ELASTOS_SOURCE/elastos/tools/componentize/Cargo.toml\" -- \"$CORE_WASM\" {}.component.wasm elastos:bus@2.0.0",
+            name
+        );
+        println!("Sign and install the capsule in your Home, then start the resident from Home");
+        println!("with an authenticated POST /api/capsules request: {{\"name\":\"{name}\"}}.");
+    } else {
+        println!("  cargo build --release --target wasm32-unknown-unknown");
+        println!(
+            "  cargo run --quiet --manifest-path ../elastos/tools/componentize/Cargo.toml -- target/wasm32-unknown-unknown/release/{}.wasm {}.component.wasm",
+            core_artifact, name
+        );
+        println!("  elastos run .");
+    }
     println!();
 
     Ok(())
 }
 
-fn wasm_target_hint(installed: Option<&[u8]>) -> Option<&'static str> {
-    let present = installed.is_some_and(|bytes| {
-        String::from_utf8_lossy(bytes)
-            .lines()
-            .any(|line| line.trim() == "wasm32-unknown-unknown")
-    });
+fn wasm_target_hint(sysroot: Option<&Path>) -> Option<&'static str> {
+    let present =
+        sysroot.is_some_and(|root| root.join("lib/rustlib/wasm32-unknown-unknown").is_dir());
     (!present).then_some("rustup target add wasm32-unknown-unknown")
 }
 
@@ -152,7 +169,7 @@ fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result
     std::fs::write(dir.join(wit_file), wit)?;
 
     let bindings = if bus2 {
-        r#"{ version = "=0.57.1", features = ["async"] }"#
+        r#"{ version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }"#
     } else {
         r#""0.57.1""#
     };
@@ -384,43 +401,146 @@ mod tests {
 
     #[test]
     fn missing_wasm_target_prints_exact_install_command() {
-        for installed in [
-            None,
-            Some(b"aarch64-apple-darwin\n".as_slice()),
-            Some(b"wasm32-wasip1\n".as_slice()),
-        ] {
+        let temp = tempfile::tempdir().unwrap();
+        for sysroot in [None, Some(temp.path())] {
             assert_eq!(
-                wasm_target_hint(installed),
+                wasm_target_hint(sysroot),
                 Some("rustup target add wasm32-unknown-unknown")
             );
         }
+        std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-wasip1")).unwrap();
         assert_eq!(
-            wasm_target_hint(Some(b"aarch64-apple-darwin\nwasm32-unknown-unknown\n")),
-            None
+            wasm_target_hint(Some(temp.path())),
+            Some("rustup target add wasm32-unknown-unknown")
         );
+        std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-unknown-unknown")).unwrap();
+        assert_eq!(wasm_target_hint(Some(temp.path())), None);
     }
 
     #[test]
-    #[ignore = "slow: compiles generated guest; needs cached crates and wasm32-unknown-unknown"]
-    fn bus2_generated_guest_builds() {
+    fn bus2_refuses_existing_directory_and_preserves_its_contents() {
+        let prefix = format!("bus2-existing-{}-", std::process::id());
+        // A numeric suffix keeps the temporary directory a valid capsule name.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = tempfile::Builder::new()
+            .prefix(&format!("{prefix}{unique}"))
+            .rand_bytes(0)
+            .tempdir_in(".")
+            .unwrap();
+        let name = temp.path().file_name().unwrap().to_str().unwrap();
+        let sentinel = temp.path().join("capsule.json");
+        std::fs::write(&sentinel, b"keep these exact bytes\n").unwrap();
+        let error = init_bus2_capsule(name).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"keep these exact bytes\n"
+        );
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bus2_bindings_match_the_conformance_fixture() {
         let temp = tempfile::tempdir().unwrap();
         write_component_capsule(temp.path(), "hello", true).unwrap();
+        let generated: toml::Value =
+            toml::from_str(&std::fs::read_to_string(temp.path().join("Cargo.toml")).unwrap())
+                .unwrap();
+        let fixture: toml::Value = toml::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v2/Cargo.toml"
+        ))
+        .unwrap();
+        assert_eq!(
+            generated["dependencies"]["wit-bindgen"],
+            fixture["dependencies"]["wit-bindgen"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "slow: builds and componentizes the generated guest; needs cached crates and wasm32-unknown-unknown"]
+    async fn bus2_generated_guest_builds_admits_and_presents() {
+        use elastos_compute::providers::{
+            bus2_ui::FrameNode, ActivationOutcome, ComponentProvider,
+        };
+        use elastos_compute::ComputeProvider;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "hello", true).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let status = std::process::Command::new("cargo")
-            .args([
-                "build",
-                "--release",
-                "--offline",
-                "--target",
-                "wasm32-unknown-unknown",
-            ])
+            .args(["generate-lockfile", "--offline"])
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .current_dir(temp.path())
             .status()
             .unwrap();
-        assert!(status.success(), "generated Bus v2 guest failed to build");
-        assert!(temp
+        assert!(status.success(), "generated Bus v2 guest lock failed");
+        // Exercise the production builder, including its explicit v2 contract
+        // argument, path remaps, locked guest build, and component world check.
+        let status = std::process::Command::new("bash")
+            .arg(root.join("scripts/build-component-capsule.sh"))
+            .arg(temp.path())
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .env("CARGO_TARGET_DIR", build.path().join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", build.path().join("build"))
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "generated Bus v2 guest failed to build and componentize"
+        );
+        assert!(build
             .path()
             .join("target/wasm32-unknown-unknown/release/hello.wasm")
             .is_file());
+        let bytes = std::fs::read(temp.path().join("hello.component.wasm")).unwrap();
+        let bundle = elastos_bundle_identity::checked_bundle(temp.path()).unwrap();
+        let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle).unwrap();
+        crate::component::validate_component_imports_for_contract(
+            &bytes,
+            elastos_common::ELASTOS_BUS_V2_CONTRACT,
+        )
+        .unwrap();
+        let provider = ComponentProvider::new();
+        let handle = provider
+            .load_admitted(bytes, admitted.manifest)
+            .await
+            .unwrap();
+        let mut resident = provider.start_resident(&handle).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = provider.read_v2_frame(None, handle.id.as_str()).await {
+                    break frame;
+                }
+                if resident.outcome().is_some() {
+                    break elastos_compute::providers::bus2_ui::Frame { nodes: vec![] };
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // Stop the resident before assertions, including a failed presentation.
+        provider.stop(&handle).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), resident.ended())
+            .await
+            .expect("generated resident stops");
+        assert_eq!(
+            frame.expect("generated guest presents").nodes,
+            vec![FrameNode::Text("Hello from Bus v2".into())]
+        );
+        assert!(
+            matches!(
+                outcome,
+                ActivationOutcome::Returned | ActivationOutcome::Stopped
+            ),
+            "generated resident ends well: {outcome:?}"
+        );
     }
 
     #[test]
