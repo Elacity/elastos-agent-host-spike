@@ -9,7 +9,9 @@
 //! `elastos sign-bundle` signs that key over the bundle's CID text and writes
 //! the four-field signature file the existing check already accepts.
 
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -17,7 +19,9 @@ use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
 use crate::bundle_admission::{BundleRefusal, BUNDLE_SIGNATURE_DOMAIN, BUNDLE_SIGNATURE_SCHEMA};
-use crate::crypto::{domain_separated_sign, encode_signing_key_did};
+use crate::crypto::domain_separated_sign;
+#[cfg(unix)]
+use crate::crypto::encode_signing_key_did;
 use crate::stage_cmd::bundle_cid;
 
 #[cfg(unix)]
@@ -28,16 +32,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 /// Bytes of `signing.key` read before the file is refused as too large.
+#[cfg(unix)]
 const PUBLISHER_KEY_READ_LIMIT: u64 = 128;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublisherKeyFault {
     BeforeKeyRename,
     BeforeSignatureRename,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 std::thread_local! {
     static PUBLISHER_KEY_FAULT: std::cell::Cell<Option<PublisherKeyFault>> =
         const { std::cell::Cell::new(None) };
@@ -45,17 +50,17 @@ std::thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn publisher_key_fault_is(fault: PublisherKeyFault) -> bool {
     PUBLISHER_KEY_FAULT.with(|slot| slot.get() == Some(fault))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_publisher_key_fault(fault: Option<PublisherKeyFault>) {
     PUBLISHER_KEY_FAULT.with(|slot| slot.set(fault));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_before_publisher_key_open(callback: Option<Box<dyn FnOnce()>>) {
     BEFORE_PUBLISHER_KEY_OPEN.with(|slot| *slot.borrow_mut() = callback);
 }
@@ -310,6 +315,7 @@ fn read_publisher_key(directory: &std::fs::File) -> anyhow::Result<Option<Signin
     Ok(Some(signing_key))
 }
 
+#[cfg(unix)]
 fn signing_key_from_stored_bytes(bytes: &[u8]) -> anyhow::Result<SigningKey> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("the publisher key file is corrupt"))?;
@@ -333,6 +339,7 @@ fn signing_key_from_stored_bytes(bytes: &[u8]) -> anyhow::Result<SigningKey> {
 }
 
 /// The line printed when a publisher key is created.
+#[cfg(unix)]
 fn generated_publisher_key_notice(path: &Path) -> String {
     format!("Generated publisher key: {}", path.display())
 }
@@ -462,6 +469,7 @@ pub fn print_publisher_key(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn refuse_link(path: &Path) -> anyhow::Result<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
