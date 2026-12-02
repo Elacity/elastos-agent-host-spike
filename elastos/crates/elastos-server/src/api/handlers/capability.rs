@@ -525,6 +525,9 @@ async fn guest_still_holds(
     session_id: &str,
     token: &elastos_runtime::capability::CapabilityToken,
 ) -> bool {
+    if crate::worker_bus::session_holds_token(session_id, token.id()) {
+        return true;
+    }
     let Some(guests) = guests else {
         return false;
     };
@@ -802,15 +805,23 @@ pub async fn revoke_capability(
     match &request.status {
         elastos_runtime::capability::RequestStatus::Granted { token, .. } => {
             // The guest hears the revoke before a failed save is the answer.
-            tell_v2_grant_revoked(
-                state.v2_guests.as_deref(),
-                request.session_id.as_str(),
-                token,
-            )
-            .await;
-            let saved = state
-                .capability_manager
-                .revoke(*token.id(), "Revoked by user via API")
+            // The tombstone is committed before either of those awaits.
+            let session_id = request.session_id.as_str().to_string();
+            let token_id = *token.id();
+            let saved = crate::worker_bus::authority()
+                .revoke_token(
+                    &session_id,
+                    token_id,
+                    async {
+                        tell_v2_grant_revoked(state.v2_guests.as_deref(), &session_id, token).await;
+                        state
+                            .capability_manager
+                            .revoke(token_id, "Revoked by user via API")
+                            .await
+                            .map_err(|error| error.to_string())
+                    },
+                    crate::worker_bus::EventOutcome::Sent,
+                )
                 .await;
             state
                 .pending_store
@@ -867,6 +878,13 @@ pub async fn revoke_all_capabilities(
     Json(input): Json<RevokeAllInput>,
 ) -> Json<RevokeAllOutput> {
     let held = state.pending_store.list_requests().await;
+    let sessions: Vec<String> = held
+        .iter()
+        .map(|request| request.session_id.as_str().to_string())
+        .collect();
+    for session in &sessions {
+        crate::worker_bus::authority().revoke_all(session).await;
+    }
     let new_epoch = state.capability_manager.revoke_all(&input.reason);
 
     // Mark all granted requests as revoked

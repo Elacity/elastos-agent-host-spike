@@ -211,9 +211,26 @@ pub(crate) async fn settle_and_revoke_guests(
     let mut saved = Vec::new();
     let mut unsaved = None;
     for (request, token) in &grants {
-        crate::api::handlers::capability::tell_v2_grant_revoked(guests, session_id, token).await;
-        match manager.revoke(*token.id(), &reason).await {
-            Ok(()) => saved.push(*token.id()),
+        let token_id = *token.id();
+        match crate::worker_bus::authority()
+            .revoke_token(
+                session_id,
+                token_id,
+                async {
+                    crate::api::handlers::capability::tell_v2_grant_revoked(
+                        guests, session_id, token,
+                    )
+                    .await;
+                    manager
+                        .revoke(token_id, &reason)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                crate::worker_bus::EventOutcome::Sent,
+            )
+            .await
+        {
+            Ok(()) => saved.push(token_id),
             Err(error) => {
                 tracing::error!(%error, "settle {session_id}: revocation persistence failed");
                 unsaved = Some(error);
@@ -232,7 +249,7 @@ pub(crate) async fn settle_and_revoke_guests(
     }
     match (unsaved, kept, data_dir.is_some()) {
         (None, Ok(()), _) => Ok(()),
-        (Some(error), Ok(()), false) => Err(format!("{error}")),
+        (Some(error), Ok(()), false) => Err(error),
         (Some(error), Ok(()), true) => Err(format!("{error}; kept in pending revocations")),
         (None, Err(list), _) => Err(format!("pending revocations not saved: {list}")),
         (Some(error), Err(list), _) => {
