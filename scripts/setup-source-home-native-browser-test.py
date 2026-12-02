@@ -2,7 +2,8 @@
 """Run the complete source-home installer with inert external build/Runtime tools.
 
 SETUP_SOURCE_HOME_TEST_TIMEOUT_SECONDS sets the per-setup hard wall-clock limit
-(default: 1800 seconds; allowed range: 1..7200). Increase it for loaded runners.
+(default: 600 seconds; allowed range: 1..7200). The default stays inside the
+CI source-gate 15-minute job budget; raise the variable on loaded local runners.
 This harness setting is read from the caller's environment, outside the isolated
 installer environment.
 """
@@ -11,15 +12,20 @@ import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = ROOT / "scripts/setup-source-home.sh"
+SETUP_TIMEOUT_ENV = 'SETUP_SOURCE_HOME_TEST_TIMEOUT_SECONDS'
+DEFAULT_SETUP_TIMEOUT_SECONDS = 600
+MAX_SETUP_TIMEOUT_SECONDS = 7200
 PLATFORM = {
     ("Darwin", "arm64"): "linux-arm64",
     ("Linux", "aarch64"): "linux-arm64",
@@ -174,15 +180,16 @@ class NativeSourceHomeTest(unittest.TestCase):
         write(self.repo / 'components.json', json.dumps(self.manifest))
 
     def run_setup(self, overrides=None):
-        # Leave room for slow fixture tools and staging under concurrent builds,
-        # while retaining a finite bound for a hung installer.
-        setting = 'SETUP_SOURCE_HOME_TEST_TIMEOUT_SECONDS'
+        # Keep the default inside the CI source-gate 15-minute job budget while
+        # letting loaded local runners raise the bound via env override.
         try:
-            timeout = int(os.environ.get(setting, '1800'))
+            timeout = int(os.environ.get(SETUP_TIMEOUT_ENV, str(DEFAULT_SETUP_TIMEOUT_SECONDS)))
         except ValueError as error:
-            raise ValueError(f'{setting} must be an integer from 1 to 7200') from error
-        if not 1 <= timeout <= 7200:
-            raise ValueError(f'{setting} must be an integer from 1 to 7200')
+            raise ValueError(
+                f'{SETUP_TIMEOUT_ENV} must be an integer from 1 to {MAX_SETUP_TIMEOUT_SECONDS}'
+            ) from error
+        if not 1 <= timeout <= MAX_SETUP_TIMEOUT_SECONDS:
+            raise ValueError(f'{SETUP_TIMEOUT_ENV} must be an integer from 1 to {MAX_SETUP_TIMEOUT_SECONDS}')
         return subprocess.run(['bash', str(self.repo / 'scripts/setup-source-home.sh')],
                               env={**self.env, **(overrides or {})},
                               capture_output=True, text=True, timeout=timeout)
@@ -406,6 +413,53 @@ class NativeSourceHomeTest(unittest.TestCase):
                 if child.poll() is None:
                     child.terminate()
                 child.wait(timeout=5)
+
+    def test_setup_timeout_rejects_invalid_values(self):
+        # Replace the installer with a fast stub so removing validation fails
+        # immediately rather than running a full fixture setup.
+        write(self.repo / 'scripts/setup-source-home.sh', '#!/usr/bin/env bash\nexit 0\n', 0o755)
+        for raw in ('', 'abc', '0', '-1', '7201'):
+            with self.subTest(value=raw):
+                with mock.patch.dict(os.environ, {SETUP_TIMEOUT_ENV: raw}):
+                    with self.assertRaisesRegex(ValueError, SETUP_TIMEOUT_ENV):
+                        self.run_setup()
+
+    def test_setup_timeout_default_env_isolation_and_hang_bound(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(SETUP_TIMEOUT_ENV, None)
+            with mock.patch.object(
+                subprocess, 'run',
+                return_value=subprocess.CompletedProcess(['bash'], 0, '', ''),
+            ) as mocked_run:
+                self.run_setup()
+            self.assertEqual(mocked_run.call_args.kwargs['timeout'], 600)
+        with mock.patch.dict(os.environ, {SETUP_TIMEOUT_ENV: '7200'}):
+            with mock.patch.object(
+                subprocess, 'run',
+                return_value=subprocess.CompletedProcess(['bash'], 0, '', ''),
+            ) as mocked_run:
+                self.run_setup()
+            self.assertEqual(mocked_run.call_args.kwargs['timeout'], 7200)
+        with mock.patch.dict(os.environ, {SETUP_TIMEOUT_ENV: '120'}):
+            self.setUp()
+            write(
+                self.repo / 'scripts/setup-source-home.sh',
+                f'#!/usr/bin/env bash\nprintf "%s" "${{{SETUP_TIMEOUT_ENV}-unset}}"\n',
+                0o755,
+            )
+            isolated = self.run_setup()
+        self.assert_ok(isolated)
+        self.assertEqual(isolated.stdout, 'unset')
+        write(
+            self.repo / 'scripts/setup-source-home.sh',
+            f"#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} -c 'import time; time.sleep(10)'\n",
+            0o755,
+        )
+        with mock.patch.dict(os.environ, {SETUP_TIMEOUT_ENV: '1'}):
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                self.run_setup()
+        self.assertEqual(caught.exception.timeout, 1)
+
 
 def emit_retained_browser_pin(data):
     """Run the real source Home producer on an image installed by a Rust test."""
