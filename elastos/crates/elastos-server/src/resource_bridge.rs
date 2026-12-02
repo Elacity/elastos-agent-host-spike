@@ -6,7 +6,7 @@
 //! Wire format: newline-delimited JSON matching `RequestEnvelope` / `ResponseEnvelope`
 //! from `elastos-guest::runtime`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::RwLock as StdRwLock;
@@ -633,10 +633,14 @@ fn wake_plan_wait(wait: &Arc<HomePlanWait>) {
 struct PlanWaitPermit {
     key: PathBuf,
     wait: Arc<HomePlanWait>,
+    activation: Option<(PathBuf, String)>,
 }
 
 impl Drop for PlanWaitPermit {
     fn drop(&mut self) {
+        if let Some(activation) = self.activation.take() {
+            activation_waits().remove(&activation);
+        }
         {
             let mut state = self
                 .wait
@@ -683,7 +687,40 @@ fn try_acquire_plan_wait(home: &Path) -> Option<PlanWaitPermit> {
         }
         state.held += 1;
     }
-    Some(PlanWaitPermit { key, wait })
+    Some(PlanWaitPermit {
+        key,
+        wait,
+        activation: None,
+    })
+}
+
+fn activation_waits() -> std::sync::MutexGuard<'static, HashSet<(PathBuf, String)>> {
+    static SLOTS: std::sync::LazyLock<Mutex<HashSet<(PathBuf, String)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+    SLOTS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// One plan wait for this activation, then one of the Home's two permits.
+/// A second wait for the same activation returns without taking a Home permit.
+fn try_acquire_plan_wait_scoped(home: &Path, activation: Option<&str>) -> Option<PlanWaitPermit> {
+    let key = crate::auth_state_files::home_key(home);
+    let slot = if let Some(activation) = activation {
+        let id = (key, activation.to_string());
+        if !activation_waits().insert(id.clone()) {
+            return None;
+        }
+        Some(id)
+    } else {
+        None
+    };
+    let Some(mut permit) = try_acquire_plan_wait(home) else {
+        if let Some(id) = slot {
+            activation_waits().remove(&id);
+        }
+        return None;
+    };
+    permit.activation = slot;
+    Some(permit)
 }
 
 #[cfg(test)]
@@ -867,6 +904,22 @@ fn plan_wait_generation_for_test(home: &Path) -> u64 {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .generation
+        })
+        .unwrap_or(0)
+}
+
+/// Home permits currently held. The activation slot is not a second permit.
+#[cfg(test)]
+pub(crate) fn plan_wait_held_for_test(home: &Path) -> usize {
+    let key = crate::auth_state_files::home_key(home);
+    let map = plan_waits();
+    map.get(&key)
+        .and_then(|weak| weak.upgrade())
+        .map(|wait| {
+            wait.state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .held
         })
         .unwrap_or(0)
 }
@@ -1150,16 +1203,24 @@ fn park_for_agent_plan_result(
     if !plan_result_is_unsettled(&first) {
         return first;
     }
-    if instance_has_ended(bridge_ctx) {
-        let settled = read();
-        if !plan_result_is_unsettled(&settled) {
-            return settled;
-        }
-        return resource_error_response("stopped", "the agent was stopped");
+    if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
+        return answer;
     }
-    let Some(permit) = try_acquire_plan_wait(data_dir) else {
+    crate::worker_bus::wait_park_pause(data_dir, crate::worker_bus::ParkPause::Admit);
+    if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
+        return answer;
+    }
+    let activation = crate::worker_bus::park_activation().map(|(name, _generation)| name);
+    let Some(permit) = try_acquire_plan_wait_scoped(data_dir, activation.as_deref()) else {
         return resource_error_response("plan_wait_full", PLAN_WAIT_FULL);
     };
+    crate::worker_bus::wait_park_pause(data_dir, crate::worker_bus::ParkPause::BeforePark);
+    if crate::worker_bus::take_park_panic(data_dir) {
+        panic!("park");
+    }
+    if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
+        return answer;
+    }
     let wait = &permit.wait;
     let deadline = Instant::now() + plan_park_limit(data_dir);
     loop {
@@ -1172,12 +1233,8 @@ fn park_for_agent_plan_result(
         if !plan_result_is_unsettled(&current) {
             return current;
         }
-        if instance_has_ended(bridge_ctx) {
-            let settled = read();
-            if !plan_result_is_unsettled(&settled) {
-                return settled;
-            }
-            return resource_error_response("stopped", "the agent was stopped");
+        if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
+            return answer;
         }
         let _ = crate::api::gateway::expire_pending_agent_plans(data_dir);
         let after_expiry = read();
@@ -1186,6 +1243,9 @@ fn park_for_agent_plan_result(
         }
         let now = Instant::now();
         if now >= deadline {
+            if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
+                return answer;
+            }
             return current;
         }
         let remaining = deadline.saturating_duration_since(now);
@@ -1204,9 +1264,36 @@ fn park_for_agent_plan_result(
         set_plan_park_waiting(data_dir, false);
         drop(guard);
         if waited.timed_out() {
+            if let Some(answer) = parked_call_answer(bridge_ctx, &read) {
+                return answer;
+            }
             return read();
         }
     }
+}
+
+/// Settled plan data wins. Stop, EOF and Cancel are otherwise distinct.
+fn parked_call_answer(
+    bridge_ctx: &BridgeContext,
+    read: &impl Fn() -> serde_json::Value,
+) -> Option<serde_json::Value> {
+    let current = read();
+    if !plan_result_is_unsettled(&current) {
+        return Some(current);
+    }
+    if instance_has_ended(bridge_ctx) || crate::worker_bus::park_stopped() {
+        return Some(resource_error_response("stopped", "the agent was stopped"));
+    }
+    if crate::worker_bus::park_ended() {
+        return Some(resource_error_response("ended", "the activation ended"));
+    }
+    if crate::worker_bus::park_cancelled() {
+        return Some(resource_error_response(
+            "cancelled",
+            "the call was cancelled",
+        ));
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -4087,7 +4174,13 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                                 None,
                             );
                             let token = encode_bridge_capability_token(&token);
-                            capability_token_response(&token)
+                            publish_capability_token(
+                                &ctx.capsule_id,
+                                &token,
+                                &ctx.capability_manager,
+                                &ctx.capsule_id,
+                            )
+                            .await
                         }
                         false => resource_error_response("not_found", NO_LAUNCH),
                     };
@@ -4220,7 +4313,13 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                             resource,
                             ctx.capsule_id,
                         );
-                        capability_token_response(&token_b64)
+                        publish_capability_token(
+                            &ctx.capsule_id,
+                            &token_b64,
+                            &ctx.capability_manager,
+                            &ctx.capsule_id,
+                        )
+                        .await
                     } else {
                         tracing::warn!(
                             "bridge: capability request timed out {} {} for capsule '{}'",
@@ -4288,6 +4387,20 @@ fn encode_bridge_capability_token(
 
 /// The guest's grant line. A once grant carries `max_uses`. An expiring
 /// grant carries `expires_at_ms`. A session grant stays the two-field line.
+async fn publish_capability_token(
+    capsule_id: &str,
+    token_b64: &str,
+    manager: &CapabilityManager,
+    actor: &str,
+) -> serde_json::Value {
+    if let Some(hidden) =
+        crate::worker_bus::worker_capability_line(capsule_id, token_b64, manager, actor).await
+    {
+        return hidden;
+    }
+    capability_token_response(token_b64)
+}
+
 fn capability_token_response(token_b64: &str) -> serde_json::Value {
     let mut response = serde_json::Map::new();
     response.insert(
@@ -4654,7 +4767,15 @@ pub async fn handle_remote_request_with_audit_dir(
             let body: serde_json::Value = resp.json().await?;
 
             if let Some(token) = body.get("token").and_then(|t| t.as_str()) {
-                capability_token_response(token)
+                if crate::worker_bus::authority().worker_bound(capsule_id) {
+                    serde_json::json!({
+                        "type": "error",
+                        "code": "grant_stays_in_home",
+                        "message": "the signed grant stays in Home",
+                    })
+                } else {
+                    capability_token_response(token)
+                }
             } else {
                 match body.get("status").and_then(|s| s.as_str()) {
                     Some("denied") | Some("auto_denied") | Some("expired") => {
@@ -4707,7 +4828,15 @@ pub async fn handle_remote_request_with_audit_dir(
 
                 let token = token
                     .ok_or_else(|| anyhow::anyhow!("capability request still pending after 30s"))?;
-                capability_token_response(&token)
+                if crate::worker_bus::authority().worker_bound(capsule_id) {
+                    serde_json::json!({
+                        "type": "error",
+                        "code": "grant_stays_in_home",
+                        "message": "the signed grant stays in Home",
+                    })
+                } else {
+                    capability_token_response(&token)
+                }
             }
         }
         "ping" => serde_json::json!({"type": "pong"}),
