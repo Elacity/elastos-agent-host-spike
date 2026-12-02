@@ -16,7 +16,7 @@ use elastos_storage::providers::LocalFSProvider;
 use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed};
 use crate::bundle_admission::{
     bundle_signature_path, bundle_slot, BundleRefusal, BUNDLE_MANIFEST_KEYS,
-    BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET,
+    BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET, PROVIDER_BUNDLE_MANIFEST_KEYS,
 };
 use crate::runtime::tests::{
     component_manifest_json, component_with_extra_import, quiet_component, BusConformanceProvider,
@@ -650,6 +650,108 @@ async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
     );
 }
 
+/// KT3 c. The built Bus v2 fixture goes through both resident paths. As an
+/// unsigned dev-mode folder start it runs and stops cleanly; as a signed
+/// bundle it is admitted by its manifest and its CID start is then refused
+/// by the one named refusal of a resident.
+#[tokio::test]
+async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_install() {
+    let publisher = key(44);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v2");
+
+    // The resident path: dev mode admits the unsigned folder, the guest
+    // drains its event stream, and a user stop ends it cleanly.
+    home.admit(&[&publisher], true).await;
+    let handle = home
+        .runtime
+        .run_local(&folder, Vec::new())
+        .await
+        .expect("the built v2 fixture starts from its folder");
+    let running = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                if entry.status == crate::runtime::CAPSULE_RUNNING {
+                    return entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fixture resident stays up");
+    assert_eq!(running.session_id, handle.id.as_str());
+
+    // The guest's hostcall sweep exercises the authority path: its capability
+    // ask reaches the bridge while the resident runs unsealed under its asks.
+    // Wait for that record before stopping, so the ordering is deterministic,
+    // then hold every recorded call to the ceiling the manifest declares.
+    let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let calls = home.calls();
+            if !calls.is_empty() {
+                break calls;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the guest's capability ask reaches the bridge");
+    for (_, _, ceiling) in &recorded {
+        assert_eq!(
+            ceiling.clone(),
+            Some(vec![
+                "elastos://conformance/bus-v2-fixture [read]".to_string()
+            ])
+        );
+    }
+
+    let ended = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+
+    // The signed install path: a trusted signer stages the manifest and the
+    // component alone (the fixture folder also carries the guest sources, and
+    // the walk budget counts every file it holds), the walk admits its
+    // manifest as a program, and the CID start is refused by name because a
+    // resident starts from Home, not from a CID.
+    home.trust(&[&publisher]).await;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let install = tempfile::tempdir().unwrap();
+    fs::copy(
+        folder.join("capsule.json"),
+        install.path().join("capsule.json"),
+    )
+    .unwrap();
+    fs::copy(
+        folder.join("bus-v2-conformance.component.wasm"),
+        install.path().join("bus-v2-conformance.component.wasm"),
+    )
+    .unwrap();
+    let walked = walk(install.path(), BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
+    let cid = home.stage(install.path(), &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_start_failed");
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
+    assert_eq!(
+        home.calls().len(),
+        recorded.len(),
+        "the refusal starts no resident, so the bridge sees nothing new"
+    );
+}
+
 /// KT3 b. A v2 component whose WIT hash is wrong, missing or upper case is
 /// refused where that rule lives, `manifest.validate()`, which the walk of a
 /// start by CID runs: by the walk's existing code and the manifest's own
@@ -1182,9 +1284,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
         "agent",
         "capabilities",
         "permissions",
-        "provides",
         "providers",
-        "authority",
         "interfaces",
         "microvm",
         "viewer",
@@ -1209,6 +1309,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
     fields.sort();
     let mut placed: Vec<String> = BUNDLE_MANIFEST_KEYS
         .iter()
+        .chain(PROVIDER_BUNDLE_MANIFEST_KEYS.iter())
         .chain(refused.iter())
         .map(ToString::to_string)
         .collect();
@@ -5039,4 +5140,768 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
     let seen = home.bridge.provider.requests.lock().await.clone();
     assert_eq!(seen.len(), 1, "the provider sees one read: {seen:?}");
     assert_eq!(seen[0]["op"], "read");
+}
+
+/// A native fixture; its bytes are never a component or a running process.
+fn provider_manifest() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "elastos.capsule/v1", "name": "example-provider", "version": "0.1.0",
+        "role": "provider", "type": "native-provider", "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1", "entrypoint": ENTRYPOINT,
+        "provides": "elastos://example/*",
+        "asks": [{"resource": PROBE, "actions": ["read"]}],
+        "authority": {"reason": "Serve the example fixture", "capabilities": [
+            {"resource": "elastos://example/*", "actions": ["read"], "operations": ["get"]}
+        ], "audit_events": ["example.read"]}
+    })
+}
+
+/// R-provider-shape/projection/inert: admission retains authority, never native bytes.
+#[tokio::test]
+async fn provider_admission_projects_authority_and_root_stays_inert() {
+    use crate::bundle_admission::{admit_bundle_manifest, BundleAuthoritySurface, BundleKind};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let publisher = key(120);
+    let home = Home::trusting(&[&publisher]).await;
+    let json = provider_manifest();
+    let folder = home.bundle("example", &json.to_string(), b"native fixture");
+    let cid = home.stage(&folder, &publisher).await;
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, BundleKind::Provider);
+    assert!(admitted.component.is_empty());
+    assert!(admitted.files.is_empty());
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        admitted.surface,
+        BundleAuthoritySurface {
+            needs: manifest.asks,
+            provides: manifest.provides,
+            authority: manifest.authority,
+        }
+    );
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a provider is not started by its own CID"
+    );
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+
+    let folder = home.bundle(
+        "program-surface",
+        &self::manifest("program-surface"),
+        &quiet_component(),
+    );
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(
+        admitted.surface,
+        BundleAuthoritySurface {
+            needs: Vec::new(),
+            provides: None,
+            authority: None,
+        }
+    );
+}
+
+/// R-provider-trust: even a refused provider field is judged after CID and trust.
+#[tokio::test]
+async fn provider_trust_precedes_manifest_admission() {
+    let publisher = key(121);
+    let stranger = key(122);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut json = provider_manifest();
+    // The empty list survives the typed walk and reaches the key gate.
+    json["capabilities"] = serde_json::json!([]);
+    json["asks"] = serde_json::json!([]);
+    let folder = home.bundle("trust", &json.to_string(), b"native fixture");
+    // An older store can contain a provider the current staging gate refuses.
+    let cid = bundle_cid(&folder).unwrap();
+    let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
+    fs::create_dir_all(&slot).unwrap();
+    fs::copy(folder.join("capsule.json"), slot.join("capsule.json")).unwrap();
+    fs::copy(folder.join(ENTRYPOINT), slot.join(ENTRYPOINT)).unwrap();
+    fs::write(
+        bundle_signature_path(&home.data(), &cid.parse().unwrap()),
+        signed(&cid, &publisher),
+    )
+    .unwrap();
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::ManifestFieldRefused("capabilities".into())
+    );
+    home.trust(&[&stranger]).await;
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    fs::remove_file(bundle_signature_path(&home.data(), &cid.parse().unwrap())).unwrap();
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::Unsigned
+    );
+    home.overwrite(&cid, ENTRYPOINT, b"changed native fixture");
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().code(),
+        "bundle_cid_mismatch"
+    );
+    assert!(home.calls().is_empty());
+}
+
+/// R-provider-keys/shape: each row names the guard it exercises.
+#[tokio::test]
+async fn provider_admission_refuses_unsafe_surfaces() {
+    use crate::bundle_admission::admit_bundle_manifest;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let home = Home::trusting(&[]).await;
+    let mut rows = Vec::new();
+    for key in [
+        "agent",
+        "capabilities",
+        "permissions",
+        "providers",
+        "interfaces",
+        "microvm",
+        "viewer",
+        "model_content",
+        "signature",
+    ] {
+        let mut json = provider_manifest();
+        // A null optional key survives the typed reader; the key gate owns it.
+        if key == "permissions" {
+            json[key] = serde_json::json!({});
+        } else if key == "capabilities" || key == "interfaces" {
+            json[key] = serde_json::json!([]);
+        } else {
+            json[key] = serde_json::Value::Null;
+        }
+        rows.push((
+            key.to_string(),
+            json,
+            "bundle_manifest_field_refused",
+            key.to_string(),
+        ));
+    }
+    for provides in [
+        "elastos://*",
+        "localhost://foo/*",
+        "elastos://",
+        "elastos:///",
+        "elastos://.",
+        "elastos://..",
+        "elastos://../*",
+        "elastos://?/*",
+        "elastos://#/*",
+        "elastos://net?x/*",
+        "elastos://example/../*",
+        "elastos://example /x",
+        "elastos://example\nx",
+        "elastos://Example/*",
+        "elastos://example.com/*",
+        "elastos://example/sub/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "elastos://%2f/*",
+        "elastos://0a/*",
+        "elastos://-a/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/*",
+    ] {
+        let mut json = provider_manifest();
+        json["provides"] = provides.into();
+        rows.push((
+            provides.into(),
+            json,
+            "bundle_manifest_invalid",
+            "provides".into(),
+        ));
+    }
+    for (resource, code) in [
+        ("elastos://*", "bundle_ask_too_wide"),
+        ("elastos://net/*", "bundle_manifest_invalid"),
+        ("elastos:///net/*", "bundle_manifest_invalid"),
+        ("elastos://./net/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS//SystemServices/Example/*",
+            "bundle_manifest_invalid",
+        ),
+        ("localhost://ElastOS/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS/systemservices/*",
+            "bundle_manifest_invalid",
+        ),
+        ("elastos://NET/*", "bundle_manifest_invalid"),
+    ] {
+        let mut json = provider_manifest();
+        json["asks"][0]["resource"] = resource.into();
+        rows.push((resource.into(), json, code, resource.into()));
+    }
+    for resource in [
+        "elastos://foo/../net/*",
+        "localhost://Public/../ElastOS/*",
+        "localhost://Users/../ElastOS/SystemServices/*",
+        "localhost://ElastOS/%53ystemServices/*",
+        "localhost://ElastOS/SystemServices/*",
+        "localhost://Users/self/Documents/photos/*",
+        "localhost://ElastOS./*",
+        "elastos://%6eet/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "localhost:// ElastOS/*",
+        "localhost:// /ElastOS/SystemServices/Publisher",
+        "localhost://ElastOS ",
+        "localhost:// ElastOS/SystemServices/*",
+        "elastos://net?x",
+        "elastos://net#x",
+        "elastos://net",
+        "elastos://net/http",
+        "localhost://ElastOS",
+        "localhost://ElastOS/SystemServices/Publisher",
+        "localhost://elastos",
+        "localhost://elastos/systemservices/publisher",
+        "localhost://elastos/*",
+        "localhost://elastos/systemservices/*",
+        "elastos://network?x",
+        "elastos://network#x",
+        "elastos://network%2fhttp",
+        "elastos://network:80/*",
+        "elastos://user@network/*",
+        "elastos://[::1]/*",
+        "elastos://network x",
+        "elastos://network\nx",
+        "elastos://network\tx",
+        "elastos://Network/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://network/a*b",
+        "elastos://network/*/x",
+        "elastos://network/**",
+        "elastos://network/*/*",
+        "elastos://network/",
+        "elastos://network/.",
+        "localhost://users/",
+        "localhost:///users",
+    ] {
+        let mut json = provider_manifest();
+        json["asks"][0]["resource"] = resource.into();
+        rows.push((
+            resource.into(),
+            json,
+            "bundle_manifest_invalid",
+            if resource.chars().any(char::is_control) {
+                format!("{resource:?}")
+            } else {
+                resource.into()
+            },
+        ));
+    }
+    let mut wasm = provider_manifest();
+    wasm["type"] = "wasm".into();
+    wasm.as_object_mut().unwrap().remove("execution");
+    wasm.as_object_mut().unwrap().remove("runtime_abi");
+    rows.push((
+        "wasm".into(),
+        wasm,
+        "bundle_not_a_component",
+        "native-provider".into(),
+    ));
+    let mut missing = provider_manifest();
+    missing["entrypoint"] = "missing".into();
+    rows.push((
+        "missing".into(),
+        missing,
+        "bundle_manifest_invalid",
+        "entrypoint".into(),
+    ));
+    let mut external = provider_manifest();
+    external["requires"] = serde_json::json!([{"name": "needed", "kind": "external"}]);
+    rows.push((
+        "external".into(),
+        external,
+        "bundle_requirement_unpinned",
+        "needed".into(),
+    ));
+    for (index, (name, json, code, detail)) in rows.into_iter().enumerate() {
+        let folder = home.bundle(
+            &format!("row-{index}"),
+            &json.to_string(),
+            b"native fixture",
+        );
+        let bundle =
+            walk(&folder, BUNDLE_WALK_BUDGET).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let refusal = admit_bundle_manifest(&bundle).unwrap_err();
+        assert_eq!(refusal.code(), code, "{name}: {refusal}");
+        assert!(refusal.to_string().contains(&detail), "{name}: {refusal}");
+    }
+    // The guards refuse the spellings above and still admit a scoped
+    // provider: one legitimate wildcard provides, one legitimate bare-name
+    // provides, and one legitimate ask.
+    let mut scoped = provider_manifest();
+    scoped["provides"] = "elastos://example-sub/*".into();
+    scoped["asks"][0]["resource"] = "elastos://network/photos/*".into();
+    let folder = home.bundle("scoped", &scoped.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
+    let mut bare = provider_manifest();
+    bare["provides"] = "elastos://example".into();
+    bare["asks"][0]["resource"] = "elastos://network/http".into();
+    let folder = home.bundle("bare", &bare.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
+    let mut invalid = provider_manifest();
+    invalid["authority"]["reason"] = "".into();
+    let folder = home.bundle("invalid-authority", &invalid.to_string(), b"native fixture");
+    assert!(walk(&folder, BUNDLE_WALK_BUDGET)
+        .unwrap_err()
+        .to_string()
+        .contains("authority"));
+}
+
+/// R-provider-inert: every pin position refuses an admitted provider by kind.
+#[tokio::test]
+async fn provider_pins_stay_inert_under_program_content_and_page() {
+    let publisher = key(123);
+    let home = Home::trusting(&[&publisher]).await;
+    let cid = home
+        .staged(
+            "provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let pin = [("example-provider", cid.as_str())];
+    let program = home
+        .staged(
+            "program",
+            &manifest_pinning("program", &pin),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&program, None).await.unwrap_err(),
+        under(
+            "example-provider",
+            crate::bundle_admission::misplaced(
+                crate::bundle_admission::BundleKind::Provider,
+                Some(crate::bundle_admission::BundleKind::Program)
+            )
+        )
+    );
+    let content = home
+        .staged(
+            "content",
+            &content_manifest("content", &pin).to_string(),
+            b"content",
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&content, None).await.unwrap_err(),
+        under(
+            "example-provider",
+            crate::bundle_admission::misplaced(
+                crate::bundle_admission::BundleKind::Provider,
+                Some(crate::bundle_admission::BundleKind::Page)
+            )
+        )
+    );
+    let page = home
+        .staged(
+            "page",
+            &page_manifest("page", &pin).to_string(),
+            b"page",
+            &publisher,
+        )
+        .await;
+    let content = home
+        .staged(
+            "page-content",
+            &content_manifest("page-content", &[("page", &page)]).to_string(),
+            b"content",
+            &publisher,
+        )
+        .await;
+    assert!(
+        matches!(home.run(&content, None).await.unwrap_err(), BundleRefusal::Requirement { refusal, .. }
+        if matches!(*refusal, BundleRefusal::ViewerCoreInvalid(ref why) if why.contains("a provider")))
+    );
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+/// S3 staging reads only the admitted surface, and every CID keeps its own decision.
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_cids() {
+    use crate::provider_install::{self as install, Grant};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let publisher = key(123);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    manifest["description"] = "HOSTILE description".into();
+    manifest["author"] = "HOSTILE author".into();
+    manifest["authority"]["reason"] = "HOSTILE reason".into();
+    manifest["authority"]["capabilities"][0]["operations"] =
+        serde_json::json!(["put", "get", "get"]);
+    manifest["asks"][0]["actions"] = serde_json::json!(["write", "read"]);
+    manifest["authority"]["rights"] = serde_json::json!([
+        {"id":"storage","rules":["HOSTILE rules"]},
+        {"id":"bound-executable","rules":["HOSTILE rules"]}
+    ]);
+    let source = home.bundle("install", &manifest.to_string(), b"native fixture");
+    let cid = home.stage(&source, &publisher).await;
+    assert_eq!(home.stage(&source, &publisher).await, cid);
+    let pending = install::pending(&home.data()).unwrap();
+    assert_eq!(pending.len(), 1);
+    let request = &pending[0];
+    assert_eq!(request.bundle_cid, cid);
+    let signer = home
+        .runtime
+        .check_bundle_signature(
+            &bundle_signature_path(&home.data(), &cid.parse().unwrap()),
+            &cid.parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .signer_did;
+    assert_eq!(request.publisher_did, signer);
+    assert_eq!(request.scheme, "example");
+    assert_eq!(request.operations, ["get", "put"]);
+    assert_eq!(request.asks, [format!("{PROBE} (read, write)")]);
+    assert_eq!(request.rights, ["bound-executable", "storage"]);
+    assert!(!serde_json::to_string(request).unwrap().contains("HOSTILE"));
+    let now = crate::auth::now_ts();
+    let principal = crate::auth::upsert_principal_for_binding_as_role(
+        &home.data(),
+        elastos_runtime::auth::ProofBinding::passkey_webauthn(
+            elastos_runtime::auth::PasskeyWebAuthnBinding {
+                credential_id: "provider-card-owner".into(),
+                public_key: "provider-card-test-key".into(),
+                sign_count: 1,
+                user_verified: true,
+                origin: "http://localhost:61180".into(),
+                rp_id: "localhost".into(),
+                created_at: now,
+                last_used_at: now,
+                revoked_at: None,
+            },
+        ),
+        crate::auth::passkey_credential_principal_id("localhost", "provider-card-owner").unwrap(),
+        crate::auth::RuntimePrincipalRole::Admin,
+        now,
+    )
+    .unwrap();
+    let cards = crate::api::gateway::inbox_request_entries_for_test(
+        &home.data(),
+        &principal.principal_id,
+        Some(&principal.proof_binding_id),
+        crate::auth::PrincipalKind::Human,
+    )
+    .await;
+    let cards: Vec<_> = cards
+        .into_iter()
+        .filter(|card| card.1 == "provider_install_request")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].0, format!("provider-install-request:{cid}"));
+    assert_eq!(cards[0].2, format!("Scheme: example\nOperations: get, put\nAsks: {PROBE} (read, write)\nRights: bound-executable, storage\nBundle CID: {cid}\nPublisher: {signer}"));
+    assert!(!cards[0].2.contains("HOSTILE"));
+    install::with_store(&home.data(), false, |store| {
+        store.grants.insert(
+            cid.clone(),
+            Grant {
+                request: request.clone(),
+                granted_by_principal_id: "fixture-owner".into(),
+                proof_binding_id: "fixture-proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        store.pending.remove(&cid);
+        Ok(((), true))
+    })
+    .unwrap();
+    home.stage(&source, &publisher).await;
+    assert!(install::pending(&home.data()).unwrap().is_empty());
+    let admitted =
+        crate::bundle_admission::admit_bundle_manifest(&walk(&source, BUNDLE_WALK_BUDGET).unwrap())
+            .unwrap();
+    assert!(install::record_staged_provider(
+        &home.data(),
+        &cid,
+        "did:key:other",
+        &admitted.surface
+    )
+    .is_err());
+    manifest["asks"][0]["resource"] = "elastos://network/new/*".into();
+    let source = home.bundle("edited", &manifest.to_string(), b"native fixture");
+    let next = home.stage(&source, &publisher).await;
+    assert_ne!(next, cid);
+    let pending = install::pending(&home.data()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].bundle_cid, next);
+    assert_eq!(pending[0].asks, ["elastos://network/new/* (read, write)"]);
+    install::with_store(&home.data(), false, |s| {
+        assert!(s.grants.contains_key(&cid));
+        assert!(!s.grants.contains_key(&next));
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+    assert!(home
+        .run(&cid, None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("a provider"));
+}
+
+/// S3 admits after signature verification and before creating any stored slot or card.
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_overbroad_and_unknown_fields_before_slot() {
+    let publisher = key(124);
+    let home = Home::trusting(&[&publisher]).await;
+    for (index, wide) in [false, true].into_iter().enumerate() {
+        let mut manifest = provider_manifest();
+        if wide {
+            manifest["asks"][0]["resource"] = "elastos://*".into();
+        } else {
+            manifest["interfaces"] = serde_json::json!([]);
+        }
+        let source = home.bundle(
+            &format!("unsafe-{index}"),
+            &manifest.to_string(),
+            b"native fixture",
+        );
+        let cid = bundle_cid(&source).unwrap();
+        let sig = home.dir.path().join("install.sig.json");
+        fs::write(&sig, signed(&cid, &publisher)).unwrap();
+        let refusal = stage_bundle(&home.runtime, &home.data(), &source, &sig)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal.code(),
+            if wide {
+                "bundle_ask_too_wide"
+            } else {
+                "bundle_manifest_field_refused"
+            }
+        );
+        assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+        assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+        assert!(crate::provider_install::pending(&home.data())
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_records_only_after_signature_commit() {
+    let publisher = key(125);
+    let home = Home::trusting(&[&publisher]).await;
+    let source = home.bundle(
+        "signature-commit",
+        &provider_manifest().to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let sig = home.dir.path().join("install.sig.json");
+    fs::write(&sig, signed(&cid, &publisher)).unwrap();
+    let signature_path = bundle_signature_path(&home.data(), &cid.parse().unwrap());
+    fs::create_dir_all(&signature_path).unwrap();
+    assert!(stage_bundle(&home.runtime, &home.data(), &source, &sig)
+        .await
+        .is_err());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(!home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json")
+        .exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_second_trusted_publisher_preserves_first_signature() {
+    let first = key(126);
+    let second = key(127);
+    let home = Home::trusting(&[&first, &second]).await;
+    let source = home.bundle(
+        "publisher-collision",
+        &provider_manifest().to_string(),
+        b"native fixture",
+    );
+    let cid = home.stage(&source, &first).await;
+    let signature = bundle_signature_path(&home.data(), &cid.parse().unwrap());
+    let before = fs::read(&signature).unwrap();
+    let store = home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    let store_before = fs::read(&store).unwrap();
+    let next_signature = home.dir.path().join("second.sig.json");
+    fs::write(&next_signature, signed(&cid, &second)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("provider publisher changed"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(signature).unwrap(),
+        before,
+        "refused publisher replaced the first signature"
+    );
+    assert_eq!(fs::read(&store).unwrap(), store_before);
+    // The same refusal protects an already approved CID.
+    crate::provider_install::with_store(&home.data(), false, |s| {
+        let request = s.pending.remove(&cid).unwrap();
+        s.grants.insert(
+            cid.clone(),
+            crate::provider_install::Grant {
+                request,
+                granted_by_principal_id: "fixture-owner".into(),
+                proof_binding_id: "fixture-proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        Ok(((), true))
+    })
+    .unwrap();
+    let granted_before = fs::read(&store).unwrap();
+    assert!(
+        stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("provider publisher changed")
+    );
+    assert_eq!(
+        fs::read(bundle_signature_path(&home.data(), &cid.parse().unwrap())).unwrap(),
+        before
+    );
+    assert_eq!(fs::read(&store).unwrap(), granted_before);
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before_writes() {
+    let publisher = key(128);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    // Each quote occupies two JSON bytes. Raw field length is below 64 KiB,
+    // while the actual canonical approval request is above that limit.
+    manifest["authority"]["capabilities"][0]["operations"] =
+        serde_json::json!(["\"".repeat(33_000)]);
+    let source = home.bundle("oversize-card", &manifest.to_string(), b"native fixture");
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("oversize.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("install approval request exceeds the passkey request limit"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json")
+        .exists());
+    assert!(home.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_unapprovable_10800_operations_by_name() {
+    let publisher = key(129);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let operations: Vec<String> = (0..10_800)
+        .map(|n| {
+            String::from_utf8(vec![
+                alphabet[n / 1296],
+                alphabet[n / 36 % 36],
+                alphabet[n % 36],
+            ])
+            .unwrap()
+        })
+        .collect();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(operations);
+    let source = home.bundle(
+        "unapprovable-card",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("unapprovable.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("provider example"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("install approval store limit (MAX_BYTES)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_names_operation_count_limit() {
+    let publisher = key(130);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(vec!["get"; 16_385]);
+    let source = home.bundle(
+        "too-many-operations",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("operations.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("provider example install operations exceed MAX_OPERATIONS (16384)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
 }

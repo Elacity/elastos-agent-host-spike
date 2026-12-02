@@ -7149,14 +7149,10 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        // The data dir is injected rather than resolved from HOME/XDG env so
-        // this test can never write into the live user installation and never
-        // poisons concurrently running tests through process-global env.
+        // The explicit data directory keeps installation writes in this fixture.
         let data_dir = xdg_data_home.join("elastos");
         let original_manifest = std::env::var_os(COMPONENTS_MANIFEST_ENV);
-        let original_path = std::env::var_os("PATH");
         std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
-        std::env::set_var("PATH", "");
 
         let result = run_with_data_dir(
             data_dir.clone(),
@@ -7173,12 +7169,12 @@ pub(crate) mod tests {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
             None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
         }
-        match original_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-
-        assert!(result.unwrap_err().to_string().contains("media-tools"));
+        // The manifest omits media-tools, so prerequisite admission fails before
+        // tool discovery. Keep PATH intact for concurrent image preflight tests.
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Home media-tools component is missing; run the installer again"
+        );
         assert!(!data_dir.join("bin/effect").exists());
     }
 

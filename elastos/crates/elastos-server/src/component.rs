@@ -1603,6 +1603,54 @@ mod tests {
         validate_component_imports(bytes).unwrap();
     }
 
+    /// KT3 c. The built Bus v2 fixture is not just a manifest hash: the
+    /// runtime's own import validator takes its bytes, and the v2 engine
+    /// loads and runs the same bytes as a resident, which drains its event
+    /// stream until the host closes it.
+    #[tokio::test]
+    async fn the_built_bus_v2_fixture_passes_import_check_and_loads_on_v2_engine() {
+        use elastos_compute::providers::{ActivationOutcome, ComponentProvider};
+        use elastos_compute::ComputeProvider;
+        use std::time::Duration;
+
+        let bytes = include_bytes!(
+            "../../../tests/fixtures/components/bus-v2/bus-v2-conformance.component.wasm"
+        );
+        validate_component_imports_for_contract(bytes, ELASTOS_BUS_V2_CONTRACT).unwrap();
+
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/components/bus-v2/capsule.json");
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+        manifest.validate().unwrap();
+
+        let provider = ComponentProvider::new();
+        let handle = provider
+            .load_admitted(bytes.to_vec(), manifest)
+            .await
+            .expect("bus v2 fixture loads on the v2 engine");
+        let mut resident = provider
+            .start_resident(&handle)
+            .await
+            .expect("bus v2 fixture starts as a resident");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            resident.outcome().is_none(),
+            "the resident stays up until the host closes its event stream"
+        );
+        provider.stop(&handle).await.expect("fixture stops cleanly");
+        let outcome = tokio::time::timeout(Duration::from_secs(10), resident.ended())
+            .await
+            .expect("the fixture timed out after its stop");
+        assert!(
+            matches!(
+                outcome,
+                ActivationOutcome::Returned | ActivationOutcome::Stopped
+            ),
+            "the stopped resident ends well: {outcome:?}"
+        );
+    }
+
     #[test]
     fn rejects_a_forbidden_import_inside_a_nested_component() {
         // The walk must reach a component nested inside the one being checked.

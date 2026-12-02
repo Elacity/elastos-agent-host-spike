@@ -53,6 +53,7 @@ pub(crate) mod component;
 mod confine_helper_tests;
 #[cfg(test)]
 mod loader_census_tests;
+pub(crate) mod provider_install;
 mod release_closure;
 #[cfg(test)]
 mod start_census_tests;
@@ -86,6 +87,7 @@ pub(crate) mod page_launch;
 pub mod protected_content_config;
 pub mod protected_content_runtime;
 pub mod provider_resource;
+pub mod publisher_key;
 #[cfg(unix)]
 pub mod release_publication;
 #[cfg(windows)]

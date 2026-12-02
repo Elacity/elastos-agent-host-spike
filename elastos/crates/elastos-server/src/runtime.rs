@@ -1095,10 +1095,13 @@ struct ActivationStop {
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
     settled: tokio::sync::Notify,
+    /// The Home this activation ran on, so its stop wakes only that Home's
+    /// parked plan waits. `None` for a stop that cannot name its Home.
+    data_dir: Option<PathBuf>,
 }
 
 impl ActivationStop {
-    fn new() -> Self {
+    fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
             calls: StdMutex::new(StopCalls {
@@ -1108,6 +1111,7 @@ impl ActivationStop {
                 next: 0,
             }),
             settled: tokio::sync::Notify::new(),
+            data_dir,
         }
     }
 
@@ -1133,7 +1137,7 @@ impl ActivationStop {
             self.flag.requested.store(true, Ordering::Release);
             calls.open.is_empty()
         };
-        crate::resource_bridge::notify_plan_waiters();
+        crate::resource_bridge::notify_plan_waiters(self.data_dir.as_deref());
         if quiet {
             self.settled.notify_one();
         }
@@ -1780,7 +1784,11 @@ impl ActivationContextHeld {
             .clone();
         // The stop request lives as long as the activation: the bridge looks
         // it up by capsule id on every call, and the stop route by instance id.
-        let stop = Arc::new(ActivationStop::new());
+        let stop = Arc::new(ActivationStop::new(
+            authority
+                .as_ref()
+                .map(|authority| authority.data_dir.clone()),
+        ));
         runtime
             .activation_stops
             .write()
@@ -2617,11 +2625,14 @@ impl Runtime {
 
     /// Configure capsule admission for the Home at `data_dir`.
     ///
-    /// An installed signed release admits a signed capsule only when the
-    /// publisher DID verifies it, and an unsigned capsule only when setup
-    /// installed it from that release by CID. Other Homes admit unsigned
-    /// capsules only with `dev_mode = true`, which source and CI Homes set
-    /// explicitly.
+    /// An installed signed release always enforces signatures: its publisher
+    /// DID and `trusted_keys` verify signed capsules, and an unsigned capsule
+    /// is admitted only when setup installed it from that release by CID. Other
+    /// Homes admit unsigned capsules only with `dev_mode = true`, which source
+    /// and CI Homes set explicitly. `[[trusted_publishers]]` in that Home's
+    /// `config.toml` is the other trust input: a bundle whose signature
+    /// verifies under one of those fingerprints is accepted. Anything else
+    /// keeps today's refusal.
     pub async fn configure_capsule_admission(
         &self,
         data_dir: &Path,
@@ -2638,6 +2649,14 @@ impl Runtime {
             let key = crate::crypto::decode_did_key(did)
                 .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
             verifier.add_trusted_key(key)?;
+        }
+        for publisher in
+            elastos_runtime::bootstrap::RuntimeConfig::read_trusted_publishers(data_dir)
+        {
+            verifier.add_approved_publisher(publisher);
+        }
+        if !verifier.approved_publishers().is_empty() {
+            tracing::info!("{}", crate::bundle_admission::TRUST_INPUT_LINE);
         }
         let trusted_key_count = verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {
@@ -3904,7 +3923,16 @@ impl Runtime {
         self.activation_stops
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(session_id.to_string(), Arc::new(ActivationStop::new()));
+            .insert(
+                session_id.to_string(),
+                Arc::new(ActivationStop::new(
+                    self.instance_authority
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .as_ref()
+                        .map(|authority| authority.data_dir.clone()),
+                )),
+            );
     }
 
     /// The planted row and the live-run token are one fact. Ending the row
@@ -4524,6 +4552,9 @@ impl Runtime {
             (BundleKind::Program, _) => BundleKind::Program,
             (BundleKind::Content, 1) => BundleKind::Page,
             (BundleKind::Content, pins) => return Err(BundleRefusal::ContentRequiresInvalid(pins)),
+            (BundleKind::Provider, _) => {
+                return Err(bundle_admission::misplaced(BundleKind::Provider, None))
+            }
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
@@ -4539,7 +4570,7 @@ impl Runtime {
                     content.map_err(BundleRefusal::ContentListingTooLong)?,
                 ))
             }
-            BundleKind::Program | BundleKind::Page => None,
+            BundleKind::Program | BundleKind::Page | BundleKind::Provider => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
         let root_pin = admitted.cid().to_string();
@@ -5136,7 +5167,16 @@ impl Runtime {
         self.activation_stops
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(id.to_string(), Arc::new(ActivationStop::new()));
+            .insert(
+                id.to_string(),
+                Arc::new(ActivationStop::new(
+                    self.instance_authority
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .as_ref()
+                        .map(|authority| authority.data_dir.clone()),
+                )),
+            );
     }
 
     #[cfg(test)]
@@ -6201,7 +6241,7 @@ pub(crate) mod tests {
     /// A counter that wraps does not reuse an id a hung call still holds.
     #[tokio::test]
     async fn wrapping_ids_skip_occupied_slots() {
-        let stop = ActivationStop::new();
+        let stop = ActivationStop::new(Some(std::path::PathBuf::from("/plan-wait-unit-test")));
         {
             let mut calls = stop.calls.lock().unwrap_or_else(|err| err.into_inner());
             calls.next = 0;
@@ -8858,6 +8898,29 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+        // The model path is not available in this journey: the fixture denies
+        // the guest's model asks, so the guest falls back to its fixed
+        // planner and still submits the plan it asked to submit.
+        let pending_store = fx.pending_store.clone();
+        let deny_model_asks = tokio::spawn(async move {
+            for _ in 0..500 {
+                if let Some(pending) = pending_store
+                    .list_pending()
+                    .await
+                    .into_iter()
+                    .find(|pending| pending.resource.as_str().starts_with("elastos://model/"))
+                {
+                    pending_store
+                        .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
+                        .await
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the guest did not ask for a model grant");
+        });
+        deny_model_asks.await.unwrap();
         // The guest now waits for the owner's decision on its plan. The owner
         // refuses it, which needs no passkey and has no document effect.
         let request_id = agent_host_plan_request(&fx).await;
@@ -9880,7 +9943,7 @@ pub(crate) mod tests {
     /// records; a later stop raises the same flag and changes nothing else.
     #[test]
     fn a_later_stop_keeps_the_first_cause() {
-        let stop = ActivationStop::new();
+        let stop = ActivationStop::new(Some(std::path::PathBuf::from("/plan-wait-unit-test")));
         assert_eq!(stop.cause(), None);
         stop.request("first");
         assert!(stop.flag.requested.load(Ordering::Acquire));
