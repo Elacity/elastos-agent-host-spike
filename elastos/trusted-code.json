@@ -46,6 +46,8 @@
     "elastos/crates/elastos-server/src/collaboration_profile_authority.rs",
     "elastos/crates/elastos-server/src/collaboration_network.rs",
     "elastos/crates/elastos-server/src/api/gateway_home_cli_mint.rs",
+    "elastos/crates/elastos-server/src/api/gateway_home_publisher_trust.rs",
+    "elastos/crates/elastos-server/src/config_file.rs",
     "elastos/crates/elastos-server/src/api/gateway_passkey_step_up.rs",
     "elastos/crates/elastos-identity/src/store.rs",
     "elastos/crates/elastos-identity/src/webauthn.rs",
@@ -114,7 +116,7 @@
     {"prefix": "cranelift-"},
     {"prefix": "pulley-"},
     {"name": "wasmparser"},
-    {"name": "iroh", "issue_version": "1.0.2"},
+    {"name": "iroh", "issue_version": "1.0.3"},
     {"name": "noq-proto", "issue_version": "1.1.1"}
   ],
   "host_programs": [
