@@ -2651,6 +2651,10 @@ fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRol
                         "ipfs-provider: Kubo idle for {}s (threshold {}s), stopping",
                         idle_secs, IDLE_TIMEOUT_SECS
                     );
+                    // The process exit is visible as soon as the signal is
+                    // delivered. Remove the coord file first so that exit
+                    // cannot still find the file.
+                    remove_coord_file(&data_dir);
                     // SIGTERM on Unix
                     #[cfg(unix)]
                     {
@@ -2663,7 +2667,6 @@ fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRol
                             .args(["/PID", &coord.kubo_pid.to_string()])
                             .output();
                     }
-                    remove_coord_file(&data_dir);
                 }
             }
         }
