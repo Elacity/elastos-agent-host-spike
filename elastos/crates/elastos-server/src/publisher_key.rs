@@ -1660,36 +1660,21 @@ mod tests {
     #[test]
     fn sign_bundle_refuses_a_resolved_signature_inside_the_bundle() {
         let data = tempfile::tempdir().unwrap();
-        let work = tempfile::tempdir_in("/tmp").unwrap();
-        let slug = std::fs::canonicalize(work.path())
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_os_string();
-        let via_tmp = PathBuf::from("/tmp").join(&slug);
-        let via_private = PathBuf::from("/private/tmp").join(&slug);
-        let bundle = via_private.join("MyApp");
+        let work = tempfile::tempdir().unwrap();
+        let bundle = work.path().join("MyApp");
         copy_tree(&web_app(), &bundle);
 
-        let inside_private = via_private.join("MyApp").join("sig.json");
-        let crossed =
-            sign_bundle(data.path(), &via_tmp.join("MyApp"), Some(&inside_private)).unwrap_err();
+        let direct = work.path().join("direct.sig.json");
+        std::os::unix::fs::symlink(bundle.join("direct-inside.sig.json"), &direct).unwrap();
+        let linked = sign_bundle(data.path(), &bundle, Some(&direct)).unwrap_err();
         assert!(
-            matches!(crossed, SignBundleError::SignatureInsideBundle),
-            "{crossed}"
+            matches!(linked, SignBundleError::SignatureInsideBundle),
+            "{linked}"
         );
-        assert!(!bundle.join("sig.json").exists());
+        assert!(!bundle.join("direct-inside.sig.json").exists());
 
-        let lower = via_tmp.join("myapp").join("sig.json");
-        let folded = sign_bundle(data.path(), &bundle, Some(&lower)).unwrap_err();
-        assert!(
-            matches!(folded, SignBundleError::SignatureInsideBundle),
-            "{folded}"
-        );
-        assert!(!bundle.join("sig.json").exists());
-
-        let link2 = via_tmp.join("link2");
-        let link1 = via_tmp.join("link1");
+        let link2 = work.path().join("link2");
+        let link1 = work.path().join("link1");
         std::os::unix::fs::symlink(&bundle, &link2).unwrap();
         std::os::unix::fs::symlink(&link2, &link1).unwrap();
         let hopped = sign_bundle(data.path(), &bundle, Some(&link1.join("sig.json"))).unwrap_err();
@@ -1701,7 +1686,7 @@ mod tests {
 
         let sub = bundle.join("sub");
         std::fs::create_dir(&sub).unwrap();
-        let sublink = via_tmp.join("sublink");
+        let sublink = work.path().join("sublink");
         std::os::unix::fs::symlink(&sub, &sublink).unwrap();
         let dotted = sign_bundle(
             data.path(),
@@ -1715,8 +1700,8 @@ mod tests {
         );
         assert!(!bundle.join("sig.json").exists());
 
-        let file_link2 = via_tmp.join("file-link2");
-        let file_link1 = via_tmp.join("file-link1");
+        let file_link2 = work.path().join("file-link2");
+        let file_link1 = work.path().join("file-link1");
         std::os::unix::fs::symlink(bundle.join("inside.sig.json"), &file_link2).unwrap();
         std::os::unix::fs::symlink(&file_link2, &file_link1).unwrap();
         let file_hop = sign_bundle(data.path(), &bundle, Some(&file_link1)).unwrap_err();
@@ -1726,11 +1711,76 @@ mod tests {
         );
         assert!(!bundle.join("inside.sig.json").exists());
 
-        let beside = via_private.join("MyApp.sig.json");
-        let signed = sign_bundle(data.path(), &via_tmp.join("MyApp"), Some(&beside)).unwrap();
+        let beside = work.path().join("MyApp.sig.json");
+        let signed = sign_bundle(data.path(), &bundle, Some(&beside)).unwrap();
         assert_eq!(signed.signature_file, beside);
         assert!(beside.is_file());
         assert!(!beside.starts_with(&bundle));
+
+        #[cfg(target_os = "macos")]
+        refuse_macos_temp_alias_and_case(data.path());
+    }
+
+    /// `/tmp` and `/private/tmp` are one directory on macOS, and the default
+    /// volume folds case. Both are checked from the directory actually opened.
+    #[cfg(target_os = "macos")]
+    fn refuse_macos_temp_alias_and_case(data: &Path) {
+        let work = tempfile::tempdir_in("/tmp").unwrap();
+        let slug = std::fs::canonicalize(work.path())
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        let via_tmp = PathBuf::from("/tmp").join(&slug);
+        let via_private = PathBuf::from("/private/tmp").join(&slug);
+        assert_eq!(
+            std::fs::canonicalize(&via_tmp).unwrap(),
+            std::fs::canonicalize(&via_private).unwrap(),
+            "this Mac has no /tmp alias for /private/tmp"
+        );
+        let bundle = via_private.join("MyApp");
+        copy_tree(&web_app(), &bundle);
+
+        let inside_private = via_private.join("MyApp").join("sig.json");
+        let crossed = sign_bundle(data, &via_tmp.join("MyApp"), Some(&inside_private)).unwrap_err();
+        assert!(
+            matches!(crossed, SignBundleError::SignatureInsideBundle),
+            "{crossed}"
+        );
+        assert!(!bundle.join("sig.json").exists());
+
+        let lower = via_tmp.join("myapp").join("sig.json");
+        if directory_is_case_insensitive(&via_tmp) {
+            let folded = sign_bundle(data, &bundle, Some(&lower)).unwrap_err();
+            assert!(
+                matches!(folded, SignBundleError::SignatureInsideBundle),
+                "{folded}"
+            );
+            assert!(!bundle.join("sig.json").exists());
+        } else {
+            let signed = sign_bundle(data, &bundle, Some(&lower)).unwrap();
+            assert_eq!(signed.signature_file, lower);
+            assert!(lower.is_file());
+            assert_ne!(
+                std::fs::canonicalize(lower.parent().unwrap()).unwrap(),
+                std::fs::canonicalize(&bundle).unwrap()
+            );
+        }
+
+        let beside = via_private.join("MyApp.sig.json");
+        let signed = sign_bundle(data, &via_tmp.join("MyApp"), Some(&beside)).unwrap();
+        assert_eq!(signed.signature_file, beside);
+        assert!(beside.is_file());
+        assert!(!beside.starts_with(&bundle));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn directory_is_case_insensitive(dir: &Path) -> bool {
+        let probe = dir.join("CaseFoldProbe");
+        std::fs::write(&probe, b"probe").unwrap();
+        let same = std::fs::read(dir.join("casefoldprobe")).ok().as_deref() == Some(b"probe");
+        std::fs::remove_file(&probe).unwrap();
+        same
     }
 
     #[test]
