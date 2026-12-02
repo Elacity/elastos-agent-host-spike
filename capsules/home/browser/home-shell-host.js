@@ -32,11 +32,11 @@ import {
   showHomeUnlock,
   signOutHome,
   startHomeCliMintWatch,
-} from "./shell-auth.js?v=home-wallpaper-20261030b";
+} from "./shell-auth.js?v=home-publisher-trust-r3";
 import {
   handleHomeWalletConnectorEffect,
   WALLET_CONNECTOR_EFFECT_TYPE,
-} from "./home-wallet-connector-host.js?v=home-wallpaper-20261030b";
+} from "./home-wallet-connector-host.js?v=home-publisher-trust-r3";
 import {
   createHomeClipboardFrameState,
   createHomeClipboardHost,

@@ -76,6 +76,8 @@ mod gateway_home_agent;
 mod gateway_home_cli_mint;
 #[path = "gateway_home_external_link.rs"]
 mod gateway_home_external_link;
+#[path = "gateway_home_publisher_trust.rs"]
+mod gateway_home_publisher_trust;
 #[path = "gateway_home_runtime.rs"]
 mod gateway_home_runtime;
 #[path = "gateway_home_shared_content.rs"]
@@ -823,6 +825,30 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route(
             "/api/auth/passkey-step-up/cancel",
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/request",
+            post(gateway_home_publisher_trust::request).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/waiting",
+            post(gateway_home_publisher_trust::waiting).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/claim",
+            post(gateway_home_publisher_trust::claim).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/approve",
+            post(gateway_home_publisher_trust::approve).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/revoke",
+            post(gateway_home_publisher_trust::revoke).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/cancel",
+            post(gateway_home_publisher_trust::cancel).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route(
             "/api/home/cli-mint/request",

@@ -74,4 +74,8 @@
 # +4: P2-10 S1 round 3 refuses whitespace-padded schemes before the atomic claim.
 # -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
 # against its baseline. Round 5 changes server policy and tests only.
-13612
+# +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
+# on the runtime config and on the signature verifier, so the bundle check can
+# read the fingerprint the person approved. The accept-or-refuse decision stays
+# in elastos-server. Measured 2 Dec 2026.
+13648

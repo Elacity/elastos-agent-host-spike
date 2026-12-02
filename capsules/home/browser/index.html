@@ -14,7 +14,7 @@
     <link rel="manifest" href="./manifest.webmanifest?v=home-20260805a" />
     <link rel="icon" href="./elastos-home-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="./elastos-home-icon-192.png" />
-    <link rel="stylesheet" href="./style.css?v=home-20261021a" />
+    <link rel="stylesheet" href="./style.css?v=home-publisher-trust-r3" />
   </head>
   <body data-home-status="booting" data-home-shell="resolving" data-home-gui="resolving">
     <div class="home-host-shell">
@@ -128,6 +128,23 @@
         </div>
       </section>
 
+      <button id="home-publisher-trust-manage" class="home-publisher-manage home-prompt-button" type="button" hidden>Publisher approvals</button>
+      <section id="home-publisher-trust-prompt" class="home-prompt" role="dialog"
+        aria-modal="true" aria-labelledby="home-publisher-trust-title"
+        aria-describedby="home-publisher-trust-copy" aria-hidden="true" hidden>
+        <div class="home-prompt-card home-publisher-trust-card">
+          <p class="home-prompt-eyebrow">Publisher trust</p>
+          <h1 id="home-publisher-trust-title">Approve a publisher</h1>
+          <p id="home-publisher-trust-copy">A publisher requests your approval. Check its key before you approve.</p>
+          <p id="home-publisher-trust-instructions">Approve this publisher in Home with your passkey. Home will trust bundles signed by this key, including future bundles. Compare the fingerprint with your terminal. You can undo approval here.</p>
+          <div id="home-publisher-trust-rows"></div>
+          <p id="home-publisher-trust-status" role="status" hidden></p>
+          <div class="home-prompt-actions">
+            <button id="home-publisher-trust-dismiss" class="home-prompt-button home-prompt-button-secondary" type="button">Close</button>
+          </div>
+        </div>
+      </section>
+
       <section
         id="home-cli-mint-prompt"
         class="home-prompt"
@@ -231,6 +248,6 @@
       <section id="home-v2-frame" role="region" aria-live="off" hidden></section>
     </div>
 
-    <script type="module" src="./home-shell-host.js?v=home-links-20261130a"></script>
+    <script type="module" src="./home-shell-host.js?v=home-frame-publisher-20261202a"></script>
   </body>
 </html>
