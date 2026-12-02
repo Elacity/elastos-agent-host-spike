@@ -1984,7 +1984,9 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
         &body[..body.find("\n    }\n").unwrap()]
     };
     assert_eq!(
-        closure.matches("(VerifiedBundle, AcceptedSignature)").count(),
+        closure
+            .matches("(VerifiedBundle, AcceptedSignature)")
+            .count(),
         1
     );
     let start = {
@@ -1997,8 +1999,9 @@ fn verified_bundle_has_one_maker_and_start_by_bundle_takes_it() {
                 false => component.load_admitted(bytes, manifest).await,\n        };";
     assert_eq!(start.matches(load).count(), 1);
     let resident = {
-        let body =
-            &source[source.find("pub(crate) async fn start_resident_by_bundle_observed(").unwrap()..];
+        let body = &source[source
+            .find("pub(crate) async fn start_resident_by_bundle_observed(")
+            .unwrap()..];
         &body[..body.find("\n    }\n").unwrap()]
     };
     let resident_load = "let (manifest, bytes) = starts.into_component();\n        \
@@ -6006,8 +6009,8 @@ async fn wait_capsule_running(runtime: &Runtime, id: &str) {
 /// A small Bus v2 resident derived from `v2-present-loop.wat` that presents one
 /// text frame (`"v2-resident!"`) and then waits on its events stream until stop.
 fn v2_present_text_component() -> Vec<u8> {
-    let source =
-        include_str!("../../../tests/fixtures/components/v2-present-loop.wat").replace("\r\n", "\n");
+    let source = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
+        .replace("\r\n", "\n");
     let source = source.replace("(import \"host\" ", "(import \"elastos:bus/ui@2.0.0\" ");
     let source = source.replace(
         "(with \"host\" (instance $host))",
@@ -6075,7 +6078,10 @@ fn v2_present_text_component() -> Vec<u8> {
          end\n      \
          global.get $set i32.const 4 i32.shl i32.const 2 i32.or))",
     );
-    assert!(source.contains("v2-resident!"), "text frame was not patched");
+    assert!(
+        source.contains("v2-resident!"),
+        "text frame was not patched"
+    );
     assert!(
         source.contains("(import \"elastos:bus/ui@2.0.0\" \"present\""),
         "core import module was not patched"
@@ -6211,11 +6217,7 @@ async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent
         folder_slot.join("capsule.json"),
     )
     .unwrap();
-    fs::copy(
-        signed_folder.join(ENTRYPOINT),
-        folder_slot.join(ENTRYPOINT),
-    )
-    .unwrap();
+    fs::copy(signed_folder.join(ENTRYPOINT), folder_slot.join(ENTRYPOINT)).unwrap();
     fs::write(
         bundle_signature_path(parent.path(), &folder_lab_cid),
         signed(&folder_cid, &publisher),
@@ -6361,7 +6363,10 @@ async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent
 
     // Re-approve, then fail closed on oversize (> MAX_CONFIG_BYTES) and invalid config.toml.
     write_approved_publishers_config(parent.path(), &[&publisher]);
-    assert!(runtime.check_bundle_signature(&v1_sig, &v1_lab_cid).await.is_ok());
+    assert!(runtime
+        .check_bundle_signature(&v1_sig, &v1_lab_cid)
+        .await
+        .is_ok());
 
     let mut oversize = fs::read_to_string(parent.path().join("config.toml")).unwrap();
     oversize.push('#');
@@ -6424,7 +6429,12 @@ async fn resident_bundle_start_holds_one_trust_reading_across_closure_walk() {
     ))
     .unwrap();
     let helper = home
-        .staged("helper", &manifest("helper"), &quiet_component(), &publisher)
+        .staged(
+            "helper",
+            &manifest("helper"),
+            &quiet_component(),
+            &publisher,
+        )
         .await;
     let mut root_json: serde_json::Value =
         serde_json::from_str(&v2_manifest("v2-root", serde_json::json!([]))).unwrap();
@@ -6441,7 +6451,12 @@ async fn resident_bundle_start_holds_one_trust_reading_across_closure_walk() {
         {"name": "gone", "kind": "capsule", "cid": crate::bundle_admission::tests::CID_A}
     ]);
     let missing_root = home
-        .staged("v2-missing", &missing_json.to_string(), &v2_bytes, &publisher)
+        .staged(
+            "v2-missing",
+            &missing_json.to_string(),
+            &v2_bytes,
+            &publisher,
+        )
         .await;
 
     // Drop `publisher` from base keys, then approve it live in `config.toml`
@@ -6527,7 +6542,12 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
         )
         .await;
     let v1_cid = home
-        .staged("v1-core", &manifest("v1-core"), &quiet_component(), &publisher)
+        .staged(
+            "v1-core",
+            &manifest("v1-core"),
+            &quiet_component(),
+            &publisher,
+        )
         .await;
     let page_cid = home
         .staged(
@@ -6652,7 +6672,10 @@ async fn start_resident_by_bundle_refuses_v1_content_page_provider_and_bad_princ
     let bounded_err = home.run(&v2_cid, Some(PERSON)).await.unwrap_err();
     assert_eq!(
         bounded_err.to_string(),
-        format!("bundle_start_failed: {}", crate::runtime::BOUNDED_V2_REFUSAL)
+        format!(
+            "bundle_start_failed: {}",
+            crate::runtime::BOUNDED_V2_REFUSAL
+        )
     );
 
     // Only the positive-control resident was ever registered.
@@ -6835,4 +6858,104 @@ async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied
         .unwrap();
     assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
     assert_eq!(bridge.runtime.ceiling_of(asking.id.as_str()), None);
+}
+
+/// KT3-e PR1 revoke boundary: revoking a publisher in `config.toml` does not
+/// fence an admission that already took its trust reading (that in-flight
+/// start may complete), while any start beginning after the atomic replace is
+/// refused.
+#[tokio::test]
+async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start_completes() {
+    let anchor = key(137);
+    let publisher = key(138);
+    let home = Home::trusting(&[&anchor, &publisher]).await;
+
+    let v2_bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let helper = home
+        .staged(
+            "revoke-helper",
+            &manifest("revoke-helper"),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    let mut root_json: serde_json::Value =
+        serde_json::from_str(&v2_manifest("v2-revoke-root", serde_json::json!([]))).unwrap();
+    root_json["requires"] = serde_json::json!([
+        {"name": "revoke-helper", "kind": "capsule", "cid": helper}
+    ]);
+    let root = home
+        .staged(
+            "v2-revoke-root",
+            &root_json.to_string(),
+            &v2_bytes,
+            &publisher,
+        )
+        .await;
+
+    // Trust `publisher` only through `[[trusted_publishers]]` in `config.toml`.
+    home.trust(&[&anchor]).await;
+    let trust_dir = home.dir.path();
+    let data_dir = home.data();
+    write_approved_publishers_config(trust_dir, &[&publisher]);
+    let publisher_did = did(&publisher.verifying_key());
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+
+    // Revoke `publisher` atomically via `config_file::update` after the first
+    // bundle is walked, while this in-flight admission still holds its
+    // pre-revoke trust reading.
+    let mut revoked = false;
+    let (handle, accepted) = home
+        .runtime
+        .start_resident_by_bundle_observed(&data_dir, &root, person(), BUNDLE_WALK_BUDGET, |cid| {
+            if !revoked && cid.to_string() == root {
+                crate::config_file::update(trust_dir, |config| {
+                    if let Some(rows) = config
+                        .get_mut("trusted_publishers")
+                        .and_then(toml::Value::as_array_mut)
+                    {
+                        rows.retain(|row| {
+                            row.get("did").and_then(toml::Value::as_str)
+                                != Some(publisher_did.as_str())
+                        });
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                revoked = true;
+            }
+        })
+        .await
+        .unwrap();
+    assert!(revoked, "revoke ran during the in-flight closure walk");
+    assert_eq!(accepted.signer_did, publisher_did);
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+
+    // Any start beginning after the atomic revoke is refused, even while the
+    // pre-revoke resident is still running.
+    assert_eq!(
+        home.runtime
+            .start_resident_by_bundle(&data_dir, &root, person())
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    assert_eq!(
+        home.runtime
+            .run_by_bundle(&data_dir, &helper, Vec::new(), None)
+            .await
+            .unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+
+    let stopped = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
 }

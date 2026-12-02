@@ -244,6 +244,10 @@ pub(super) async fn cancel(
     })
     .await
 }
+// Revoke boundary: revoking a publisher applies to every admission that starts
+// after the atomic `config.toml` replace. An admission already in flight that
+// took its trust reading before the replace may complete; stopping
+// already-running residents of a revoked publisher is the tracked KT3 follow-up.
 pub(super) async fn revoke(
     State(state): State<GatewayState>,
     headers: HeaderMap,

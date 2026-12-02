@@ -2288,6 +2288,10 @@ mod verified_bundle {
             &self.admitted.manifest
         }
 
+        pub(crate) fn bus_contract(&self) -> Option<&str> {
+            self.admitted.manifest.bus_contract.as_deref()
+        }
+
         pub(crate) fn pins(&self) -> &[(String, String)] {
             &self.admitted.pins
         }
@@ -2769,7 +2773,11 @@ impl Runtime {
     /// from `trust_dir/config.toml` only when the approved rows on disk changed.
     ///
     /// Returns a read guard held for the full check or closure walk, so trust
-    /// cannot change mid-walk.
+    /// cannot change mid-walk. Revoke boundary: revoking a publisher applies to
+    /// every admission that starts after the atomic `config.toml` replace; an
+    /// admission already in flight with an earlier reading may complete, and
+    /// stopping already-running residents of a revoked publisher is the tracked
+    /// KT3 follow-up.
     async fn trust_now(&self) -> tokio::sync::RwLockReadGuard<'_, SignatureVerifier> {
         let reload = self
             .trust_reload
@@ -4623,6 +4631,11 @@ impl Runtime {
         // bundle asked for and every bundle pinned below it, and it is held
         // until the last of them is judged: trust cannot change between two
         // bundles of one start. It is let go before anything is loaded.
+        // Revoke boundary: revoking a publisher applies to every admission
+        // that starts after the atomic `config.toml` replace; an in-flight
+        // start that already took its reading here may complete, and stopping
+        // already-running residents of a revoked publisher is the tracked KT3
+        // follow-up.
         let trust = self.trust_now().await;
         let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) = self
             .admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)
@@ -4891,18 +4904,21 @@ impl Runtime {
         budget: Budget,
         after_walk: impl FnMut(&LabCid),
     ) -> std::result::Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
-        let principal = principal
-            .filter(|principal| !principal.principal_str().trim().is_empty())
-            .ok_or_else(|| {
-                BundleRefusal::StartFailed(
-                    "a resident bundle start requires a verified human principal".to_string(),
-                )
-            })?;
-        if crate::auth::validate_agent_id(principal.principal_str()).is_ok() {
+        let Some(principal) = principal else {
+            return Err(BundleRefusal::StartFailed(
+                "a resident bundle start requires a verified human principal".to_string(),
+            ));
+        };
+        let principal_id = principal.principal_str();
+        if principal_id.trim().is_empty() {
+            return Err(BundleRefusal::StartFailed(
+                "a resident bundle start requires a verified human principal".to_string(),
+            ));
+        }
+        if crate::auth::validate_agent_id(principal_id).is_ok() {
             return Err(BundleRefusal::StartFailed(format!(
-                "{}: {}",
-                crate::agent_admission::UNADMITTED_AGENT_PRINCIPAL,
-                principal.principal_str()
+                "{}: {principal_id}",
+                crate::agent_admission::UNADMITTED_AGENT_PRINCIPAL
             )));
         }
         let AdmittedClosure {
@@ -4910,13 +4926,12 @@ impl Runtime {
         } = self
             .admit_bundle_closure(data_dir, cid, budget, false, after_walk)
             .await?;
-        let is_v2 = starts.manifest().bus_contract.as_deref()
-            == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT);
-        if !is_v2 {
+        let bus_contract = starts.bus_contract();
+        if bus_contract != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) {
             return Err(BundleRefusal::NotAComponent(format!(
                 "a resident bundle start requires {}, got {:?}",
                 elastos_common::ELASTOS_BUS_V2_CONTRACT,
-                starts.manifest().bus_contract
+                bus_contract
             )));
         }
         let failed = |error: ElastosError| BundleRefusal::StartFailed(error.to_string());
