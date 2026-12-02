@@ -70,4 +70,8 @@
 # RequestHandler, CapsuleIoBridge, prepare_fetched_capsule). Measured 27 Nov 2026.
 # Merge of origin/spike/agent-host 75616ff93 (#1871) into the P2-4 fences. Both notes stay. Measured 27 Nov 2026.
 # +7: round 39 shares one close-range step, which close_except calls. Measured 27 Nov 2026.
-13568
+# +41: P2-10 S1 keeps normalized scheme claims and their owners under one registry lock.
+# +4: P2-10 S1 round 3 refuses whitespace-padded schemes before the atomic claim.
+# -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
+# against its baseline. Round 5 changes server policy and tests only.
+13612

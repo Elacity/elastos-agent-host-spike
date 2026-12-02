@@ -14042,7 +14042,9 @@ pub(crate) mod tests {
             consumer_node.gossip_state.clone(),
             Arc::downgrade(&consumer_registry),
         ));
-        consumer_registry.register(availability.clone()).await;
+        crate::provider_claims::replace_builtin(&consumer_registry, "test", availability.clone())
+            .await
+            .expect("test provider claim");
 
         // Holders: one that announced and is gone, one that oversizes, one real.
         let dead = start_holder_runtime(81, Arc::new(EmptyIpfsBackend), None).await;
