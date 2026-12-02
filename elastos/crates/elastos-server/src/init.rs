@@ -107,7 +107,7 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok());
-        if let Some(line) = wasm_target_hint(sysroot.as_deref().map(str::trim).map(Path::new)) {
+        if let Some(line) = wasm_target_hint(sysroot.as_deref()) {
             println!("{line}");
         }
         println!("The first Cargo build fetches crates unless they are cached locally.");
@@ -127,8 +127,7 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
             "  # cargo run --quiet --locked --manifest-path \"$ELASTOS_SOURCE/elastos/tools/componentize/Cargo.toml\" -- \"$CORE_WASM\" {}.component.wasm elastos:bus@2.0.0",
             name
         );
-        println!("Sign and install the capsule in your Home, then start the resident from Home");
-        println!("with an authenticated POST /api/capsules request: {{\"name\":\"{name}\"}}.");
+        println!("{}", bus2_launch_instructions());
     } else {
         println!("  cargo build --release --target wasm32-unknown-unknown");
         println!(
@@ -142,9 +141,26 @@ fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn wasm_target_hint(sysroot: Option<&Path>) -> Option<&'static str> {
-    let present =
-        sysroot.is_some_and(|root| root.join("lib/rustlib/wasm32-unknown-unknown").is_dir());
+fn bus2_launch_instructions() -> String {
+    let body = serde_json::json!({ "path": "<installed-capsule-dir>" });
+    format!(
+        "Sign and install the capsule in your Home, then start the resident through the Runtime API.\n\
+         Set RUNTIME_API_URL to the Runtime API URL and SHELL_BEARER_TOKEN to the shell's Bearer token.\n\
+         Replace <installed-capsule-dir> with the installed capsule directory.\n\
+         If Home issued a launch grant, add its token as the optional launch_grant JSON field.\n\
+           curl --fail-with-body -X POST \"$RUNTIME_API_URL/api/capsules\" \\\n\
+             -H \"Authorization: Bearer $SHELL_BEARER_TOKEN\" \\\n\
+             -H 'Content-Type: application/json' \\\n\
+             --data-raw '{body}'"
+    )
+}
+
+fn wasm_target_hint(sysroot: Option<&str>) -> Option<&'static str> {
+    let present = sysroot
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .map(Path::new)
+        .is_some_and(|root| root.join("lib/rustlib/wasm32-unknown-unknown").is_dir());
     (!present).then_some("rustup target add wasm32-unknown-unknown")
 }
 
@@ -400,9 +416,28 @@ mod tests {
     }
 
     #[test]
+    fn printed_bus2_launch_body_matches_runtime_request() {
+        let instructions = bus2_launch_instructions();
+        assert!(instructions.contains("$RUNTIME_API_URL/api/capsules"));
+        assert!(instructions.contains("Authorization: Bearer $SHELL_BEARER_TOKEN"));
+        assert!(instructions.contains("optional launch_grant JSON field"));
+        let body = instructions
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("--data-raw '"))
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap();
+        assert_eq!(body, r#"{"path":"<installed-capsule-dir>"}"#);
+        serde_json::from_str::<crate::api::routes::LaunchRequest>(body).unwrap();
+        let mut with_grant: serde_json::Value = serde_json::from_str(body).unwrap();
+        with_grant["launch_grant"] = "<Home-issued-launch-grant>".into();
+        serde_json::from_value::<crate::api::routes::LaunchRequest>(with_grant).unwrap();
+    }
+
+    #[test]
     fn missing_wasm_target_prints_exact_install_command() {
         let temp = tempfile::tempdir().unwrap();
-        for sysroot in [None, Some(temp.path())] {
+        for sysroot in [None, Some(""), Some(" \n\t"), temp.path().to_str()] {
             assert_eq!(
                 wasm_target_hint(sysroot),
                 Some("rustup target add wasm32-unknown-unknown")
@@ -410,11 +445,11 @@ mod tests {
         }
         std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-wasip1")).unwrap();
         assert_eq!(
-            wasm_target_hint(Some(temp.path())),
+            wasm_target_hint(temp.path().to_str()),
             Some("rustup target add wasm32-unknown-unknown")
         );
         std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-unknown-unknown")).unwrap();
-        assert_eq!(wasm_target_hint(Some(temp.path())), None);
+        assert_eq!(wasm_target_hint(temp.path().to_str()), None);
     }
 
     #[test]
@@ -460,7 +495,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "slow: builds and componentizes the generated guest; needs cached crates and wasm32-unknown-unknown"]
+    // CI lab-standin runs this exact row after fetching the fixture dependencies.
+    #[ignore = "builds a component; run explicitly in CI lab-standin with cached crates and wasm32-unknown-unknown"]
     async fn bus2_generated_guest_builds_admits_and_presents() {
         use elastos_compute::providers::{
             bus2_ui::FrameNode, ActivationOutcome, ComponentProvider,
