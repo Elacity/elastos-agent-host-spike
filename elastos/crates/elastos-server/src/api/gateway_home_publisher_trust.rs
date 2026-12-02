@@ -331,7 +331,7 @@ fn write_trust(data_dir: &Path, did: &str, approve: bool) -> anyhow::Result<()> 
     .map_err(|e| e.context(ConfigFailure))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn expire_for_test(data_dir: &Path, request_id: &str) {
     table(data_dir)
         .unwrap()
