@@ -1,5 +1,7 @@
 //! Home's grant book. The signed token stays here. The worker sees an opaque handle.
 
+mod pause;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
