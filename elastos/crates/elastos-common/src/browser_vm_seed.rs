@@ -73,10 +73,12 @@ impl FileIdentity {
         }
         let metadata = fs::symlink_metadata(path)?;
         if metadata.file_type().is_symlink() {
-            return Ok(Self::from_parts(
-                &metadata,
-                ContentRevision::of_symlink(path)?,
-            ));
+            let revision = ContentRevision::of_symlink(path)?;
+            let settled = fs::symlink_metadata(path)?;
+            if !same_unix_metadata(&metadata, &settled) {
+                return Err(changed());
+            }
+            return Ok(Self::from_parts(&settled, revision));
         }
         if metadata.is_file() {
             let mut options = OpenOptions::new();

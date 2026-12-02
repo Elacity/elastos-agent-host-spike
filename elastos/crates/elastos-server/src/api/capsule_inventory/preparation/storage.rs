@@ -186,6 +186,8 @@ pub(super) struct Inventory {
     dir: File,
     lock: FileLock,
     loaded: RefCell<Option<Option<Stamp>>>,
+    // Dropped after the file lock, so a hash stays refused until the flock is gone.
+    _content_lock: elastos_common::content_revision::InventoryContentLock,
 }
 
 impl Inventory {
@@ -230,6 +232,7 @@ impl Inventory {
             dir,
             lock,
             loaded: RefCell::new(None),
+            _content_lock: elastos_common::content_revision::InventoryContentLock::enter(),
         };
         result.revalidate()?;
         // Staging and admitted bytes share this inventory's ownership.
@@ -757,10 +760,43 @@ impl Stage {
         &self,
         expected: &crate::content::ContentObjectFile,
     ) -> anyhow::Result<Stamp> {
+        self.open_for_stamp(expected)?.into_stamp()
+    }
+
+    /// Open and check `expected` without hashing. The caller hashes after it
+    /// drops the inventory lock, then [`Self::confirm_stamp`] compares the
+    /// cheap identity under the lock.
+    fn open_for_stamp(
+        &self,
+        expected: &crate::content::ContentObjectFile,
+    ) -> anyhow::Result<OpenForStamp> {
         let (dir, name) = self.parent(&expected.path, false)?;
         let file = open_at(&dir, &name, libc::O_RDONLY)?;
         self.check_file(&expected.path, &file, expected.size)?;
-        Stamp::from_open_file(&file).map_err(Into::into)
+        Ok(OpenForStamp { file })
+    }
+
+    fn confirm_stamp(
+        &self,
+        expected: &crate::content::ContentObjectFile,
+        stamp: &Stamp,
+    ) -> anyhow::Result<()> {
+        let (dir, name) = self.parent(&expected.path, false)?;
+        let file = open_at(&dir, &name, libc::O_RDONLY)?;
+        self.check_file(&expected.path, &file, expected.size)?;
+        let meta = file.metadata()?;
+        ensure!(
+            stamp.dev == meta.dev()
+                && stamp.ino == meta.ino()
+                && stamp.len == meta.len()
+                && stamp.mtime == meta.mtime()
+                && stamp.mtime_nsec == meta.mtime_nsec()
+                && stamp.ctime == meta.ctime()
+                && stamp.ctime_nsec == meta.ctime_nsec()
+                && stamp.generation == ContentRevision::generation(&file),
+            "staged file changed"
+        );
+        Ok(())
     }
 
     pub(super) fn check_file(&self, path: &str, file: &File, size: u64) -> anyhow::Result<()> {
@@ -843,6 +879,44 @@ impl Stage {
         self.dir.sync_all()?;
         Ok(())
     }
+}
+
+struct OpenForStamp {
+    file: File,
+}
+
+impl OpenForStamp {
+    fn into_stamp(self) -> anyhow::Result<Stamp> {
+        Stamp::from_open_file(&self.file).map_err(Into::into)
+    }
+}
+
+/// Hash admitted files outside the inventory lock. The lock is held to capture
+/// the files and, after the hash, to compare device, inode, size, mtime, ctime,
+/// and generation. One identity is hashed once.
+pub(super) fn stamp_admitted_files(
+    data_dir: &Path,
+    admission_id: &str,
+    files: &[crate::content::ContentObjectFile],
+) -> anyhow::Result<Vec<Stamp>> {
+    let opened = {
+        let inventory = Inventory::open(data_dir, false)?;
+        let stage = inventory.admitted(admission_id)?;
+        files
+            .iter()
+            .map(|file| stage.open_for_stamp(file))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+    let stamps = opened
+        .into_iter()
+        .map(OpenForStamp::into_stamp)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let inventory = Inventory::open(data_dir, false)?;
+    let stage = inventory.admitted(admission_id)?;
+    for (file, stamp) in files.iter().zip(&stamps) {
+        stage.confirm_stamp(file, stamp)?;
+    }
+    Ok(stamps)
 }
 
 fn require_available_space(dir: &File, reserved_bytes: u64) -> anyhow::Result<()> {
@@ -1048,5 +1122,83 @@ mod tests {
         stamp.ctime = 0;
         stamp.ctime_nsec = 0;
         stamp
+    }
+
+    #[test]
+    fn admitted_stamp_hashes_once_outside_the_inventory_lock() {
+        use std::fs::{self, FileTimes};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        use elastos_common::content_revision::{
+            testing_content_hash_count, testing_content_hash_under_lock_count,
+            testing_reset_content_hash_counts,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        drop(Inventory::open(root.path(), true).unwrap());
+        let id = "ab".repeat(32);
+        let admitted = root.path().join(format!("model-preparation/admitted-{id}"));
+        fs::create_dir(&admitted).unwrap();
+        fs::set_permissions(&admitted, fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = Stage {
+            dir: File::open(&admitted).unwrap(),
+            path: admitted.clone(),
+        };
+        let mut created = stage.create_file("weights.gguf").unwrap();
+        created.write_all(b"GGUFabcd").unwrap();
+        created.sync_all().unwrap();
+        drop(created);
+        let expected = crate::content::ContentObjectFile {
+            path: "weights.gguf".into(),
+            sha256: "unused".into(),
+            size: 8,
+        };
+        testing_reset_content_hash_counts();
+        let before =
+            stamp_admitted_files(root.path(), &id, std::slice::from_ref(&expected)).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].content_hash.is_some());
+        assert_eq!(testing_content_hash_count(), 1);
+        assert_eq!(testing_content_hash_under_lock_count(), 0);
+        let again =
+            stamp_admitted_files(root.path(), &id, std::slice::from_ref(&expected)).unwrap();
+        assert_eq!(before, again);
+        assert_eq!(testing_content_hash_count(), 1);
+        assert_eq!(testing_content_hash_under_lock_count(), 0);
+
+        let weights = admitted.join("weights.gguf");
+        let modified = fs::metadata(&weights).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&weights).unwrap();
+        file.write_all(b"ABCDEFGH").unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let after = stamp_admitted_files(root.path(), &id, &[expected]).unwrap();
+        assert_ne!(
+            before[0].content_hash, after[0].content_hash,
+            "a same-size rewrite must change the admitted stamp"
+        );
+        assert_eq!(testing_content_hash_count(), 2);
+        assert_eq!(testing_content_hash_under_lock_count(), 0);
+    }
+
+    #[test]
+    fn content_hash_does_not_run_while_the_inventory_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let inventory = Inventory::open(root.path(), true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.gguf");
+        std::fs::write(&path, b"GGUFabcd").unwrap();
+        let file = File::open(&path).unwrap();
+        let refused = elastos_common::content_revision::ContentRevision::of_file(&file);
+        assert!(
+            refused.is_err(),
+            "a hash must not run under the inventory lock"
+        );
+        drop(inventory);
+        assert!(elastos_common::content_revision::ContentRevision::of_file(&file).is_ok());
     }
 }

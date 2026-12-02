@@ -3702,13 +3702,12 @@ pub(in crate::api) async fn model_runtime_projection(
                 activation.summary() == offer,
                 "activation binding differs from current readiness"
             );
+            let admission_id = record.admission_id.clone();
+            let files = closure.files.clone();
+            drop(inventory.take());
             Ok(ExpectedModelOffer {
                 offer,
-                files: closure
-                    .files
-                    .iter()
-                    .map(|file| stage.file_stamp(file))
-                    .collect::<anyhow::Result<_>>()?,
+                files: storage::stamp_admitted_files(data_dir, &admission_id, &files)?,
             })
         })()
         .map_err(|error| {

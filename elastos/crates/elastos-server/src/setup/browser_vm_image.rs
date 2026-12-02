@@ -757,7 +757,9 @@ fn verify_payload_paths_with_cancel(
                 && entry["size"].as_u64() == Some(meta.len()),
             "Browser image {name} size or file type is invalid"
         );
-        let digest = hash_reader(&mut fs::File::open(path)?, cancelled)?;
+        let file =
+            fs::File::open(path).with_context(|| format!("Browser image set is missing {name}"))?;
+        let digest = hash_open_file(&file, cancelled)?;
         ensure!(
             hash.len() == 64
                 && hash
@@ -879,6 +881,19 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> anyhow::Result<()> {
         "Browser image preparation cancelled (previous set preserved)"
     );
     Ok(())
+}
+
+fn hash_open_file(file: &fs::File, cancelled: Option<&AtomicBool>) -> anyhow::Result<String> {
+    let digest = elastos_common::content_revision::ContentRevision::body_hash(file, || {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            Err(std::io::Error::other(
+                "Browser image preparation cancelled (previous set preserved)",
+            ))
+        } else {
+            Ok(())
+        }
+    })?;
+    Ok(hex::encode(digest))
 }
 
 fn hash_reader(reader: &mut impl Read, cancelled: Option<&AtomicBool>) -> anyhow::Result<String> {
@@ -2937,6 +2952,62 @@ JSON
             fs::write(path.join(name), bytes).unwrap();
         }
         FILES.map(|name| path.join(name))
+    }
+
+    #[test]
+    fn browser_image_hashes_each_unchanged_file_once() {
+        use elastos_common::content_revision::{
+            testing_content_hash_count, testing_content_hash_under_lock_count,
+            testing_reset_content_hash_counts,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        testing_reset_content_hash_counts();
+        verify_payload_paths(&paths, "darwin-arm64").unwrap();
+        let once = testing_content_hash_count();
+        assert_eq!(
+            once, 4,
+            "the receipt, rootfs, kernel, and initrd are hashed once"
+        );
+        assert_eq!(testing_content_hash_under_lock_count(), 0);
+        let before = image_identities(&paths).unwrap();
+        verify_payload_paths(&paths, "darwin-arm64").unwrap();
+        assert_eq!(
+            testing_content_hash_count(),
+            once,
+            "a warm image check reuses the verified hashes"
+        );
+        let cache = std::sync::Mutex::new(std::collections::VecDeque::new());
+        verify_cached_payload_in(&cache, &paths, "darwin-arm64", "open", || {
+            verify_payload_paths(&paths, "darwin-arm64")
+        })
+        .unwrap();
+        assert_eq!(
+            testing_content_hash_count(),
+            once,
+            "startup verification reuses the hashes"
+        );
+        verify_cached_payload_in(&cache, &paths, "darwin-arm64", "open", || {
+            panic!("a warm Browser open must not hash the image again")
+        })
+        .unwrap();
+        assert_eq!(
+            testing_content_hash_count(),
+            once,
+            "a warm Browser open reuses the verified image"
+        );
+        let rootfs = &paths[1];
+        let mut bytes = fs::read(rootfs).unwrap();
+        bytes[0] ^= 0x01;
+        fs::write(rootfs, &bytes).unwrap();
+        let after = image_identities(&paths).unwrap();
+        let hash = |identity: &elastos_common::browser_vm_seed::FileIdentity| {
+            serde_json::to_value(identity).unwrap()["content_hash"].clone()
+        };
+        assert_ne!(hash(&before[1].1), hash(&after[1].1));
+        assert!(testing_content_hash_count() > once);
+        assert_eq!(testing_content_hash_under_lock_count(), 0);
     }
 
     #[test]
