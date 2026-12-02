@@ -481,7 +481,32 @@ test('seed-upgrade verifies an attested receipt and prints pinned payload hashes
   assert.match(result.stdout, /seed\/elastos' \| sha256sum -c --quiet/);
   assert.match(result.stdout, /seed\/ipfs-provider' \| sha256sum -c --quiet/);
   assert.match(result.stdout, /seed\/source.tar.gz' \| sha256sum -c --quiet/);
+  assert.match(result.stdout, /install -m 755 seed\/elastos \/opt\/elastos\/release-tools\/elastos/);
+  assert.match(result.stdout, /Set RELEASE_SEED_PUBLISH_RUNTIME=\/opt\/elastos\/release-tools\/elastos/);
+  assert.doesNotMatch(result.stdout, /install -m .*seed\/ipfs-provider|install -m .*components\.json|jq --arg c/);
+  assert.doesNotMatch(result.stdout, /install -m 755 seed\/elastos \/opt\/elastos\/elastos(?:\s|$)/);
   run('bash', ['-n'], { input: result.stdout });
+
+  // Execute the emitted mutation steps against an isolated installation. The
+  // producer/receipt assertions above cover the input side of this handoff.
+  const installed = join(f.root, 'installed');
+  const data = join(f.root, 'data/elastos');
+  const staged = join(f.root, 'upgrade-stage');
+  mkdirSync(join(installed, 'release-tools'), { recursive: true });
+  mkdirSync(join(installed, 'release-source.new/scripts'), { recursive: true });
+  mkdirSync(join(data, 'bin'), { recursive: true });
+  mkdirSync(join(staged, 'seed'), { recursive: true });
+  const preserved = [join(installed, 'elastos'), join(data, 'bin/ipfs-provider'), join(data, 'components.json')];
+  for (const file of preserved) writeFileSync(file, `signed installation ${file}`);
+  writeFileSync(join(staged, 'seed/elastos'), 'approved CI publication tool');
+  writeFileSync(join(installed, 'release-source.new/scripts/installed-provider-verify.sh'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  const commands = result.stdout.slice(result.stdout.indexOf('sudo -v; [ -w /opt/elastos ]'))
+    .replaceAll(f.env.RELEASE_SEED_DATA, data)
+    .replaceAll(f.env.RELEASE_SEED_RUNTIME, join(installed, 'elastos'))
+    .replaceAll('/opt/elastos', installed);
+  run('bash', ['-c', 'sudo() { return 0; }; ' + commands], { cwd: staged });
+  for (const file of preserved) assert.equal(readFileSync(file, 'utf8'), `signed installation ${file}`);
+  assert.equal(readFileSync(join(installed, 'release-tools/elastos'), 'utf8'), 'approved CI publication tool');
 });
 
 test('seed-upgrade refuses an unapproved attestation before printing service mutation', t => {
@@ -632,6 +657,13 @@ test('a final version prepares on stable from its tag on main and pins that tag 
   writeFileSync(join(signedDir, 'release-head.json'), JSON.stringify({ signer_did: did }));
   const seed = run('bash', [f.script, 'seed', '1.2.3', signedDir], { env: f.env });
   assert.match(seed.stdout, /publish-release --version 1\.2\.3 --channel stable --signed-publication signed/);
+  assert.ok(seed.stdout.includes(`publish() { ${f.env.RELEASE_SEED_RUNTIME} publish-release`));
+  const upgraded = run('bash', [f.script, 'seed', '1.2.3', signedDir], {
+    env: { ...f.env, RELEASE_SEED_PUBLISH_RUNTIME: '/opt/elastos/release-tools/elastos' },
+  });
+  assert.match(upgraded.stdout, /publish\(\) \{ \/opt\/elastos\/release-tools\/elastos publish-release/);
+  assert.ok(upgraded.stdout.includes(`--ipfs-provider-bin ${f.env.RELEASE_SEED_DATA}/bin/ipfs-provider`));
+  run('bash', ['-n'], { input: upgraded.stdout });
 });
 
 for (const [label, changes, selected] of [
@@ -1047,4 +1079,36 @@ test('the printed seed download and signing commands keep the GitHub token out o
   const signerEnv = readFileSync(envLog, 'utf8');
   assert.match(signerEnv, new RegExp(`^GH_TOKEN=${token}$`, 'm'));
   assert.equal(signerEnv.includes('FIXTURE_CALLER_SECRET'), false, signerEnv);
+});
+
+test('the raw IPFS import helper accepts key-free preparation only', t => {
+  const root = mkdtempSync(join(tmpdir(), 'preparation-start-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const provider = join(root, 'provider');
+  const marker = join(root, 'started');
+  writeFileSync(provider, `#!/bin/bash
+cat >/dev/null
+touch "$START_MARKER"
+printf '%s\\n' '{"status":"ok","data":{"cid":"prepared-cid"}}'
+`, { mode: 0o755 });
+  const artifact = join(root, 'public-artifact');
+  writeFileSync(artifact, 'public bytes');
+  for (const [output, key, accepted] of [['', '', false], ['unsigned', 'key.pem', false], ['unsigned', '', true]]) {
+    rmSync(marker, { force: true });
+    const result = spawnSync('bash', ['-c', 'source "$1"; ipfs_add "$2"', 'fixture', join(source, 'publish-release.sh'), artifact], {
+      encoding: 'utf8', env: { ...process.env, IPFS_PROVIDER_BIN: provider, START_MARKER: marker, PREPARE_OUTPUT: output, KEY_PATH: key },
+    });
+    assert.equal(result.status === 0, accepted, result.stderr);
+    assert.equal(existsSync(marker), accepted);
+    if (accepted) assert.equal(result.stdout.trim(), 'prepared-cid');
+  }
+});
+
+test('the publication tool has a separate path from the signed service Runtime', t => {
+  const f = fixture(t, { ciOnly: true, seedFixture: true });
+  f.env.RELEASE_SEED_RUNTIME = '/opt/elastos/release-tools/elastos';
+  const result = f.seedUpgrade();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /separate path from the signed service Runtime/);
+  assert.doesNotMatch(result.stdout, /systemctl|install -m 755/);
 });
