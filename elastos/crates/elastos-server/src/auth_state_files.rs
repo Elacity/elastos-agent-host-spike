@@ -8,10 +8,14 @@ use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
+#[cfg(unix)]
+use std::io::Read;
 use std::io::{ErrorKind, Write};
 
 use anyhow::{anyhow, Context};
 use serde::Serialize;
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -274,6 +278,10 @@ pub(crate) struct RegularFileIdentity {
     pub(crate) ctime_secs: i64,
     pub(crate) ctime_nanos: i64,
     pub(crate) len: u64,
+    /// Sha256 of an audit activation record. Other files leave this zero.
+    /// A same-length rewrite can keep the inode and the timestamps, so the
+    /// activation cache has to bind the bytes as well.
+    pub(crate) content_hash: [u8; 32],
 }
 
 #[cfg(unix)]
@@ -295,6 +303,7 @@ pub(crate) fn regular_file_identity_from_metadata(
             ctime_secs: metadata.ctime(),
             ctime_nanos: metadata.ctime_nsec(),
             len: metadata.len(),
+            content_hash: [0; 32],
         })
     }
 }
@@ -311,6 +320,17 @@ pub(crate) fn observe_optional_regular_file_identity(
     path: &Path,
     label: &str,
 ) -> anyhow::Result<Option<RegularFileIdentity>> {
+    #[cfg(unix)]
+    if activation_record_file(path) {
+        return observe_activation_record_identity(path, label);
+    }
+    observe_regular_file_metadata(path, label)
+}
+
+fn observe_regular_file_metadata(
+    path: &Path,
+    label: &str,
+) -> anyhow::Result<Option<RegularFileIdentity>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -320,6 +340,101 @@ pub(crate) fn observe_optional_regular_file_identity(
         }
     };
     Ok(Some(regular_file_identity_from_metadata(&metadata, label)?))
+}
+
+#[cfg(unix)]
+fn activation_record_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == "audit-chain-required.json")
+}
+
+#[cfg(unix)]
+fn same_file_metadata(left: &RegularFileIdentity, right: &RegularFileIdentity) -> bool {
+    left.dev == right.dev
+        && left.ino == right.ino
+        && left.mtime_secs == right.mtime_secs
+        && left.mtime_nanos == right.mtime_nanos
+        && left.ctime_secs == right.ctime_secs
+        && left.ctime_nanos == right.ctime_nanos
+        && left.len == right.len
+}
+
+/// The activation file changed between the stat and the read.
+#[cfg(unix)]
+#[derive(Debug)]
+struct ActivationReadRace;
+
+#[cfg(unix)]
+impl std::fmt::Display for ActivationReadRace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("audit chain activation record changed while it was read")
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for ActivationReadRace {}
+
+/// Identity of `audit-chain-required.json`, including its bytes. Metadata alone
+/// misses a same-length rewrite that lands in the same timestamp, and the
+/// verified auth cache would then leave the old checkpoint in place.
+#[cfg(unix)]
+fn observe_activation_record_identity(
+    path: &Path,
+    label: &str,
+) -> anyhow::Result<Option<RegularFileIdentity>> {
+    for _ in 0..4 {
+        let Some(mut identity) = observe_regular_file_metadata(path, label)? else {
+            return Ok(None);
+        };
+        match activation_record_content_hash(path, label, &identity) {
+            Ok(content_hash) => {
+                identity.content_hash = content_hash;
+                return Ok(Some(identity));
+            }
+            Err(error) if error.is::<ActivationReadRace>() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ActivationReadRace.into())
+}
+
+#[cfg(unix)]
+fn activation_record_content_hash(
+    path: &Path,
+    label: &str,
+    expected: &RegularFileIdentity,
+) -> anyhow::Result<[u8; 32]> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ActivationReadRace.into()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {label} {path:?}"));
+        }
+    };
+    let opened = regular_file_identity_from_metadata(&file.metadata()?, label)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {label} {path:?}"))?;
+    let after = regular_file_identity_from_metadata(&file.metadata()?, label)?;
+    let current = observe_regular_file_metadata(path, label)?;
+    if !same_file_metadata(&opened, expected)
+        || !same_file_metadata(&opened, &after)
+        || current.is_none_or(|identity| !same_file_metadata(&identity, &after))
+    {
+        return Err(ActivationReadRace.into());
+    }
+    Ok(Sha256::digest(&bytes).into())
+}
+
+#[cfg(unix)]
+fn remember_activation_bytes(held: &mut RegularFileIdentity, path: &Path, bytes: &[u8]) {
+    if activation_record_file(path) {
+        held.content_hash = Sha256::digest(bytes).into();
+    }
 }
 
 #[rustfmt::skip]
@@ -396,7 +511,13 @@ pub(crate) fn write_secret_bytes_atomic(
         sync_parent_directory(path)?;
         #[cfg(test)]
         run_auth_state_write_hook(path)?;
-        let held = regular_file_identity_from_metadata(&file.metadata()?, "secret state")?;
+        let mut held = regular_file_identity_from_metadata(&file.metadata()?, "secret state")?;
+        #[cfg(unix)]
+        remember_activation_bytes(&mut held, path, bytes);
+        #[cfg(not(unix))]
+        {
+            let _ = (&mut held, path, bytes);
+        }
         Ok(
             (observe_optional_regular_file_identity(path, "secret state")? == Some(held))
                 .then_some(held),
@@ -603,6 +724,34 @@ mod tests {
         assert_eq!(mode(&path), 0o700);
         super::restrict_nofollow_mode(&path, 0o700).unwrap();
         assert_eq!(mode(&path), 0o700);
+    }
+
+    #[test]
+    fn activation_record_identity_distinguishes_same_length_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit-chain-required.json");
+        let first = vec![b'a'; 64];
+        let second = vec![b'b'; 64];
+        fs::write(&path, &first).unwrap();
+        let old =
+            super::observe_optional_regular_file_identity(&path, "audit chain activation record")
+                .unwrap()
+                .unwrap();
+        fs::write(&path, &second).unwrap();
+        let mut live =
+            super::observe_optional_regular_file_identity(&path, "audit chain activation record")
+                .unwrap()
+                .unwrap();
+        assert_ne!(old.content_hash, live.content_hash);
+        assert_ne!(old.content_hash, [0; 32]);
+        live.dev = old.dev;
+        live.ino = old.ino;
+        live.mtime_secs = old.mtime_secs;
+        live.mtime_nanos = old.mtime_nanos;
+        live.ctime_secs = old.ctime_secs;
+        live.ctime_nanos = old.ctime_nanos;
+        live.len = old.len;
+        assert_ne!(old, live);
     }
 
     #[test]

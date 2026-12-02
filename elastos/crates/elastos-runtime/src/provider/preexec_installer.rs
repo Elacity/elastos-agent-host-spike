@@ -309,7 +309,7 @@ pub(super) fn prepare_path_allow(
 mod tests {
     use super::super::super::{path_allow, root_pin};
     use super::*;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -369,13 +369,16 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            if unsafe { install(&prepared, report.as_raw_fd(), -1) }.is_err() {
+            let report = report.into_raw_fd();
+            let marker = marker.into_raw_fd();
+            let upper_marker = upper_marker.into_raw_fd();
+            if unsafe { install(&prepared, report, -1) }.is_err() {
                 unsafe { libc::_exit(80) };
             }
-            let kept_open = unsafe { libc::close(report.as_raw_fd()) } == 0;
-            let fd_closed = unsafe { libc::close(marker.as_raw_fd()) } == -1
+            let kept_open = unsafe { libc::close(report) } == 0;
+            let fd_closed = unsafe { libc::close(marker) } == -1
                 && unsafe { *libc::__errno_location() } == libc::EBADF;
-            let upper_fd_closed = unsafe { libc::close(upper_marker.as_raw_fd()) } == -1
+            let upper_fd_closed = unsafe { libc::close(upper_marker) } == -1
                 && unsafe { *libc::__errno_location() } == libc::EBADF;
             let allowed = unsafe {
                 libc::syscall(
@@ -1168,10 +1171,11 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            let code = match unsafe { install(&prepared, report.as_raw_fd(), -1) } {
+            let report = report.into_raw_fd();
+            let code = match unsafe { install(&prepared, report, -1) } {
                 Err(_) => 80,
                 Ok(()) => {
-                    let report_open = unsafe { libc::close(report.as_raw_fd()) } == 0;
+                    let report_open = unsafe { libc::close(report) } == 0;
                     // The filter admits openat and answers any other open with
                     // EACCES, the same errno Landlock uses for a missing rule.
                     let allowed =
