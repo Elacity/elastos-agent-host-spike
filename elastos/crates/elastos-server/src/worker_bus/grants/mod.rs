@@ -2,6 +2,7 @@
 
 mod complete;
 mod pause;
+mod query;
 mod revoke;
 
 use std::collections::{HashMap, HashSet};
