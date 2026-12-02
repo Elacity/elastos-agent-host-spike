@@ -671,7 +671,8 @@ async fn the_release_check_refuses_an_installed_capsule_with_no_kept_archive() {
 }
 
 /// A kept archive whose digest is not the signed one is refused by the launch
-/// and by the release check, as before. So is a folder in the archive's place.
+/// and by the release check, as before. A folder in the archive's place is
+/// refused by both, without the installation writer.
 #[tokio::test]
 async fn a_kept_archive_with_the_wrong_digest_is_still_refused() {
     let (home, admission, _) = installed_root_and_dep().await;
@@ -703,6 +704,86 @@ async fn a_kept_archive_with_the_wrong_digest_is_still_refused() {
     fs::remove_file(&archive).unwrap();
     fs::create_dir(&archive).unwrap();
     verify_installed_release_capsule(&home.data, "dep", &dep).unwrap_err();
+    let payload = fs::read(dep.join("payload.bin")).unwrap();
+    let _held = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    let error = ensure_capsule_component_for_home_launch(&home.data, "dep")
+        .await
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("capsule 'dep' closure cannot be verified"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("another writer owns the installation lock"),
+        "{text}"
+    );
+    assert_eq!(fs::read(dep.join("payload.bin")).unwrap(), payload);
+}
+
+/// A folder, a dangling link, or a special file at the kept archive path is
+/// present. Launch refuses it without taking the installation writer and
+/// without replacing the installed capsule.
+#[tokio::test]
+async fn an_installed_launch_refuses_a_non_file_at_the_archive_path() {
+    for kind in ["directory", "symlink", "fifo"] {
+        let (home, admission, _) = installed_root_and_dep().await;
+        let row = admission
+            .pins
+            .as_ref()
+            .unwrap()
+            .resolve("dep", false)
+            .unwrap();
+        let archive = crate::release_closure::archive_path(&home.data, &row).unwrap();
+        let dep = home.data.join("capsules/dep");
+        let payload = fs::read(dep.join("payload.bin")).unwrap();
+        fs::remove_file(&archive).unwrap();
+        match kind {
+            "directory" => fs::create_dir(&archive).unwrap(),
+            "symlink" => std::os::unix::fs::symlink("missing-kept-archive", &archive).unwrap(),
+            "fifo" => {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&archive)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{kind}");
+            }
+            _ => unreachable!("{kind}"),
+        }
+        let _held = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+        for name in ["dep", "root"] {
+            let launched = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                ensure_capsule_component_for_home_launch(&home.data, name),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{kind} {name}: launch blocked on the archive"));
+            let error = launched.expect_err(&format!(
+                "{kind} {name}: launch rewrote the installed capsule"
+            ));
+            let text = format!("{error:#}");
+            assert!(
+                !text.contains("another writer owns the installation lock"),
+                "{kind} {name}: {text}"
+            );
+            assert!(!text.contains("Carrier fetch"), "{kind} {name}: {text}");
+            if name == "dep" {
+                assert!(
+                    text.contains("capsule 'dep' closure cannot be verified"),
+                    "{kind}: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            fs::read(dep.join("payload.bin")).unwrap(),
+            payload,
+            "{kind}"
+        );
+        assert!(
+            fs::symlink_metadata(&archive).is_ok_and(|meta| !meta.file_type().is_file()),
+            "{kind}: archive path was replaced"
+        );
+    }
 }
 
 /// Repair with Carrier available keeps the archives that Home never had, and

@@ -462,6 +462,7 @@ async fn run_with_data_dir(
         browser_vm_image::component_info(&manifest, &platform)?;
     }
     // Every selected destination is checked before setup's first write.
+    // Capsule metadata is a second destination of the same component.
     for name in &components {
         let component = &manifest.external[name];
         if let Some(path) =
@@ -469,6 +470,7 @@ async fn run_with_data_dir(
         {
             refuse_unsafe_install_path(name, path)?;
         }
+        capsule_metadata_target(name, component, &platform)?;
     }
 
     if components.is_empty() {
@@ -1763,14 +1765,11 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     validate_capsule_component_install_path(name, install_path)?;
 
     // Launch reads the complete signed closure, including on upgraded Homes.
-    // Repair first restores absent archives through checked release admission.
+    // An installed capsule is judged in place. A missing archive, a folder, a
+    // link, or a special file is a failed closure, not a fresh install.
     let install_state =
         component_install_state_for_name(&manifest, data_dir, name, component, Some(platform_info));
-    let archive = match install_state {
-        InstallState::Installed => kept_release_archive(data_dir, name)?,
-        _ => KeptArchive::Write,
-    };
-    if archive != KeptArchive::Write {
+    if matches!(install_state, InstallState::Installed) {
         verify_installed_launch_closure(data_dir, name).await?;
         if name == "browser" {
             browser_config::ensure_host_components(
@@ -5777,45 +5776,6 @@ fn component_space_fits(
     Ok(elastos_common::require_free_space(dest.1, unpacked)?)
 }
 
-/// What a launch of an installed capsule does with its release archive.
-#[derive(PartialEq)]
-enum KeptArchive {
-    /// The archive is a file, or no release row names one: judge the closure.
-    Judge,
-    /// An upgraded Home or interrupted install needs checked archive repair.
-    Absent,
-    /// Something else is at its path: the writer installs the capsule.
-    Write,
-}
-
-fn kept_release_archive(data: &Path, name: &str) -> anyhow::Result<KeptArchive> {
-    #[cfg(unix)]
-    let row = installed_release_pins(data)?.and_then(|pins| pins.resolve(name, false).ok());
-    #[cfg(not(unix))]
-    let row = {
-        let _ = name;
-        None::<crate::capsule_record::AdmittedRow>
-    };
-    Ok(match row {
-        Some(row) if release_archive_absent(data, &row) => KeptArchive::Absent,
-        Some(row)
-            if crate::release_closure::archive_path(data, &row)
-                .is_ok_and(|path| !path.is_file()) =>
-        {
-            KeptArchive::Write
-        }
-        _ => KeptArchive::Judge,
-    })
-}
-
-/// Whether nothing at all is at `row`'s archive path. A link, a folder or a
-/// wrong file there is present, and is judged as now.
-fn release_archive_absent(data: &Path, row: &crate::capsule_record::AdmittedRow) -> bool {
-    crate::release_closure::archive_path(data, row).is_ok_and(|path| {
-        fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
 fn release_archive_missing(
     admission: &crate::capsule_record::Admission,
     data: &Path,
@@ -7562,7 +7522,7 @@ pub(crate) mod tests {
         .unwrap();
         let original = std::env::var_os(COMPONENTS_MANIFEST_ENV);
         std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
-        let before = tree_snapshot(&data_dir.join("capsules"));
+        let before = tree_snapshot(&data_dir);
         let result = run_with_data_dir(
             data_dir.clone(),
             Some("folder".to_string()),
@@ -7582,7 +7542,15 @@ pub(crate) mod tests {
             format!("{error:#}").contains("capsules install path capsules is refused"),
             "{error:#}"
         );
-        assert_eq!(tree_snapshot(&data_dir.join("capsules")), before);
+        let mut after = tree_snapshot(&data_dir);
+        // The installation writer creates its lock before the destination
+        // check. That lock is the only new path a refusal may leave.
+        after.retain(|entry| !entry.starts_with(".elastos.install.lock:"));
+        assert_eq!(
+            after, before,
+            "setup wrote before refusing the capsule metadata path"
+        );
+        assert!(!data_dir.join("bin/capsules").exists());
     }
 
     #[tokio::test]

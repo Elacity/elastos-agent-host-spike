@@ -116,14 +116,19 @@ impl<'a> Session<'a> {
             .info()
             .size
             .ok_or_else(|| anyhow::anyhow!("release archive has no declared size"))?;
-        let bytes = match std::fs::File::open(archive_path(self.data, row)?).and_then(|file| {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        }) {
+        let path = archive_path(self.data, row)?;
+        // A folder, link, or special file is present. It is not a missing
+        // archive, and opening it must not follow a link or block.
+        match archive_node(&path)? {
+            ArchiveNode::Other => anyhow::bail!("release archive is not a regular file"),
+            ArchiveNode::Absent | ArchiveNode::File => {}
+        }
+        let bytes = match read_regular_archive(&path, size) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !matches!(archive_node(&path)?, ArchiveNode::Absent) {
+                    anyhow::bail!("release archive is not a regular file");
+                }
                 let fetch = self.fetch.ok_or(error)?;
                 fetch(
                     row.info()
@@ -157,6 +162,48 @@ impl<'a> Session<'a> {
         );
         Ok(())
     }
+}
+
+/// What `symlink_metadata` reports at an archive path. A link is `Other`:
+/// metadata succeeds and the node itself is not a regular file.
+enum ArchiveNode {
+    Absent,
+    File,
+    Other,
+}
+
+fn archive_node(path: &Path) -> std::io::Result<ArchiveNode> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(ArchiveNode::File),
+        Ok(_) => Ok(ArchiveNode::Other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ArchiveNode::Absent),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_archive_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+fn read_regular_archive(path: &Path, size: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = open_archive_file(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "release archive is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(size.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub(crate) fn archive_path(data: &Path, row: &AdmittedRow) -> anyhow::Result<PathBuf> {
