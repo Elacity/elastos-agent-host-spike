@@ -44,6 +44,7 @@ fn apply_pre_fork_storage_swap(_storage_root: &Path) {}
 const RECORD_LEN: usize = 12;
 const EXEC_TAG: u32 = 7;
 const DUP2_TAG: u32 = 8;
+const GROUP_TAG: u32 = 10;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -359,6 +360,7 @@ fn launch(
         }
     };
     let stderr_fd = stderr_null.as_raw_fd();
+    let armed_grandchild = armed_grandchild_bytes();
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let error = std::io::Error::last_os_error();
@@ -371,6 +373,15 @@ fn launch(
         )));
     }
     if pid == 0 {
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            let errno = unsafe { *libc::__errno_location() };
+            unsafe {
+                libc::close(pipe[0]);
+            }
+            write_record_and_exit(pipe[1], &error_record(GROUP_TAG, errno));
+        }
+        spawn_armed_grandchild(&armed_grandchild);
+
         unsafe {
             libc::close(pipe[0]);
         }
@@ -411,6 +422,7 @@ fn launch(
         let errno = unsafe { *libc::__errno_location() };
         write_record_and_exit(pipe[1], &error_record(EXEC_TAG, errno));
     }
+    let _ = unsafe { libc::setpgid(pid, pid) };
     drop(stderr_null);
     unsafe {
         libc::close(pipe[1]);
@@ -513,6 +525,8 @@ fn launch(
             reason: decode(&[], Some(prepared)),
         });
     }
+    // A failed pre-exec launch owns only the leader here. Tests that arm a
+    // pre-exec grandchild retain its cleanup guard after this leader is reaped.
     let reason = match read_failure {
         Some(ref error) => {
             format!("seccomp install report refused: the child report could not be read: {error}")
@@ -530,6 +544,125 @@ fn launch(
     }
     Err(LaunchError::ChildFailed { pid, reason })
 }
+
+#[cfg(test)]
+thread_local! {
+    static ARMED_GRANDCHILD: std::cell::Cell<[u8; 1024]> = const { std::cell::Cell::new([0; 1024]) };
+    static FAIL_AFTER_GRANDCHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// The next armed `launch` on this thread fails after its grandchild forks:
+/// the provider child exits before exec, so the grandchild is orphaned.
+#[cfg(test)]
+pub(super) fn arm_failure_after_grandchild(fail: bool) {
+    FAIL_AFTER_GRANDCHILD.with(|cell| cell.set(fail));
+}
+
+/// The next `launch` on this thread forks a looping grandchild after
+/// `setpgid` and writes its pid to `path`. `None` clears that arm.
+#[cfg(test)]
+pub(super) fn arm_looping_grandchild(path: Option<&Path>) {
+    let mut bytes = [0u8; 1024];
+    if let Some(path) = path {
+        let raw = path.as_os_str().as_bytes();
+        if raw.len() + 1 < bytes.len() {
+            bytes[..raw.len()].copy_from_slice(raw);
+        }
+    }
+    ARMED_GRANDCHILD.with(|cell| cell.set(bytes));
+}
+
+#[cfg(test)]
+fn armed_grandchild_bytes() -> [u8; 1024] {
+    ARMED_GRANDCHILD.with(|cell| cell.get())
+}
+
+#[cfg(not(test))]
+fn armed_grandchild_bytes() -> [u8; 1024] {
+    [0; 1024]
+}
+
+/// Fork a grandchild that loops, after the provider child has entered its
+/// group and before seccomp. Only the armed test thread has a path. The
+/// grandchild closes the report pipe so launch can see exec finish.
+#[cfg(test)]
+fn spawn_armed_grandchild(path: &[u8; 1024]) {
+    if path[0] == 0 {
+        return;
+    }
+    let child = unsafe { libc::fork() };
+    if child != 0 {
+        // A const thread-local has no lazy setup, so the forked child reads it.
+        if child > 0 && FAIL_AFTER_GRANDCHILD.with(|cell| cell.get()) {
+            unsafe { libc::_exit(127) };
+        }
+        return;
+    }
+    // The report pipe is CLOEXEC in the provider child. This grandchild must
+    // drop its copy or `launch` waits for that pipe forever.
+    let mut max_fd: i32 = 1024;
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } == 0 {
+        let current = unsafe { limit.assume_init() }.rlim_cur;
+        if let Ok(value) = i32::try_from(current) {
+            if value > max_fd {
+                max_fd = value.min(65536);
+            }
+        } else {
+            max_fd = 65536;
+        }
+    }
+    let mut fd = 0;
+    while fd < max_fd {
+        unsafe {
+            libc::close(fd);
+        }
+        fd += 1;
+    }
+    let file = unsafe {
+        libc::syscall(
+            libc::SYS_openat,
+            libc::AT_FDCWD,
+            path.as_ptr().cast::<libc::c_char>(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if file >= 0 {
+        if let Ok(descriptor) = i32::try_from(file) {
+            write_pid_line(descriptor, unsafe { libc::getpid() });
+            unsafe {
+                libc::close(descriptor);
+            }
+        }
+    }
+    loop {
+        unsafe {
+            libc::pause();
+        }
+    }
+}
+
+#[cfg(test)]
+fn write_pid_line(file: i32, mut pid: libc::pid_t) {
+    let mut digits = [0u8; 16];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        let digit = u8::try_from(pid % 10).unwrap_or(0);
+        digits[start] = b'0' + digit;
+        pid /= 10;
+        if pid <= 0 {
+            break;
+        }
+    }
+    unsafe {
+        libc::write(file, digits[start..].as_ptr().cast(), digits.len() - start);
+        libc::write(file, b"\n".as_ptr().cast(), 1);
+    }
+}
+
+#[cfg(not(test))]
+fn spawn_armed_grandchild(_path: &[u8; 1024]) {}
 
 #[cfg(test)]
 fn child_test_hook(hook: TestHook, writer: i32) {
@@ -602,6 +735,11 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     if tag == DUP2_TAG {
         return format!("provider start is refused: dup2 failed with errno {errno}");
     }
+    if tag == GROUP_TAG {
+        return format!(
+            "provider start is refused: the process group could not be set: errno {errno}"
+        );
+    }
     if tag == 3 {
         if let Some((name, path)) =
             prepared.and_then(|prepared| prepared.added_rule(index as usize))
@@ -653,6 +791,17 @@ mod tests {
             storage_dev: meta.dev(),
             storage_ino: meta.ino(),
         }
+    }
+
+    #[test]
+    fn group_setup_failure_names_the_failed_step() {
+        assert_eq!(
+            decode(&error_record(GROUP_TAG, libc::EPERM), None),
+            format!(
+                "provider start is refused: the process group could not be set: errno {}",
+                libc::EPERM
+            )
+        );
     }
 
     #[test]
