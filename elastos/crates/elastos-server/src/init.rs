@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+const BUS_V2_WIT: &str = include_str!("../../../wit-bus-v2/elastos-bus-v2.wit");
+
 const BUS_WIT: &str = include_str!("../../../wit/elastos-bus-v1.wit");
 
 fn validate_capsule_name(name: &str) -> anyhow::Result<()> {
@@ -77,40 +79,126 @@ fn content_manifest(name: &str) -> serde_json::Value {
 
 /// Scaffold a WASM Component that uses the ElastOS Bus.
 pub fn init_capsule(name: &str) -> anyhow::Result<()> {
+    init_component_capsule(name, false)
+}
+
+/// Scaffold a draft Bus v2 Component.
+pub fn init_bus2_capsule(name: &str) -> anyhow::Result<()> {
+    init_component_capsule(name, true)
+}
+
+fn init_component_capsule(name: &str, bus2: bool) -> anyhow::Result<()> {
+    init_component_capsule_in(Path::new("."), name, bus2)
+}
+
+fn init_component_capsule_in(parent: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
     validate_capsule_name(name)?;
-    let dir = PathBuf::from(name);
+    let dir = parent.join(name);
     if dir.exists() {
         anyhow::bail!("Directory '{}' already exists", name);
     }
 
-    write_component_capsule(&dir, name)?;
+    write_component_capsule(&dir, name, bus2)?;
 
     let core_artifact = name.replace('-', "_");
+    if bus2 {
+        println!("Bus v2 is a draft; a hash change needs a rebuild and reinstall");
+        let sysroot = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok());
+        let rustup_present = std::process::Command::new("rustup")
+            .arg("--version")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if let Some(line) = wasm_target_hint(sysroot.as_deref(), rustup_present) {
+            println!("{line}");
+        }
+        println!("The first Cargo build fetches crates unless they are cached locally.");
+    }
     println!("Created capsule '{}'", name);
     println!();
     println!("  cd {}", name);
-    println!("  cargo build --release --target wasm32-unknown-unknown");
-    println!(
-        "  cargo run --quiet --manifest-path ../elastos/tools/componentize/Cargo.toml -- target/wasm32-unknown-unknown/release/{}.wasm {}.component.wasm",
-        core_artifact, name
-    );
-    println!("  elastos run .");
+    if bus2 {
+        println!("  # Set ELASTOS_SOURCE to your Runtime source checkout.");
+        println!("  cargo generate-lockfile");
+        println!("  \"$ELASTOS_SOURCE/scripts/build-component-capsule.sh\" .");
+        println!(
+            "The builder compiles with --locked --lib --target wasm32-unknown-unknown --release,"
+        );
+        println!("then runs this componentize step inside the script (shown for reference):");
+        println!(
+            "  # cargo run --quiet --locked --manifest-path \"$ELASTOS_SOURCE/elastos/tools/componentize/Cargo.toml\" -- \"$CORE_WASM\" {}.component.wasm {}",
+            name, elastos_common::ELASTOS_BUS_V2_CONTRACT
+        );
+        println!("{}", bus2_launch_instructions());
+    } else {
+        println!("  cargo build --release --target wasm32-unknown-unknown");
+        println!(
+            "  cargo run --quiet --manifest-path ../elastos/tools/componentize/Cargo.toml -- target/wasm32-unknown-unknown/release/{}.wasm {}.component.wasm",
+            core_artifact, name
+        );
+        println!("  elastos run .");
+    }
     println!();
 
     Ok(())
 }
 
-fn write_component_capsule(dir: &Path, name: &str) -> anyhow::Result<()> {
+fn bus2_launch_instructions() -> String {
+    let body = serde_json::json!({ "path": "<installed-capsule-dir>" });
+    format!(
+        "Sign and install the capsule in your Home, then start the resident through the Runtime API.\n\
+         Set RUNTIME_API_URL to the Runtime API URL and SHELL_BEARER_TOKEN to the shell's Bearer token.\n\
+         Replace <installed-capsule-dir> with the installed capsule directory.\n\
+         If Home issued a launch grant, add its token as the optional launch_grant JSON field.\n\
+           curl --fail-with-body -X POST \"$RUNTIME_API_URL/api/capsules\" \\\n\
+             -H \"Authorization: Bearer $SHELL_BEARER_TOKEN\" \\\n\
+             -H 'Content-Type: application/json' \\\n\
+             --data-raw '{body}'"
+    )
+}
+
+fn wasm_target_hint(sysroot: Option<&str>, rustup_present: bool) -> Option<&'static str> {
+    let present = sysroot
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .map(Path::new)
+        .is_some_and(|root| root.join("lib/rustlib/wasm32-unknown-unknown").is_dir());
+    (rustup_present && !present).then_some("rustup target add wasm32-unknown-unknown")
+}
+
+fn write_component_capsule(dir: &Path, name: &str, bus2: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir.join("src"))?;
     std::fs::create_dir_all(dir.join("wit"))?;
 
-    let capsule_json = component_manifest(name);
+    let mut capsule_json = component_manifest(name);
+    if bus2 {
+        capsule_json["bus_contract"] = elastos_common::ELASTOS_BUS_V2_CONTRACT.into();
+        capsule_json["wit_world_sha256"] = elastos_common::elastos_bus_v2_wit_sha256().into();
+    }
     std::fs::write(
         dir.join("capsule.json"),
         serde_json::to_string_pretty(&capsule_json)? + "\n",
     )?;
-    std::fs::write(dir.join("wit/elastos-bus-v1.wit"), BUS_WIT)?;
+    let (wit_file, wit) = if bus2 {
+        ("wit/elastos-bus-v2.wit", BUS_V2_WIT)
+    } else {
+        ("wit/elastos-bus-v1.wit", BUS_WIT)
+    };
+    std::fs::write(dir.join(wit_file), wit)?;
 
+    let bindings = if bus2 {
+        r#"{ version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }"#
+    } else {
+        r#""0.57.1""#
+    };
     let cargo_toml = format!(
         r#"[package]
 name = "{name}"
@@ -123,7 +211,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = "0.57.1"
+wit-bindgen = {bindings}
 
 [profile.release]
 opt-level = "s"
@@ -149,6 +237,37 @@ impl exports::elastos::bus::lifecycle::Guest for Capsule {
 
 export!(Capsule);
 "#;
+    let lib_rs = if bus2 {
+        r##"wit_bindgen::generate!({
+    path: "wit",
+    world: "$BUS_V2_WORLD",
+});
+
+use elastos::bus::types::{BusError, Event};
+
+struct Capsule;
+
+impl exports::elastos::bus::lifecycle::Guest for Capsule {
+    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
+        elastos::bus::ui::present(
+            "application/vnd.elastos.ui+json;v=0".to_string(),
+            br#"{"frame":[{"text":"Hello from Bus v2"}]}"#.to_vec(),
+        ).await?;
+        while let Some(event) = events.next().await {
+            if matches!(event, Event::StopRequested | Event::GrantRevoked(_)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+export!(Capsule);
+"##
+        .replace("$BUS_V2_WORLD", elastos_common::ELASTOS_BUS_V2_WORLD)
+    } else {
+        lib_rs.to_string()
+    };
     std::fs::write(dir.join("src/lib.rs"), lib_rs)?;
 
     Ok(())
@@ -192,6 +311,9 @@ pub fn init_content_capsule(name: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Use the bounded entry point for fixtures, as the other bundle tests do.
+    // The production walk census counts the server's walks separately.
+    use elastos_bundle_identity::checked_bundle_within as walk;
     use elastos_common::CapsuleManifest;
 
     #[test]
@@ -213,7 +335,7 @@ mod tests {
     fn generated_component_project_is_self_contained() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("sample-app");
-        write_component_capsule(&dir, "sample-app").unwrap();
+        write_component_capsule(&dir, "sample-app", false).unwrap();
 
         assert!(dir.join("src/lib.rs").is_file());
         assert!(dir.join("wit/elastos-bus-v1.wit").is_file());
@@ -226,6 +348,280 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("capsule.json")).unwrap())
                 .unwrap();
         manifest.validate().unwrap();
+    }
+
+    #[test]
+    fn bus2_scaffold_embeds_exact_wit_and_admission_pin() {
+        use sha2::{Digest, Sha256};
+        let temp = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "hello", true).unwrap();
+        let wit = std::fs::read(temp.path().join("wit/elastos-bus-v2.wit")).unwrap();
+        assert_eq!(
+            wit,
+            include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit")
+        );
+        assert!(!temp.path().join("wit/elastos-bus-v1.wit").exists());
+        let mut manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(temp.path().join("capsule.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest.bus_contract.as_deref(),
+            Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        );
+        assert_eq!(
+            manifest.wit_world_sha256,
+            Some(elastos_common::elastos_bus_v2_wit_sha256())
+        );
+        assert_eq!(
+            manifest.wit_world_sha256,
+            Some(format!("{:x}", Sha256::digest(&wit)))
+        );
+        manifest.validate().unwrap();
+        // Only manifest admission is exercised here; this fixture has no signing key.
+        std::fs::write(
+            temp.path().join("hello.component.wasm"),
+            b"\0asm\x0d\0\x01\0",
+        )
+        .unwrap();
+        let bundle = walk(temp.path(), crate::bundle_admission::BUNDLE_WALK_BUDGET).unwrap();
+        crate::bundle_admission::admit_bundle_manifest(&bundle).unwrap();
+        // Admission validates the same manifest before accepting the contract name.
+        let mut changed = wit;
+        changed[0] ^= 1;
+        manifest.wit_world_sha256 = Some(format!("{:x}", Sha256::digest(changed)));
+        let refusal = manifest.validate().unwrap_err();
+        assert!(refusal.contains("wit_world_sha256"), "{refusal}");
+        assert!(
+            refusal.contains(&elastos_common::elastos_bus_v2_wit_sha256()),
+            "{refusal}"
+        );
+        assert!(refusal.contains("product-capsule-v2"), "{refusal}");
+    }
+
+    #[test]
+    fn v1_scaffold_keeps_its_original_guest_and_cargo_bytes() {
+        use sha2::{Digest, Sha256};
+        let temp = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "sample-app", false).unwrap();
+        for (path, expected) in [
+            (
+                "Cargo.toml",
+                "86a9f1749e10d604969f02bb37a8ca2a272920e32df8c31f5ff79d6ceb55a166",
+            ),
+            (
+                "src/lib.rs",
+                "0f857ff9607883bda2bb453f066d2ef42ec8325872ac21652b5c6d088cb6f037",
+            ),
+        ] {
+            assert_eq!(
+                format!(
+                    "{:x}",
+                    Sha256::digest(std::fs::read(temp.path().join(path)).unwrap())
+                ),
+                expected,
+                "{path}"
+            );
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(temp.path().join("capsule.json")).unwrap())
+                .unwrap();
+        assert_eq!(value, component_manifest("sample-app"));
+        assert!(!temp.path().join("wit/elastos-bus-v2.wit").exists());
+    }
+
+    #[test]
+    fn printed_bus2_launch_body_matches_runtime_request() {
+        let instructions = bus2_launch_instructions();
+        assert!(instructions.contains("$RUNTIME_API_URL/api/capsules"));
+        assert!(instructions.contains("Authorization: Bearer $SHELL_BEARER_TOKEN"));
+        assert!(instructions.contains("optional launch_grant JSON field"));
+        let body = instructions
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("--data-raw '"))
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap();
+        assert_eq!(body, r#"{"path":"<installed-capsule-dir>"}"#);
+        serde_json::from_str::<crate::api::routes::LaunchRequest>(body).unwrap();
+        let mut with_grant: serde_json::Value = serde_json::from_str(body).unwrap();
+        with_grant["launch_grant"] = "<Home-issued-launch-grant>".into();
+        serde_json::from_value::<crate::api::routes::LaunchRequest>(with_grant).unwrap();
+    }
+
+    #[test]
+    fn missing_wasm_target_prints_exact_install_command() {
+        let temp = tempfile::tempdir().unwrap();
+        for sysroot in [None, Some(""), Some(" \n\t"), temp.path().to_str()] {
+            assert_eq!(
+                wasm_target_hint(sysroot, true),
+                Some("rustup target add wasm32-unknown-unknown")
+            );
+        }
+        for sysroot in [None, Some(""), temp.path().to_str()] {
+            assert_eq!(wasm_target_hint(sysroot, false), None);
+        }
+        std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-wasip1")).unwrap();
+        assert_eq!(
+            wasm_target_hint(temp.path().to_str(), true),
+            Some("rustup target add wasm32-unknown-unknown")
+        );
+        std::fs::create_dir_all(temp.path().join("lib/rustlib/wasm32-unknown-unknown")).unwrap();
+        assert_eq!(wasm_target_hint(temp.path().to_str(), true), None);
+    }
+
+    #[test]
+    fn bus2_refuses_existing_directory_and_preserves_its_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let name = "existing-capsule";
+        let dir = temp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let sentinel = dir.join("capsule.json");
+        std::fs::write(&sentinel, b"keep these exact bytes\n").unwrap();
+        let error = init_component_capsule_in(temp.path(), name, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"keep these exact bytes\n"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bus2_bindings_match_the_conformance_fixture() {
+        let temp = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "hello", true).unwrap();
+        let generated: toml::Value =
+            toml::from_str(&std::fs::read_to_string(temp.path().join("Cargo.toml")).unwrap())
+                .unwrap();
+        let fixture: toml::Value = toml::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v2/Cargo.toml"
+        ))
+        .unwrap();
+        assert_eq!(
+            generated["dependencies"]["wit-bindgen"],
+            fixture["dependencies"]["wit-bindgen"]
+        );
+    }
+
+    #[tokio::test]
+    // CI lab-standin runs this exact row after fetching the fixture dependencies.
+    #[ignore = "builds a component; run explicitly in CI lab-standin with cached crates and wasm32-unknown-unknown"]
+    async fn bus2_generated_guest_builds_admits_and_presents() {
+        use elastos_compute::providers::{
+            bus2_ui::FrameNode, ActivationOutcome, ComponentProvider,
+        };
+        use elastos_compute::ComputeProvider;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir().unwrap();
+        write_component_capsule(temp.path(), "hello", true).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        // Preserve all fetched dependency pins; only the local root package differs.
+        let fixture_lock = include_str!("../../../tests/fixtures/components/bus-v2/Cargo.lock");
+        let fixture_root = "\nname = \"elastos-bus-v2-conformance\"\n";
+        assert_eq!(fixture_lock.matches(fixture_root).count(), 1);
+        let guest_lock = fixture_lock.replace(fixture_root, "\nname = \"hello\"\n");
+        let lock_path = temp.path().join("Cargo.lock");
+        std::fs::write(&lock_path, &guest_lock).unwrap();
+        let metadata = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            metadata.status.success(),
+            "locked guest resolution failed: {}",
+            String::from_utf8_lossy(&metadata.stderr)
+        );
+        let resolved: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+        let locked: toml::Value = toml::from_str(fixture_lock).unwrap();
+        let pins = |packages: &[serde_json::Value]| {
+            packages
+                .iter()
+                .filter(|p| p["source"].is_string())
+                .map(|p| {
+                    (
+                        p["name"].as_str().unwrap().to_owned(),
+                        p["version"].as_str().unwrap().to_owned(),
+                        p["source"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let locked_packages = serde_json::to_value(&locked["package"]).unwrap();
+        assert_eq!(
+            pins(resolved["packages"].as_array().unwrap()),
+            pins(locked_packages.as_array().unwrap()),
+            "guest must use exactly the fetched fixture packages"
+        );
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), guest_lock);
+        // Exercise the production builder, including its explicit v2 contract
+        // argument, path remaps, locked guest build, and component world check.
+        let status = std::process::Command::new("bash")
+            .arg(root.join("scripts/build-component-capsule.sh"))
+            .arg(temp.path())
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .env("CARGO_TARGET_DIR", build.path().join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", build.path().join("build"))
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "generated Bus v2 guest failed to build and componentize"
+        );
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), guest_lock);
+        assert!(build
+            .path()
+            .join("target/wasm32-unknown-unknown/release/hello.wasm")
+            .is_file());
+        let bytes = std::fs::read(temp.path().join("hello.component.wasm")).unwrap();
+        let bundle = walk(temp.path(), crate::bundle_admission::BUNDLE_WALK_BUDGET).unwrap();
+        let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle).unwrap();
+        crate::component::validate_component_imports_for_contract(
+            &bytes,
+            elastos_common::ELASTOS_BUS_V2_CONTRACT,
+        )
+        .unwrap();
+        let provider = ComponentProvider::new();
+        let handle = provider
+            .load_admitted(bytes, admitted.manifest)
+            .await
+            .unwrap();
+        let mut resident = provider.start_resident(&handle).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = provider.read_v2_frame(None, handle.id.as_str()).await {
+                    break frame;
+                }
+                if resident.outcome().is_some() {
+                    break elastos_compute::providers::bus2_ui::Frame { nodes: vec![] };
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        // Stop the resident before assertions, including a failed presentation.
+        provider.stop(&handle).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), resident.ended())
+            .await
+            .expect("generated resident stops");
+        assert_eq!(
+            frame.expect("generated guest presents").nodes,
+            vec![FrameNode::Text("Hello from Bus v2".into())]
+        );
+        assert!(
+            matches!(
+                outcome,
+                ActivationOutcome::Returned | ActivationOutcome::Stopped
+            ),
+            "generated resident ends well: {outcome:?}"
+        );
     }
 
     #[test]

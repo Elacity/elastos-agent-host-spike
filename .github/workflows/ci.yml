@@ -598,6 +598,17 @@ jobs:
           bash scripts/check-bus-v2-fixture-drift.sh
           # The effects rows build the elastos binary offline; fetch its workspace first.
           cargo fetch --locked --manifest-path elastos/Cargo.toml
+      # Every PR, including spark/*, exercises the generated Bus v2 guest.
+      # Keep the full build, admission, presentation and stop assertions in this row.
+      - name: generated Bus v2 scaffold journey
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --manifest-path tests/fixtures/components/bus-v2/Cargo.toml
+          log="${RUNNER_TEMP}/bus2-generated-guest.log"
+          cargo test --locked --color never -p elastos-server --lib init::tests::bus2_generated_guest_builds_admits_and_presents -- --ignored --exact --color never | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
+            || { echo "::error::Bus v2 scaffold journey selected no test or failed"; exit 1; }
       # Rong's re-check gate (CI-LS1, 29 Oct): the stand-in effects journeys, plan approval,
       # and the model-provider process tests that include the stand-in must build on Linux.
       # The cleanup census runs the operator's lsof at /usr/sbin/lsof (src/census.rs); Ubuntu ships /usr/bin/lsof.
@@ -976,6 +987,7 @@ jobs:
               - 'elastos/Cargo.toml'
               - 'elastos/Cargo.lock'
               - 'elastos/crates/elastos-runtime/**'
+              - 'elastos/crates/elastos-provider-fence/**'
               - 'elastos/crates/elastos-protected-content-*/**'
               # Path dependencies of the capsules above.
               - 'elastos/crates/elastos-auth/**'
