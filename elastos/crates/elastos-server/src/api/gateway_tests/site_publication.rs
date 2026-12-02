@@ -860,6 +860,7 @@ async fn test_oversized_http_artifact_retains_admitted_publication() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
+    assert_eq!(default_gate.full_check_count(), 0);
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -1707,4 +1708,352 @@ fn test_cid_content_type_comes_from_the_bytes() {
         sniffed_cid_content_type(b"RIFF"),
         "application/octet-stream"
     );
+}
+
+#[cfg(unix)]
+fn edit_publication_with_restored_mtime(fixture: &SignedGatewayPublication, name: &str) {
+    use std::os::unix::fs::FileExt;
+    let path = fixture.root.join(name);
+    let before = std::fs::metadata(&path).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    if name == "publish-state.json" {
+        // Equal-length valid JSON with a changed committed version.
+        let offset = bytes.windows(5).position(|part| part == b"0.7.1").unwrap();
+        bytes[offset + 4] = b'2';
+    } else {
+        bytes[0] ^= 1;
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(&bytes, 0).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    file.sync_all().unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cached_publication_refuses_same_size_same_mtime_before_serving() {
+    use super::super::gateway_site::ReleaseReadGate;
+    for (name, route) in [
+        ("publish-state.json", "/release-head.json"),
+        ("release-head.json", "/release-head.json"),
+        ("release.json", "/release.json"),
+        ("install.sh", "/install.sh"),
+        (
+            "artifacts/elastos-aarch64-darwin",
+            "/artifacts/elastos-aarch64-darwin",
+        ),
+        (
+            "artifacts/components-aarch64-darwin.json",
+            "/artifacts/components-aarch64-darwin.json",
+        ),
+        ("artifacts/home.tar.gz", "/artifacts/home.tar.gz"),
+    ] {
+        let fixture = SignedGatewayPublication::new();
+        let gate = ReleaseReadGate::new();
+        let app = publication_test_router(&fixture, gate.clone());
+        let request = || Request::builder().uri(route).body(Body::empty()).unwrap();
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        edit_publication_with_restored_mtime(&fixture, name);
+        // Model only OS-owned coarse ctime; real mtime was restored above.
+        gate.model_coarse_ctime(name);
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{name}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"Release publication unavailable", "{name}");
+        if name != "publish-state.json" {
+            assert_eq!(
+                gate.full_check_count(),
+                0,
+                "served-file verification: {name}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_cached_publication_scans_only_on_interval_and_refuses_unrequested_tamper() {
+    use super::super::gateway_site::ReleaseReadGate;
+    let fixture = SignedGatewayPublication::new();
+    let gate = ReleaseReadGate::new();
+    let app = publication_test_router(&fixture, gate.clone());
+    for (route, status) in [
+        ("/release-head.json", StatusCode::OK),
+        ("/release.json", StatusCode::OK),
+        ("/install.sh", StatusCode::OK),
+        ("/artifacts/home.tar.gz", StatusCode::OK),
+        ("/artifacts/absent", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+        assert_eq!(gate.full_check_count(), 0);
+    }
+    gate.expire_content_check();
+    let request = || {
+        Request::builder()
+            .uri("/release-head.json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    edit_publication_with_restored_mtime(&fixture, "artifacts/home.tar.gz");
+    gate.model_coarse_ctime("artifacts/home.tar.gz");
+    // Until the interval expires, an unrelated stealth edit does not change
+    // these independently verified head bytes. Requesting the edited file is
+    // covered by the before-serving refusal row above.
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        fixture.head.as_slice()
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    gate.expire_content_check();
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(gate.full_check_count(), 2);
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(gate.full_check_count(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_concurrent_cached_publication_reserves_one_interval_scan() {
+    use super::super::gateway_site::ReleaseReadGate;
+    let fixture = SignedGatewayPublication::new();
+    let gate = ReleaseReadGate::new();
+    let app = publication_test_router(&fixture, gate.clone());
+    let request = || {
+        Request::builder()
+            .uri("/release-head.json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    gate.expire_content_check();
+    // A busy artifact buffer leaves metadata and the interval scan available.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let buffer_gate = gate.clone();
+    let buffer = std::thread::spawn(move || {
+        let _held = buffer_gate.hold_artifact_buffer();
+        held_tx.send(()).unwrap();
+        // Disconnect also releases the guard if the test fails.
+        let _released = release_rx.recv();
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let mut requests = Vec::new();
+    for _ in 0..8 {
+        requests.push(tokio::spawn(app.clone().oneshot(request())));
+    }
+    for request in requests {
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        gate.admissions.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(gate.full_check_count(), 1);
+    assert_eq!(gate.permit.available_permits(), 1);
+    release_tx.send(()).unwrap();
+    buffer.join().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_concurrent_artifact_requests_bound_blocking_tasks_and_artifact_buffer() {
+    use super::super::gateway_site::{ReleaseReadGate, MAX_CONCURRENT_RELEASE_BLOCKING_READS};
+    let fixture = SignedGatewayPublication::new();
+    let mut gate = ReleaseReadGate::new();
+    gate.blocking_read_delay = std::time::Duration::from_millis(15);
+    let app = publication_test_router(&fixture, gate.clone());
+
+    let mut requests = Vec::new();
+    for index in 0..12 {
+        let artifact_router = app.clone();
+        requests.push((
+            tokio::spawn(async move {
+                artifact_router
+                    .oneshot(
+                        Request::builder()
+                            .uri("/artifacts/elastos-aarch64-darwin")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            fixture.binary.as_slice(),
+        ));
+        let (meta_path, meta_expected) = match index % 3 {
+            0 => ("/release-head.json", fixture.head.as_slice()),
+            1 => ("/release.json", fixture.release.as_slice()),
+            _ => ("/install.sh", fixture.installer.as_slice()),
+        };
+        let meta_router = app.clone();
+        requests.push((
+            tokio::spawn(async move {
+                meta_router
+                    .oneshot(
+                        Request::builder()
+                            .uri(meta_path)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }),
+            meta_expected,
+        ));
+    }
+
+    for (request, expected) in requests {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected);
+    }
+
+    assert_eq!(
+        gate.admissions.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(gate.peak_artifact_reads(), 1);
+    assert!(
+        gate.peak_blocking_tasks() >= 2
+            && gate.peak_blocking_tasks() <= MAX_CONCURRENT_RELEASE_BLOCKING_READS,
+        "peak blocking tasks {} must stay in 2..={}",
+        gate.peak_blocking_tasks(),
+        MAX_CONCURRENT_RELEASE_BLOCKING_READS
+    );
+    assert_eq!(gate.active_blocking_tasks(), 0);
+    assert_eq!(gate.active_artifact_reads(), 0);
+    assert_eq!(gate.permit.available_permits(), 1);
+    assert_eq!(
+        gate.blocking_reads.available_permits(),
+        MAX_CONCURRENT_RELEASE_BLOCKING_READS
+    );
+    assert_eq!(gate.artifact_buffer.available_permits(), 1);
+
+    // Waiting artifact requests must suspend asynchronously without occupying
+    // Tokio blocking threads, leaving metadata routes responsive.
+    let held = gate.hold_artifact_buffer();
+    let mut queued_requests = Vec::new();
+    for _ in 0..12 {
+        let router = app.clone();
+        queued_requests.push(tokio::spawn(async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri("/artifacts/elastos-aarch64-darwin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }));
+    }
+    let queued = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while gate.artifact_waiters() < 12 || gate.active_blocking_tasks() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        queued.is_ok(),
+        "queued artifact requests should wait asynchronously without holding blocking threads"
+    );
+    assert!(queued_requests.iter().all(|request| !request.is_finished()));
+    let head = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.clone().oneshot(
+            Request::builder()
+                .uri("/release-head.json")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    let head_body = axum::body::to_bytes(head.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(head_body.as_ref(), fixture.head.as_slice());
+
+    drop(held);
+    for request in queued_requests {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), fixture.binary.as_slice());
+    }
+
+    assert_eq!(gate.peak_artifact_reads(), 1);
+    assert!(gate.peak_blocking_tasks() <= MAX_CONCURRENT_RELEASE_BLOCKING_READS);
+    assert_eq!(gate.active_blocking_tasks(), 0);
+    assert_eq!(gate.active_artifact_reads(), 0);
+    assert_eq!(gate.artifact_waiters(), 0);
+    assert_eq!(gate.permit.available_permits(), 1);
+    assert_eq!(
+        gate.blocking_reads.available_permits(),
+        MAX_CONCURRENT_RELEASE_BLOCKING_READS
+    );
+    assert_eq!(gate.artifact_buffer.available_permits(), 1);
 }

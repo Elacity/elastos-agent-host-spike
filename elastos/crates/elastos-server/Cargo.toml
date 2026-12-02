@@ -104,9 +104,10 @@ cid = "0.11"
 base64 = "0.22"
 
 # Ed25519 signing (for provenance attestations)
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-# Preserve HPKE key erasure independently of Carrier's other dependency features.
-x25519-dalek = { version = "2.0.1", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
+# Keep X25519 private keys zeroized on drop independently of Carrier's other
+# dependency features. x-wing's X25519 is the x25519-dalek 3 generation.
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 # Directory helpers
 dirs = "5.0"
 
@@ -157,7 +158,7 @@ elastos-auth = { path = "../elastos-auth" }
 elastos-common = { path = "../elastos-common", features = ["test-fixtures"] }
 elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts", features = ["test-fixtures"] }
-x-wing = { version = "=0.1.0", features = ["hazmat", "zeroize"] }
+x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }
 # The rand generation iroh-gossip's membership state machine takes; the
 # Community hub test drives that state machine directly.
 gossip-rand = { package = "rand", version = "0.10", default-features = false, features = ["std_rng"] }

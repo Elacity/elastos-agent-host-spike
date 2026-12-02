@@ -15477,6 +15477,50 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    fn pin_cached_activation_metadata_to_the_live_file(data_dir: &std::path::Path) {
+        let live = observe_audit_chain_activation_file_identity(data_dir)
+            .unwrap()
+            .expect("activation record");
+        let mut cache = verified_auth_state_cache()
+            .lock()
+            .expect("verified auth state cache");
+        let cached = cache
+            .get_mut(&auth_state_cache_key(data_dir))
+            .expect("cached auth state")
+            .activation_identity
+            .as_mut()
+            .expect("cached activation identity");
+        assert_ne!(
+            cached.content_hash, live.content_hash,
+            "stale activation bytes must change the content hash"
+        );
+        assert_ne!(cached.content_hash, [0; 32]);
+        let content_hash = cached.content_hash;
+        *cached = live;
+        cached.content_hash = content_hash;
+    }
+
+    /// A same-length rewrite can keep the inode and the timestamps. Metadata
+    /// then matches the cached activation record, and a cache hit used to
+    /// return without publishing the newer checkpoint.
+    #[cfg(unix)]
+    #[test]
+    fn audit_chain_activation_advances_when_metadata_matches_the_stale_checkpoint() {
+        let data_dir = tempfile::tempdir().unwrap();
+        append_audit_event(data_dir.path(), test_audit_event(1)).unwrap();
+        let marker_path = audit_chain_activation_path(data_dir.path()).unwrap();
+        let stale_marker = std::fs::read(&marker_path).unwrap();
+        append_audit_event(data_dir.path(), test_audit_event(2)).unwrap();
+        let advanced_marker = std::fs::read(&marker_path).unwrap();
+        assert_ne!(stale_marker, advanced_marker);
+
+        std::fs::write(&marker_path, stale_marker).unwrap();
+        pin_cached_activation_metadata_to_the_live_file(data_dir.path());
+        verify_auth_audit_chain_ready(data_dir.path()).unwrap();
+        assert_eq!(std::fs::read(&marker_path).unwrap(), advanced_marker);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn audit_chain_activation_rejects_same_sequence_substitution() {
         let data_dir = tempfile::tempdir().unwrap();

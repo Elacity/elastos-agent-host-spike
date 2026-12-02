@@ -16,23 +16,23 @@ function compatibleGraph() {
     ["iroh-mdns-address-lookup", "0.4.0"],
     ["hickory-proto", "0.26.2"],
     ["n0-dns-resolver", "0.1.0"],
-    ["ed25519-dalek", "2.2.0"],
-    ["ed25519-dalek", "3.0.0-rc.0"],
+    ["ed25519-dalek", "3.0.0"],
+    ["curve25519-dalek", "5.1.0"],
     ["quinn", "0.11.9"],
     ["quinn-proto", "0.11.19"],
     ["quick-xml", "0.41.0"],
     ["bincode", "1.3.3"],
     ["elastos-identity", "2.0.2"],
-    ["x25519-dalek", "2.0.1"],
+    ["x25519-dalek", "3.0.0"],
   ];
   const packages = entries.map(([name, version]) => ({ name, version, id: `${name}@${version}` }));
   const edges = new Map([
-    ["iroh@1.4.1", ["ed25519-dalek@3.0.0-rc.0"]],
-    ["elastos-identity@2.0.2", ["ed25519-dalek@2.2.0"]],
+    ["iroh@1.4.1", ["ed25519-dalek@3.0.0"]],
+    ["elastos-identity@2.0.2", ["ed25519-dalek@3.0.0"]],
   ]);
   return {
     packages,
-    resolve: { nodes: packages.map(({ id }) => ({ id, features: id === "x25519-dalek@2.0.1" ? ["static_secrets", "zeroize"] : [], deps: (edges.get(id) || []).map(pkg => ({ pkg })) })) },
+    resolve: { nodes: packages.map(({ id }) => ({ id, features: id === "x25519-dalek@3.0.0" ? ["static_secrets", "zeroize"] : [], deps: (edges.get(id) || []).map(pkg => ({ pkg })) })) },
   };
 }
 
@@ -123,8 +123,14 @@ for (const version of ["0.3.5", "0.4.0"]) {
   });
 }
 
-test("rejects HPKE private keys without zeroization", () => {
+test("rejects X25519 private keys without zeroization", () => {
   const graph = compatibleGraph();
-  graph.resolve.nodes.find(node => node.id === "x25519-dalek@2.0.1").features = ["static_secrets"];
-  assert.throws(() => inspectMetadata(graph, "fixture"), /X25519 2.x private keys must enable zeroize/);
+  graph.resolve.nodes.find(node => node.id === "x25519-dalek@3.0.0").features = ["static_secrets"];
+  assert.throws(() => inspectMetadata(graph, "fixture"), /X25519 3.x private keys must enable zeroize/);
+});
+
+test("rejects a second Ed25519 generation", () => {
+  const graph = compatibleGraph();
+  graph.packages.push({ name: "ed25519-dalek", version: "2.2.0", id: "ed25519-dalek@2.2.0" });
+  assert.throws(() => inspectMetadata(graph, "fixture"), /resolves ed25519-dalek as/);
 });

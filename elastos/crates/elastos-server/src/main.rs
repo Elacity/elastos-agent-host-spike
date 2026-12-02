@@ -398,7 +398,7 @@ enum Commands {
         /// Name of the capsule to create
         name: String,
 
-        /// Capsule type: wasm (default) or content/data object
+        /// Capsule type: wasm (default), bus2 (draft), or content/data object
         #[arg(long, default_value = "wasm")]
         r#type: String,
     },

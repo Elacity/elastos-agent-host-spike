@@ -8,7 +8,7 @@
 //! canonical bytes. Each part has its own encapsulation, so there is no nonce
 //! state, and a part opens only under its own session, operation and index.
 
-use hpke::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
+use rand09::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
 use rand09::SeedableRng as _;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;

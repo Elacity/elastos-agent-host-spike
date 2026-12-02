@@ -124,7 +124,9 @@ export function inspectMetadata(metadata, graphName) {
     ["hickory-proto", ["0.26.2"]],
     ["hickory-resolver", []],
     ["n0-dns-resolver", ["0.1.0"]],
-    ["ed25519-dalek", ["2.2.0", "3.0.0-rc.0"]],
+    // One Ed25519 generation: Runtime identity and the Iroh transport share 3.0.0.
+    ["ed25519-dalek", ["3.0.0"]],
+    ["curve25519-dalek", ["5.1.0"]],
     // Absent since v2.0.2: hickory-resolver (and the moka it pulled) left,
     // and the pinned wasmtime 48 has no rayon, so RUSTSEC-2026-0204 has no target.
     ["crossbeam-epoch", []],
@@ -144,19 +146,19 @@ export function inspectMetadata(metadata, graphName) {
     metadata,
     graphName,
     { name: "elastos-identity", version: "2.0.2" },
-    { name: "ed25519-dalek", version: "2.2.0" },
+    { name: "ed25519-dalek", version: "3.0.0" },
   );
   requireReachable(
     metadata,
     graphName,
     { name: "iroh", version: "1.4.1" },
-    { name: "ed25519-dalek", version: "3.0.0-rc.0" },
+    { name: "ed25519-dalek", version: "3.0.0" },
   );
 
-  const hpkeKeyId = packageId(metadata, "x25519-dalek", "2.0.1");
-  const hpkeKeyFeatures = metadata.resolve.nodes.find(node => node.id === hpkeKeyId)?.features || [];
-  if (!hpkeKeyFeatures.includes("zeroize")) {
-    fail(`${graphName} X25519 2.x private keys must enable zeroize`);
+  const x25519KeyId = packageId(metadata, "x25519-dalek", "3.0.0");
+  const x25519KeyFeatures = metadata.resolve.nodes.find(node => node.id === x25519KeyId)?.features || [];
+  if (!x25519KeyFeatures.includes("zeroize")) {
+    fail(`${graphName} X25519 3.x private keys must enable zeroize`);
   }
 
   return Object.fromEntries(expected);
@@ -196,7 +198,14 @@ function main() {
   for (const path of ["README.md", "docs/GETTING_STARTED.md", "elastos/README.md"]) {
     requireText(path, /Rust 1\.95(\.0)?\+?|Rust 1\.95 or newer/, `${path} must document the Rust 1.95 floor`);
   }
-  const serverManifest = readFileSync(resolve(repoRoot, "elastos/crates/elastos-server/Cargo.toml"), "utf8");
+  const serverManifest = requireText(
+    "elastos/crates/elastos-server/Cargo.toml",
+    /^ed25519-dalek = \{ version = "3\.0\.0", features = \["rand_core"\] \}$/m,
+    "Runtime identity and the Carrier transport must share one Ed25519 3 generation",
+  );
+  if (/ed25519-dalek3|3\.0\.0-rc\.0/.test(serverManifest)) {
+    fail("the server manifest must not bring back a second Ed25519 generation");
+  }
   if (/distributed-topic-tracker/.test(serverManifest)) {
     fail("the server manifest must exclude distributed-topic-tracker");
   }

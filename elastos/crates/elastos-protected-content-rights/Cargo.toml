@@ -6,7 +6,7 @@ license.workspace = true
 description = "Source-only protected-content rights evaluation boundary"
 
 [dependencies]
-ed25519-dalek = "2.1"
+ed25519-dalek = "3.0.0"
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts" }
 elastos-protected-content-provider-contracts = { path = "../elastos-protected-content-provider-contracts" }
 hex = "0.4"
@@ -19,4 +19,4 @@ elastos-protected-content-contracts = { path = "../elastos-protected-content-con
 elastos-auth = { path = "../elastos-auth" }
 k256 = { version = "0.13", features = ["ecdsa"] }
 sha3 = "0.10"
-x-wing = { version = "=0.1.0", features = ["hazmat", "zeroize"] }
+x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }

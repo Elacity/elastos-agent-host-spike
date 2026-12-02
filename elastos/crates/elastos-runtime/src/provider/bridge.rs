@@ -1897,14 +1897,10 @@ impl ProviderBridge {
             &created_root.directory,
             &created_root.name,
         );
-        let (stdin_read, stdout_write, stdio) = Self::protocol_pipes()?;
+        let stdio = Self::protocol_pipes()?;
         let launched =
             super::os_entry::start_provider(provider, authority, binary_path, checked, stdio)
                 .map_err(BridgeError::Refused)?;
-        // The child holds its copies; these are the parent's, and must close
-        // so the child sees EOF on stdin and the parent sees EOF on stdout.
-        drop(stdin_read);
-        drop(stdout_write);
 
         let bridge = Self::bridge_from_launch(launched)?;
         let mut start = ConfinedStart {
@@ -1928,16 +1924,15 @@ impl ProviderBridge {
         })
     }
 
-    fn protocol_pipes() -> Result<(OwnedFd, OwnedFd, super::os_entry::ChildStdio), BridgeError> {
+    fn protocol_pipes() -> Result<super::os_entry::ChildStdio, BridgeError> {
         let (stdin_read, to_child) = pipe_pair()?;
         let (from_child, stdout_write) = pipe_pair()?;
-        let stdio = super::os_entry::ChildStdio {
-            stdin: stdin_read.as_raw_fd(),
-            stdout: stdout_write.as_raw_fd(),
+        Ok(super::os_entry::ChildStdio {
+            stdin: stdin_read,
+            stdout: stdout_write,
             to_child,
             from_child,
-        };
-        Ok((stdin_read, stdout_write, stdio))
+        })
     }
 
     /// `chain-provider/` must be a real directory this user owns before the
@@ -2055,7 +2050,7 @@ impl ProviderBridge {
             // The values are not logged.
             insert_chain_operator_settings(&mut config);
         }
-        let (stdin_read, stdout_write, stdio) = Self::protocol_pipes()?;
+        let stdio = Self::protocol_pipes()?;
         let launched = super::os_entry::start_path_allow(
             component_key,
             authority,
@@ -2064,8 +2059,6 @@ impl ProviderBridge {
             stdio,
         )
         .map_err(BridgeError::Refused)?;
-        drop(stdin_read);
-        drop(stdout_write);
         let bridge = Self::bridge_from_launch(launched)?;
         if attach_resolver && component_key == "chain-provider" {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(

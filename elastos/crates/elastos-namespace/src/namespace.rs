@@ -576,9 +576,8 @@ impl std::error::Error for NamespaceError {}
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
     fn generate_keypair() -> (SigningKey, ed25519_dalek::VerifyingKey) {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = SigningKey::generate(&mut rand10::rng());
         let verifying = signing.verifying_key();
         (signing, verifying)
     }

@@ -3,7 +3,7 @@
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
-use hpke::rand_core::{CryptoRng, RngCore};
+use rand09::rand_core::{CryptoRng, RngCore};
 use sha2::Sha256;
 use x_wing::kem::{Decapsulate as _, Decapsulator as _, KeyExport as _};
 use x_wing::TryKeyInit as _;

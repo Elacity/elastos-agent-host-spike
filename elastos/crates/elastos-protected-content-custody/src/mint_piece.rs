@@ -1,6 +1,6 @@
 //! Upload pieces encrypted to the remote protect provider's session key.
 
-use hpke::rand_core::RngCore as _;
+use rand09::rand_core::RngCore as _;
 use rand09::SeedableRng as _;
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;

@@ -135,7 +135,7 @@ async fn real_fixture(project: &str) -> RealFixture {
 
 // Matches @walletconnect/relay-auth's locked signJWT/encodeIss implementation.
 fn relay_auth() -> String {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
     let mut public = vec![0xed, 0x01];
     public.extend_from_slice(key.verifying_key().as_bytes());
     let issuer = format!("did:key:z{}", bs58::encode(public).into_string());
