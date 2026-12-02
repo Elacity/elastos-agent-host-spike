@@ -573,7 +573,7 @@ struct IpfsProvider {
     api_port: u16,
     gateway_port: u16,
     kubo_binary: Option<PathBuf>,
-    kubo_child: Option<Child>,
+    kubo_child: Arc<Mutex<Option<Child>>>,
     data_dir: PathBuf,
     repo_dir: PathBuf,
 }
@@ -589,7 +589,7 @@ impl IpfsProvider {
             api_port: 0,
             gateway_port: 0,
             kubo_binary: None,
-            kubo_child: None,
+            kubo_child: Arc::new(Mutex::new(None)),
             data_dir,
             repo_dir,
         }
@@ -958,14 +958,7 @@ impl IpfsProvider {
     // ── Ensure Kubo is running ──────────────────────────────────────
 
     fn ensure_kubo(&mut self) -> Result<(), String> {
-        // Reap an owned daemon after the idle watcher or a crash stops it.
-        if self
-            .kubo_child
-            .as_mut()
-            .is_some_and(|child| child.try_wait().ok().flatten().is_some())
-        {
-            self.kubo_child = None;
-        }
+        reap_exited_kubo(&self.kubo_child)?;
         if self.state == KuboState::Starting || self.state == KuboState::Error {
             self.state = KuboState::Cold;
         }
@@ -975,11 +968,20 @@ impl IpfsProvider {
     }
 
     fn start_kubo_with_lock(&mut self) -> Result<(), String> {
-        if self.kubo_binary.is_none() && borrowable_coord(&self.data_dir).is_none() {
+        // A live online daemon still needs retirement when the binary is
+        // missing. Only existing coordination state permits opening the lock.
+        if self.kubo_binary.is_none()
+            && !read_coord_file(&self.data_dir)
+                .is_some_and(|coord| coord_is_borrowable(&coord) || !coord.offline)
+        {
             self.state = KuboState::Cold;
             return Err(KUBO_NOT_FOUND_ERR.to_string());
         }
-        let lockfile = open_startup_lock(&self.data_dir)?;
+        let lockfile = if self.kubo_binary.is_some() {
+            open_startup_lock(&self.data_dir)?
+        } else {
+            open_existing_startup_lock(&self.data_dir)?
+        };
 
         // A lock owner may be stopping Kubo or may fail startup. Wait for
         // ownership, rather than assuming it will publish a ready daemon.
@@ -998,25 +1000,15 @@ impl IpfsProvider {
                 update_coord_last_used_locked(&self.data_dir);
                 return Ok(());
             }
-            if self.kubo_binary.is_none() {
-                self.state = KuboState::Cold;
-                return Err(KUBO_NOT_FOUND_ERR.to_string());
-            }
             if coord.offline {
+                if self.kubo_binary.is_none() {
+                    self.state = KuboState::Cold;
+                    return Err(KUBO_NOT_FOUND_ERR.to_string());
+                }
                 let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
-                while is_pid_alive(coord.kubo_pid) {
-                    // The idle watcher cannot reap a child owned by this
-                    // provider. Settle it before publishing a replacement.
-                    if let Some(child) = self.kubo_child.as_mut() {
-                        if child
-                            .try_wait()
-                            .map_err(|e| format!("Kubo wait failed: {e}"))?
-                            .is_some()
-                        {
-                            self.kubo_child = None;
-                        }
-                    }
-                    if !is_pid_alive(coord.kubo_pid) {
+                loop {
+                    reap_exited_kubo(&self.kubo_child)?;
+                    if daemon_stopped(&coord, &self.repo_dir) {
                         break;
                     }
                     if Instant::now() >= deadline {
@@ -1092,7 +1084,7 @@ impl IpfsProvider {
             "ipfs-provider: spawned kubo pid={} api_port={}",
             pid, api_port
         );
-        self.kubo_child = Some(child);
+        *self.kubo_child.lock().unwrap() = Some(child);
         self.api_port = api_port;
         self.gateway_port = gw_port;
 
@@ -1109,7 +1101,7 @@ impl IpfsProvider {
             }
 
             // Check if process died
-            if let Some(ref mut child) = self.kubo_child {
+            if let Some(child) = self.kubo_child.lock().unwrap().as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     let mut stderr_tail = String::new();
                     if let Some(mut stderr) = child.stderr.take() {
@@ -1161,7 +1153,8 @@ impl IpfsProvider {
     }
 
     fn reap_previous_kubo(&mut self) -> Result<(), String> {
-        let Some(child) = self.kubo_child.as_mut() else {
+        let mut owned = self.kubo_child.lock().unwrap();
+        let Some(child) = owned.as_mut() else {
             return Ok(());
         };
         let mut deadline = Instant::now() + KUBO_STOP_TIMEOUT;
@@ -1172,7 +1165,7 @@ impl IpfsProvider {
                 .map_err(|error| format!("Previous Kubo exit check failed: {error}"))?
                 .is_some()
             {
-                self.kubo_child = None;
+                *owned = None;
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -2092,6 +2085,10 @@ fn try_flock_exclusive(_file: &fs::File) -> bool {
 
 fn open_startup_lock(data_dir: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {}", e))?;
+    open_existing_startup_lock(data_dir)
+}
+
+fn open_existing_startup_lock(data_dir: &Path) -> Result<fs::File, String> {
     fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -2223,7 +2220,7 @@ fn retire_online_coord(coord: &CoordFile, data_dir: &Path, repo_dir: &Path) -> R
                     .timeout(KUBO_API_CHECK_TIMEOUT)
                     .call();
                 let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
-                while !online_kubo_stopped(coord) {
+                while !daemon_stopped(coord, repo_dir) {
                     if Instant::now() >= deadline {
                         return Err(migration_refused(format!(
                             "online Kubo pid {pid} did not stop through its API"
@@ -2320,12 +2317,18 @@ fn repo_lock_is_free(repo_dir: &Path) -> bool {
     }
 }
 
-/// Whether an online daemon asked to shut down is gone: its API refuses
-/// connections and its PID no longer runs.
-fn online_kubo_stopped(coord: &CoordFile) -> bool {
+/// An exited child may remain a zombie in another provider. Its released
+/// repo lock and closed API let every provider settle the stop safely.
+fn daemon_stopped(coord: &CoordFile, repo_dir: &Path) -> bool {
     let api = std::net::SocketAddr::from(([127, 0, 0, 1], coord.api_port));
-    std::net::TcpStream::connect_timeout(&api, KUBO_STOP_POLL_INTERVAL).is_err()
-        && !is_pid_alive(coord.kubo_pid)
+    #[cfg(unix)]
+    let repo_released = repo_lock_is_free(repo_dir);
+    #[cfg(not(unix))]
+    let repo_released = {
+        let _ = repo_dir;
+        !is_pid_alive(coord.kubo_pid)
+    };
+    std::net::TcpStream::connect_timeout(&api, KUBO_STOP_POLL_INTERVAL).is_err() && repo_released
 }
 
 /// The largest file any whole read may return (one shared constant with
@@ -2649,7 +2652,26 @@ fn collect_ls_files_recursive(
 
 // ── Idle timeout (background thread) ────────────────────────────────
 
-fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRole) {
+fn reap_exited_kubo(owned: &Mutex<Option<Child>>) -> Result<(), String> {
+    let mut owned = owned.lock().unwrap();
+    if let Some(child) = owned.as_mut() {
+        if child
+            .try_wait()
+            .map_err(|e| format!("Kubo wait failed: {e}"))?
+            .is_some()
+        {
+            *owned = None;
+        }
+    }
+    Ok(())
+}
+
+fn spawn_idle_watcher(
+    data_dir: PathBuf,
+    activity: Arc<Mutex<()>>,
+    role: HostRole,
+    owned: Arc<Mutex<Option<Child>>>,
+) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(IDLE_CHECK_INTERVAL);
@@ -2658,6 +2680,7 @@ fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRol
             }
             // The provider keeps startup and active reads ahead of an idle stop.
             let _activity = activity.lock().unwrap();
+            let _ = reap_exited_kubo(&owned);
             if !coord_file_path(&data_dir).is_file() {
                 continue;
             }
@@ -2668,34 +2691,43 @@ fn spawn_idle_watcher(data_dir: PathBuf, activity: Arc<Mutex<()>>, role: HostRol
                 continue;
             }
             if let Some(mut coord) = read_coord_file(&data_dir) {
-                let idle_secs = now_unix_secs().saturating_sub(coord.last_used);
-                if coord.offline && role.idle_stop_due(coord.last_used, now_unix_secs()) {
-                    eprintln!(
-                        "ipfs-provider: Kubo idle for {}s (threshold {}s), stopping",
-                        idle_secs, IDLE_TIMEOUT_SECS
-                    );
-                    coord.stopping = true;
-                    write_coord_file(&data_dir, &coord);
-                    // SIGTERM on Unix
-                    #[cfg(unix)]
-                    {
-                        let pid_str = coord.kubo_pid.to_string();
-                        let _ = Command::new("kill").args(["-TERM", &pid_str]).output();
+                if coord.offline
+                    && (coord.stopping || role.idle_stop_due(coord.last_used, now_unix_secs()))
+                {
+                    let repo_dir = data_dir.join("ipfs-repo");
+                    if !coord.stopping {
+                        // Address the verified repo API, rather than a PID
+                        // that another process may have reaped and reused.
+                        match api_identity(coord.api_port, &repo_dir) {
+                            ApiIdentity::ThisRepo => {
+                                coord.stopping = true;
+                                write_coord_file(&data_dir, &coord);
+                                let _ = ureq::post(&kubo_rpc_url(coord.api_port, "shutdown", &[]))
+                                    .timeout(KUBO_API_CHECK_TIMEOUT)
+                                    .call();
+                            }
+                            ApiIdentity::OtherPeer => {
+                                remove_coord_file(&data_dir);
+                                continue;
+                            }
+                            ApiIdentity::NoAnswer if repo_lock_is_free(&repo_dir) => {
+                                remove_coord_file(&data_dir);
+                                continue;
+                            }
+                            ApiIdentity::NoAnswer => continue,
+                        }
                     }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = Command::new("taskkill")
-                            .args(["/PID", &coord.kubo_pid.to_string()])
-                            .output();
-                    }
-                    // Retain the PID while shutdown is in flight. A parent
-                    // reaps its child; a later pass can finish a slow stop.
                     let deadline = Instant::now() + KUBO_STOP_TIMEOUT;
-                    while is_pid_alive(coord.kubo_pid) && Instant::now() < deadline {
+                    loop {
+                        let _ = reap_exited_kubo(&owned);
+                        if daemon_stopped(&coord, &repo_dir) {
+                            remove_coord_file(&data_dir);
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
                         std::thread::sleep(KUBO_STOP_POLL_INTERVAL);
-                    }
-                    if !is_pid_alive(coord.kubo_pid) {
-                        remove_coord_file(&data_dir);
                     }
                 }
             }
@@ -2749,6 +2781,7 @@ fn main() {
                 provider.data_dir.clone(),
                 Arc::clone(&activity),
                 provider.host_role,
+                Arc::clone(&provider.kubo_child),
             );
             idle_watcher_started = true;
         }
@@ -3117,7 +3150,7 @@ mod tests {
             );
         }
         assert_eq!(provider.state, KuboState::Cold);
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.kubo_child.lock().unwrap().is_none());
         assert!(!provider.repo_dir.exists());
     }
 
@@ -3159,7 +3192,7 @@ mod tests {
             api_port: 0,
             gateway_port: 0,
             kubo_binary: None,
-            kubo_child: None,
+            kubo_child: Arc::new(Mutex::new(None)),
             data_dir: root.path().join("absent"),
             repo_dir: root.path().join("absent-repo"),
         };
@@ -3235,7 +3268,7 @@ mod tests {
             api_port: 0,
             gateway_port: 0,
             kubo_binary: None,
-            kubo_child: None,
+            kubo_child: Arc::new(Mutex::new(None)),
             data_dir: existing.path().to_path_buf(),
             repo_dir: existing.path().join("ipfs-repo"),
         };
@@ -3314,7 +3347,7 @@ mod tests {
             b"89ab"
         );
         assert!(!provider.repo_dir.exists());
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.kubo_child.lock().unwrap().is_none());
     }
 
     #[test]
@@ -3334,7 +3367,7 @@ mod tests {
             serde_json::to_value(private_preparation_error()).unwrap()
         );
         assert_eq!(provider.state, KuboState::Error);
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.kubo_child.lock().unwrap().is_none());
         assert!(!provider.repo_dir.exists());
     }
 
@@ -3354,7 +3387,7 @@ mod tests {
             );
         }
         assert_eq!(provider.state, KuboState::Cold);
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.kubo_child.lock().unwrap().is_none());
     }
 
     fn bounded_cat_fixture_request() -> serde_json::Value {
@@ -3391,7 +3424,7 @@ mod tests {
             api_port: port,
             gateway_port: port,
             kubo_binary: None,
-            kubo_child: None,
+            kubo_child: Arc::new(Mutex::new(None)),
             data_dir: root.to_path_buf(),
             repo_dir: root.join("unused-repo"),
         }
@@ -3426,7 +3459,7 @@ mod tests {
                 matches!(response, Response::Error { code, .. } if code == "bounded_read_failed")
             );
             assert_eq!(provider.state, KuboState::Cold);
-            assert!(provider.kubo_child.is_none());
+            assert!(provider.kubo_child.lock().unwrap().is_none());
             assert!(!provider.repo_dir.exists());
             assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
         }
@@ -3460,7 +3493,7 @@ mod tests {
             .unwrap()
             .starts_with("POST /api/v0/cat?arg=release-cid"));
         assert_eq!(provider.state, KuboState::Ready);
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.kubo_child.lock().unwrap().is_none());
     }
 
     /// A Kubo double whose `served_by` request gets `answer`; every other
@@ -3602,7 +3635,7 @@ mod tests {
         assert_eq!(&ready, b"ready");
         let previous_pid = previous.id();
         let mut provider = bounded_cat_fixture_provider(root.path(), 0);
-        provider.kubo_child = Some(previous);
+        *provider.kubo_child.lock().unwrap() = Some(previous);
         remove_coord_file(root.path());
 
         // The replacement fixture exposes only the startup health and cat calls.
@@ -3643,7 +3676,7 @@ mod tests {
         let result = provider.fetch_bytes("release-cid", WHOLE_CONTENT_CEILING);
         let elapsed = started.elapsed();
         let previous_reaped = !is_pid_alive(previous_pid);
-        if let Some(mut replacement) = provider.kubo_child.take() {
+        if let Some(mut replacement) = provider.kubo_child.lock().unwrap().take() {
             let _ = replacement.kill();
             replacement.wait().unwrap();
         }
@@ -3667,11 +3700,11 @@ mod tests {
         let previous = Command::new("sleep").arg("60").spawn().unwrap();
         let previous_pid = previous.id();
         let mut provider = bounded_cat_fixture_provider(root.path(), 0);
-        provider.kubo_child = Some(previous);
+        *provider.kubo_child.lock().unwrap() = Some(previous);
         let started = Instant::now();
         let result = provider.reap_previous_kubo();
         let elapsed = started.elapsed();
-        if let Some(mut remaining) = provider.kubo_child.take() {
+        if let Some(mut remaining) = provider.kubo_child.lock().unwrap().take() {
             let _ = remaining.kill();
             remaining.wait().unwrap();
         }
@@ -3693,7 +3726,7 @@ mod tests {
             &kubo,
             "#!/bin/sh\ncase \"$1\" in\n\
              init) mkdir -p \"$IPFS_PATH\" && printf '%s' '{\"Identity\":{\"PeerID\":\"fixture-peer\"},\"Bootstrap\":[\"auto\"],\"DNS\":{\"Resolvers\":{\".\":\"auto\",\"eth.\":\"https://dns.example/dns-query\"}}}' > \"$IPFS_PATH/config\";;\n\
-             daemon) printf '%s' \"$*\" > \"$IPFS_PATH.args\"; printf '%s' \"$4\" > \"$IPFS_PATH.started\"; sleep 60 & wait;;\n\
+             daemon) printf '%s' \"$*\" > \"$IPFS_PATH.args\"; printf '%s' \"$4\" > \"$IPFS_PATH.started\"; exec sleep 60;;\n\
              *) exit 0;;\nesac\n",
         )
         .unwrap();
@@ -3740,7 +3773,7 @@ mod tests {
 
     /// Stops the daemon a fixture provider started.
     fn stop_fixture_daemon(provider: &mut IpfsProvider) {
-        if let Some(mut child) = provider.kubo_child.take() {
+        if let Some(mut child) = provider.kubo_child.lock().unwrap().take() {
             let _ = child.kill();
             child.wait().unwrap();
         }
@@ -3770,6 +3803,8 @@ mod tests {
         write_old_coord(root, pid, api_port);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
+        let shutdowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let api_shutdowns = Arc::clone(&shutdowns);
         let api = std::thread::spawn(move || {
             while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
@@ -3780,6 +3815,9 @@ mod tests {
                             continue;
                         };
                         let shutdown = headers.starts_with("POST /api/v0/shutdown");
+                        if shutdown {
+                            api_shutdowns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                         let body = if shutdown {
                             String::new()
                         } else {
@@ -3799,11 +3837,16 @@ mod tests {
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
-            drop(listener);
             let _ = daemon.kill();
             daemon.wait().unwrap();
+            drop(listener);
         });
-        OnlineDaemon { pid, stop, api }
+        OnlineDaemon {
+            pid,
+            stop,
+            api,
+            shutdowns,
+        }
     }
 
     /// A request's headers, or `None` for a connection closed before them.
@@ -3823,6 +3866,7 @@ mod tests {
         pid: u32,
         stop: Arc<std::sync::atomic::AtomicBool>,
         api: std::thread::JoinHandle<()>,
+        shutdowns: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl OnlineDaemon {
@@ -3939,6 +3983,45 @@ mod tests {
         );
     }
 
+    /// Serves the repo identity and stops the named fixture on API shutdown.
+    #[cfg(unix)]
+    pub(super) fn idle_fixture_api(root: &Path, pid: u32) -> (u16, std::thread::JoinHandle<()>) {
+        let repo = root.join("ipfs-repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(
+            repo.join("config"),
+            br#"{"Identity":{"PeerID":"idle-fixture"}}"#,
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || loop {
+            let mut socket = accept_bounded_fixture(&listener);
+            let headers = read_fixture_request(&mut socket).unwrap();
+            let shutdown = headers.starts_with("POST /api/v0/shutdown");
+            let body = if shutdown {
+                "{}"
+            } else {
+                r#"{"ID":"idle-fixture"}"#
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            if shutdown {
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGTERM);
+                }
+                break;
+            }
+            assert!(headers.starts_with("POST /api/v0/id"));
+        });
+        (port, server)
+    }
+
     #[test]
     #[cfg(unix)]
     fn idle_stop_keeps_coord_and_lock_until_the_process_exits() {
@@ -3954,11 +4037,13 @@ mod tests {
             pid as i32
         );
         assert!(libc::WIFSTOPPED(status));
+        let (api_port, api) = idle_fixture_api(root.path(), pid);
+        let locker = hold_repo_lock_in_another_process(&root.path().join("ipfs-repo/repo.lock"));
         write_coord_file(
             root.path(),
             &CoordFile {
                 kubo_pid: pid,
-                api_port: 0,
+                api_port,
                 gateway_port: 0,
                 started_at: 1,
                 last_used: 1,
@@ -3970,6 +4055,7 @@ mod tests {
             root.path().to_path_buf(),
             Arc::new(Mutex::new(())),
             HostRole::User,
+            Arc::new(Mutex::new(None)),
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         let stopping = loop {
@@ -3991,12 +4077,248 @@ mod tests {
         }
         let _ = daemon.kill();
         daemon.wait().unwrap();
+        unsafe {
+            libc::kill(locker, libc::SIGKILL);
+            libc::waitpid(locker, std::ptr::null_mut(), 0);
+        }
+        api.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while read_coord_file(root.path()).is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(stopping && retained && owned && alive);
         assert!(read_coord_file(root.path()).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn idle_watcher_reaps_its_owned_child_without_another_request() {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = daemon.id();
+        let (api_port, api) = idle_fixture_api(root.path(), pid);
+        let owned = Arc::new(Mutex::new(Some(daemon)));
+        write_coord_file(
+            root.path(),
+            &CoordFile {
+                kubo_pid: pid,
+                api_port,
+                gateway_port: 0,
+                started_at: 1,
+                last_used: 1,
+                offline: true,
+                stopping: false,
+            },
+        );
+        spawn_idle_watcher(
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(())),
+            HostRole::User,
+            Arc::clone(&owned),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (owned.lock().unwrap().is_some() || read_coord_file(root.path()).is_some())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reaped = owned.lock().unwrap().is_none();
+        if let Some(mut child) = owned.lock().unwrap().take() {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        api.join().unwrap();
+        assert!(reaped, "the idle owner needed another request to reap Kubo");
+        assert!(!is_pid_alive(pid));
+        assert!(read_coord_file(root.path()).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn idle_watcher_leaves_stopping_and_unrelated_processes_running() {
+        for case in ["stopping", "other repo", "stale pid"] {
+            let root = tempfile::tempdir().unwrap();
+            let kubo = kubo_fixture(root.path());
+            let repo = root.path().join("ipfs-repo");
+            fs::create_dir_all(&repo).unwrap();
+            fs::write(repo.join("config"), br#"{"Identity":{"PeerID":"mine"}}"#).unwrap();
+            let online = online_daemon_coord(
+                root.path(),
+                &kubo,
+                if case == "other repo" {
+                    "other"
+                } else {
+                    "mine"
+                },
+                false,
+            );
+            let mut coord = read_coord_file(root.path()).unwrap();
+            coord.offline = true;
+            coord.stopping = case == "stopping";
+            coord.last_used = 1;
+            if case == "stale pid" {
+                coord.api_port = bind_free_port().unwrap();
+            }
+            write_coord_file(root.path(), &coord);
+            spawn_idle_watcher(
+                root.path().to_path_buf(),
+                Arc::new(Mutex::new(())),
+                HostRole::User,
+                Arc::new(Mutex::new(None)),
+            );
+            std::thread::sleep(IDLE_CHECK_INTERVAL * 3);
+            let running = online.running();
+            let shutdowns = online.shutdowns.load(std::sync::atomic::Ordering::SeqCst);
+            let retained = read_coord_file(root.path());
+            online.finish();
+            assert!(running, "{case}: the watcher signalled the recorded PID");
+            assert_eq!(
+                shutdowns, 0,
+                "{case}: the watcher sent shutdown again or to another repo"
+            );
+            if case == "stopping" {
+                assert!(retained.is_some_and(|coord| coord.stopping));
+            } else {
+                assert!(
+                    retained.is_none(),
+                    "{case}: stale coord survived the identity probe"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn released_repo_settles_a_stop_before_the_child_is_reaped() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = hold_repo_lock_in_another_process(&root.path().join("repo.lock"));
+        let coord = CoordFile {
+            kubo_pid: pid as u32,
+            api_port: 0,
+            gateway_port: 0,
+            started_at: 1,
+            last_used: 1,
+            offline: true,
+            stopping: true,
+        };
+        assert!(!daemon_stopped(&coord, root.path()));
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !repo_lock_is_free(root.path()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let unreaped = is_pid_alive(coord.kubo_pid);
+        let stopped = daemon_stopped(&coord, root.path());
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        assert!(unreaped, "the stop check depended on reaping the child");
+        assert!(
+            stopped,
+            "a zombie kept a released repo in the stopping state"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stopping_daemon_unreaped_by_another_provider_allows_takeover() {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = cold_fixture_provider(root.path());
+        provider.kubo_binary = Some(kubo_fixture(root.path()));
+        fs::create_dir_all(&provider.repo_dir).unwrap();
+        // The owner keeps its exited child unreaped until we release stdin.
+        // The child holds the real repo lock throughout its lifetime.
+        let mut owner = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import fcntl, subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', '''
+import fcntl, sys, time
+lock = open(sys.argv[1], 'w')
+fcntl.lockf(lock, fcntl.LOCK_EX)
+print('ready', flush=True)
+time.sleep(60)
+''', sys.argv[1]], stdout=subprocess.PIPE, text=True)
+assert child.stdout.readline().strip() == 'ready'
+child.terminate()
+with open(sys.argv[1], 'r+') as lock:
+    fcntl.lockf(lock, fcntl.LOCK_EX)
+print(child.pid, flush=True)
+sys.stdin.readline()
+child.wait()
+"#,
+            ])
+            .arg(provider.repo_dir.join("repo.lock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(owner.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid = line.trim().parse().unwrap();
+        assert!(is_pid_alive(pid), "the owner reaped the fixture too early");
+        assert!(repo_lock_is_free(&provider.repo_dir));
+        write_coord_file(
+            root.path(),
+            &CoordFile {
+                kubo_pid: pid,
+                api_port: bind_free_port().unwrap(),
+                gateway_port: 0,
+                started_at: 1,
+                last_used: 1,
+                offline: true,
+                stopping: true,
+            },
+        );
+        let health = answer_fixture_health(provider.repo_dir.clone());
+        let result = provider.ensure_kubo();
+        let still_unreaped = is_pid_alive(pid);
+        let replacement = read_coord_file(root.path());
+        stop_fixture_daemon(&mut provider);
+        owner.stdin.take().unwrap().write_all(b"done\n").unwrap();
+        assert!(owner.wait().unwrap().success());
+        result.unwrap();
+        health.join().unwrap();
+        assert!(still_unreaped, "takeover depended on the owner's help");
+        assert!(replacement
+            .is_some_and(|coord| coord.kubo_pid != pid && !coord.stopping && coord.offline));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_binary_retries_online_retirement_after_a_busy_startup_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let mut provider = cold_fixture_provider(root.path());
+        let kubo = kubo_fixture(root.path());
+        fs::create_dir_all(&provider.repo_dir).unwrap();
+        fs::write(
+            provider.repo_dir.join("config"),
+            br#"{"Identity":{"PeerID":"mine"}}"#,
+        )
+        .unwrap();
+        let online = online_daemon_coord(root.path(), &kubo, "mine", true);
+        let lock = open_startup_lock(root.path()).unwrap();
+        assert!(try_flock_exclusive(&lock));
+        provider.initialized = false;
+        assert!(matches!(
+            provider.init(serde_json::json!({"base_path":root.path()})),
+            Response::Ok { .. }
+        ));
+        provider.kubo_binary = None;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock);
+        });
+        let result = provider.ensure_kubo();
+        let retained = read_coord_file(root.path());
+        let running = online.running();
+        release.join().unwrap();
+        online.finish();
+        assert_eq!(result.unwrap_err(), KUBO_NOT_FOUND_ERR);
+        assert!(!running, "missing binary skipped online retirement");
+        assert!(retained.is_none());
+        assert!(!provider.repo_dir.with_extension("started").exists());
     }
 
     /// The lifecycle owner can release the lock after a stop or failed start
@@ -5392,7 +5714,7 @@ mod tests {
                 );
             }
         }
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.kubo_child.lock().unwrap().is_none());
     }
 
     #[test]

@@ -1472,7 +1472,7 @@ mod tests {
             api_port: 0,
             gateway_port: 0,
             kubo_binary: Some(fixture.binary.clone()),
-            kubo_child: None,
+            kubo_child: std::sync::Arc::new(std::sync::Mutex::new(None)),
             data_dir: fixture.root.path().into(),
             repo_dir: fixture.repo.clone(),
         };
@@ -1494,7 +1494,10 @@ mod tests {
             provider.handle(crate::parse_request(r#"{"op":"runtime_prepare_backend"}"#).unwrap());
         assert!(matches!(ready, crate::Response::Ok { data: None }));
         assert_eq!(provider.state, KuboState::Ready);
-        assert!(provider.kubo_child.is_none(), "reuse fixture-owned Kubo");
+        assert!(
+            provider.kubo_child.lock().unwrap().is_none(),
+            "reuse fixture-owned Kubo"
+        );
         let wire = serde_json::json!({"op":"runtime_hash_staged_directory","directory":{
             "root":descriptor.root,
             "files":descriptor.files.iter().map(|f| serde_json::json!({"path":f.path,"size":f.size})).collect::<Vec<_>>(),
@@ -1602,7 +1605,7 @@ mod tests {
             api_port: port,
             gateway_port: 0,
             kubo_binary: None,
-            kubo_child: None,
+            kubo_child: std::sync::Arc::new(std::sync::Mutex::new(None)),
             data_dir: root.into(),
             repo_dir: root.join("unused-repo"),
         }
@@ -1714,7 +1717,7 @@ mod tests {
         let result = check_capacity(&provider, 1);
         server.join().unwrap();
         assert!(!provider.repo_dir.exists());
-        assert!(provider.kubo_child.is_none());
+        assert!(provider.kubo_child.lock().unwrap().is_none());
         result
     }
 
@@ -1903,6 +1906,7 @@ mod tests {
             root.path().to_path_buf(),
             std::sync::Arc::new(std::sync::Mutex::new(())),
             crate::HostRole::User,
+            std::sync::Arc::clone(&provider.kubo_child),
         );
         let capacity = r#"{"op":"runtime_check_capacity","required_bytes":1}"#;
         for _ in 0..checks {
@@ -1912,6 +1916,20 @@ mod tests {
         }
         server.join().unwrap();
         let kept = kubo.try_wait().unwrap().is_none();
+        let (api_port, idle_api) = crate::tests::idle_fixture_api(root.path(), kubo.id());
+        let lock = crate::open_startup_lock(root.path()).unwrap();
+        let lock_deadline = Instant::now() + Duration::from_secs(2);
+        while !crate::try_flock_exclusive(&lock) {
+            assert!(
+                Instant::now() < lock_deadline,
+                "fixture lifecycle lock stayed busy"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut coord = crate::read_coord_file(root.path()).unwrap();
+        coord.api_port = api_port;
+        crate::write_coord_file(root.path(), &coord);
+        drop(lock);
         // Without use, the existing idle stop still ends the daemon.
         let deadline = Instant::now() + Duration::from_secs(crate::IDLE_TIMEOUT_SECS + 3);
         let stopped = loop {
@@ -1927,6 +1945,7 @@ mod tests {
             let _ = kubo.kill();
             kubo.wait().unwrap();
         }
+        idle_api.join().unwrap();
         assert!(kept, "idle stop ended kubo during capacity checks");
         assert!(stopped, "idle stop no longer ends unused kubo");
         assert!(crate::read_coord_file(root.path()).is_none());
