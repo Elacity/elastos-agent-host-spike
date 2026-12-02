@@ -1249,6 +1249,8 @@ mod marketplace;
 mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
+#[cfg(unix)]
+mod provider_install;
 mod r3_stored_roots;
 mod r8c_child_rows;
 pub(in crate::api) mod r8d_passkey_rows;

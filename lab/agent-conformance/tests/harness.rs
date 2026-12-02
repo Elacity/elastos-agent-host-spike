@@ -1,4 +1,6 @@
-use agent_conformance::harness::{data_dir, Launch, RunningChild, RunningInstances, ThrowawayHome};
+use agent_conformance::harness::{
+    data_dir, kill_arguments, Launch, RunningChild, RunningInstances, ThrowawayHome,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -200,6 +202,35 @@ fn managed_child_drop_kills_its_group_and_keeps_root() {
 }
 
 #[test]
+fn kill_arguments_name_only_the_started_group() {
+    for group in [false, true] {
+        assert_eq!(
+            kill_arguments("-KILL", 0, group),
+            Err("refusing to signal process id 0 or 1")
+        );
+        assert_eq!(
+            kill_arguments("-TERM", 1, group),
+            Err("refusing to signal process id 0 or 1")
+        );
+    }
+    // procps 4.0.4 reads a bare "-12345" as option digit '1' and signals pid
+    // ('0' - '1') == -1, every process the user may signal. The id stays intact
+    // only when it follows "--".
+    assert_eq!(
+        kill_arguments("-KILL", 12345, true).unwrap(),
+        ["-KILL", "--", "-12345"].map(str::to_owned)
+    );
+    assert_eq!(
+        kill_arguments("-KILL", 9, true).unwrap(),
+        ["-KILL", "--", "-9"].map(str::to_owned)
+    );
+    assert_eq!(
+        kill_arguments("-TERM", 42, false).unwrap(),
+        ["-TERM", "--", "42"].map(str::to_owned)
+    );
+}
+
+#[test]
 fn parallel_collection_preserves_each_status_and_capture() {
     let homes = [(); 4].map(|_| ThrowawayHome::new().unwrap());
     let ids = ["0", "1", "2", "3"];
@@ -340,12 +371,10 @@ fn parallel_collection_refuses_live_descendants() {
     let alive = home.group_is_alive(pgid).unwrap();
     // Settle the planted missing-drain check too, before failing the assertion.
     if alive {
-        home.launch(
-            Path::new("/bin/kill"),
-            &["-KILL", &format!("-{pgid}")],
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        let args = kill_arguments("-KILL", pgid, true).unwrap();
+        let argv = [args[0].as_str(), args[1].as_str(), args[2].as_str()];
+        home.launch(Path::new("/bin/kill"), &argv, Duration::from_secs(1))
+            .unwrap();
         let started = Instant::now();
         while home.group_is_alive(pgid).unwrap() {
             assert!(started.elapsed() < Duration::from_secs(2));
