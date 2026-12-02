@@ -17,6 +17,8 @@ pub mod capsule_manifest_file;
 pub mod chat_protocol;
 mod cid_form;
 pub mod collaboration_protocol;
+#[cfg(unix)]
+pub mod content_revision;
 pub mod elf_needed;
 mod error;
 mod free_space;

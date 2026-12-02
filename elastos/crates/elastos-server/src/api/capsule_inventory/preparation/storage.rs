@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{ensure, Context as _};
+use elastos_common::content_revision::{same_unix_metadata, ContentRevision};
 
 use super::PreparationInventory;
 use crate::host_lock::FileLock;
@@ -18,19 +19,52 @@ const STATE: &CStr = c"state.json";
 const NEXT: &CStr = c"state.next";
 const MAX_STATE_BYTES: u64 = 256 * 1024;
 
-#[derive(PartialEq)]
-pub(super) struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+#[derive(Debug, PartialEq)]
+pub(super) struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    generation: Option<u32>,
+    content_hash: Option<[u8; 32]>,
+}
 
 fn stamp(meta: &Metadata) -> Stamp {
-    Stamp(
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
+    Stamp::from_metadata(meta, ContentRevision::metadata_only())
+}
+
+impl Stamp {
+    fn from_metadata(meta: &Metadata, revision: ContentRevision) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            generation: revision.generation,
+            content_hash: revision.content_hash,
+        }
+    }
+
+    /// Admission cache key for one staged file. Small files include a content
+    /// hash. macOS also includes the generation count. Other unix systems keep
+    /// ctime for a file above the cheap hash limit.
+    fn from_open_file(file: &File) -> std::io::Result<Self> {
+        let before = file.metadata()?;
+        let revision = ContentRevision::of_file(file)?;
+        let after = file.metadata()?;
+        if !same_unix_metadata(&before, &after) {
+            return Err(std::io::Error::other(
+                "file changed while reading its stamp",
+            ));
+        }
+        Ok(Self::from_metadata(&after, revision))
+    }
 }
 
 fn same_inode(a: &Metadata, b: &Metadata) -> bool {
@@ -726,7 +760,7 @@ impl Stage {
         let (dir, name) = self.parent(&expected.path, false)?;
         let file = open_at(&dir, &name, libc::O_RDONLY)?;
         self.check_file(&expected.path, &file, expected.size)?;
-        Ok(stamp(&file.metadata()?))
+        Stamp::from_open_file(&file).map_err(Into::into)
     }
 
     pub(super) fn check_file(&self, path: &str, file: &File, size: u64) -> anyhow::Result<()> {
@@ -903,5 +937,64 @@ mod tests {
         set(root.path(), 0o777);
         assert!(Inventory::open(root.path(), false).is_err());
         set(root.path(), 0o700);
+    }
+
+    #[test]
+    fn admitted_model_stamp_sees_same_size_inplace_rewrite_with_restored_mtime() {
+        use std::fs::{self, FileTimes};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let stage_path = root.path().join("stage");
+        fs::create_dir(&stage_path).unwrap();
+        fs::set_permissions(&stage_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = Stage {
+            dir: File::open(&stage_path).unwrap(),
+            path: stage_path.clone(),
+        };
+        let mut created = stage.create_file("weights.gguf").unwrap();
+        created.write_all(b"GGUFabcd").unwrap();
+        created.sync_all().unwrap();
+        drop(created);
+        let expected = crate::content::ContentObjectFile {
+            path: "weights.gguf".into(),
+            sha256: "unused".into(),
+            size: 8,
+        };
+        let before = stage.file_stamp(&expected).unwrap();
+        assert_eq!(
+            before,
+            stage.file_stamp(&expected).unwrap(),
+            "an unchanged weight keeps its admission stamp"
+        );
+
+        let weights = stage_path.join("weights.gguf");
+        let modified = fs::metadata(&weights).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&weights).unwrap();
+        file.write_all(b"ABCDEFGH").unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let after_meta = fs::metadata(&weights).unwrap();
+        assert_eq!(after_meta.len(), 8);
+        assert_eq!(after_meta.modified().unwrap(), modified);
+
+        let after = stage.file_stamp(&expected).unwrap();
+        assert_ne!(before, after);
+        assert_ne!(
+            clear_clock(before),
+            clear_clock(after),
+            "a same-tick rewrite must still change the admitted model stamp"
+        );
+    }
+
+    fn clear_clock(mut stamp: Stamp) -> Stamp {
+        stamp.mtime = 0;
+        stamp.mtime_nsec = 0;
+        stamp.ctime = 0;
+        stamp.ctime_nsec = 0;
+        stamp
     }
 }

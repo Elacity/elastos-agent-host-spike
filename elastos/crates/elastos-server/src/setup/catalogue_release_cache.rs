@@ -2,11 +2,12 @@
 //! Real starts use `verify_installed_component_start` and always verify again.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use elastos_common::content_revision::{same_unix_metadata, ContentRevision};
 use elastos_common::localhost::{
     installation_release_head_path, installation_release_manifest_path,
     publisher_release_head_path, publisher_release_manifest_path,
@@ -14,7 +15,7 @@ use elastos_common::localhost::{
 
 use crate::sources::TrustedSource;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct FileState {
     dev: u64,
     ino: u64,
@@ -26,10 +27,11 @@ struct FileState {
     mtime_nsec: i64,
     ctime: i64,
     ctime_nsec: i64,
+    revision: ContentRevision,
 }
 
-impl From<fs::Metadata> for FileState {
-    fn from(meta: fs::Metadata) -> Self {
+impl FileState {
+    fn new(meta: &fs::Metadata, revision: ContentRevision) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -41,11 +43,12 @@ impl From<fs::Metadata> for FileState {
             mtime_nsec: meta.mtime_nsec(),
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
+            revision,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ReleaseKey {
     data: PathBuf,
     runtime: PathBuf,
@@ -60,14 +63,36 @@ struct VerifiedRelease {
 static VERIFIED: OnceLock<Mutex<Option<VerifiedRelease>>> = OnceLock::new();
 
 fn file_state(path: &Path) -> Option<Option<FileState>> {
-    match fs::symlink_metadata(path) {
+    let meta = match fs::symlink_metadata(path) {
         // A reader can follow sources.json through a link. The link's own
         // metadata cannot describe changes to its target, so do not cache it.
-        Ok(meta) if meta.file_type().is_symlink() => None,
-        Ok(meta) => Some(Some(meta.into())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
-        Err(_) => None, // Unreadable inputs always take the full verifier path.
+        Ok(meta) if meta.file_type().is_symlink() => return None,
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None, // Unreadable inputs always take the full verifier path.
+    };
+    // Directories have no file body. A regular file adds a cheap content hash
+    // and, on macOS, the generation count, so a same-tick rewrite is visible.
+    let revision = if meta.is_file() {
+        match regular_file_revision(path) {
+            Ok(revision) => revision,
+            Err(_) => return None,
+        }
+    } else {
+        ContentRevision::metadata_only()
+    };
+    let settled = fs::symlink_metadata(path).ok()?;
+    if !same_unix_metadata(&meta, &settled) {
+        return None;
     }
+    Some(Some(FileState::new(&settled, revision)))
+}
+
+fn regular_file_revision(path: &Path) -> std::io::Result<ContentRevision> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    ContentRevision::of_file(&options.open(path)?)
 }
 
 fn key(data: &Path, runtime: &Path, source: &TrustedSource) -> Option<ReleaseKey> {
@@ -171,4 +196,61 @@ pub(crate) fn verification_count(data: &Path) -> usize {
         .ok()
         .and_then(|counts| counts.get(data).copied())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, FileTimes, OpenOptions};
+    use std::io::Write as _;
+
+    use super::*;
+
+    fn clear_clocks(mut key: ReleaseKey) -> ReleaseKey {
+        for (_, state) in &mut key.inputs {
+            if let Some(state) = state {
+                state.mtime = 0;
+                state.mtime_nsec = 0;
+                state.ctime = 0;
+                state.ctime_nsec = 0;
+            }
+        }
+        key
+    }
+
+    #[test]
+    fn catalogue_cache_key_sees_same_size_inplace_rewrite_with_restored_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let runtime = data.join("runtime");
+        fs::write(&runtime, b"runtime-bytes").unwrap();
+        fs::write(data.join("components.json"), b"aaaaaaaaaa").unwrap();
+        let source: crate::sources::TrustedSource = serde_json::from_value(serde_json::json!({
+            "name": "fixture",
+            "install_path": runtime,
+        }))
+        .unwrap();
+        let before = key(data, &runtime, &source).expect("cache key");
+        let again = key(data, &runtime, &source).expect("stable cache key");
+        assert_eq!(before, again, "an unchanged release keeps its cache key");
+
+        let components = data.join("components.json");
+        let modified = fs::metadata(&components).unwrap().modified().unwrap();
+        let mut file = OpenOptions::new().write(true).open(&components).unwrap();
+        file.write_all(b"bbbbbbbbbb").unwrap();
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let after_meta = fs::metadata(&components).unwrap();
+        assert_eq!(after_meta.len(), 10);
+        assert_eq!(after_meta.modified().unwrap(), modified);
+
+        let after = key(data, &runtime, &source).expect("rewritten cache key");
+        assert_ne!(before, after);
+        assert_ne!(
+            clear_clocks(before),
+            clear_clocks(after),
+            "a same-tick rewrite must still change the catalogue cache key"
+        );
+    }
 }

@@ -168,8 +168,11 @@ fn signed_image_receipt(entry: &VmImageEntry) -> Value {
     })
 }
 
-// Like AuthState's verified-file cache, use inode plus nanosecond change time:
-// a same-size rewrite with restored mtime still requires verification.
+// Inode, size, mode, mtime, and nanosecond ctime, plus a content hash when the
+// file is small enough to read cheaply and the macOS generation count when the
+// filesystem reports one. Restoring mtime still changes ctime. A same-tick
+// rewrite that keeps ctime still changes the hash or the generation count.
+// A larger file on other unix systems keeps ctime as its content discriminator.
 use elastos_common::browser_vm_seed::{BrowserVmSeedIdentity, FileIdentity};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -310,8 +313,8 @@ fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, F
                 "Browser image artifact must be a regular file"
             );
             Ok((
-                FileIdentity::from_metadata(&fs::symlink_metadata(path)?),
-                FileIdentity::from_metadata(&target),
+                FileIdentity::observe(path, false)?,
+                FileIdentity::observe(path, true)?,
             ))
         })
         .collect()
@@ -3411,6 +3414,61 @@ JSON
             assert_eq!(count.get(), 3);
             assert!(cache.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn browser_image_cache_sees_same_size_inplace_rewrite_with_restored_mtime() {
+        fn clear_clocks(identity: &FileIdentity) -> FileIdentity {
+            let mut value = serde_json::to_value(identity).unwrap();
+            value["mtime"] = json!([0, 0]);
+            value["ctime"] = json!([0, 0]);
+            serde_json::from_value(value).unwrap()
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        let cache = Mutex::new(VecDeque::new());
+        let count = std::cell::Cell::new(0);
+        let check = || {
+            verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || {
+                count.set(count.get() + 1);
+                verify_payload_paths(&paths, "darwin-arm64")
+            })
+        };
+        check().unwrap();
+        assert_eq!(count.get(), 1);
+        let before = image_identities(&paths).unwrap();
+        let rootfs = &paths[1];
+        let old = fs::read(rootfs).unwrap();
+        let mut new = old.clone();
+        new[0] ^= 0x01;
+        assert_eq!(new.len(), old.len());
+        let modified = fs::metadata(rootfs).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(rootfs).unwrap();
+        std::io::Write::write_all(&mut file, &new).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let after_meta = fs::metadata(rootfs).unwrap();
+        assert_eq!(after_meta.len(), old.len() as u64);
+        assert_eq!(after_meta.modified().unwrap(), modified);
+        let after = image_identities(&paths).unwrap();
+        assert_ne!(
+            before
+                .iter()
+                .map(|(link, target)| (clear_clocks(link), clear_clocks(target)))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|(link, target)| (clear_clocks(link), clear_clocks(target)))
+                .collect::<Vec<_>>(),
+            "a same-tick rewrite must still change the image identity"
+        );
+        assert!(
+            check().is_err(),
+            "same-size mutation must miss the verified image cache"
+        );
+        assert_eq!(count.get(), 2);
     }
 
     #[test]
