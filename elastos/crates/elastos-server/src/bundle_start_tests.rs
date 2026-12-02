@@ -16,23 +16,29 @@ use elastos_storage::providers::LocalFSProvider;
 use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed};
 use crate::bundle_admission::{
     bundle_signature_path, bundle_slot, BundleRefusal, BUNDLE_MANIFEST_KEYS,
-    BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET,
+    BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET, PROVIDER_BUNDLE_MANIFEST_KEYS,
 };
 use crate::runtime::tests::{
     component_manifest_json, component_with_extra_import, quiet_component, BusConformanceProvider,
 };
 use crate::runtime::Runtime;
 use crate::stage_cmd::{bundle_cid, run_staged_folder, stage_bundle};
+#[cfg(unix)]
 use axum::body::Body;
-use axum::http::{header::AUTHORIZATION, Request, StatusCode};
+#[cfg(unix)]
+use axum::http::header::AUTHORIZATION;
+#[cfg(unix)]
+use axum::http::{Request, StatusCode};
 use elastos_bundle_identity::Budget;
 use elastos_runtime::capability::pending::{GrantDuration, PendingRequestStore};
 use elastos_runtime::capability::{Action, CapabilityManager, CapabilityStore, TokenConstraints};
 use elastos_runtime::primitives::audit::AuditLog;
 use elastos_runtime::primitives::metrics::MetricsManager;
 use elastos_runtime::provider::ProviderRegistry;
+#[cfg(unix)]
 use elastos_runtime::session::{SessionRegistry, SessionType};
 use std::time::Duration;
+#[cfg(unix)]
 use tower::ServiceExt;
 
 /// One call a component made to the bridge: the capsule's id, the principal
@@ -213,6 +219,7 @@ struct RealBridge {
     dir: tempfile::TempDir,
     pending: Arc<PendingRequestStore>,
     capabilities: Arc<CapabilityManager>,
+    #[cfg(unix)]
     store: Arc<CapabilityStore>,
     provider: Arc<BusConformanceProvider>,
 }
@@ -242,7 +249,9 @@ impl RealBridge {
         let pending = Arc::new(PendingRequestStore::new(audit_log.clone()));
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -259,17 +268,21 @@ impl RealBridge {
             .configure_capsule_admission(dir.path(), &keys, false)
             .await
             .unwrap();
+        #[cfg(not(unix))]
+        let _ = store;
         RealBridge {
             runtime,
             dir,
             pending,
             capabilities,
+            #[cfg(unix)]
             store,
             provider,
         }
     }
 
     /// Stage a bundle whose entrypoint is `bytes`, signed by `key`.
+    #[cfg(unix)]
     async fn staged_bytes(
         &self,
         name: &str,
@@ -512,6 +525,7 @@ fn calling_component() -> Vec<u8> {
 /// One read of [`PROBE`], then the invoke of that read, for whatever principal
 /// the launch bound. The bus fixture returns before it calls unless it runs
 /// as [`PERSON`], and a Home token names this Home's device.
+#[cfg(unix)]
 fn probe_component() -> Vec<u8> {
     // The model guest already asks and invokes once. Its resource is 22 bytes
     // and its invoke names `offers_list`; the probe is 24 bytes and the read
@@ -556,7 +570,7 @@ fn code(result: Result<(String, String), BundleRefusal>) -> &'static str {
 }
 
 #[tokio::test]
-async fn v2_resident_is_refused_from_folder_and_cid() {
+async fn v2_resident_starts_from_a_folder_and_the_cid_path_is_refused() {
     let publisher = key(42);
     let home = Home::trusting(&[&publisher]).await;
     home.admit(&[&publisher], true).await;
@@ -568,24 +582,244 @@ async fn v2_resident_is_refused_from_folder_and_cid() {
     ))
     .unwrap();
     let folder = home.bundle("v2", &json.to_string(), &v2_component);
-    assert!(matches!(
-        home.runtime.run_local(&folder, Vec::new()).await,
-        Err(elastos_common::ElastosError::InvalidManifest(why))
-            if why == "Bus v2 contract not yet runnable"
-    ));
-    assert!(home.runtime.list_capsules().await.is_empty());
+    let handle = home
+        .runtime
+        .run_local(&folder, Vec::new())
+        .await
+        .expect("a folder start runs the v2 guest");
+    let running = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                if entry.status == crate::runtime::CAPSULE_RUNNING {
+                    return entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the folder guest stays up");
+    assert_eq!(running.session_id, handle.id.as_str());
+    assert!(running.cause.is_none());
+    assert!(running.ended_at.is_none());
+    let ended = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+    assert!(ended.ended_at.is_some());
+    assert_eq!(ended.session_id, handle.id.as_str());
     assert!(
         !home.data().exists(),
-        "a refused folder start leaves no store"
+        "a folder start does not write the bundle store"
     );
 
+    // KT3 b. The signed v2 bundle is admitted as a program by its manifest,
+    // whose pinned WIT hash `manifest.validate()` has already checked; a
+    // start by its CID is then refused by the one named refusal of a
+    // resident, before anything is loaded, and nothing is left running.
+    // (The test's own walk goes by another name, as the others here do, so
+    // the server's census of its walks counts only the server's.)
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let walked = walk(&folder, BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
     let cid = home.stage(&folder, &publisher).await;
-    assert!(matches!(
-        home.run(&cid, None).await,
-        Err(BundleRefusal::NotAComponent(why))
-            if why.contains("elastos:bus@2.0.0")
-    ));
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_start_failed");
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
     assert!(home.calls().is_empty());
+    // The one entry listed is the folder start's, which has ended.
+    let listed = home.runtime.list_capsules().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, handle.id.as_str());
+    assert_eq!(listed[0].status, crate::runtime::CAPSULE_STOPPED);
+    // A v2 bundle needs a trusted signer as a v1 one does: the same check,
+    // before its manifest is read.
+    home.trust(&[&key(43)]).await;
+    assert_eq!(
+        code(home.run(&cid, None).await),
+        "bundle_signature_not_accepted"
+    );
+}
+
+/// KT3 c. The built Bus v2 fixture goes through both resident paths. As an
+/// unsigned dev-mode folder start it runs and stops cleanly; as a signed
+/// bundle it is admitted by its manifest and its CID start is then refused
+/// by the one named refusal of a resident.
+#[tokio::test]
+async fn the_built_bus_v2_fixture_runs_as_resident_and_is_admitted_by_signed_install() {
+    let publisher = key(44);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v2");
+
+    // The resident path: dev mode admits the unsigned folder, the guest
+    // drains its event stream, and a user stop ends it cleanly.
+    home.admit(&[&publisher], true).await;
+    let handle = home
+        .runtime
+        .run_local(&folder, Vec::new())
+        .await
+        .expect("the built v2 fixture starts from its folder");
+    let running = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = home.runtime.get_capsule(handle.id.as_str()).await {
+                if entry.status == crate::runtime::CAPSULE_RUNNING {
+                    return entry;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fixture resident stays up");
+    assert_eq!(running.session_id, handle.id.as_str());
+
+    // The guest's hostcall sweep exercises the authority path: its capability
+    // ask reaches the bridge while the resident runs unsealed under its asks.
+    // Wait for that record before stopping, so the ordering is deterministic,
+    // then hold every recorded call to the ceiling the manifest declares.
+    let recorded = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let calls = home.calls();
+            if !calls.is_empty() {
+                break calls;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the guest's capability ask reaches the bridge");
+    for (_, _, ceiling) in &recorded {
+        assert_eq!(
+            ceiling.clone(),
+            Some(vec![
+                "elastos://conformance/bus-v2-fixture [read]".to_string()
+            ])
+        );
+    }
+
+    let ended = home
+        .runtime
+        .stop_capsule_by_id(handle.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(ended.cause.as_deref(), Some("stopped: user"));
+
+    // The signed install path: a trusted signer stages the manifest and the
+    // component alone (the fixture folder also carries the guest sources, and
+    // the walk budget counts every file it holds), the walk admits its
+    // manifest as a program, and the CID start is refused by name because a
+    // resident starts from Home, not from a CID.
+    home.trust(&[&publisher]).await;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let install = tempfile::tempdir().unwrap();
+    fs::copy(
+        folder.join("capsule.json"),
+        install.path().join("capsule.json"),
+    )
+    .unwrap();
+    fs::copy(
+        folder.join("bus-v2-conformance.component.wasm"),
+        install.path().join("bus-v2-conformance.component.wasm"),
+    )
+    .unwrap();
+    let walked = walk(install.path(), BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Program);
+    let cid = home.stage(install.path(), &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_start_failed");
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
+    assert_eq!(
+        home.calls().len(),
+        recorded.len(),
+        "the refusal starts no resident, so the bridge sees nothing new"
+    );
+}
+
+/// KT3 b. A v2 component whose WIT hash is wrong, missing or upper case is
+/// refused where that rule lives, `manifest.validate()`, which the walk of a
+/// start by CID runs: by the walk's existing code and the manifest's own
+/// sentence. The admission adds no second copy of the rule.
+#[test]
+fn a_v2_component_without_its_pinned_wit_hash_is_refused_by_the_walk() {
+    use crate::bundle_admission::walk_refusal;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = elastos_common::elastos_bus_v2_wit_sha256();
+    let wrong = elastos_common::elastos_bus_v1_wit_sha256();
+    let must = format!(
+        "component capsules must declare wit_world_sha256=\"{pinned}\" for {}",
+        elastos_common::ELASTOS_BUS_V2_WORLD
+    );
+    let upper = "wit_world_sha256 must use lowercase SHA-256 hex".to_string();
+    let rows = [
+        ("wrong", serde_json::json!(wrong), must.clone()),
+        ("missing", serde_json::Value::Null, must),
+        ("upper", serde_json::json!(pinned.to_uppercase()), upper),
+    ];
+    for (name, hash, why) in rows {
+        let mut json: serde_json::Value = serde_json::from_str(&manifest(name)).unwrap();
+        json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+        let keys = json.as_object_mut().unwrap();
+        match hash {
+            serde_json::Value::Null => keys.remove("wit_world_sha256"),
+            hash => keys.insert("wit_world_sha256".into(), hash),
+        };
+        let folder = dir.path().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("capsule.json"), json.to_string()).unwrap();
+        fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
+        let refusal = walk_refusal(walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err());
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "bundle_walk_manifest_invalid: the Runtime's CapsuleManifest::validate() \
+                 refused capsule.json: {why}"
+            ),
+            "{name}"
+        );
+    }
+}
+
+/// KT3 b. A page whose core is a v2 component is refused by the same named
+/// refusal as a v2 component asked for by its own CID, before the core is
+/// loaded; nothing is left running.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_page_whose_core_is_a_v2_component_is_refused_by_name() {
+    let publisher = key(44);
+    let bridge = RealBridge::trusting(&[&publisher]).await;
+    let mut json: serde_json::Value = serde_json::from_str(&manifest("core")).unwrap();
+    json["bus_contract"] = serde_json::json!(elastos_common::ELASTOS_BUS_V2_CONTRACT);
+    json["wit_world_sha256"] = serde_json::json!(elastos_common::elastos_bus_v2_wit_sha256());
+    let v2_component = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let content = stage_content(&bridge, &publisher, "v2", &json.to_string(), &v2_component).await;
+    let refusal = bridge.run(&content).await.unwrap_err();
+    let named = format!(
+        "bundle_start_failed: {}",
+        crate::runtime::BOUNDED_V2_REFUSAL
+    );
+    assert_eq!(refusal.to_string(), named);
+    assert!(bridge.runtime.list_capsules().await.is_empty());
 }
 
 /// R-run, R-nogrant, R-presentation. A staged component starts by its CID and
@@ -1050,9 +1284,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
         "agent",
         "capabilities",
         "permissions",
-        "provides",
         "providers",
-        "authority",
         "interfaces",
         "microvm",
         "viewer",
@@ -1077,6 +1309,7 @@ fn the_list_and_the_refused_keys_cover_the_manifest_type() {
     fields.sort();
     let mut placed: Vec<String> = BUNDLE_MANIFEST_KEYS
         .iter()
+        .chain(PROVIDER_BUNDLE_MANIFEST_KEYS.iter())
         .chain(refused.iter())
         .map(ToString::to_string)
         .collect();
@@ -1260,31 +1493,43 @@ async fn a_runtime_without_a_component_provider_cannot_start_a_bundle() {
 #[test]
 fn a_capsule_the_bridge_holds_no_ceiling_for_gets_the_empty_one() {
     let source = include_str!("runtime.rs").replace("\r\n", "\n");
-    let handler = &source[source.find("component.set_bus_hostcall(Arc::new(").unwrap()..];
-    let handler = &handler[..handler.find("\n            }));\n").unwrap()];
-    let lookup = "let manifest_capabilities = host_manifest_capabilities\n                    \
-                  .read()\n                    \
-                  .ok()\n                    \
-                  .and_then(|guard| guard.get(capsule_id).cloned())\n                    \
+    // The lookup lives in the one function both hostcalls use. The v1
+    // wrapper only runs that function's future on the caller thread.
+    let start = source
+        .find("let manifest_capabilities = tables")
+        .expect("ceiling lookup");
+    let handler = &source[start..];
+    let handler = &handler[..handler.find("\n    }\n").expect("end of bridge context")];
+    let lookup = "let manifest_capabilities = tables\n            \
+                  .manifest_capabilities\n            \
+                  .read()\n            \
+                  .ok()\n            \
+                  .and_then(|guard| guard.get(capsule_id).cloned())\n            \
                   .unwrap_or_default();";
+    assert_eq!(source.matches(lookup).count(), 1);
     assert_eq!(handler.matches(lookup).count(), 1);
-    // The handler reads the map of ceilings there and nowhere else, and what
-    // it read is the ceiling the request is judged under.
-    assert_eq!(handler.matches("host_manifest_capabilities").count(), 1);
+    assert_eq!(handler.matches(".manifest_capabilities").count(), 1);
     assert_eq!(handler.matches("manifest_capabilities,\n").count(), 1);
-    // The content of a launch is looked up the same way: by the caller's own
-    // id, there and nowhere else, and a caller with no entry gets none. Its
-    // guard ends with the lookup: the content table's lock is not held across
-    // the call, so an end can take content away while a guest is in the
-    // bridge.
-    let held = "let launch = host_launch_contents\n                    \
-                .read()\n                    \
-                .unwrap_or_else(|it| it.into_inner())\n                    \
-                .get(capsule_id)\n                    \
+    let held = "let launch = tables\n            \
+                .launch_contents\n            \
+                .read()\n            \
+                .unwrap_or_else(|it| it.into_inner())\n            \
+                .get(capsule_id)\n            \
                 .cloned();";
     assert_eq!(handler.matches(held).count(), 1);
-    assert_eq!(handler.matches("host_launch_contents").count(), 1);
+    assert_eq!(handler.matches(".launch_contents").count(), 1);
     assert_eq!(handler.matches("launch,\n").count(), 1);
+    assert_eq!(
+        source.matches("let tables = ComponentBridgeTables").count(),
+        1
+    );
+    assert_eq!(source.matches("Self::component_bridge_context(").count(), 1);
+    let sync = &source[source.find("component.set_bus_hostcall(Arc::new(").unwrap()..];
+    let sync = &sync[..sync.find("\n            }));\n").unwrap()];
+    assert!(
+        sync.contains("bridge_for_v1("),
+        "v1 runs the same bridge future"
+    );
 }
 
 /// A-asks. A capsule whose manifest has asks is started unsealed, under
@@ -1450,7 +1695,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     // function's own indent.
     assert_eq!(source.matches("impl VerifiedBundle {").count(), 1);
     let maker = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
-    let walk = ["checked_bundle", "_within("].concat();
+    let walk = ["checked_bundle", "_within_reported("].concat();
     assert_eq!(start.matches(&walk).count(), 0);
     // The walk, then the moment after it, then the one maker. The CID, the
     // signature, the manifest and the imports are that maker, in that order.
@@ -1525,7 +1770,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(production.matches("&mut left").count(), 2);
     assert_eq!(production.matches("left.max_").count(), 4);
     for shrinks in [
-        "left.max_entries = left.max_entries.saturating_sub(files.len());",
+        "left.max_entries = left.max_entries.saturating_sub(report.entries);",
         "left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);",
     ] {
         assert_eq!(member.matches(shrinks).count(), 1, "{shrinks}");
@@ -1918,6 +2163,79 @@ async fn a_pinned_bundle_that_is_not_in_the_store_refuses_the_start() {
 /// that pins one staged bundle signed by another publisher and starts (the
 /// control), then changes one thing about the pinned bundle.
 #[tokio::test]
+async fn slice_4a_valid_signed_component_closure_launches() {
+    let signer = key(93);
+    let home = Home::trusting(&[&signer]).await;
+    let member = home
+        .staged("needed", &manifest("needed"), &quiet_component(), &signer)
+        .await;
+    let root = home
+        .staged(
+            "root",
+            &manifest_pinning("root", &[("needed", &member)]),
+            &quiet_component(),
+            &signer,
+        )
+        .await;
+    assert_eq!(home.run(&root, None).await.unwrap().0, "root");
+}
+
+#[tokio::test]
+async fn slice_4a_unsigned_dependency_refuses_before_load() {
+    let signer = key(94);
+    let home = Home::trusting(&[&signer]).await;
+    let member = home
+        .staged("needed", &manifest("needed"), &quiet_component(), &signer)
+        .await;
+    let root = home
+        .staged(
+            "root",
+            &manifest_pinning("root", &[("needed", &member)]),
+            &quiet_component(),
+            &signer,
+        )
+        .await;
+    std::fs::remove_file(bundle_signature_path(
+        &home.data(),
+        &member.parse().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(
+        home.run(&root, None).await.unwrap_err(),
+        under("needed", BundleRefusal::Unsigned)
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[tokio::test]
+async fn slice_4a_changed_dependency_refuses_before_load() {
+    let signer = key(95);
+    let home = Home::trusting(&[&signer]).await;
+    let bytes = quiet_component();
+    let member = home
+        .staged("needed", &manifest("needed"), &bytes, &signer)
+        .await;
+    let root = home
+        .staged(
+            "root",
+            &manifest_pinning("root", &[("needed", &member)]),
+            &bytes,
+            &signer,
+        )
+        .await;
+    let mut changed = bytes;
+    *changed.last_mut().unwrap() ^= 1;
+    home.overwrite(&member, ENTRYPOINT, &changed);
+    let refusal = home.run(&root, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_cid_mismatch");
+    assert!(
+        refusal.to_string().contains("requirement needed"),
+        "{refusal}"
+    );
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_pinned_bundle_is_held_to_every_check_the_asked_one_is() {
     let (publisher, other) = (key(63), key(64));
     let home = Home::trusting(&[&publisher, &other]).await;
@@ -2191,6 +2509,215 @@ async fn the_bundles_of_one_start_share_one_budget() {
         let (alone, _) = home.run_watched(&second_cid, None, short).await;
         assert_eq!(alone.unwrap(), "second");
     }
+}
+
+/// One start spends one budget over its whole closure. A folder the slot
+/// holds is a listed entry, so it comes off that budget with the files.
+/// Three bundles of two files and two empty folders pass at 12 listed
+/// entries and refuse at 8, on the last bundle. That bundle alone still
+/// starts at 8. The walk already counts a folder against the budget it is
+/// given, and a staged slot holds no empty folder until this test adds one.
+#[tokio::test]
+async fn one_start_charges_every_listed_entry() {
+    let publisher = key(87);
+    let home = Home::trusting(&[&publisher]).await;
+    let quiet = quiet_component();
+    let (first, second) = (manifest("first"), manifest("second"));
+    let first_cid = home.staged("first", &first, &quiet, &publisher).await;
+    let second_cid = home.staged("second", &second, &quiet, &publisher).await;
+    let root = manifest_pinning("root", &[("first", &first_cid), ("second", &second_cid)]);
+    let root_cid = home.staged("root", &root, &quiet, &publisher).await;
+    for cid in [&root_cid, &first_cid, &second_cid] {
+        fs::create_dir(home.slot_file(cid, "empty-a")).unwrap();
+        fs::create_dir(home.slot_file(cid, "empty-b")).unwrap();
+    }
+
+    let passes = Budget {
+        max_entries: 12,
+        ..BUNDLE_WALK_BUDGET
+    };
+    let (ran, walked) = home.run_watched(&root_cid, None, passes).await;
+    assert_eq!(ran.unwrap(), "root");
+    assert_eq!(
+        walked,
+        [root_cid.as_str(), first_cid.as_str(), second_cid.as_str()]
+    );
+
+    let refuses = Budget {
+        max_entries: 8,
+        ..BUNDLE_WALK_BUDGET
+    };
+    let (result, walked) = home.run_watched(&root_cid, None, refuses).await;
+    let refusal = result.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_walk_over_budget", "{refusal}");
+    assert!(
+        matches!(&refusal, BundleRefusal::Requirement { name, .. } if name == "second"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.to_string().contains("the walk's limit on entries"),
+        "{refusal}"
+    );
+    assert_eq!(walked, [root_cid.as_str(), first_cid.as_str()]);
+    let (alone, _) = home.run_watched(&second_cid, None, refuses).await;
+    assert_eq!(alone.unwrap(), "second");
+}
+
+/// `max_depth` and `max_path_bytes` stay per path across a closure. Several
+/// pinned bundles may each sit at those limits and pass; the totals are not
+/// summed. One path one folder deeper, or one byte longer, in one member is
+/// refused while the members already walked still pass.
+#[tokio::test]
+async fn depth_and_path_bytes_stay_per_path_across_a_closure() {
+    let publisher = key(88);
+    let home = Home::trusting(&[&publisher]).await;
+    let quiet = quiet_component();
+    // Folder path of three parts is refused before it opens. Two parts pass.
+    const DEPTH: usize = 3;
+    // Long enough for `app.component.wasm`, short enough to craft by hand.
+    const PATH_BYTES: usize = 64;
+    // Under `n/n` ("n/n/" is four bytes) a leaf of length 60 sits at 64.
+    let at_path = "p".repeat(PATH_BYTES - 4);
+    let over_path = "p".repeat(PATH_BYTES - 3);
+
+    async fn stage_nested(
+        home: &Home,
+        publisher: &SigningKey,
+        quiet: &[u8],
+        name: &str,
+        manifest: &str,
+        folders: usize,
+        leaf: &str,
+    ) -> String {
+        let folder = home.bundle(name, manifest, quiet);
+        let mut at = folder.clone();
+        for _ in 0..folders {
+            at.push("n");
+        }
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join(leaf), b"x").unwrap();
+        home.stage(&folder, publisher).await
+    }
+
+    let first = stage_nested(
+        &home,
+        &publisher,
+        &quiet,
+        "first",
+        &manifest("first"),
+        2,
+        &at_path,
+    )
+    .await;
+    let second = stage_nested(
+        &home,
+        &publisher,
+        &quiet,
+        "second",
+        &manifest("second"),
+        2,
+        &at_path,
+    )
+    .await;
+    let root = stage_nested(
+        &home,
+        &publisher,
+        &quiet,
+        "root",
+        &manifest_pinning("root", &[("first", &first), ("second", &second)]),
+        2,
+        &at_path,
+    )
+    .await;
+
+    let at_limit = Budget {
+        max_depth: DEPTH,
+        max_path_bytes: PATH_BYTES,
+        ..BUNDLE_WALK_BUDGET
+    };
+    let (ran, walked) = home.run_watched(&root, None, at_limit).await;
+    assert_eq!(ran.unwrap(), "root");
+    assert_eq!(
+        walked,
+        [root.as_str(), first.as_str(), second.as_str()],
+        "each member sat at the path limits and the limits were not summed"
+    );
+
+    let deep = stage_nested(
+        &home,
+        &publisher,
+        &quiet,
+        "deep",
+        &manifest("deep"),
+        3,
+        &at_path,
+    )
+    .await;
+    let root_deep = stage_nested(
+        &home,
+        &publisher,
+        &quiet,
+        "root-deep",
+        &manifest_pinning("root-deep", &[("first", &first), ("deep", &deep)]),
+        2,
+        &at_path,
+    )
+    .await;
+    let (result, walked) = home.run_watched(&root_deep, None, at_limit).await;
+    let refusal = result.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_walk_over_budget", "{refusal}");
+    assert!(
+        matches!(&refusal, BundleRefusal::Requirement { name, .. } if name == "deep"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.to_string().contains("the walk's limit on depth"),
+        "{refusal}"
+    );
+    assert_eq!(
+        walked,
+        [root_deep.as_str(), first.as_str()],
+        "the first pin passed; only the deep path refused"
+    );
+
+    let long = stage_nested(
+        &home,
+        &publisher,
+        &quiet,
+        "long",
+        &manifest("long"),
+        2,
+        &over_path,
+    )
+    .await;
+    let root_long = stage_nested(
+        &home,
+        &publisher,
+        &quiet,
+        "root-long",
+        &manifest_pinning("root-long", &[("first", &first), ("long", &long)]),
+        2,
+        &at_path,
+    )
+    .await;
+    let (result, walked) = home.run_watched(&root_long, None, at_limit).await;
+    let refusal = result.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_walk_over_budget", "{refusal}");
+    assert!(
+        matches!(&refusal, BundleRefusal::Requirement { name, .. } if name == "long"),
+        "{refusal}"
+    );
+    assert!(
+        refusal
+            .to_string()
+            .contains("the walk's limit on path bytes"),
+        "{refusal}"
+    );
+    assert_eq!(
+        walked,
+        [root_long.as_str(), first.as_str()],
+        "the first pin passed; only the long path refused"
+    );
 }
 
 /// C-limits. A pin may sit at depth 4 and not at depth 5, the bundle asked
@@ -4296,6 +4823,7 @@ async fn the_launch_open_route_opens_a_signed_bundle_by_cid_and_refuses_a_tamper
 }
 
 /// One request to the router `elastos serve` builds.
+#[cfg(unix)]
 async fn http(
     app: &axum::Router,
     shell: &str,
@@ -4330,6 +4858,7 @@ async fn http(
 /// `events` from `GET /api/audit?type=capability_grant`, kept when they name
 /// `session`. An empty session keeps every one: a grant with no pending
 /// request still has to show up here.
+#[cfg(unix)]
 fn grants_for(events: &[serde_json::Value], session: &str) -> Vec<serde_json::Value> {
     events
         .iter()
@@ -4340,6 +4869,7 @@ fn grants_for(events: &[serde_json::Value], session: &str) -> Vec<serde_json::Va
 
 /// The real bridge, a shell session, and the router `elastos serve` builds
 /// from those same stores, with the person's Home token.
+#[cfg(unix)]
 struct ServerHome {
     bridge: RealBridge,
     app: axum::Router,
@@ -4348,6 +4878,7 @@ struct ServerHome {
     open_grant: String,
 }
 
+#[cfg(unix)]
 impl ServerHome {
     async fn trusting(key: &SigningKey) -> ServerHome {
         let bridge = RealBridge::trusting(&[key]).await;
@@ -4424,6 +4955,7 @@ impl ServerHome {
 }
 
 /// Content whose core is `component` under `manifest`, signed by `key`.
+#[cfg(unix)]
 async fn stage_content(
     bridge: &RealBridge,
     key: &SigningKey,
@@ -4444,6 +4976,7 @@ async fn stage_content(
         .await
 }
 
+#[cfg(unix)]
 async fn wait_for_request(
     home: &ServerHome,
     open: &tokio::task::JoinHandle<(StatusCode, String)>,
@@ -4597,4 +5130,768 @@ async fn a_valid_signature_grants_nothing_on_the_server_home() {
     let seen = home.bridge.provider.requests.lock().await.clone();
     assert_eq!(seen.len(), 1, "the provider sees one read: {seen:?}");
     assert_eq!(seen[0]["op"], "read");
+}
+
+/// A native fixture; its bytes are never a component or a running process.
+fn provider_manifest() -> serde_json::Value {
+    serde_json::json!({
+        "schema": "elastos.capsule/v1", "name": "example-provider", "version": "0.1.0",
+        "role": "provider", "type": "native-provider", "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1", "entrypoint": ENTRYPOINT,
+        "provides": "elastos://example/*",
+        "asks": [{"resource": PROBE, "actions": ["read"]}],
+        "authority": {"reason": "Serve the example fixture", "capabilities": [
+            {"resource": "elastos://example/*", "actions": ["read"], "operations": ["get"]}
+        ], "audit_events": ["example.read"]}
+    })
+}
+
+/// R-provider-shape/projection/inert: admission retains authority, never native bytes.
+#[tokio::test]
+async fn provider_admission_projects_authority_and_root_stays_inert() {
+    use crate::bundle_admission::{admit_bundle_manifest, BundleAuthoritySurface, BundleKind};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let publisher = key(120);
+    let home = Home::trusting(&[&publisher]).await;
+    let json = provider_manifest();
+    let folder = home.bundle("example", &json.to_string(), b"native fixture");
+    let cid = home.stage(&folder, &publisher).await;
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, BundleKind::Provider);
+    assert!(admitted.component.is_empty());
+    assert!(admitted.files.is_empty());
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        admitted.surface,
+        BundleAuthoritySurface {
+            needs: manifest.asks,
+            provides: manifest.provides,
+            authority: manifest.authority,
+        }
+    );
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().to_string(),
+        "bundle_member_kind_refused: a provider is not started by its own CID"
+    );
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+
+    let folder = home.bundle(
+        "program-surface",
+        &self::manifest("program-surface"),
+        &quiet_component(),
+    );
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(
+        admitted.surface,
+        BundleAuthoritySurface {
+            needs: Vec::new(),
+            provides: None,
+            authority: None,
+        }
+    );
+}
+
+/// R-provider-trust: even a refused provider field is judged after CID and trust.
+#[tokio::test]
+async fn provider_trust_precedes_manifest_admission() {
+    let publisher = key(121);
+    let stranger = key(122);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut json = provider_manifest();
+    // The empty list survives the typed walk and reaches the key gate.
+    json["capabilities"] = serde_json::json!([]);
+    json["asks"] = serde_json::json!([]);
+    let folder = home.bundle("trust", &json.to_string(), b"native fixture");
+    // An older store can contain a provider the current staging gate refuses.
+    let cid = bundle_cid(&folder).unwrap();
+    let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
+    fs::create_dir_all(&slot).unwrap();
+    fs::copy(folder.join("capsule.json"), slot.join("capsule.json")).unwrap();
+    fs::copy(folder.join(ENTRYPOINT), slot.join(ENTRYPOINT)).unwrap();
+    fs::write(
+        bundle_signature_path(&home.data(), &cid.parse().unwrap()),
+        signed(&cid, &publisher),
+    )
+    .unwrap();
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::ManifestFieldRefused("capabilities".into())
+    );
+    home.trust(&[&stranger]).await;
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::SignatureNotAccepted
+    );
+    fs::remove_file(bundle_signature_path(&home.data(), &cid.parse().unwrap())).unwrap();
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err(),
+        BundleRefusal::Unsigned
+    );
+    home.overwrite(&cid, ENTRYPOINT, b"changed native fixture");
+    assert_eq!(
+        home.run(&cid, None).await.unwrap_err().code(),
+        "bundle_cid_mismatch"
+    );
+    assert!(home.calls().is_empty());
+}
+
+/// R-provider-keys/shape: each row names the guard it exercises.
+#[tokio::test]
+async fn provider_admission_refuses_unsafe_surfaces() {
+    use crate::bundle_admission::admit_bundle_manifest;
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let home = Home::trusting(&[]).await;
+    let mut rows = Vec::new();
+    for key in [
+        "agent",
+        "capabilities",
+        "permissions",
+        "providers",
+        "interfaces",
+        "microvm",
+        "viewer",
+        "model_content",
+        "signature",
+    ] {
+        let mut json = provider_manifest();
+        // A null optional key survives the typed reader; the key gate owns it.
+        if key == "permissions" {
+            json[key] = serde_json::json!({});
+        } else if key == "capabilities" || key == "interfaces" {
+            json[key] = serde_json::json!([]);
+        } else {
+            json[key] = serde_json::Value::Null;
+        }
+        rows.push((
+            key.to_string(),
+            json,
+            "bundle_manifest_field_refused",
+            key.to_string(),
+        ));
+    }
+    for provides in [
+        "elastos://*",
+        "localhost://foo/*",
+        "elastos://",
+        "elastos:///",
+        "elastos://.",
+        "elastos://..",
+        "elastos://../*",
+        "elastos://?/*",
+        "elastos://#/*",
+        "elastos://net?x/*",
+        "elastos://example/../*",
+        "elastos://example /x",
+        "elastos://example\nx",
+        "elastos://Example/*",
+        "elastos://example.com/*",
+        "elastos://example/sub/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "elastos://%2f/*",
+        "elastos://0a/*",
+        "elastos://-a/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/*",
+    ] {
+        let mut json = provider_manifest();
+        json["provides"] = provides.into();
+        rows.push((
+            provides.into(),
+            json,
+            "bundle_manifest_invalid",
+            "provides".into(),
+        ));
+    }
+    for (resource, code) in [
+        ("elastos://*", "bundle_ask_too_wide"),
+        ("elastos://net/*", "bundle_manifest_invalid"),
+        ("elastos:///net/*", "bundle_manifest_invalid"),
+        ("elastos://./net/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS//SystemServices/Example/*",
+            "bundle_manifest_invalid",
+        ),
+        ("localhost://ElastOS/*", "bundle_manifest_invalid"),
+        (
+            "localhost://ElastOS/systemservices/*",
+            "bundle_manifest_invalid",
+        ),
+        ("elastos://NET/*", "bundle_manifest_invalid"),
+    ] {
+        let mut json = provider_manifest();
+        json["asks"][0]["resource"] = resource.into();
+        rows.push((resource.into(), json, code, resource.into()));
+    }
+    for resource in [
+        "elastos://foo/../net/*",
+        "localhost://Public/../ElastOS/*",
+        "localhost://Users/../ElastOS/SystemServices/*",
+        "localhost://ElastOS/%53ystemServices/*",
+        "localhost://ElastOS/SystemServices/*",
+        "localhost://Users/self/Documents/photos/*",
+        "localhost://ElastOS./*",
+        "elastos://%6eet/*",
+        "elastos://net:80/*",
+        "elastos://user@net/*",
+        "elastos://[::1]/*",
+        "elastos://net%2fhttp",
+        "localhost:// ElastOS/*",
+        "localhost:// /ElastOS/SystemServices/Publisher",
+        "localhost://ElastOS ",
+        "localhost:// ElastOS/SystemServices/*",
+        "elastos://net?x",
+        "elastos://net#x",
+        "elastos://net",
+        "elastos://net/http",
+        "localhost://ElastOS",
+        "localhost://ElastOS/SystemServices/Publisher",
+        "localhost://elastos",
+        "localhost://elastos/systemservices/publisher",
+        "localhost://elastos/*",
+        "localhost://elastos/systemservices/*",
+        "elastos://network?x",
+        "elastos://network#x",
+        "elastos://network%2fhttp",
+        "elastos://network:80/*",
+        "elastos://user@network/*",
+        "elastos://[::1]/*",
+        "elastos://network x",
+        "elastos://network\nx",
+        "elastos://network\tx",
+        "elastos://Network/*",
+        "elastos://K/*",
+        "elastos://ſ/*",
+        "elastos://ı/*",
+        "elastos://network/a*b",
+        "elastos://network/*/x",
+        "elastos://network/**",
+        "elastos://network/*/*",
+        "elastos://network/",
+        "elastos://network/.",
+        "localhost://users/",
+        "localhost:///users",
+    ] {
+        let mut json = provider_manifest();
+        json["asks"][0]["resource"] = resource.into();
+        rows.push((
+            resource.into(),
+            json,
+            "bundle_manifest_invalid",
+            if resource.chars().any(char::is_control) {
+                format!("{resource:?}")
+            } else {
+                resource.into()
+            },
+        ));
+    }
+    let mut wasm = provider_manifest();
+    wasm["type"] = "wasm".into();
+    wasm.as_object_mut().unwrap().remove("execution");
+    wasm.as_object_mut().unwrap().remove("runtime_abi");
+    rows.push((
+        "wasm".into(),
+        wasm,
+        "bundle_not_a_component",
+        "native-provider".into(),
+    ));
+    let mut missing = provider_manifest();
+    missing["entrypoint"] = "missing".into();
+    rows.push((
+        "missing".into(),
+        missing,
+        "bundle_manifest_invalid",
+        "entrypoint".into(),
+    ));
+    let mut external = provider_manifest();
+    external["requires"] = serde_json::json!([{"name": "needed", "kind": "external"}]);
+    rows.push((
+        "external".into(),
+        external,
+        "bundle_requirement_unpinned",
+        "needed".into(),
+    ));
+    for (index, (name, json, code, detail)) in rows.into_iter().enumerate() {
+        let folder = home.bundle(
+            &format!("row-{index}"),
+            &json.to_string(),
+            b"native fixture",
+        );
+        let bundle =
+            walk(&folder, BUNDLE_WALK_BUDGET).unwrap_or_else(|err| panic!("{name}: {err}"));
+        let refusal = admit_bundle_manifest(&bundle).unwrap_err();
+        assert_eq!(refusal.code(), code, "{name}: {refusal}");
+        assert!(refusal.to_string().contains(&detail), "{name}: {refusal}");
+    }
+    // The guards refuse the spellings above and still admit a scoped
+    // provider: one legitimate wildcard provides, one legitimate bare-name
+    // provides, and one legitimate ask.
+    let mut scoped = provider_manifest();
+    scoped["provides"] = "elastos://example-sub/*".into();
+    scoped["asks"][0]["resource"] = "elastos://network/photos/*".into();
+    let folder = home.bundle("scoped", &scoped.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
+    let mut bare = provider_manifest();
+    bare["provides"] = "elastos://example".into();
+    bare["asks"][0]["resource"] = "elastos://network/http".into();
+    let folder = home.bundle("bare", &bare.to_string(), b"native fixture");
+    let admitted = admit_bundle_manifest(&walk(&folder, BUNDLE_WALK_BUDGET).unwrap()).unwrap();
+    assert_eq!(admitted.kind, crate::bundle_admission::BundleKind::Provider);
+    let mut invalid = provider_manifest();
+    invalid["authority"]["reason"] = "".into();
+    let folder = home.bundle("invalid-authority", &invalid.to_string(), b"native fixture");
+    assert!(walk(&folder, BUNDLE_WALK_BUDGET)
+        .unwrap_err()
+        .to_string()
+        .contains("authority"));
+}
+
+/// R-provider-inert: every pin position refuses an admitted provider by kind.
+#[tokio::test]
+async fn provider_pins_stay_inert_under_program_content_and_page() {
+    let publisher = key(123);
+    let home = Home::trusting(&[&publisher]).await;
+    let cid = home
+        .staged(
+            "provider",
+            &provider_manifest().to_string(),
+            b"native fixture",
+            &publisher,
+        )
+        .await;
+    let pin = [("example-provider", cid.as_str())];
+    let program = home
+        .staged(
+            "program",
+            &manifest_pinning("program", &pin),
+            &quiet_component(),
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&program, None).await.unwrap_err(),
+        under(
+            "example-provider",
+            crate::bundle_admission::misplaced(
+                crate::bundle_admission::BundleKind::Provider,
+                Some(crate::bundle_admission::BundleKind::Program)
+            )
+        )
+    );
+    let content = home
+        .staged(
+            "content",
+            &content_manifest("content", &pin).to_string(),
+            b"content",
+            &publisher,
+        )
+        .await;
+    assert_eq!(
+        home.run(&content, None).await.unwrap_err(),
+        under(
+            "example-provider",
+            crate::bundle_admission::misplaced(
+                crate::bundle_admission::BundleKind::Provider,
+                Some(crate::bundle_admission::BundleKind::Page)
+            )
+        )
+    );
+    let page = home
+        .staged(
+            "page",
+            &page_manifest("page", &pin).to_string(),
+            b"page",
+            &publisher,
+        )
+        .await;
+    let content = home
+        .staged(
+            "page-content",
+            &content_manifest("page-content", &[("page", &page)]).to_string(),
+            b"content",
+            &publisher,
+        )
+        .await;
+    assert!(
+        matches!(home.run(&content, None).await.unwrap_err(), BundleRefusal::Requirement { refusal, .. }
+        if matches!(*refusal, BundleRefusal::ViewerCoreInvalid(ref why) if why.contains("a provider")))
+    );
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+/// S3 staging reads only the admitted surface, and every CID keeps its own decision.
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_cids() {
+    use crate::provider_install::{self as install, Grant};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let publisher = key(123);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    manifest["description"] = "HOSTILE description".into();
+    manifest["author"] = "HOSTILE author".into();
+    manifest["authority"]["reason"] = "HOSTILE reason".into();
+    manifest["authority"]["capabilities"][0]["operations"] =
+        serde_json::json!(["put", "get", "get"]);
+    manifest["asks"][0]["actions"] = serde_json::json!(["write", "read"]);
+    manifest["authority"]["rights"] = serde_json::json!([
+        {"id":"storage","rules":["HOSTILE rules"]},
+        {"id":"bound-executable","rules":["HOSTILE rules"]}
+    ]);
+    let source = home.bundle("install", &manifest.to_string(), b"native fixture");
+    let cid = home.stage(&source, &publisher).await;
+    assert_eq!(home.stage(&source, &publisher).await, cid);
+    let pending = install::pending(&home.data()).unwrap();
+    assert_eq!(pending.len(), 1);
+    let request = &pending[0];
+    assert_eq!(request.bundle_cid, cid);
+    let signer = home
+        .runtime
+        .check_bundle_signature(
+            &bundle_signature_path(&home.data(), &cid.parse().unwrap()),
+            &cid.parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .signer_did;
+    assert_eq!(request.publisher_did, signer);
+    assert_eq!(request.scheme, "example");
+    assert_eq!(request.operations, ["get", "put"]);
+    assert_eq!(request.asks, [format!("{PROBE} (read, write)")]);
+    assert_eq!(request.rights, ["bound-executable", "storage"]);
+    assert!(!serde_json::to_string(request).unwrap().contains("HOSTILE"));
+    let now = crate::auth::now_ts();
+    let principal = crate::auth::upsert_principal_for_binding_as_role(
+        &home.data(),
+        elastos_runtime::auth::ProofBinding::passkey_webauthn(
+            elastos_runtime::auth::PasskeyWebAuthnBinding {
+                credential_id: "provider-card-owner".into(),
+                public_key: "provider-card-test-key".into(),
+                sign_count: 1,
+                user_verified: true,
+                origin: "http://localhost:61180".into(),
+                rp_id: "localhost".into(),
+                created_at: now,
+                last_used_at: now,
+                revoked_at: None,
+            },
+        ),
+        crate::auth::passkey_credential_principal_id("localhost", "provider-card-owner").unwrap(),
+        crate::auth::RuntimePrincipalRole::Admin,
+        now,
+    )
+    .unwrap();
+    let cards = crate::api::gateway::inbox_request_entries_for_test(
+        &home.data(),
+        &principal.principal_id,
+        Some(&principal.proof_binding_id),
+        crate::auth::PrincipalKind::Human,
+    )
+    .await;
+    let cards: Vec<_> = cards
+        .into_iter()
+        .filter(|card| card.1 == "provider_install_request")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].0, format!("provider-install-request:{cid}"));
+    assert_eq!(cards[0].2, format!("Scheme: example\nOperations: get, put\nAsks: {PROBE} (read, write)\nRights: bound-executable, storage\nBundle CID: {cid}\nPublisher: {signer}"));
+    assert!(!cards[0].2.contains("HOSTILE"));
+    install::with_store(&home.data(), false, |store| {
+        store.grants.insert(
+            cid.clone(),
+            Grant {
+                request: request.clone(),
+                granted_by_principal_id: "fixture-owner".into(),
+                proof_binding_id: "fixture-proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        store.pending.remove(&cid);
+        Ok(((), true))
+    })
+    .unwrap();
+    home.stage(&source, &publisher).await;
+    assert!(install::pending(&home.data()).unwrap().is_empty());
+    let admitted =
+        crate::bundle_admission::admit_bundle_manifest(&walk(&source, BUNDLE_WALK_BUDGET).unwrap())
+            .unwrap();
+    assert!(install::record_staged_provider(
+        &home.data(),
+        &cid,
+        "did:key:other",
+        &admitted.surface
+    )
+    .is_err());
+    manifest["asks"][0]["resource"] = "elastos://network/new/*".into();
+    let source = home.bundle("edited", &manifest.to_string(), b"native fixture");
+    let next = home.stage(&source, &publisher).await;
+    assert_ne!(next, cid);
+    let pending = install::pending(&home.data()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].bundle_cid, next);
+    assert_eq!(pending[0].asks, ["elastos://network/new/* (read, write)"]);
+    install::with_store(&home.data(), false, |s| {
+        assert!(s.grants.contains_key(&cid));
+        assert!(!s.grants.contains_key(&next));
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+    assert!(home
+        .run(&cid, None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("a provider"));
+}
+
+/// S3 admits after signature verification and before creating any stored slot or card.
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_overbroad_and_unknown_fields_before_slot() {
+    let publisher = key(124);
+    let home = Home::trusting(&[&publisher]).await;
+    for (index, wide) in [false, true].into_iter().enumerate() {
+        let mut manifest = provider_manifest();
+        if wide {
+            manifest["asks"][0]["resource"] = "elastos://*".into();
+        } else {
+            manifest["interfaces"] = serde_json::json!([]);
+        }
+        let source = home.bundle(
+            &format!("unsafe-{index}"),
+            &manifest.to_string(),
+            b"native fixture",
+        );
+        let cid = bundle_cid(&source).unwrap();
+        let sig = home.dir.path().join("install.sig.json");
+        fs::write(&sig, signed(&cid, &publisher)).unwrap();
+        let refusal = stage_bundle(&home.runtime, &home.data(), &source, &sig)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal.code(),
+            if wide {
+                "bundle_ask_too_wide"
+            } else {
+                "bundle_manifest_field_refused"
+            }
+        );
+        assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+        assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+        assert!(crate::provider_install::pending(&home.data())
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_records_only_after_signature_commit() {
+    let publisher = key(125);
+    let home = Home::trusting(&[&publisher]).await;
+    let source = home.bundle(
+        "signature-commit",
+        &provider_manifest().to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let sig = home.dir.path().join("install.sig.json");
+    fs::write(&sig, signed(&cid, &publisher)).unwrap();
+    let signature_path = bundle_signature_path(&home.data(), &cid.parse().unwrap());
+    fs::create_dir_all(&signature_path).unwrap();
+    assert!(stage_bundle(&home.runtime, &home.data(), &source, &sig)
+        .await
+        .is_err());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(!home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json")
+        .exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_second_trusted_publisher_preserves_first_signature() {
+    let first = key(126);
+    let second = key(127);
+    let home = Home::trusting(&[&first, &second]).await;
+    let source = home.bundle(
+        "publisher-collision",
+        &provider_manifest().to_string(),
+        b"native fixture",
+    );
+    let cid = home.stage(&source, &first).await;
+    let signature = bundle_signature_path(&home.data(), &cid.parse().unwrap());
+    let before = fs::read(&signature).unwrap();
+    let store = home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    let store_before = fs::read(&store).unwrap();
+    let next_signature = home.dir.path().join("second.sig.json");
+    fs::write(&next_signature, signed(&cid, &second)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("provider publisher changed"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(signature).unwrap(),
+        before,
+        "refused publisher replaced the first signature"
+    );
+    assert_eq!(fs::read(&store).unwrap(), store_before);
+    // The same refusal protects an already approved CID.
+    crate::provider_install::with_store(&home.data(), false, |s| {
+        let request = s.pending.remove(&cid).unwrap();
+        s.grants.insert(
+            cid.clone(),
+            crate::provider_install::Grant {
+                request,
+                granted_by_principal_id: "fixture-owner".into(),
+                proof_binding_id: "fixture-proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        Ok(((), true))
+    })
+    .unwrap();
+    let granted_before = fs::read(&store).unwrap();
+    assert!(
+        stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("provider publisher changed")
+    );
+    assert_eq!(
+        fs::read(bundle_signature_path(&home.data(), &cid.parse().unwrap())).unwrap(),
+        before
+    );
+    assert_eq!(fs::read(&store).unwrap(), granted_before);
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before_writes() {
+    let publisher = key(128);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    // Each quote occupies two JSON bytes. Raw field length is below 64 KiB,
+    // while the actual canonical approval request is above that limit.
+    manifest["authority"]["capabilities"][0]["operations"] =
+        serde_json::json!(["\"".repeat(33_000)]);
+    let source = home.bundle("oversize-card", &manifest.to_string(), b"native fixture");
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("oversize.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("install approval request exceeds the passkey request limit"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json")
+        .exists());
+    assert!(home.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_unapprovable_10800_operations_by_name() {
+    let publisher = key(129);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let operations: Vec<String> = (0..10_800)
+        .map(|n| {
+            String::from_utf8(vec![
+                alphabet[n / 1296],
+                alphabet[n / 36 % 36],
+                alphabet[n % 36],
+            ])
+            .unwrap()
+        })
+        .collect();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(operations);
+    let source = home.bundle(
+        "unapprovable-card",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("unapprovable.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("provider example"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("install approval store limit (MAX_BYTES)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_names_operation_count_limit() {
+    let publisher = key(130);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(vec!["get"; 16_385]);
+    let source = home.bundle(
+        "too-many-operations",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("operations.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("provider example install operations exceed MAX_OPERATIONS (16384)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
 }

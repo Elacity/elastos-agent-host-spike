@@ -2335,6 +2335,102 @@
    "tests": [
     "tests::a_dropped_grant_reason_is_visible"
    ]
+  },
+  {
+   "id": "F-AH3m01",
+   "title": "the model offers ask is deleted, so the offers list is no longer declared",
+   "command": "host",
+   "expect": "caught",
+   "edits": [
+    {
+     "file": "capsule.json",
+     "old": "    {\n      \"resource\": \"elastos://model/offers\",\n      \"actions\": [\"read\"]\n    },\n",
+     "new": ""
+    }
+   ],
+   "tests": [
+    "tests::the_two_journal_requests_fit_the_manifest_asks"
+   ]
+  },
+  {
+   "id": "F-AH3m02",
+   "title": "the model offers ask widens to execute",
+   "command": "host",
+   "expect": "caught",
+   "edits": [
+    {
+     "file": "capsule.json",
+     "old": "      \"resource\": \"elastos://model/offers\",\n      \"actions\": [\"read\"]",
+     "new": "      \"resource\": \"elastos://model/offers\",\n      \"actions\": [\"read\", \"execute\"]"
+    }
+   ],
+   "tests": [
+    "tests::a_declared_ask_names_only_the_launching_principal"
+   ]
+  },
+  {
+   "id": "F-AH3m03",
+   "title": "the model run create ask is deleted, so the pinned run is no longer declared",
+   "command": "host",
+   "expect": "caught",
+   "edits": [
+    {
+     "file": "capsule.json",
+     "old": "    {\n      \"resource\": \"elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs\",\n      \"actions\": [\"execute\"]\n    },\n",
+     "new": ""
+    }
+   ],
+   "tests": [
+    "tests::the_journal_ask_is_the_capsules_own_root"
+   ]
+  },
+  {
+   "id": "F-AH3m04",
+   "title": "the model run create ask widens to read",
+   "command": "host",
+   "expect": "caught",
+   "edits": [
+    {
+     "file": "capsule.json",
+     "old": "      \"actions\": [\"execute\"]",
+     "new": "      \"actions\": [\"execute\", \"read\"]"
+    }
+   ],
+   "tests": [
+    "tests::a_declared_pattern_covers_only_at_a_path_boundary"
+   ]
+  },
+  {
+   "id": "F-AH3m05",
+   "title": "the model runs ask is deleted, so the run list is no longer declared",
+   "command": "host",
+   "expect": "caught",
+   "edits": [
+    {
+     "file": "capsule.json",
+     "old": "    },\n    {\n      \"resource\": \"elastos://model/runs/sha256/*\",\n      \"actions\": [\"read\"]\n    }",
+     "new": "    }"
+    }
+   ],
+   "tests": [
+    "tests::a_declared_ask_names_only_the_launching_principal"
+   ]
+  },
+  {
+   "id": "F-AH3m06",
+   "title": "the model runs ask widens to write",
+   "command": "host",
+   "expect": "caught",
+   "edits": [
+    {
+     "file": "capsule.json",
+     "old": "      \"resource\": \"elastos://model/runs/sha256/*\",\n      \"actions\": [\"read\"]",
+     "new": "      \"resource\": \"elastos://model/runs/sha256/*\",\n      \"actions\": [\"read\", \"write\"]"
+    }
+   ],
+   "tests": [
+    "tests::the_two_journal_requests_fit_the_manifest_asks"
+   ]
   }
  ]
 }

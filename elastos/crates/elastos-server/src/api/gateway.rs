@@ -43,6 +43,8 @@ use url::form_urlencoded;
 
 #[path = "gateway_agents.rs"]
 mod gateway_agents;
+pub(in crate::api) use gateway_agents::finish_task_ended;
+pub(in crate::api) use gateway_agents::stop_agents_after_admin_lost;
 #[path = "gateway_assistant.rs"]
 mod gateway_assistant;
 #[path = "gateway_assistant_workspace_v2.rs"]
@@ -74,6 +76,8 @@ mod gateway_home_agent;
 mod gateway_home_cli_mint;
 #[path = "gateway_home_external_link.rs"]
 mod gateway_home_external_link;
+#[path = "gateway_home_publisher_trust.rs"]
+mod gateway_home_publisher_trust;
 #[path = "gateway_home_runtime.rs"]
 mod gateway_home_runtime;
 #[path = "gateway_home_shared_content.rs"]
@@ -92,12 +96,36 @@ mod gateway_home_update;
 mod gateway_home_wallet_connector;
 #[path = "gateway_inbox.rs"]
 mod gateway_inbox;
+pub(in crate::api) use gateway_inbox::grant_answer_gate;
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) use gateway_inbox::inbox_request_entries_for_test;
+
+pub(crate) fn forget_plane_shell(api_url: &str) {
+    gateway_inbox::forget_shell_url(api_url);
+}
 #[path = "gateway_inspect_actions.rs"]
 mod gateway_inspect_actions;
+#[cfg(test)]
+pub(crate) use gateway_inspect_actions::agent_plan_approval_block;
 pub(crate) use gateway_inspect_actions::agent_plan_result_for_requester;
+pub(crate) use gateway_inspect_actions::close_agent_plans;
+pub(crate) use gateway_inspect_actions::close_home_plans;
+pub(crate) use gateway_inspect_actions::close_instance_plans;
+pub(crate) use gateway_inspect_actions::close_owner_open_plans;
+#[cfg(test)]
+pub(crate) use gateway_inspect_actions::deny_agent_plan_request;
+#[cfg(all(test, unix))]
+pub(in crate::api) use gateway_inspect_actions::dispatch_approved_agent_plan;
+pub(crate) use gateway_inspect_actions::expire_pending_agent_plans;
+pub(crate) use gateway_inspect_actions::reconcile_lost_plan_receipts;
 pub(crate) use gateway_inspect_actions::submit_pending_agent_plan;
+#[cfg(all(test, unix))]
+pub(in crate::api) use gateway_inspect_actions::{
+    clear_plan_dispatch_wait_for_test, set_plan_dispatch_wait_for_test,
+};
+#[cfg(test)]
+pub(crate) use gateway_tests::seams;
 #[path = "gateway_model_remote.rs"]
 mod gateway_model_remote;
 #[path = "gateway_model_service.rs"]
@@ -114,6 +142,12 @@ mod gateway_origin;
 mod gateway_passkey_step_up;
 #[path = "gateway_provider_proxy.rs"]
 mod gateway_provider_proxy;
+#[cfg(all(test, unix))]
+#[path = "gateway_provider_proxy_tests/hosted_gate.rs"]
+mod hosted_gate;
+pub(crate) use gateway_provider_proxy::{
+    hosted_charge_still_approved, HOSTED_AGENT_RUN_REFUSED, HOSTED_AGENT_RUN_SENTENCE,
+};
 #[path = "gateway_room.rs"]
 mod gateway_room;
 #[path = "gateway_server.rs"]
@@ -126,7 +160,11 @@ mod gateway_transaction_effects;
 mod gateway_wallet;
 #[path = "gateway_wallet_adapter.rs"]
 mod gateway_wallet_adapter;
+#[cfg(test)]
+#[path = "gateway_provider_proxy_tests/http_hosted.rs"]
+pub(crate) mod http_hosted_agent;
 use gateway_agents::*;
+#[cfg(unix)]
 #[cfg(test)]
 use gateway_browser::browser_runtime_stream_socket_path;
 use gateway_capsule_catalog::*;
@@ -162,8 +200,9 @@ pub(crate) use gateway_home_system::{
 };
 use gateway_home_terminal::*;
 #[cfg(test)]
-#[allow(unused_imports)]
 pub(super) use gateway_home_token::agent_launch_grants_minted_for_test;
+#[cfg(test)]
+pub(super) use gateway_home_token::bind_device_session_grant;
 pub(crate) use gateway_home_token::home_launch_auth_data_dir;
 #[cfg(test)]
 pub(super) use gateway_home_token::home_session_cookie_name;
@@ -172,8 +211,11 @@ pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_launch_token_with_context;
+#[cfg(unix)]
 #[cfg(test)]
 pub(super) use gateway_home_token::launch_principal_root;
+#[cfg(all(test, unix))]
+pub(super) use gateway_home_token::sign_direct_launch_for_test;
 pub(super) use gateway_home_token::HomeLaunchTokenContext;
 pub(crate) use gateway_home_token::RuntimeWalletAuthority;
 pub(crate) use gateway_home_token::VerifiedLaunchGrant;
@@ -195,7 +237,6 @@ pub(super) use gateway_home_token::{
 use gateway_home_update::*;
 
 #[cfg(test)]
-#[allow(unused_imports)]
 pub(super) use gateway_home_system_ai_provider::{
     clear_hosted_ai_validate_doubles, install_openrouter_models_double,
     install_venice_validate_double, OpenRouterModelsDouble, VeniceAuthDouble,
@@ -206,10 +247,15 @@ use gateway_home_cli_mint::{
     home_cli_mint_approve, home_cli_mint_begin, home_cli_mint_cancel, home_cli_mint_claim,
     home_cli_mint_request, home_cli_mint_waiting,
 };
+#[cfg(unix)]
 #[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
-    issue_expired_home_launch_token_with_context, issue_home_launch_token,
-    local_home_launch_token_context, set_test_home_launch_auth_data_dir, uuid_like_token,
+    issue_expired_home_launch_token_with_context, issue_expired_home_projection_token_with_context,
+};
+#[cfg(test)]
+pub(in crate::api) use gateway_home_token::{
+    issue_home_launch_token, local_home_launch_token_context, set_test_home_launch_auth_data_dir,
+    uuid_like_token,
 };
 use gateway_home_wallet_connector::*;
 use gateway_inbox::*;
@@ -222,9 +268,10 @@ pub(crate) use gateway_passkey_step_up::{
     issue_passkey_step_up_token_for_test,
 };
 pub(super) use gateway_passkey_step_up::{
-    consume_or_recover_passkey_step_up_effect, consume_passkey_step_up_token,
-    require_hosted_step_up_launch,
+    consume_or_recover_passkey_step_up_effect, consume_passkey_step_up_for_effect,
+    consume_passkey_step_up_token, require_hosted_step_up_launch,
 };
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) use gateway_provider_proxy::runtime_custody_publish_creator_tail_for_test;
 use gateway_provider_proxy::*;
@@ -379,12 +426,20 @@ fn gateway_owned_home_cli_launch_context_from_env(
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow::anyhow!("{key} is missing"))
     };
-    let proof_binding_id = std::env::var(HOME_CLI_AUTH_CONTEXT_PROOF_BINDING_ID_ENV).ok();
+    // No proof binding is not a checked grant. Return nothing so the caller
+    // uses the device mint, which accepts only home and home-cli.
+    let Some(proof_binding_id) = std::env::var(HOME_CLI_AUTH_CONTEXT_PROOF_BINDING_ID_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
     Ok(Some(home_launch_token_context_from_parts(
         data_dir,
         &required_env(HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID_ENV)?,
         &required_env(HOME_CLI_AUTH_CONTEXT_SESSION_ID_ENV)?,
-        proof_binding_id.as_deref(),
+        Some(proof_binding_id.as_str()),
         &required_env(HOME_CLI_AUTH_CONTEXT_GRANT_ID_ENV)?,
     )?))
 }
@@ -406,6 +461,26 @@ pub fn issue_gateway_owned_home_cli_launch_token(
     let app = app.trim();
     if app.is_empty() {
         anyhow::bail!("home launch token context is incomplete");
+    }
+    // The projection's authority is home. The verifier checks the live grant
+    // against that authority, so the mint does the same check before it signs.
+    let Some(proof_binding_id) = context.proof_binding_id().filter(|value| !value.is_empty())
+    else {
+        anyhow::bail!("home launch token is missing authority context");
+    };
+    let grant = crate::auth::load_active_session_grant(
+        &gateway_home_token::home_launch_auth_data_dir(data_dir),
+        context.session_id(),
+        now_ts(),
+    )?;
+    if grant.principal_id != context.principal_id()
+        || grant.proof_binding_id != proof_binding_id
+        || grant.grant_id != context.grant_id()
+    {
+        anyhow::bail!("home launch token authority context mismatch");
+    }
+    if !grant.apps.iter().any(|allowed| allowed == HOME_CAPSULE_ID) {
+        anyhow::bail!("auth session grant is not authorized for app");
     }
     Ok(Some(
         gateway_home_token::issue_home_projection_launch_token_with_context(
@@ -749,6 +824,30 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route(
             "/api/auth/passkey-step-up/cancel",
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/request",
+            post(gateway_home_publisher_trust::request).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/waiting",
+            post(gateway_home_publisher_trust::waiting).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/claim",
+            post(gateway_home_publisher_trust::claim).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/approve",
+            post(gateway_home_publisher_trust::approve).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/revoke",
+            post(gateway_home_publisher_trust::revoke).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/cancel",
+            post(gateway_home_publisher_trust::cancel).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route(
             "/api/home/cli-mint/request",
@@ -1143,6 +1242,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             post(home_appearance_preferences_update),
         )
         .route("/api/apps/home/summary", get(home_summary))
+        .route("/api/apps/home/frame", get(home_v2_frame))
         .route("/api/apps/home/events", get(home_events))
         .route("/api/apps/home/events/stream", get(home_events_stream))
         .route(
@@ -1538,6 +1638,13 @@ fn gateway_provider_error_status(scheme: &str, err: &anyhow::Error) -> StatusCod
     }
 }
 
+/// An Inbox grant or plan audit failed. The path stays in the log. The person
+/// reads one sentence: nothing ran, and what to do next for this action.
+pub(super) fn inbox_audit_refusal(error: anyhow::Error, next: &'static str) -> anyhow::Error {
+    tracing::warn!("inbox decision was not recorded: {error:#}");
+    anyhow::anyhow!("Nothing ran. {next}")
+}
+
 fn inbox_error_response(err: anyhow::Error) -> Response {
     if let Some(response) = protected_record_kept_elsewhere_response(&err) {
         return response;
@@ -1548,6 +1655,7 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         .unwrap_or_else(|| err.to_string());
     let status = if text.contains("home launch token")
         || text.contains("admin passkey required")
+        || text.contains("the agent's owner is not an admin")
         || text.contains("fresh passkey")
         || text.contains("passkey step-up")
         || text.contains("auth session is not active")
@@ -1558,6 +1666,8 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         StatusCode::FORBIDDEN
     } else if profile_required.is_some()
         || text == crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
+        || text.contains("the asking session has ended")
+        || text.contains("the grant was already given")
     {
         StatusCode::CONFLICT
     } else if text.contains("service access request delivery failed") {
@@ -1566,6 +1676,7 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text.contains("Open Wallet")
         || text.contains("is not pending")
         || text.contains("is no longer pending")
+        || text.contains("cannot be approved")
         || text.contains("changed before Inbox approval")
         || text.contains("card binding")
         || text.contains("service access request")

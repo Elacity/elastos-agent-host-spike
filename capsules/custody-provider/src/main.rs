@@ -20,8 +20,8 @@ use elastos_protected_content_contracts::{
     SignedRuntimeReleaseOperationV1,
 };
 use elastos_protected_content_custody::{
-    CustodyError, DurableReplayClaimStoreV1, NodeCustodySecretKeyV1, NodeLocalShareStoreV1,
-    RecipientPublicKeyV1,
+    CustodyError, DurableReplayClaimStoreV1, NodeContributionInputsV1, NodeCustodySecretKeyV1,
+    NodeLocalShareStoreV1, RecipientPublicKeyV1,
 };
 use elastos_protected_content_provider_contracts::{
     CustodyProviderRequestOpV1, CustodyProviderRequestValidationErrorV1, CustodyProviderResponseV1,
@@ -203,13 +203,16 @@ impl CustodyProvider {
     }
 
     fn handle_custody_request(&mut self, bytes: &[u8]) -> ProviderResponse {
+        self.handle_custody_request_at(bytes, now_unix_seconds())
+    }
+
+    fn handle_custody_request_at(&mut self, bytes: &[u8], now: u64) -> ProviderResponse {
         let Some(state) = self.state.as_mut() else {
             return ProviderResponse::error(
                 BACKEND_ERROR_CODE,
                 "custody provider is not configured",
             );
         };
-        let now = now_unix_seconds();
         let request = match ValidatedCustodyProviderRequestV1::decode_and_validate_at(
             bytes,
             state.expected_runtime_issuer,
@@ -266,18 +269,15 @@ impl CustodyProvider {
                     Ok(value) => value,
                     Err(_) => return invalid_request(),
                 };
-                match state.replay_store.claim_or_replay_node_contribution(
-                    operation,
-                    release.signed_node_rights_decision(),
-                    node_share.node_share(),
-                    &state.node_signing_key,
-                    &state.node_custody_secret,
-                    &recipient_public_key,
-                    now,
-                    release
-                        .signed_node_rights_decision()
-                        .statement()
-                        .expires_at(),
+                match state.replay_store.claim_or_replay_node_contribution_at(
+                    NodeContributionInputsV1 {
+                        operation,
+                        signed_rights_decision: release.signed_node_rights_decision(),
+                        node_share: node_share.node_share(),
+                        node_signing_key: &state.node_signing_key,
+                        node_custody_secret: &state.node_custody_secret,
+                        recipient_public_key: &recipient_public_key,
+                    },
                     now,
                 ) {
                     Ok(contribution) => {
@@ -623,6 +623,120 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    mod fixtures {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/fixtures.rs"
+        ));
+    }
+
+    const TEST_NOW: u64 = 1_800_000_000;
+    const PROCESS_TEST_VALID_RELEASE_LIFETIME_SECS: u64 =
+        elastos_protected_content_contracts::MAX_RELEASE_REQUEST_LIFETIME_SECS;
+
+    fn now_unix_seconds() -> u64 {
+        TEST_NOW
+    }
+
+    fn issued_unix_seconds() -> u64 {
+        TEST_NOW - 5
+    }
+
+    fn expires_unix_seconds() -> u64 {
+        TEST_NOW + 40
+    }
+
+    #[test]
+    fn release_contribution_after_backward_clock_step_replays_after_restart() {
+        use ed25519_dalek::Signer as _;
+        use elastos_protected_content_contracts::{
+            NodeRightsDecisionStatementV1, RightsDecisionV1, SignedNodeRightsDecisionV1,
+        };
+        use elastos_protected_content_provider_contracts::CustodyProviderRequestV1;
+
+        let temp = temp_root();
+        let config = init_config(temp.path());
+        let node = fixtures::load_provisioned_provider_node(Path::new(
+            config["base_path"].as_str().unwrap(),
+        ));
+        let record = fixtures::provisioning_record_with_provider(&node);
+        let provisioning = fixtures::signed_provisioning(&record);
+        let provision =
+            CustodyProviderRequestV1::new_provision_node_share(&record, &provisioning).unwrap();
+        let mut provider = CustodyProvider::new();
+        assert!(matches!(
+            provider.init(config.clone()),
+            ProviderResponse::Ok { .. }
+        ));
+        let response =
+            provider.handle_custody_request_at(&provision.to_json_vec().unwrap(), TEST_NOW);
+        let response = serde_json::to_value(response).unwrap();
+        assert_eq!(response["status"], "ok", "{response}");
+
+        let operation = fixtures::signed_release_operation_with_provider(&record, &node);
+        let original =
+            fixtures::signed_decision_with_provider(&operation, &node, RightsDecisionV1::Allowed);
+        let prior = original.statement();
+        // The node signs at TEST_NOW, then its clock steps back one second.
+        let statement = NodeRightsDecisionStatementV1::new(
+            prior.release_request_hash(),
+            operation
+                .verify(operation.statement().runtime_operation_issuer(), TEST_NOW)
+                .unwrap()
+                .rights_request_hash(),
+            prior.binding().clone(),
+            elastos_protected_content_contracts::RightsActionV1::View,
+            prior.node_public_key(),
+            RightsDecisionV1::Allowed,
+            fixtures::digest(0x80),
+            TEST_NOW,
+            prior.expires_at(),
+        )
+        .unwrap();
+        let decision = SignedNodeRightsDecisionV1::new(
+            statement.clone(),
+            node.node_signing_key
+                .sign(&statement.canonical_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        let request = CustodyProviderRequestV1::new_release_contribution(&operation, &decision)
+            .unwrap()
+            .to_json_vec()
+            .unwrap();
+        let now = TEST_NOW - 1;
+        let first =
+            serde_json::to_value(provider.handle_custody_request_at(&request, now)).unwrap();
+        assert_eq!(first["status"], "ok", "{first}");
+        let response: CustodyProviderResponseV1 =
+            serde_json::from_value(first["data"].clone()).unwrap();
+        let contribution = response.signed_node_contribution().unwrap();
+        assert_eq!(contribution.statement().issued_at(), TEST_NOW);
+        assert_eq!(
+            contribution.statement().expires_at(),
+            decision.statement().expires_at()
+        );
+        operation
+            .verify(operation.statement().runtime_operation_issuer(), now)
+            .unwrap()
+            .verify_node_contribution(
+                &contribution,
+                &fixtures::signed_epoch_with_provider(&node)
+                    .statement()
+                    .node_set()
+                    .unwrap(),
+                now,
+            )
+            .unwrap();
+        drop(provider);
+        let mut reopened = CustodyProvider::new();
+        assert!(matches!(reopened.init(config), ProviderResponse::Ok { .. }));
+        let replay =
+            serde_json::to_value(reopened.handle_custody_request_at(&request, now)).unwrap();
+        assert_eq!(first, replay);
+    }
 
     static CONFIG_ID: AtomicUsize = AtomicUsize::new(0);
 

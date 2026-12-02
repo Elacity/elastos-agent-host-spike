@@ -605,10 +605,18 @@ try {
     await page.mouse.down();
     await page.mouse.move(x, endY, { steps: 14 });
     await page.mouse.up();
+    // The compositor applies the drag's scroll a frame or more after the
+    // release. Wait for the reader to move instead of reading immediately.
+    const dragWait = await frame.waitForFunction(() => {
+      const scroller = document.querySelector("#agent-harness-stream");
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 300;
+    }, null, { timeout: BROWSER_WAIT_TIMEOUT_MS }).then(() => true).catch(error => String(error).slice(0, 60));
     await settled();
     const dragged = await scrollState();
     seen.scrollbarDragFromEnd = dragged.fromEnd;
-    assert.ok(dragged.fromEnd > 300, `a native zero-gutter scrollbar drag moves the reader: ${JSON.stringify(dragged)}`);
+    const dragTrace = await frame.evaluate(() => window.__scrollTrace.slice(-12));
+    assert.ok(dragged.fromEnd > 300,
+      `a native zero-gutter scrollbar drag moves the reader: ${JSON.stringify({ ...dragged, dragWait, dragTrace })}`);
     for (let i = 0; i < 2; i += 1) await pushChunk();
   }, async () => {
     const gutter = await frame.evaluate(() => {

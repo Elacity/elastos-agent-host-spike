@@ -19,8 +19,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 use elastos_bundle_identity::{Budget, CheckedBundle, LabCid, Refusal, MANIFEST_FILE};
 use elastos_common::{
-    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, PinnedManifest,
-    PinnedManifestError, ELASTOS_BUS_V1_CONTRACT,
+    CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, ManifestAsk,
+    PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
+    ELASTOS_BUS_V2_CONTRACT,
 };
 use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
@@ -40,6 +41,9 @@ pub const BUNDLE_SIGNATURE_DOMAIN: &str = "elastos.capsule.bundle.v1";
 
 /// `schema` of the signature file beside a bundle.
 pub const BUNDLE_SIGNATURE_SCHEMA: &str = "elastos.capsule.bundle-signature/v1";
+
+/// What the Runtime tells the person about an approved publisher.
+pub const TRUST_INPUT_LINE: &str = "Trust follows the fingerprint you approved.";
 
 /// The most a walk of a bundle may take in, at staging and at every start.
 ///
@@ -83,7 +87,8 @@ pub const CLOSURE_MAX_DEPTH: usize = 4;
 pub enum BundleRefusal {
     /// There is no signature file beside the bundle.
     Unsigned,
-    /// The Home trusts no key, so no signature can be accepted.
+    /// The Home trusts no key and no approved publisher, so no signature
+    /// can be accepted.
     TrustSetEmpty,
     /// The signature file is not the one shape it may have.
     SignatureUnparsed(String),
@@ -193,7 +198,10 @@ impl fmt::Display for BundleRefusal {
         let code = self.code();
         match self {
             BundleRefusal::Unsigned => write!(f, "{code}: no signature file beside the bundle"),
-            BundleRefusal::TrustSetEmpty => write!(f, "{code}: this Home trusts no signing key"),
+            BundleRefusal::TrustSetEmpty => write!(
+                f,
+                "{code}: this Home trusts no signing key and no approved publisher"
+            ),
             BundleRefusal::SignatureUnparsed(why) => write!(f, "{code}: {why}"),
             BundleRefusal::SignatureNamesAnotherCid { file, computed } => write!(
                 f,
@@ -326,28 +334,32 @@ pub struct AcceptedSignature {
 }
 
 /// Check the signature file at `file` for the bundle the Runtime computed
-/// `cid` for, against the keys `verifier` trusts. Returns the signer's
-/// `did:key` and the bytes that were checked.
+/// `cid` for, against the keys `verifier` trusts and the publishers it holds
+/// as approved. Returns the signer's `did:key` and the bytes that were checked.
 ///
-/// The order is fixed: the file exists; the Home trusts at least one key;
-/// only then is the file read (up to [`MAX_SIGNATURE_FILE_BYTES`] and one
-/// byte more, to tell a file over the cap), and it parses and names this CID;
-/// the signer's key is read; the signature is checked strictly over the CID
-/// text; and that key is looked up among the keys the Home trusts. There is
-/// no `dev_mode` here: a bundle named by CID is never admitted unsigned.
+/// The order is fixed: the file exists; the Home trusts at least one key or
+/// holds an approved publisher; only then is the file read (up to
+/// [`MAX_SIGNATURE_FILE_BYTES`] and one byte more, to tell a file over the
+/// cap), and it parses and names this CID; the signer's key is read; the
+/// signature is checked strictly over the CID text; and that key is looked
+/// up among the keys the Home trusts and among the fingerprints the person
+/// approved. There is no `dev_mode` here: a bundle named by CID is never
+/// admitted unsigned.
 ///
-/// The key in the file is a claim by whoever wrote the file. Trust never
-/// stands alone: the check accepts only when the key both decoded and
-/// verified the signature, and this is the one place in the server that asks
-/// whether a key is trusted.
+/// The key in the file is a claim by whoever wrote the file. Trust follows
+/// the fingerprint the person approved, and it never stands alone: the check
+/// accepts only when the key both decoded and verified the signature, and
+/// either this Home trusts that key or that key's fingerprint is the one on
+/// an approved row for that same DID. This is the one place in the server
+/// that asks whether a key is trusted.
 ///
-/// The three ways the last three steps fail — a key that does not decode, a
+/// The three ways the last steps fail — a key that does not decode, a
 /// signature that does not verify, and a key the Home does not trust — give
 /// one refusal with one detail and one log line, and they take the same
-/// steps: each runs the signature check uncached and reads every trusted
-/// key, and the one refusal is formed after both. A key that does not decode
-/// is checked as fixed key material, so that step is one Ed25519 check like
-/// the other two.
+/// steps: each runs the signature check uncached, reads every trusted key,
+/// and reads every approved publisher. A key that does not decode is checked
+/// as fixed key material, so that step is one Ed25519 check like the other
+/// two.
 pub fn check_bundle_signature(
     file: &Path,
     cid: &LabCid,
@@ -357,7 +369,7 @@ pub fn check_bundle_signature(
     if matches!(std::fs::metadata(file), Err(error) if missing(&error)) {
         return Err(BundleRefusal::Unsigned);
     }
-    if verifier.trusted_key_count() == 0 {
+    if verifier.trusted_key_count() == 0 && verifier.approved_publishers().is_empty() {
         return Err(BundleRefusal::TrustSetEmpty);
     }
     let bytes = read_signature_file(file)?;
@@ -385,7 +397,8 @@ pub fn check_bundle_signature(
     // From here the three ways this check can fail take the same steps and
     // end in the one refusal: the signer's key is read (one that does not
     // decode stands as fixed key material), the signature is checked
-    // uncached, and every trusted key is read. Nothing below leaves early.
+    // uncached, and every trusted key and every approved publisher are read.
+    // Nothing below leaves early.
     let decoded = crate::crypto::decode_did_key(&parsed.signer_did).ok();
     record_work("signer key");
     let key = decoded.unwrap_or(*REFUSAL_KEY);
@@ -399,7 +412,8 @@ pub fn check_bundle_signature(
     let verified = crate::crypto::verify_digest_uncached(&key, &digest, &signature).is_ok();
     record_work("trust scan");
     let trusted = verifier.trusts(&key);
-    if !(named_key && verified && trusted) {
+    let approved = signer_fingerprint_is_approved(verifier, &parsed.signer_did, &key);
+    if !(named_key && verified && (trusted || approved)) {
         return Err(not_accepted(&computed));
     }
     Ok(AcceptedSignature {
@@ -413,6 +427,28 @@ pub fn check_bundle_signature(
 /// key's signature gets.
 static REFUSAL_KEY: LazyLock<VerifyingKey> =
     LazyLock::new(|| ed25519_dalek::SigningKey::from_bytes(&[0x5b; 32]).verifying_key());
+
+/// Whether `key`, claimed as `signer_did`, is a publisher this Home approved.
+///
+/// Every approved row is read. The fingerprint is the one `keys publisher`
+/// prints for `key`. The row's DID and that fingerprint both have to be the
+/// signer's, and the approval time has to be set. A weak key is not an
+/// approval.
+fn signer_fingerprint_is_approved(
+    verifier: &SignatureVerifier,
+    signer_did: &str,
+    key: &VerifyingKey,
+) -> bool {
+    let fingerprint = crate::publisher_key::fingerprint(key);
+    let mut approved = false;
+    for row in verifier.approved_publishers() {
+        let same_publisher = row.did == signer_did;
+        let same_fingerprint = row.fingerprint == fingerprint;
+        let has_approval_time = row.approved_at != 0;
+        approved |= same_publisher && same_fingerprint && has_approval_time;
+    }
+    approved && !key.is_weak()
+}
 
 /// The one refusal, and the one log line, for a signer that is not a
 /// canonical key, a signature that does not verify, and a key that is not
@@ -461,8 +497,11 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
 /// `provides`, `providers`, `authority`, `interfaces`, `microvm`, `viewer`,
 /// `model_content` and `signature`. Each is, or carries, an authority or a
 /// relation to another capsule, and a field would be admitted without the
-/// code that gives it meaning. So the one authority field this start takes
-/// is `asks`, and what starts has its asks as its ceiling, or an empty one.
+/// code that gives it meaning. So the authority fields this start takes are
+/// `asks` for every kind it admits, and `provides` and `authority` for the
+/// one provider shape alone, each read by the checks in
+/// [`admit_bundle_manifest`]; what starts has its asks as its ceiling, or an
+/// empty one.
 ///
 /// The list holds for every kind of bundle. Two kinds are held to less of
 /// it: content may hold none of the keys that make a manifest not passive,
@@ -507,9 +546,14 @@ pub const BUNDLE_MANIFEST_KEYS: [&str; 18] = [
     "asks",
 ];
 
+/// Extra keys accepted only for a provider bundle.
+pub const PROVIDER_BUNDLE_MANIFEST_KEYS: [&str; 2] = ["provides", "authority"];
+
 /// What a bundle is, as a start by CID tells them apart by the manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundleKind {
+    /// An admitted native provider, held inert until installation is supported.
+    Provider,
     /// An app component of the one contract: the only kind that runs.
     Program,
     /// Passive content: bytes that are described. It pins its viewer.
@@ -521,6 +565,7 @@ pub enum BundleKind {
 /// How a refusal names a kind.
 pub fn kind_word(kind: BundleKind) -> &'static str {
     match kind {
+        BundleKind::Provider => "a provider",
         BundleKind::Program => "a program",
         BundleKind::Content => "content",
         BundleKind::Page => "a page",
@@ -537,9 +582,23 @@ pub fn misplaced(found: BundleKind, expected: Option<BundleKind>) -> BundleRefus
     })
 }
 
+/// The single authority projection consumed by later install and grant steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleAuthoritySurface {
+    pub needs: Vec<ManifestAsk>,
+    pub provides: Option<String>,
+    pub authority: Option<ProviderAuthority>,
+}
+
+#[rustfmt::skip]
+impl BundleAuthoritySurface {
+    pub(crate) fn provider_scheme(&self) -> anyhow::Result<&str> { self.provides.as_deref().and_then(|s| s.strip_prefix("elastos://")).map(|s| s.strip_suffix("/*").unwrap_or(s)).ok_or_else(|| anyhow::anyhow!("provider scheme missing")) }
+}
+
 /// The manifest and the entrypoint of a bundle that a start by CID takes.
 #[derive(Debug, Clone)]
 pub struct AdmittedBundle {
+    pub surface: BundleAuthoritySurface,
     pub manifest: CapsuleManifest,
     pub kind: BundleKind,
     /// The entrypoint's bytes as the walk read them: for a program, the
@@ -547,7 +606,7 @@ pub struct AdmittedBundle {
     pub component: Vec<u8>,
     /// For content and for a page, every file the walk read, by its path in
     /// the bundle: a content launch serves its program's reads and its page's
-    /// files from these and not from the store. Empty for a program.
+    /// files from these and not from the store. Empty for a program or provider.
     pub files: BTreeMap<String, Vec<u8>>,
     /// The bundles the manifest pins: requirement name and CID text, in the
     /// manifest's order. Every requirement of the manifest is one of them.
@@ -556,13 +615,13 @@ pub struct AdmittedBundle {
 
 /// Decide, from the walked bytes alone, whether a start by CID takes this
 /// bundle's manifest. The order: every key as written is on
-/// [`BUNDLE_MANIFEST_KEYS`], before the manifest is parsed as a type; the
+/// [`BUNDLE_MANIFEST_KEYS`] or the provider-only extension, before typed parsing; the
 /// Runtime's reader of a manifest that may pin checks the pins and gives
 /// them; here, and nowhere else in the server, the pins are then taken off
 /// and the ordinary manifest type parses and validates what is left, so the
 /// manifest that can start exists only beside its pins, in the value this
-/// returns; it is one of the three kinds (passive content, a page that asks
-/// for nothing, or an app component of the one contract); its entrypoint is
+/// returns; it is passive content, a page that asks for nothing, an app
+/// component of the one contract, or an inert native provider; its entrypoint is
 /// one of the walked files; every requirement has a plain name and a pin.
 /// Where each kind may sit is the start's to judge, not this function's.
 /// Nothing is read from disk here. The start calls this only for a bundle
@@ -577,10 +636,11 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         .ok_or_else(|| invalid(format!("the bundle has no {MANIFEST_FILE}")))?;
     let keys: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
-    if let Some(key) = keys
-        .keys()
-        .find(|key| !BUNDLE_MANIFEST_KEYS.contains(&key.as_str()))
-    {
+    let is_provider = keys.get("role").and_then(serde_json::Value::as_str) == Some("provider");
+    if let Some(key) = keys.keys().find(|key| {
+        !(BUNDLE_MANIFEST_KEYS.contains(&key.as_str())
+            || is_provider && PROVIDER_BUNDLE_MANIFEST_KEYS.contains(&key.as_str()))
+    }) {
         return Err(BundleRefusal::ManifestFieldRefused(key.clone()));
     }
     // The Runtime's one reader of pins judges them; it hands out no manifest.
@@ -613,6 +673,15 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         serde_json::from_value(unpinned)
     }
     .map_err(|error| invalid(error.to_string()))?;
+    let native_provider = manifest.role == CapsuleRole::Provider
+        && manifest.capsule_type == CapsuleType::NativeProvider
+        && manifest.execution == Some(CapsuleExecution::NativeProvider)
+        && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ProviderStdioV1);
+    if is_provider && !native_provider {
+        return Err(BundleRefusal::NotAComponent(
+            "provider shape is not native-provider".into(),
+        ));
+    }
     manifest.validate().map_err(invalid)?;
     // An ask names something under its scheme. One that, read as the bridge
     // reads a pattern, covers two different names directly under the scheme
@@ -626,20 +695,40 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     if let Some(wide) = asked.find(|ask| covers(ask, "a") && covers(ask, "b")) {
         return Err(BundleRefusal::AskTooWide(wide.clone()));
     }
+    // The v2 Bus is taken by name only: `manifest.validate()` above is the
+    // one rule for its WIT hash, and has already refused a wrong, missing or
+    // upper-case one. Whether a v2 component may start is the start's call.
     let component_of_the_contract = manifest.role == CapsuleRole::App
         && manifest.capsule_type == CapsuleType::Wasm
         && manifest.runtime_abi == Some(CapsuleRuntimeAbi::ElastosComponentV1)
         && matches!(manifest.execution, None | Some(CapsuleExecution::Component))
         && matches!(
             manifest.bus_contract.as_deref(),
-            None | Some(ELASTOS_BUS_V1_CONTRACT)
+            None | Some(ELASTOS_BUS_V1_CONTRACT) | Some(ELASTOS_BUS_V2_CONTRACT)
         );
     // What this bundle is, by its manifest. Content is passive by the one
     // list of that condition, with one field excused: its requirement, which
     // pins its viewer; so it has no asks, and its entrypoint is a plain path.
     // A page is a viewer that is a web projection; it asks for nothing.
     // Whatever is neither is held to the program contract.
-    let kind = if manifest.role == CapsuleRole::Content {
+    let kind = if native_provider {
+        let provides = manifest.provides.as_deref().unwrap_or_default();
+        if !provides_names_a_scoped_resource(provides) {
+            return Err(invalid(format!(
+                "provides {provides:?} must be elastos://<name> or elastos://<name>/*, \
+                 <name> matching [a-z][a-z0-9-]{{0,62}}"
+            )));
+        }
+        for ask in &manifest.asks {
+            if ask_reaches_a_runtime_resource(&ask.resource) {
+                return Err(invalid(format!(
+                    "provider ask {:?} must use canonical allowlisted spelling outside Runtime-owned resources",
+                    ask.resource
+                )));
+            }
+        }
+        BundleKind::Provider
+    } else if manifest.role == CapsuleRole::Content {
         let mut active = manifest.active_fields().into_iter();
         if let Some(field) = active.find(|field| *field != "requires") {
             return Err(BundleRefusal::ContentNotPassive(field.to_string()));
@@ -685,10 +774,24 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         BundleKind::Content | BundleKind::Page => walked
             .map(|it| (it.path.clone(), it.content.clone()))
             .collect(),
-        BundleKind::Program => BTreeMap::new(),
+        BundleKind::Program | BundleKind::Provider => BTreeMap::new(),
+    };
+    let surface = BundleAuthoritySurface {
+        needs: manifest.asks.clone(),
+        provides: (kind == BundleKind::Provider)
+            .then(|| manifest.provides.clone())
+            .flatten(),
+        authority: (kind == BundleKind::Provider)
+            .then(|| manifest.authority.clone())
+            .flatten(),
     };
     Ok(AdmittedBundle {
-        component: component.to_vec(),
+        surface,
+        component: if kind == BundleKind::Provider {
+            Vec::new()
+        } else {
+            component.to_vec()
+        },
         manifest,
         kind,
         files,
@@ -696,11 +799,214 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     })
 }
 
+/// The path rules of `ResourceId::normalize` (elastos-runtime
+/// `capability/token.rs`): after the scheme, drop empty and `.` segments.
+/// The ask guard uses it to tell a spelling the Runtime's own normalizer
+/// rewrites from one it compares as written. A `..` segment stays: the
+/// Runtime's own matcher keeps it too, and it covers no Runtime-owned name.
+fn normalize_resource_path(resource: &str) -> String {
+    match resource.find("://") {
+        Some(scheme_end) => {
+            let (scheme, rest) = resource.split_at(scheme_end + 3);
+            let segments: Vec<&str> = rest
+                .split('/')
+                .filter(|segment| !segment.is_empty() && *segment != ".")
+                .collect();
+            format!("{scheme}{}", segments.join("/"))
+        }
+        None => resource.to_string(),
+    }
+}
+
+/// Ask characters after the scheme separator. Query and fragment markers
+/// have a separate guard so each parser boundary has a direct regression test.
+fn ask_path_characters(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest.split('/').all(|segment| segment != "..")
+        && rest.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'*')
+        })
+}
+
+fn ask_has_query_or_fragment(resource: &str) -> bool {
+    resource.contains(['?', '#'])
+}
+
+fn ask_has_final_wildcard(rest: &str) -> bool {
+    !rest.contains('*')
+        || rest
+            .strip_suffix("/*")
+            .is_some_and(|base| !base.contains('*'))
+}
+
+fn ask_is_canonical(resource: &str) -> bool {
+    if resource.starts_with("elastos://") {
+        normalize_resource_path(resource) == resource
+    } else if resource.starts_with("localhost://") {
+        elastos_common::localhost::rooted_localhost_uri(resource).as_deref() == Some(resource)
+    } else {
+        false
+    }
+}
+
+/// The Runtime backend predicate owns backend names. Localhost storage belongs
+/// to the Runtime at the elastos root, including all descendants. Canonical,
+/// lowercase asks make this comparison independent of filesystem case rules.
+fn ask_reaches_a_runtime_resource(resource: &str) -> bool {
+    if ask_has_query_or_fragment(resource) {
+        return true;
+    }
+    let Some(rest) = resource
+        .strip_prefix("elastos://")
+        .or_else(|| resource.strip_prefix("localhost://"))
+    else {
+        return true;
+    };
+    if !ask_path_characters(rest) || !ask_has_final_wildcard(rest) || !ask_is_canonical(resource) {
+        return true;
+    }
+    ask_matches_runtime_resource(resource)
+}
+
+fn ask_matches_runtime_resource(resource: &str) -> bool {
+    if elastos_common::localhost::is_system_only_backend_resource(resource) {
+        return true;
+    }
+    let root = "localhost://elastos";
+    if let Some(prefix) = resource.strip_suffix("/*") {
+        root == prefix
+            || root.starts_with(&format!("{prefix}/"))
+            || prefix.starts_with(&format!("{root}/"))
+    } else {
+        resource == root || resource.starts_with(&format!("{root}/"))
+    }
+}
+
+/// Whether a provider claim is one allowlisted `elastos://` name: exactly
+/// `elastos://<name>` or `elastos://<name>/*`, where `<name>` matches
+/// `[a-z][a-z0-9-]{0,62}`. No `.`, `..`, `*`, `%`, `?`, `#`, whitespace,
+/// control, uppercase, non-ASCII or sub-path spelling is on the list: the
+/// Runtime registers a provider by one name, so the claim names one name,
+/// or one name's wildcard, and anything else is refused.
+fn provides_names_a_scoped_resource(provides: &str) -> bool {
+    let Some(rest) = provides.strip_prefix("elastos://") else {
+        return false;
+    };
+    provider_name_grammar(rest.strip_suffix("/*").unwrap_or(rest))
+}
+
+/// The provider-name grammar of the provides allowlist: one lowercase ASCII
+/// name, `[a-z][a-z0-9-]{0,62}`.
+fn provider_name_grammar(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 63
+        && matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && chars.all(|rest| rest.is_ascii_lowercase() || rest.is_ascii_digit() || rest == '-')
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn provider_ask_allowlist_guards() {
+        assert!(ask_path_characters("network/a_1-b.c/*"));
+        for rest in [
+            "",
+            "foo/../net/*",
+            "network x",
+            "network\nx",
+            "network\tx",
+            "Network",
+            "K",
+            "ſ",
+            "ı",
+            "network%2fhttp",
+            "network:80",
+            "user@net",
+            "[::1]",
+            "net?x",
+            "net#x",
+        ] {
+            assert!(!ask_path_characters(rest), "{rest:?}");
+        }
+        for resource in ["elastos://net?x", "elastos://net#x"] {
+            assert!(ask_has_query_or_fragment(resource), "{resource}");
+        }
+        for rest in [
+            "network/a*b",
+            "network/*/x",
+            "network/**",
+            "network/*/*",
+            "*",
+        ] {
+            assert!(!ask_has_final_wildcard(rest), "{rest}");
+        }
+        for rest in ["network", "network/*"] {
+            assert!(ask_has_final_wildcard(rest), "{rest}");
+        }
+        for resource in [
+            "elastos:///network/*",
+            "elastos://./network/*",
+            "elastos://network/",
+            "elastos://network/.",
+            "localhost:// users/*",
+            "localhost://users/",
+            "localhost:///users",
+            "https://example/path",
+        ] {
+            assert!(!ask_is_canonical(resource), "{resource}");
+        }
+        // Pin the private ResourceId normalizer to its public matcher. The
+        // local canonical spelling must match the exact Runtime resource.
+        for raw in [
+            "elastos:///network/*",
+            "elastos://./network/*",
+            "elastos://network/",
+            "elastos://network/.",
+        ] {
+            let normalized = normalize_resource_path(raw);
+            assert_ne!(normalized, raw);
+            assert!(ResourceId::new(&normalized).matches(&ResourceId::new(raw)));
+        }
+        for resource in ["elastos://network", "elastos://network/*"] {
+            assert!(!ask_reaches_a_runtime_resource(resource), "{resource}");
+        }
+        assert!(ask_is_canonical("localhost://Users/photos"));
+        assert!(ask_is_canonical("elastos://network/http"));
+        for resource in [
+            "localhost://*",
+            "localhost://elastos",
+            "localhost://elastos/systemservices/publisher",
+            "localhost://elastos/*",
+            "localhost://elastos/systemservices/*",
+            "elastos://net",
+            "elastos://net/http",
+            "elastos://net/*",
+        ] {
+            assert!(ask_matches_runtime_resource(resource), "{resource}");
+        }
+        for resource in [
+            "elastos://network",
+            "elastos://network/*",
+            "localhost://users/photos",
+            "localhost://users/photos/*",
+        ] {
+            assert!(!ask_matches_runtime_resource(resource), "{resource}");
+        }
+        for name in [
+            "0a",
+            "-a",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(!provider_name_grammar(name), "{name}");
+        }
+        assert!(provider_name_grammar(&"a".repeat(63)));
+    }
 
     /// A CID recorded by the lab for one of its fixtures (`web-app`); the
     /// tests here need a well-formed CID, not that bundle.
@@ -1008,6 +1314,159 @@ pub(crate) mod tests {
             refusals[0].to_string(),
             "bundle_signature_not_accepted: the bundle's signature is not accepted"
         );
+    }
+
+    fn publisher_row(did: &str, fingerprint: &str, approved_at: u64) -> String {
+        let mut row = String::from("[[trusted_publishers]]\n");
+        row.push_str(&format!("did = {did:?}\n"));
+        row.push_str(&format!("fingerprint = {fingerprint:?}\n"));
+        row.push_str(&format!("approved_at = {approved_at}\n"));
+        row
+    }
+
+    async fn configure_home(
+        runtime: &crate::runtime::Runtime,
+        dir: &std::path::Path,
+        config: &str,
+    ) {
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+        let (loaded, _) = elastos_runtime::bootstrap::RuntimeConfig::load(dir);
+        runtime
+            .configure_capsule_admission(dir, &loaded.trusted_keys, loaded.dev_mode)
+            .await
+            .unwrap();
+    }
+
+    async fn open_home(config: &str) -> (crate::runtime::Runtime, tempfile::TempDir) {
+        let (runtime, dir) = crate::runtime::tests::test_runtime().await;
+        configure_home(&runtime, dir.path(), config).await;
+        (runtime, dir)
+    }
+
+    async fn offered_signer(
+        runtime: &crate::runtime::Runtime,
+        dir: &std::path::Path,
+        signer: &SigningKey,
+    ) -> Result<String, BundleRefusal> {
+        let path = dir.join("offered.sig.json");
+        std::fs::write(&path, signed(CID_A, signer)).unwrap();
+        let accepted = runtime.check_bundle_signature(&path, &cid(CID_A)).await?;
+        Ok(accepted.signer_did)
+    }
+
+    #[tokio::test]
+    async fn approved_row_accepts_the_signer() {
+        let publisher = key(4);
+        let publisher_did = did(&publisher.verifying_key());
+        let fingerprint = crate::publisher_key::fingerprint(&publisher.verifying_key());
+        let config = publisher_row(&publisher_did, &fingerprint, 1_700_000_000);
+        let (runtime, dir) = crate::runtime::tests::test_runtime().await;
+        std::fs::write(dir.path().join("config.toml"), &config).unwrap();
+        let (loaded, first_run) = elastos_runtime::bootstrap::RuntimeConfig::load(dir.path());
+        assert!(!first_run);
+        assert!(
+            loaded.trusted_keys.is_empty(),
+            "the bare key list is not this approval"
+        );
+        assert_eq!(loaded.trusted_publishers.len(), 1);
+        assert_eq!(loaded.trusted_publishers[0].did, publisher_did);
+        assert_eq!(loaded.trusted_publishers[0].fingerprint, fingerprint);
+        assert_eq!(loaded.trusted_publishers[0].approved_at, 1_700_000_000);
+        runtime
+            .configure_capsule_admission(dir.path(), &loaded.trusted_keys, loaded.dev_mode)
+            .await
+            .unwrap();
+        let signer = offered_signer(&runtime, dir.path(), &publisher)
+            .await
+            .expect("an approved fingerprint accepts the signer");
+        assert_eq!(signer, publisher_did);
+        assert_eq!(
+            TRUST_INPUT_LINE,
+            "Trust follows the fingerprint you approved."
+        );
+        assert!(
+            include_str!("runtime.rs").contains("TRUST_INPUT_LINE"),
+            "the runtime tells the person the line"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_or_revoked_fingerprint_is_still_refused() {
+        let approved = key(4);
+        let stranger = key(5);
+        let anchor = key(6);
+        let approved_did = did(&approved.verifying_key());
+        let stranger_did = did(&stranger.verifying_key());
+        let fingerprint = crate::publisher_key::fingerprint(&approved.verifying_key());
+        let stranger_fingerprint = crate::publisher_key::fingerprint(&stranger.verifying_key());
+        let anchor_line = format!(
+            "trusted_keys = [\"{}\"]\n",
+            hex::encode(anchor.verifying_key().to_bytes())
+        );
+        let matching = format!(
+            "{anchor_line}{}",
+            publisher_row(&approved_did, &fingerprint, 1_700_000_000)
+        );
+        let (runtime, dir) = open_home(&matching).await;
+
+        let unapproved = offered_signer(&runtime, dir.path(), &stranger)
+            .await
+            .expect_err("a fingerprint this Home did not approve");
+        assert_eq!(unapproved, BundleRefusal::SignatureNotAccepted);
+
+        configure_home(
+            &runtime,
+            dir.path(),
+            &format!(
+                "{anchor_line}{}",
+                publisher_row(&approved_did, &stranger_fingerprint, 1_700_000_000)
+            ),
+        )
+        .await;
+        let wrong_fingerprint = offered_signer(&runtime, dir.path(), &approved)
+            .await
+            .expect_err("the row's fingerprint is not this key's");
+        assert_eq!(wrong_fingerprint, BundleRefusal::SignatureNotAccepted);
+
+        configure_home(
+            &runtime,
+            dir.path(),
+            &format!(
+                "{anchor_line}{}",
+                publisher_row(&stranger_did, &fingerprint, 1_700_000_000)
+            ),
+        )
+        .await;
+        let wrong_did = offered_signer(&runtime, dir.path(), &approved)
+            .await
+            .expect_err("the row names another publisher");
+        assert_eq!(wrong_did, BundleRefusal::SignatureNotAccepted);
+
+        configure_home(
+            &runtime,
+            dir.path(),
+            &format!(
+                "{anchor_line}{}",
+                publisher_row(&approved_did, &fingerprint, 0)
+            ),
+        )
+        .await;
+        let unset_time = offered_signer(&runtime, dir.path(), &approved)
+            .await
+            .expect_err("a row with no approval time");
+        assert_eq!(unset_time, BundleRefusal::SignatureNotAccepted);
+
+        configure_home(&runtime, dir.path(), &matching).await;
+        let signer = offered_signer(&runtime, dir.path(), &approved)
+            .await
+            .expect("the approved row accepts the signer");
+        assert_eq!(signer, approved_did);
+
+        configure_home(&runtime, dir.path(), &anchor_line).await;
+        let revoked = offered_signer(&runtime, dir.path(), &approved)
+            .await
+            .expect_err("a removed row is not an approval");
+        assert_eq!(revoked, BundleRefusal::SignatureNotAccepted);
     }
 
     /// This file's code without its tests.

@@ -352,7 +352,7 @@ class CheckTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.summary = self.root / "step-summary.md"
-        # The CI job sets CORE_BUDGET_MODE=advisory; each test chooses its own mode.
+        # The CI job sets CORE_BUDGET_MODE; each test chooses its own mode.
         self.environment = mock.patch.dict(os.environ, {"CORE_BUDGET_MODE": "enforce",
                                                         "GITHUB_STEP_SUMMARY": str(self.summary)})
         self.environment.start()
@@ -415,6 +415,9 @@ class CheckTest(unittest.TestCase):
         self.write(12, budget=10)
         self.assertEqual(self.run_check()[0], 1)
         self.assertFalse(self.summary.exists())
+        # setUp forces enforce. The unset default in core-size.py must still fail this over-budget tree.
+        os.environ.pop("CORE_BUDGET_MODE", None)
+        self.assertEqual(self.run_check()[0], 1)
         for mode in ("advisery", ""):
             os.environ["CORE_BUDGET_MODE"] = mode
             errors = io.StringIO()

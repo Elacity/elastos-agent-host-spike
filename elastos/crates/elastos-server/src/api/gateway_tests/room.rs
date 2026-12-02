@@ -251,6 +251,43 @@ impl Provider for MockPeerProvider {
     }
 }
 
+#[cfg(unix)]
+struct FixedTicketProvider {
+    requests: Arc<TokioMutex<Vec<serde_json::Value>>>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Provider for FixedTicketProvider {
+    async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        Err(ProviderError::Provider(
+            "fixed ticket provider only supports raw requests".into(),
+        ))
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        vec!["peer"]
+    }
+
+    fn name(&self) -> &'static str {
+        "fixed-ticket-provider"
+    }
+
+    async fn send_raw(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        self.requests.lock().await.push(request.clone());
+        Ok(json!({
+            "status": "ok",
+            "data": {
+                "ticket": "private-room-ticket",
+                "node_id": "private-room-node"
+            }
+        }))
+    }
+}
+
 #[tokio::test]
 async fn test_room_service_assets_serve() {
     let dir = tempfile::tempdir().unwrap();
@@ -462,6 +499,121 @@ async fn test_gateway_carrier_bootstrap_publisher_role_uses_gateway_ticket() {
     assert_eq!(payload["node_id"], "gateway-live-node");
     assert_eq!(payload["role"], "publisher");
     assert!(payload.get("did").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn room_bootstrap_reads_the_private_carrier_ticket() {
+    use crate::api::handlers::provider::{provider_proxy, ProviderProxyState};
+    use elastos_runtime::session::{Session, SessionType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let authority = passkey_authority(dir.path());
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider("peer", Arc::new(MockPeerProvider))
+        .await
+        .unwrap();
+    let private_ticket = crate::carrier::read_private_carrier_ticket(&registry, true)
+        .await
+        .unwrap();
+    assert_eq!(private_ticket.ticket, "gateway-live-ticket");
+    assert_eq!(private_ticket.node_id, "gateway-live-node");
+
+    let requests = Arc::new(TokioMutex::new(Vec::new()));
+    let managed_registry = Arc::new(ProviderRegistry::new());
+    managed_registry
+        .register_sub_provider(
+            "peer",
+            Arc::new(FixedTicketProvider {
+                requests: requests.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+    let managed = axum::Router::new()
+        .route(
+            "/api/auth/attach",
+            post(|AxumJson(body): AxumJson<serde_json::Value>| async move {
+                if body.get("secret").and_then(|value| value.as_str()) != Some("room-secret") {
+                    return (StatusCode::FORBIDDEN, "bad attach secret").into_response();
+                }
+                let scope = body
+                    .get("scope")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("client");
+                AxumJson(json!({ "token": format!("{scope}-room") })).into_response()
+            }),
+        )
+        .merge(
+            axum::Router::new()
+                .route("/api/provider/:scheme/:op", post(provider_proxy))
+                .layer(axum::middleware::from_fn(
+                    |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                        let shell = request
+                            .headers()
+                            .get(AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            == Some("Bearer shell-room");
+                        let kind = if shell {
+                            SessionType::Shell
+                        } else {
+                            SessionType::Capsule
+                        };
+                        request.extensions_mut().insert(Session::new(kind, None));
+                        next.run(request).await
+                    },
+                ))
+                .with_state(ProviderProxyState {
+                    data_dir: std::path::PathBuf::new(),
+                    registry: managed_registry,
+                    capability_manager: None,
+                }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let managed_server = tokio::spawn(async move { axum::serve(listener, managed).await });
+    std::fs::write(
+        dir.path().join("home-runtime-coords.json"),
+        serde_json::to_vec(&json!({
+            "api_url": api_url,
+            "attach_secret": "room-secret"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = gateway_router(GatewayState {
+        provider_registry: Some(registry),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        identity_manager: Arc::new(std::sync::OnceLock::new()),
+        cache_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().to_path_buf(),
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/elastos/carrier-bootstrap.json")
+                .header("x-elastos-home-token", authority.home_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    managed_server.abort();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["ticket"], "private-room-ticket");
+    assert_eq!(payload["node_id"], "private-room-node");
+    let seen = requests.lock().await.clone();
+    assert_eq!(seen, vec![json!({"op": "get_ticket", "exported": true})]);
 }
 #[cfg(unix)]
 #[tokio::test]
@@ -1763,7 +1915,7 @@ async fn test_chat_room_shell_can_approve_browser_access_request() {
             test_browser_request("localhost:61180", "http://localhost:61180")
                 .method("POST")
                 .uri("/api/apps/home/launch")
-                .header("x-elastos-home-token", home_app_token(dir.path()))
+                .header("x-elastos-home-token", granted_home_app_token(dir.path()))
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"target":"chat-room"}"#))
                 .unwrap(),
@@ -3088,6 +3240,10 @@ async fn test_chat_room_configured_send_asks_a_fast_sender_to_slow_down() {
             ))
             .unwrap()
     };
+    crate::api::gateway::gateway_tests::seams::arm_chat_send_clock(
+        dir.path(),
+        crate::auth::now_ts(),
+    );
     for index in 0..crate::collaboration_rate_limit::COMMUNITY_SENDS_PER_WINDOW {
         let response = app.clone().oneshot(send(index)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -3386,7 +3542,8 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     let published = crate::library::chat_attach_publication(
         home.dir.path(),
         &home.registry,
-        &home.principal_id,
+        &crate::object_store::LibraryContext::existing(home.dir.path(), &home.principal_id)
+            .unwrap(),
         "chat-attach:report",
         &home.uri("Documents/report.txt"),
         None,
@@ -3447,6 +3604,55 @@ async fn community_attach_keeps_the_publication_when_the_post_fails_and_retries_
     assert_eq!(retried["data"]["size_bytes"], 6);
     assert_eq!(retried["data"]["publication"]["cid"], published.cid);
     assert_eq!(home.publishes().len(), 1);
+}
+
+/// An attach by a launch principal whose stored record is gone publishes
+/// nothing: the handler, called directly because the gateway's own
+/// admission refuses such a caller first, refuses by the launch grant's
+/// sentence, no Content publish or Chat post runs, and the shared publish
+/// index keeps its bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn community_attach_refuses_an_unstored_principal_before_any_publish() {
+    let home = attach_fixture().await;
+    home.write("Documents/kept.txt", b"kept");
+    let index = home
+        .dir
+        .path()
+        .join("ElastOS/SystemServices/Library/published-cids.json");
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    let seeded = format!(
+        r#"{{"schema":"elastos.library.published-cids/v1","publications":{{"k":{{"any_peer":true,"cids":["bafy-attach-unstored"],"principal_id":"{}"}}}}}}"#,
+        home.principal_id
+    );
+    std::fs::write(&index, &seeded).unwrap();
+    crate::auth::r4_fixture::remove(home.dir.path(), &home.principal_id);
+
+    let mut state = test_state(home.dir.path());
+    state.collaboration_chat_product_port = Some(home.port.clone());
+    state.provider_registry = Some(home.registry.clone());
+    let request = test_browser_request("localhost:61180", "null")
+        .header("x-elastos-home-token", home.token.as_str())
+        .body(())
+        .unwrap();
+    let body = serde_json::from_value(json!({
+        "uri": home.uri("Documents/kept.txt"),
+        "request_id": "chat-attach:kept",
+    }))
+    .unwrap();
+    let response =
+        chat_room_attach_library(State(state), request.headers().clone(), Json(body)).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(!status.is_success(), "{status}: {body}");
+    assert_eq!(body["code"], "chat_error", "{body}");
+    assert_eq!(body["message"], "Home launch principal root unresolved");
+    assert!(home.publishes().is_empty());
+    assert_eq!(home.port.test_live_unresolved_outgoing().unwrap(), 0);
+    assert_eq!(std::fs::read(&index).unwrap(), seeded.as_bytes());
 }
 
 #[cfg(unix)]

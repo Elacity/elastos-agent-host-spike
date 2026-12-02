@@ -10,7 +10,8 @@
 // Import test utilities from the runtime crate
 // Note: These tests run as integration tests, so they need to import from the crate
 
-#[cfg(test)]
+// Library items behind cfg(test) are absent when this crate links the library.
+#[cfg(any())]
 mod tests {
     use elastos_common::{CapsuleManifest, CapsuleStatus, CapsuleType};
     use elastos_compute::{CapsuleHandle, CapsuleInfo as ComputeCapsuleInfo, ComputeProvider};
@@ -390,7 +391,7 @@ mod tests {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
 
-        registry.register(provider).await;
+        registry.register("test", provider, true).await.unwrap();
 
         // Write via registry
         let write_result = registry

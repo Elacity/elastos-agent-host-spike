@@ -8,6 +8,7 @@ use axum::{
     response::IntoResponse,
     Extension, Json,
 };
+use base64::Engine as _;
 use elastos_runtime::primitives::audit::{AuditEvent, AuditLog, TrustLevel};
 use elastos_runtime::primitives::SecureTimestamp;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,9 @@ pub struct CapsuleInfoResponse {
     session_id: String,
     /// Why the activation ended, once it has.
     cause: Option<String>,
+    /// Plan steps whose record is unknown. Empty unless this stop resolved one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unknown_steps: Vec<String>,
 }
 
 /// Every registered activation, sorted by id. A component launch answers
@@ -65,10 +69,110 @@ pub async fn list_capsules(
             status: info.status,
             session_id: info.session_id,
             cause: info.cause,
+            unknown_steps: Vec::new(),
         })
         .collect();
 
     Json(CapsuleListResponse { capsules })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ResidentFrameQuery {
+    app: String,
+    principal: String,
+}
+
+/// One stored frame. The shell token returns the frame for the principal
+/// stored when it was minted. The query principal is ignored.
+///
+/// The holder of the attach secret can POST any principal to
+/// `/api/auth/attach`. The gateway mint, `home_attach_frame_shell`, posts only
+/// the principal on the verified Home launch context. A presenter of the
+/// resulting shell token reads that stored principal's frame. Home launch
+/// records do not reach attach: AttachState has the session registry, the
+/// secret, and the shell notes, and the session is owned by the device DID.
+/// A second process that holds the secret can still name a principal those
+/// records do not. A guest session, a Home app session, and no session are
+/// refused by name.
+pub(crate) async fn resident_frame(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ResidentFrameQuery>,
+) -> axum::response::Response {
+    if let Some(guests) = runtime.component_guests() {
+        guests.reap_joined_residents().await;
+    }
+    let Some(token) = frame_bearer(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "no session").into_response();
+    };
+    if let Some(session) = sessions.validate_token(&token).await {
+        if session.is_shell() {
+            if let Some(principal) = shells.frame_principal(&token) {
+                let _query_names = query.principal.as_str();
+                return resident_frame_body(&runtime, &query.app, &principal).await;
+            }
+            // An ordinary shell stays forbidden. A frame shell that lost its
+            // slot is already gone from the registry, so that poll is 401.
+            return (StatusCode::FORBIDDEN, "shell has no frame principal").into_response();
+        }
+        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    }
+    shells.forget(&token);
+    if home_app_session_token(&token) {
+        return (StatusCode::FORBIDDEN, "Home app session").into_response();
+    }
+    (StatusCode::UNAUTHORIZED, "no session").into_response()
+}
+
+fn frame_bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+fn home_app_session_token(token: &str) -> bool {
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("payload")?
+                .get("schema")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .as_deref()
+        == Some("elastos.home.launch-token/v4")
+}
+
+async fn resident_frame_body(
+    runtime: &Runtime,
+    app: &str,
+    principal: &str,
+) -> axum::response::Response {
+    if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
+        return Json(serde_json::json!({ "nodes": [] })).into_response();
+    }
+    let Some(provider) = runtime.component_guests() else {
+        return Json(serde_json::json!({ "nodes": [] })).into_response();
+    };
+    match crate::component::v2_frame_answer(provider.as_ref(), principal, app).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response(),
+        Err(reason) => (StatusCode::PAYLOAD_TOO_LARGE, reason).into_response(),
+    }
 }
 
 /// Unknown fields are refused: a launch request carries no principal kind. The
@@ -98,16 +202,37 @@ pub struct LaunchResponse {
     session_id: String,
 }
 
+/// Set by the router that serves [`launch_capsule`]. The agent plane's
+/// router sets it. A Home router leaves it clear.
+#[derive(Clone, Copy)]
+pub struct AgentsOnly(pub bool);
+
 pub async fn launch_capsule(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(audit_log): Extension<Arc<AuditLog>>,
     Extension(data_dir): Extension<Option<std::path::PathBuf>>,
+    agents_only: Option<Extension<AgentsOnly>>,
     Json(req): Json<LaunchRequest>,
 ) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
+    if let Some(agent_id) = req.agent_id.as_deref() {
+        if runtime.agent_is_stopping(agent_id).await {
+            return Err((
+                StatusCode::CONFLICT,
+                crate::runtime::Runtime::AGENT_STOPPING.to_string(),
+            ));
+        }
+    }
     let path = std::path::Path::new(&req.path);
     reject_raw_launch_principal_id(req.principal_id.as_deref())?;
+    let agents_only = agents_only.is_some_and(|Extension(AgentsOnly(enabled))| enabled);
     let (launcher, admission, grant_name, agent_audit) = match req.agent_id.as_deref() {
         None => {
+            if agents_only {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "this runtime launches a stored agent".to_string(),
+                ));
+            }
             let (launcher, grant_name) = principal_from_launch_request(
                 data_dir.as_deref(),
                 path,
@@ -171,6 +296,9 @@ pub async fn launch_capsule(
                         host_cid,
                         launch_id,
                         expires_at: *expires_at,
+                        data_dir: data_dir
+                            .as_deref()
+                            .expect("an admitted agent launch has this Home's data directory"),
                     },
                 )
                 .await
@@ -221,6 +349,13 @@ pub async fn launch_capsule(
                 status: status.into(),
                 session_id: handle.id.0,
             }))
+        }
+        Err(elastos_common::ElastosError::InvalidManifest(message))
+            if message == crate::runtime::Runtime::AGENT_STOPPING
+                || message == crate::runtime::Runtime::AGENT_ALREADY_RUNNING
+                || message == crate::resource_bridge::PLAN_WAIT_FULL =>
+        {
+            Err((StatusCode::CONFLICT, message))
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
     }
@@ -404,20 +539,42 @@ pub async fn stop_capsule(
         .unwrap_or_else(|| "user".to_string());
     match runtime.stop_capsule_with_reason(&id, &reason).await {
         Ok(Some(info)) => {
-            let status = match info.ended_at {
-                Some(_) => StatusCode::OK,
-                None => StatusCode::ACCEPTED,
-            };
-            let answer = CapsuleInfoResponse {
-                id: info.id,
-                name: info.name,
-                status: info.status,
-                session_id: info.session_id,
-                cause: info.cause,
-            };
-            (status, Json(answer)).into_response()
+            // One hold of the plan lock. A live row, or an effect that can
+            // still land, is stopping: the names are copied and stay in the
+            // book. Stopped is said only once the row has ended and nothing
+            // is in flight, and that answer is the one that removes the names.
+            capsule_stop_response(
+                info.id,
+                info.name,
+                info.status,
+                info.session_id,
+                info.cause,
+                runtime.plan_stop_decision(&id, info.ended_at.is_some()),
+            )
         }
-        Ok(None) => (StatusCode::NOT_FOUND, format!("Capsule {} not found", id)).into_response(),
+        Ok(None) => {
+            // The registry row can be gone after its retention while an
+            // effect is still landing, or while a step resolved as unknown
+            // after that row left. That Stop still names the outcome. A row
+            // that left with nothing in the plan book is not found.
+            let decision = runtime.plan_stop_decision(&id, true);
+            if !decision.stopping && decision.unknown_steps.is_empty() {
+                (StatusCode::NOT_FOUND, format!("Capsule {} not found", id)).into_response()
+            } else {
+                capsule_stop_response(
+                    id.clone(),
+                    id.clone(),
+                    if decision.stopping {
+                        "stopping".to_string()
+                    } else {
+                        "stopped".to_string()
+                    },
+                    id,
+                    None,
+                    decision,
+                )
+            }
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to stop capsule: {}", e),
@@ -426,28 +583,118 @@ pub async fn stop_capsule(
     }
 }
 
-/// Body of `POST /api/capsules/stop-agent`. The only selector is the agent
-/// id, which is the principal on the Runtime row. A capsule name is not a
-/// field: an unknown field is refused and nothing is stopped.
+/// Body of `POST /api/capsules/stop-agent`. The agent id is the principal
+/// on the Runtime rows. A settle path that must end only the session its
+/// own Start made also names that `session_id`; without it every live row
+/// of the agent is stopped. A capsule name is not a field: an unknown field
+/// is refused and nothing is stopped.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StopAgentRequest {
     agent_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Serialize)]
 struct StoppedAgentBody {
     session_id: String,
     status: String,
+    /// Whether this stop left `ended_at` set. The gateway's signed row says
+    /// `ok` only when this is true and `status` is an ended status.
+    ended: bool,
+}
+
+#[derive(Serialize)]
+struct UnknownPlanStepBody {
+    session_id: String,
+    request_id: String,
+    /// Always `unknown`. The record uses the same word. This is not done
+    /// and it is not refused.
+    outcome: String,
 }
 
 #[derive(Serialize)]
 struct StopAgentResponse {
     stopped: Vec<StoppedAgentBody>,
-    /// `stopping` or `stopped` when this call found the sessions already
-    /// ending and did not stop a further row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stopping: Vec<StoppedAgentBody>,
+    /// Steps whose record is unknown. Stop names them and does not call them
+    /// done or refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unknown: Vec<UnknownPlanStepBody>,
+    /// `stopped` when this call found the sessions already ended and did not
+    /// stop a further row.
     #[serde(skip_serializing_if = "Option::is_none")]
     already: Option<String>,
+}
+
+fn capsule_stop_response(
+    body_id: String,
+    name: String,
+    status_text: String,
+    session_id: String,
+    cause: Option<String>,
+    decision: crate::runtime::PlanStopDecision,
+) -> axum::response::Response {
+    let status = if decision.stopping {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    let answer = CapsuleInfoResponse {
+        id: body_id,
+        name,
+        status: if decision.stopping {
+            "stopping".to_string()
+        } else if status_text != "failed" && !decision.unknown_steps.is_empty() {
+            "stopped".to_string()
+        } else {
+            status_text
+        },
+        session_id,
+        cause,
+        unknown_steps: decision.unknown_steps,
+    };
+    (status, Json(answer)).into_response()
+}
+
+fn unknown_step_bodies(runtime: &Runtime, agent_id: &str) -> Vec<UnknownPlanStepBody> {
+    runtime
+        .take_unknown_plan_steps(agent_id)
+        .into_iter()
+        .map(|step| UnknownPlanStepBody {
+            session_id: step.session_id,
+            request_id: step.request_id,
+            outcome: "unknown".to_string(),
+        })
+        .collect()
+}
+
+fn copy_unknown_step_bodies(runtime: &Runtime, agent_id: &str) -> Vec<UnknownPlanStepBody> {
+    runtime
+        .copy_unknown_plan_steps(agent_id)
+        .into_iter()
+        .map(|step| UnknownPlanStepBody {
+            session_id: step.session_id,
+            request_id: step.request_id,
+            outcome: "unknown".to_string(),
+        })
+        .collect()
+}
+
+fn stopped_rows_for_unknown(unknown: &[UnknownPlanStepBody]) -> Vec<StoppedAgentBody> {
+    let mut sessions: Vec<String> = unknown.iter().map(|step| step.session_id.clone()).collect();
+    sessions.sort();
+    sessions.dedup();
+    sessions
+        .into_iter()
+        .map(|session_id| StoppedAgentBody {
+            session_id,
+            status: "stopped".to_string(),
+            ended: true,
+        })
+        .collect()
 }
 
 /// Stops every live row whose principal is this agent. The start record is
@@ -477,8 +724,90 @@ pub async fn stop_agent_session(
         )
             .into_response();
     }
-    let ids = runtime.live_sessions_for_agent(&agent_id).await;
+    // This Stop's guard clears only its own token, including cancellation and panic.
+    // Lock order, shared with retire and one live run: `begin_agent_stop`
+    // takes `agent_launches`, then `stop_marks`. The live-run mutex is not
+    // taken here. A Start admits `live_runs` only while it already holds
+    // `agent_launches`.
+    let _stop = runtime.begin_agent_stop(&agent_id).await;
+    #[cfg(test)]
+    {
+        runtime.pause_before_stop_rows(&agent_id).await;
+        if runtime.take_stop_panic_after_mark(&agent_id) {
+            panic!("stop panicked after its mark");
+        }
+    }
+    stop_collected_agent_rows(&runtime, &agent_id, request.session_id.as_deref()).await
+}
+
+/// `stopping` (202) while a plan effect of this agent can still land.
+/// `stopped` is not said for that session.
+fn plan_write_still_open(runtime: &Runtime, agent_id: &str) -> Option<axum::response::Response> {
+    let sessions = runtime.inflight_plan_sessions(agent_id);
+    // A landing effect keeps the names in the book. Only a stopped answer
+    // removes them.
+    let unknown = if sessions.is_empty() {
+        unknown_step_bodies(runtime, agent_id)
+    } else {
+        copy_unknown_step_bodies(runtime, agent_id)
+    };
+    if sessions.is_empty() && unknown.is_empty() {
+        return None;
+    }
+    if sessions.is_empty() {
+        return Some(
+            (
+                StatusCode::OK,
+                Json(StopAgentResponse {
+                    stopped: stopped_rows_for_unknown(&unknown),
+                    stopping: Vec::new(),
+                    unknown,
+                    already: None,
+                }),
+            )
+                .into_response(),
+        );
+    }
+    Some(
+        (
+            StatusCode::ACCEPTED,
+            Json(StopAgentResponse {
+                stopped: Vec::new(),
+                stopping: sessions
+                    .into_iter()
+                    .map(|session_id| StoppedAgentBody {
+                        session_id,
+                        status: "stopping".to_string(),
+                        ended: false,
+                    })
+                    .collect(),
+                unknown,
+                already: None,
+            }),
+        )
+            .into_response(),
+    )
+}
+
+/// Reads and stops rows after the per-agent stopping flag is set.
+/// `only_session` is the settle path of a Start: keep only that row, so an
+/// earlier session of the same agent, which already has its own completion
+/// row, stays up. `None` stops every live row of the agent.
+async fn stop_collected_agent_rows(
+    runtime: &Runtime,
+    agent_id: &str,
+    only_session: Option<&str>,
+) -> axum::response::Response {
+    let mut ids = runtime.live_sessions_for_agent(agent_id).await;
+    if let Some(session_id) = only_session {
+        ids.retain(|id| id == session_id);
+    }
+    #[cfg(test)]
+    runtime.pause_before_stop_rows(agent_id).await;
     if ids.is_empty() {
+        if let Some(response) = plan_write_still_open(runtime, agent_id) {
+            return response;
+        }
         return (
             StatusCode::NOT_FOUND,
             format!("agent {agent_id} has no running session"),
@@ -505,19 +834,27 @@ pub async fn stop_agent_session(
         }
     }
     if ready.is_empty() {
+        // A 409 is this call's answer. An earlier unknown step does not
+        // replace it, and this call does not take those names.
         if let Some(reason) = refusal {
             return (StatusCode::CONFLICT, reason.to_string()).into_response();
+        }
+        if let Some(response) = plan_write_still_open(runtime, agent_id) {
+            return response;
         }
         return (
             StatusCode::OK,
             Json(StopAgentResponse {
                 stopped: Vec::new(),
+                stopping: Vec::new(),
+                unknown: Vec::new(),
                 already: Some("stopped".to_string()),
             }),
         )
             .into_response();
     }
     let mut stopped = Vec::with_capacity(ready.len());
+    let mut stopping = Vec::new();
     for id in ready {
         let matches = runtime
             .agent_session(&id)
@@ -528,12 +865,16 @@ pub async fn stop_agent_session(
                 stopped.push(StoppedAgentBody {
                     session_id: info.session_id,
                     status: info.status,
+                    ended: info.ended_at.is_some(),
                 });
             }
             continue;
         }
         let info = match runtime.stop_capsule_with_reason(&id, "owner").await {
-            Ok(Some(info)) => info,
+            Ok(Some(info)) => {
+                runtime.note_agent_stop_requested(agent_id);
+                info
+            }
             Ok(None) => continue,
             Err(error) => {
                 return (
@@ -543,13 +884,69 @@ pub async fn stop_agent_session(
                     .into_response();
             }
         };
-        stopped.push(StoppedAgentBody {
-            session_id: info.session_id,
-            status: info.status,
+        if info.ended_at.is_none() || runtime.plan_effect_inflight(&id) {
+            stopping.push(StoppedAgentBody {
+                session_id: info.session_id,
+                status: "stopping".to_string(),
+                ended: false,
+            });
+        } else {
+            stopped.push(StoppedAgentBody {
+                session_id: info.session_id,
+                status: info.status,
+                ended: true,
+            });
+        }
+    }
+    // A session whose row already ended is absent from the live list, and its
+    // effect can still be landing. Name that session here. The answer is 202
+    // while any such effect remains.
+    for session_id in runtime.inflight_plan_sessions(agent_id) {
+        if stopping.iter().any(|row| row.session_id == session_id) {
+            continue;
+        }
+        if let Some(pos) = stopped.iter().position(|row| row.session_id == session_id) {
+            stopped.remove(pos);
+        }
+        stopping.push(StoppedAgentBody {
+            session_id,
+            status: "stopping".to_string(),
+            ended: false,
         });
     }
-    let already = stopped.is_empty().then(|| "stopped".to_string());
-    (StatusCode::OK, Json(StopAgentResponse { stopped, already })).into_response()
+    // A session named in stopping is not also named in stopped.
+    stopped.retain(|row| {
+        !stopping
+            .iter()
+            .any(|stopping_row| stopping_row.session_id == row.session_id)
+    });
+    // While anything is still stopping, the names stay in the book for the
+    // Stop that later says stopped.
+    let unknown = if stopping.is_empty() {
+        unknown_step_bodies(runtime, agent_id)
+    } else {
+        copy_unknown_step_bodies(runtime, agent_id)
+    };
+    if stopped.is_empty() && stopping.is_empty() {
+        stopped = stopped_rows_for_unknown(&unknown);
+    }
+    let already = (stopped.is_empty() && stopping.is_empty() && unknown.is_empty())
+        .then(|| "stopped".to_string());
+    let status = if stopping.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    (
+        status,
+        Json(StopAgentResponse {
+            stopped,
+            stopping,
+            unknown,
+            already,
+        }),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -643,7 +1040,7 @@ pub(crate) mod tests {
     fn principal_launch_rejects_raw_principal_id_even_with_grant() {
         let dir = tempfile::tempdir().unwrap();
         let capsule_dir = write_test_capsule(dir.path(), "chat-wasm");
-        let context = gateway::local_home_launch_token_context(dir.path()).unwrap();
+        let context = gateway::bind_device_session_grant(dir.path(), &["chat-wasm"]).unwrap();
         let grant =
             gateway::issue_home_launch_token_with_context(dir.path(), "chat-wasm", &context)
                 .unwrap();
@@ -665,7 +1062,7 @@ pub(crate) mod tests {
     fn principal_launch_accepts_home_launch_grant() {
         let dir = tempfile::tempdir().unwrap();
         let capsule_dir = write_test_capsule(dir.path(), "chat-wasm");
-        let context = gateway::local_home_launch_token_context(dir.path()).unwrap();
+        let context = gateway::bind_device_session_grant(dir.path(), &["chat-wasm"]).unwrap();
         let grant =
             gateway::issue_home_launch_token_with_context(dir.path(), "chat-wasm", &context)
                 .unwrap();
@@ -688,7 +1085,7 @@ pub(crate) mod tests {
     fn principal_launch_rejects_grant_without_runtime_data_dir() {
         let dir = tempfile::tempdir().unwrap();
         let capsule_dir = write_test_capsule(dir.path(), "chat-wasm");
-        let context = gateway::local_home_launch_token_context(dir.path()).unwrap();
+        let context = gateway::bind_device_session_grant(dir.path(), &["chat-wasm"]).unwrap();
         let grant =
             gateway::issue_home_launch_token_with_context(dir.path(), "chat-wasm", &context)
                 .unwrap();
@@ -704,7 +1101,7 @@ pub(crate) mod tests {
     fn principal_launch_rejects_wrong_app_grant() {
         let dir = tempfile::tempdir().unwrap();
         let capsule_dir = write_test_capsule(dir.path(), "chat-wasm");
-        let context = gateway::local_home_launch_token_context(dir.path()).unwrap();
+        let context = gateway::bind_device_session_grant(dir.path(), &["system"]).unwrap();
         let grant =
             gateway::issue_home_launch_token_with_context(dir.path(), "system", &context).unwrap();
 
@@ -747,6 +1144,7 @@ pub(crate) mod tests {
             Extension(std::sync::Arc::new(runtime)),
             Extension(audit_log.clone()),
             Extension(None::<std::path::PathBuf>),
+            None,
             Json(LaunchRequest {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -803,6 +1201,7 @@ pub(crate) mod tests {
             Extension(runtime),
             Extension(audit_log.clone()),
             Extension(None::<std::path::PathBuf>),
+            None,
             Json(LaunchRequest {
                 path: capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -980,6 +1379,7 @@ pub(crate) mod tests {
     }
 
     impl CapturingLocalhostProvider {
+        #[cfg(unix)]
         pub(crate) fn requests(&self) -> Vec<serde_json::Value> {
             self.requests.lock().unwrap().clone()
         }
@@ -1025,6 +1425,7 @@ pub(crate) mod tests {
     /// When `watch` is set, each call also records the ceilings the Runtime
     /// map holds at that moment.
     #[derive(Default)]
+    #[cfg(unix)]
     struct CapturingModelProvider {
         requests: std::sync::Mutex<Vec<serde_json::Value>>,
         ceilings_at_call: std::sync::Mutex<Vec<Vec<(String, u64)>>>,
@@ -1033,6 +1434,7 @@ pub(crate) mod tests {
         reject_next_valid_create: std::sync::Mutex<bool>,
     }
 
+    #[cfg(unix)]
     impl CapturingModelProvider {
         fn requests(&self) -> Vec<serde_json::Value> {
             self.requests.lock().unwrap().clone()
@@ -1052,6 +1454,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
+    #[cfg(unix)]
     impl elastos_runtime::provider::Provider for CapturingModelProvider {
         async fn handle(
             &self,
@@ -1118,9 +1521,30 @@ pub(crate) mod tests {
                     "fixture rejects first valid create".into(),
                 ));
             }
-            Ok(serde_json::json!({"status": "ok", "data": {"ok": true}}))
+            let binding: elastos_model_contract::RuntimeCreateBinding =
+                serde_json::from_value(request["runtime_binding"].clone())
+                    .expect("the Runtime stamps every model create");
+            let answer = request["input"]["prompt"].as_str().unwrap_or_default();
+            Ok(serde_json::json!({
+                "status": "ok",
+                "data": {
+                    "schema": "elastos.model.run/v1",
+                    "run_id": elastos_model_contract::model_run_id(&binding),
+                    "offer_id": request["offer_id"],
+                    "operation": request["operation"],
+                    "status": "completed",
+                    "sequence_cursor": 1,
+                    "terminal": {"status": "completed", "output": {"text": answer}},
+                }
+            }))
         }
     }
+
+    /// How long a probe wait polls for its event before it calls the event
+    /// missing. It only bounds a hang: every wait returns as soon as its event
+    /// is seen. A loaded host (the whole suite at 32 threads, or a busy Mac)
+    /// takes many times longer than an idle one to compile and run a guest.
+    const PROBE_HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// A Home whose stored agents are the probe package: the probe's manifest
     /// name and the CID its capsule directory records, signed by a key the
@@ -1153,6 +1577,7 @@ pub(crate) mod tests {
 
     /// The probe's token plane: an unsaved store under a fresh key, or `store`
     /// under the fixed key a restarted plane is made with again.
+    #[cfg(unix)]
     fn probe_token_manager(
         store: Option<elastos_runtime::capability::CapabilityStore>,
         audit_log: Arc<AuditLog>,
@@ -1195,6 +1620,7 @@ pub(crate) mod tests {
     /// The resource of the requests a row seeds in an instance's session:
     /// one granted, one pending. A grant loop holds it, so the pending one
     /// stays pending until the instance's end.
+    #[cfg(unix)]
     const SEEDED_REQUEST_RESOURCE: &str = "elastos://content/publish";
     /// The package CID the install records; the launch compares the Runtime's own walk.
     const PROBE_REGISTRY_CID: &str = "bafkreia5probe";
@@ -1202,6 +1628,7 @@ pub(crate) mod tests {
     /// An Agent Host of the probe's world that asks the bridge for nothing and
     /// spins in `run`. The mid-compute stop row needs a guest in guest code,
     /// where only the epoch callback can end it.
+    #[cfg(unix)]
     const SPIN_COMPONENT: &str = r#"(component
       (import "elastos:bus/types@1.0.0" (instance $types
         (type $error (variant
@@ -1231,6 +1658,7 @@ pub(crate) mod tests {
     /// in guest code while the registry still says `starting`. Each turn asks
     /// the runtime for the memory's size, which makes its fuel last about a
     /// second: left alone, the start ends on its own fuel, `failed`.
+    #[cfg(unix)]
     const SPIN_START_COMPONENT: &str = r#"(component
       (import "elastos:bus/types@1.0.0" (instance $types
         (type $error (variant
@@ -1252,6 +1680,25 @@ pub(crate) mod tests {
       (instance $lifecycle (export "run" (func $run)))
       (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#;
 
+    /// The same world, but `run` executes `unreachable`. The activation ends
+    /// `failed` with the trap, and the live-run token is released.
+    #[cfg(unix)]
+    const CRASH_COMPONENT: &str = r#"(component
+      (import "elastos:bus/types@1.0.0" (instance $types
+        (type $error (variant
+          (case "denied" string) (case "not-found" string) (case "invalid" string)
+          (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+        (export "bus-error" (type (eq $error)))))
+      (alias export $types "bus-error" (type $bus-error))
+      (core module $m
+        (memory (export "memory") 1)
+        (func (export "run") (result i32) unreachable))
+      (core instance $i (instantiate $m))
+      (func $run (result (result (error $bus-error)))
+        (canon lift (core func $i "run") (memory $i "memory")))
+      (instance $lifecycle (export "run" (func $run)))
+      (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#;
+
     impl ProbeLaunch {
         pub(crate) async fn new(names: &[&str]) -> Self {
             Self::new_with(tempfile::tempdir().unwrap(), names, None).await
@@ -1264,7 +1711,11 @@ pub(crate) mod tests {
         ) -> Self {
             let data_dir = temp.path().join("data");
             std::fs::create_dir_all(&data_dir).unwrap();
-            let context = gateway::local_home_launch_token_context(&data_dir).unwrap();
+            let context = gateway::bind_device_session_grant(
+                &data_dir,
+                &[gateway::HOME_CAPSULE_ID, PROBE_HOST],
+            )
+            .unwrap();
             let owner = context.principal_id().to_string();
             crate::auth::store_test_principal_root_protection(&data_dir, &owner);
             make_admin(&data_dir, &owner);
@@ -1289,6 +1740,7 @@ pub(crate) mod tests {
         /// whose tokens are signed with a fixed key, so
         /// [`Self::restarted_tokens`] is this Home's token plane after a
         /// restart.
+        #[cfg(unix)]
         pub(crate) async fn with_saved_revokes(names: &[&str]) -> Self {
             use crate::api::handlers::settle;
             let temp = tempfile::tempdir().unwrap();
@@ -1299,12 +1751,14 @@ pub(crate) mod tests {
             probe
         }
 
+        #[cfg(unix)]
         pub(crate) fn tokens_dir(&self) -> std::path::PathBuf {
             self.tokens.clone().expect("a probe with saved revokes")
         }
 
         /// A new token plane over this Home's capability store, opened as
         /// its start opens it, and the same key.
+        #[cfg(unix)]
         pub(crate) async fn restarted_tokens(
             &self,
         ) -> elastos_runtime::capability::CapabilityManager {
@@ -1316,6 +1770,7 @@ pub(crate) mod tests {
 
         /// A new token plane over the saved store alone, without the pending
         /// revocation list, and the same key.
+        #[cfg(unix)]
         pub(crate) async fn saved_store_tokens(
             &self,
         ) -> elastos_runtime::capability::CapabilityManager {
@@ -1400,7 +1855,9 @@ pub(crate) mod tests {
             );
             let provider = Arc::new(CapturingLocalhostProvider::default());
             let registry = Arc::new(ProviderRegistry::new());
-            registry.register(provider.clone()).await;
+            crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+                .await
+                .expect("test provider claim");
             runtime
                 .set_provider_registry(
                     registry.clone(),
@@ -1505,6 +1962,7 @@ pub(crate) mod tests {
         /// written, and returns the folder and the CID the Runtime's walk
         /// gives it. The extra claims name another agent's root; admission
         /// still binds the agent the request names.
+        #[cfg(unix)]
         fn host_with_claims(&self, name: &str, claims: &[String]) -> (std::path::PathBuf, String) {
             use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
 
@@ -1532,6 +1990,7 @@ pub(crate) mod tests {
 
         /// A signed copy of the probe whose manifest asks for `tokens` model
         /// tokens (`None` asks for none) and may call the model.
+        #[cfg(unix)]
         fn model_host(&self, name: &str, tokens: Option<u64>) -> (std::path::PathBuf, String) {
             use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
             let key = SigningKey::from_bytes(&[0x44; 32]);
@@ -1559,6 +2018,7 @@ pub(crate) mod tests {
 
         /// Creates one more agent of this Home's owner, bound to `host_dir`
         /// and to `host_cid` as its stored Agent Host.
+        #[cfg(unix)]
         fn create_agent_for_host(&self, name: &str, host_cid: &str) -> String {
             use crate::agents;
             let record = crate::auth::stored_principal_record(&self.data_dir, &self.owner)
@@ -1599,11 +2059,13 @@ pub(crate) mod tests {
         /// name (the launch grant names it) and the agent kind; only the
         /// entrypoint and its bytes differ. Returns the folder and the CID the
         /// Runtime's walk gives it.
+        #[cfg(unix)]
         fn spin_host(&self) -> (std::path::PathBuf, String) {
             self.host_of("a5-spin-host", SPIN_COMPONENT)
         }
 
         /// [`Self::spin_host`] for the guest `wat`, in the folder `name`.
+        #[cfg(unix)]
         fn host_of(&self, name: &str, wat: &str) -> (std::path::PathBuf, String) {
             use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
 
@@ -1668,7 +2130,7 @@ pub(crate) mod tests {
         /// the entry: its status and cause are where a launch's outcome is
         /// now observable (`runtime.rs:start_loaded`).
         pub(crate) async fn wait_ended(&self, id: &str) -> crate::runtime::RunningCapsuleInfo {
-            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(info) = self.runtime.get_capsule(id).await {
                         if info.ended_at.is_some() {
@@ -1683,8 +2145,9 @@ pub(crate) mod tests {
         }
 
         /// Wait for the watcher's state change after the guest's first call.
+        #[cfg(unix)]
         pub(crate) async fn wait_running(&self, id: &str) -> crate::runtime::RunningCapsuleInfo {
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(info) = self.runtime.get_capsule(id).await {
                         if info.status == "running" {
@@ -1705,7 +2168,7 @@ pub(crate) mod tests {
             session: &str,
         ) -> elastos_runtime::capability::pending::PendingCapabilityRequest {
             let wanted = session.to_string();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(PROBE_HANG_BOUND, async {
                 loop {
                     if let Some(request) = self
                         .pending_store
@@ -1724,6 +2187,7 @@ pub(crate) mod tests {
         }
 
         /// The list route's own answer for this Home's Runtime.
+        #[cfg(unix)]
         pub(crate) async fn listed(&self) -> Vec<serde_json::Value> {
             let Json(list) = list_capsules(Extension(self.runtime.clone())).await;
             serde_json::to_value(&list).unwrap()["capsules"]
@@ -1734,6 +2198,7 @@ pub(crate) mod tests {
 
         /// The shell's capability state over this Home's stores: the views
         /// below read the same store and manager the bridge does.
+        #[cfg(unix)]
         fn capability_state(&self) -> crate::api::handlers::CapabilityState {
             use crate::api::handlers::CapabilityState;
             use elastos_runtime::capability::evaluator::ShellPassthroughVerifier;
@@ -1746,11 +2211,13 @@ pub(crate) mod tests {
                     Box::new(ShellPassthroughVerifier),
                     self.audit_log.clone(),
                 )),
+                v2_guests: None,
             }
         }
 
         /// `GET /api/capability/list?scope=all_sessions_live` as the shell: the
         /// live grants of every session.
+        #[cfg(unix)]
         pub(crate) async fn live_view(&self) -> Vec<serde_json::Value> {
             use crate::api::handlers::capability::list_capabilities;
             use axum::extract::{Query, State};
@@ -1770,6 +2237,7 @@ pub(crate) mod tests {
 
         /// `GET /api/capability/pending` as the shell: every request still
         /// waiting for an answer.
+        #[cfg(unix)]
         pub(crate) async fn pending_view(&self) -> Vec<serde_json::Value> {
             use crate::api::handlers::capability::list_pending;
             use axum::extract::State;
@@ -1785,6 +2253,7 @@ pub(crate) mod tests {
 
         /// `GET /api/capability/requests?session=` as the shell: every record
         /// the store still holds for one session, with its settler.
+        #[cfg(unix)]
         pub(crate) async fn request_view(&self, session: &str) -> Vec<serde_json::Value> {
             use crate::api::handlers::capability::{session_requests, SessionRequestsQuery};
             use axum::extract::{Query, State};
@@ -1807,6 +2276,7 @@ pub(crate) mod tests {
         /// a bridge leaves them: the ask it already spent, and the one it is
         /// still waiting on. Both name [`SEEDED_REQUEST_RESOURCE`], which a
         /// grant loop holds so the pending one stays pending.
+        #[cfg(unix)]
         async fn seed_session_requests(&self, session: &str) -> (String, String) {
             use elastos_runtime::capability::pending::GrantDuration;
             use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
@@ -1862,6 +2332,7 @@ pub(crate) mod tests {
                     Extension(runtime),
                     Extension(audit_log),
                     Extension(data_dir),
+                    None,
                     Json(LaunchRequest {
                         path,
                         principal_id: None,
@@ -1875,6 +2346,7 @@ pub(crate) mod tests {
 
         /// Every bridge call the persisted audit holds under `agent_id`, in
         /// order: the session it ran in, its outcome, and what it asked for.
+        #[cfg(unix)]
         fn invoked(&self, agent_id: &str) -> Vec<(Option<String>, String, String)> {
             crate::auth::load_auth_state(&self.data_dir)
                 .unwrap()
@@ -1894,6 +2366,7 @@ pub(crate) mod tests {
 
         /// Every raw request the bridge routed to the capturing localhost
         /// double, in order.
+        #[cfg(unix)]
         pub(crate) fn requests(&self) -> Vec<serde_json::Value> {
             self.provider.requests()
         }
@@ -1901,6 +2374,7 @@ pub(crate) mod tests {
         /// Every `CapabilityRequested` event's resource, in order. A request
         /// the bridge refuses before creating a record never appears here, so
         /// a refused spelling's absence is evidence it reached no store.
+        #[cfg(unix)]
         pub(crate) fn capability_requested(&self) -> Vec<String> {
             self.audit_log
                 .recent_events(usize::MAX)
@@ -1916,6 +2390,7 @@ pub(crate) mod tests {
         }
 
         /// Writes the plan the guest reads under its own root and issues.
+        #[cfg(unix)]
         pub(crate) fn plan(&self, agent_id: &str, lines: &[String]) {
             let root = self.root(agent_id);
             let uri = format!("{root}/memory/plan");
@@ -1933,6 +2408,7 @@ pub(crate) mod tests {
         }
 
         /// The result line the guest wrote for each plan entry, in order.
+        #[cfg(unix)]
         pub(crate) fn results(&self, agent_id: &str) -> Vec<String> {
             let root = self.root(agent_id);
             let uri = format!("{root}/memory/results");
@@ -1961,6 +2437,7 @@ pub(crate) mod tests {
     /// about the whole tree. A root that does not exist yet is an empty tree
     /// (callers snapshot a root before anything is written there); every
     /// error inside an existing tree still fails.
+    #[cfg(unix)]
     pub(crate) fn tree_hashes(dir: &std::path::Path) -> Vec<(String, String)> {
         use sha2::{Digest, Sha256};
         match std::fs::symlink_metadata(dir) {
@@ -2004,6 +2481,7 @@ pub(crate) mod tests {
 
     /// What the code at the base commit answers one planned bridge call.
     #[derive(Clone, Copy, PartialEq, Eq)]
+    #[cfg(unix)]
     enum PlanExpect {
         /// `principal_context_required` with the UsersAI scope sentence.
         Scope,
@@ -2027,6 +2505,7 @@ pub(crate) mod tests {
     }
 
     /// The outcome column of the guest's result line for plan entry `index`.
+    #[cfg(unix)]
     fn plan_outcome(results: &[String], index: usize) -> String {
         results
             .get(index)
@@ -2068,6 +2547,7 @@ pub(crate) mod tests {
     /// would, and keeps doing it until the test stops the task. A request for
     /// a resource in `held` is left pending. Every grant the store accepts is
     /// pushed to `made`, so a row can check a token it made afterwards.
+    #[cfg(unix)]
     pub(crate) fn grant_requests_of(
         store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         manager: Arc<elastos_runtime::capability::CapabilityManager>,
@@ -2348,7 +2828,7 @@ pub(crate) mod tests {
         let a_home = home.clone();
         let a_name = a.clone();
         let a_task = tokio::spawn(async move { a_home.launch(&a_name).await });
-        let a_pending = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let a_pending = tokio::time::timeout(PROBE_HANG_BOUND, async {
             loop {
                 if let Some(request) = home.pending_store.list_pending().await.into_iter().next() {
                     break request;
@@ -2364,13 +2844,33 @@ pub(crate) mod tests {
         let b_home = home.clone();
         let b_name = b.clone();
         let b_task = tokio::spawn(async move { b_home.launch(&b_name).await });
-        let b_launch = tokio::time::timeout(std::time::Duration::from_secs(5), b_task)
+        let b_launch = tokio::time::timeout(PROBE_HANG_BOUND, b_task)
             .await
             .expect("the second launch returns while the first runs")
             .expect("B's route task stays alive")
             .unwrap()
             .0;
-        let a_launch = tokio::time::timeout(std::time::Duration::from_secs(5), a_task)
+        // B's launch returned while A still runs: A is registered, has not
+        // recorded an end, and its first bridge call is still pending.
+        let b_returned = std::time::Instant::now();
+        let a_at_b_return = home
+            .runtime
+            .get_capsule(&a_id)
+            .await
+            .expect("A is registered when B's launch returns");
+        assert!(
+            a_at_b_return.ended_at.is_none(),
+            "B's launch must return before A ends: {a_at_b_return:?}"
+        );
+        assert!(
+            home.pending_store
+                .list_pending()
+                .await
+                .iter()
+                .any(|request| request.id.as_str() == a_pending.id.as_str()),
+            "A must still be held in its first bridge call when B's launch returns"
+        );
+        let a_launch = tokio::time::timeout(PROBE_HANG_BOUND, a_task)
             .await
             .expect("A's launch returns while its guest runs")
             .expect("A's route task stays alive")
@@ -2383,6 +2883,8 @@ pub(crate) mod tests {
         assert_eq!(b_launch.session_id, b_launch.id);
         assert_ne!(a_launch.id, b_launch.id, "two instances, two ids");
         home.wait_pending(&b_launch.id).await;
+        // A pending call shows before the row's status moves from starting.
+        home.wait_running(&b_launch.id).await;
 
         let a_now = home.wait_running(&a_launch.id).await;
         assert_eq!(a_now.status, "running", "A still runs after B's launch");
@@ -2413,12 +2915,71 @@ pub(crate) mod tests {
         assert_eq!(a_now.principal.as_deref(), Some(a.as_str()));
         assert_eq!(b_now.principal.as_deref(), Some(b.as_str()));
         assert_ne!(a_now.principal, b_now.principal, "two principals");
+        let grant_a = gateway::issue_home_agent_launch_token_with_context(
+            &home.data_dir,
+            a,
+            PROBE_HOST,
+            &home.context,
+        )
+        .expect("A's launch grant");
+        let grant_b = gateway::issue_home_agent_launch_token_with_context(
+            &home.data_dir,
+            b,
+            PROBE_HOST,
+            &home.context,
+        )
+        .expect("B's launch grant");
+        assert_ne!(grant_a, grant_b, "one host mints two launch grants");
+        assert!(
+            agent_launch_grant(&home.data_dir, PROBE_HOST, b, Some(grant_a.clone())).is_err(),
+            "A's grant is refused as B's launch"
+        );
+        assert!(
+            agent_launch_grant(&home.data_dir, PROBE_HOST, a, Some(grant_b.clone())).is_err(),
+            "B's grant is refused as A's launch"
+        );
+        assert!(agent_launch_grant(&home.data_dir, PROBE_HOST, a, Some(grant_a)).is_ok());
+        assert!(
+            crate::agents::stored_agent_for_root(&home.data_dir, a, &home.root(b))
+                .unwrap()
+                .is_none(),
+            "A is refused on B's storage"
+        );
+        assert!(
+            crate::agents::stored_agent_for_root(&home.data_dir, b, &home.root(a))
+                .unwrap()
+                .is_none(),
+            "B is refused on A's storage"
+        );
+        let spent_on_a = home.runtime.other_agent_model_spend(&a_launch.id, b);
+        let spent_on_b = home.runtime.other_agent_model_spend(&b_launch.id, a);
+        assert!(
+            matches!(
+                spent_on_a,
+                Err(crate::model_budget::Refusal::UnknownAgent)
+                    | Err(crate::model_budget::Refusal::RunForOtherAgent)
+            ),
+            "B is refused on A's model account: {spent_on_a:?}"
+        );
+        assert!(
+            matches!(
+                spent_on_b,
+                Err(crate::model_budget::Refusal::UnknownAgent)
+                    | Err(crate::model_budget::Refusal::RunForOtherAgent)
+            ),
+            "A is refused on B's model account: {spent_on_b:?}"
+        );
 
         // Release both guests: each is granted its own call, and both run to
         // an end with a cause.
         let grants =
             grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
         let a_end = home.wait_ended(&a_launch.id).await;
+        let a_ended_at = a_end.ended_at.expect("A recorded an end instant");
+        assert!(
+            b_returned <= a_ended_at,
+            "B's launch returned after A ended"
+        );
         let b_end = home.wait_ended(&b_launch.id).await;
         grants.abort();
         for end in [&a_end, &b_end] {
@@ -2499,6 +3060,7 @@ pub(crate) mod tests {
 
     /// An admin passkey owner on `data_dir`, with storage protection and a
     /// System launch token the create route accepts.
+    #[cfg(unix)]
     fn route_owner(
         data_dir: &std::path::Path,
     ) -> (String, String, gateway::HomeLaunchTokenContext) {
@@ -2566,6 +3128,7 @@ pub(crate) mod tests {
         (principal.principal_id, token, context)
     }
 
+    #[cfg(unix)]
     async fn post_system(
         app: &axum::Router,
         path: &str,
@@ -2594,6 +3157,7 @@ pub(crate) mod tests {
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
+    #[cfg(unix)]
     async fn launch_installed(
         home: Arc<ProbeLaunch>,
         dir: std::path::PathBuf,
@@ -2604,6 +3168,7 @@ pub(crate) mod tests {
             Extension(home.runtime.clone()),
             Extension(home.audit_log.clone()),
             Extension(Some(home.data_dir.clone())),
+            None,
             Json(LaunchRequest {
                 path: dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -3351,6 +3916,7 @@ pub(crate) mod tests {
     /// Writes the pointer `agent`'s guest reads under its own root: it names
     /// `peer`'s notes, which the bridge refuses at the principal scope, so
     /// the guest traps with that refusal. Returns the peer's file.
+    #[cfg(unix)]
     fn point_at_peer(home: &ProbeLaunch, agent: &str, peer: &str) -> String {
         let (root, peer_root) = (home.root(agent), home.root(peer));
         let peer_file = format!("{peer_root}/memory/notes.md");
@@ -3371,6 +3937,7 @@ pub(crate) mod tests {
     }
 
     /// Every `capsule_stop` the Home audited for instance `id`, in order.
+    #[cfg(unix)]
     fn stops_of(
         home: &ProbeLaunch,
         id: &str,
@@ -3389,6 +3956,7 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     const SCOPE_REFUSAL: &str =
         "localhost://UsersAI roots must use UsersAI/self or the active principal root";
 
@@ -3591,6 +4159,7 @@ pub(crate) mod tests {
     }
 
     /// The stop route as the API exposes it: `None` is the bodyless request.
+    #[cfg(unix)]
     pub(crate) async fn stop_route(
         home: &ProbeLaunch,
         id: &str,
@@ -3603,6 +4172,7 @@ pub(crate) mod tests {
     }
 
     /// The stop route with these exact body bytes.
+    #[cfg(unix)]
     async fn stop_route_with(home: &ProbeLaunch, id: &str, body: Vec<u8>) -> (StatusCode, String) {
         let response = stop_capsule(
             Extension(home.runtime.clone()),
@@ -3614,6 +4184,7 @@ pub(crate) mod tests {
     }
 
     /// A response's status and body text.
+    #[cfg(unix)]
     async fn answer_of(response: axum::response::Response) -> (StatusCode, String) {
         use axum::body::to_bytes;
         let status = response.status();
@@ -3623,11 +4194,514 @@ pub(crate) mod tests {
 
     /// The stop route's answer for an activation that has ended: its status
     /// and cause, as the list names them.
+    #[cfg(unix)]
     fn stop_answer(body: &str) -> (String, Option<String>) {
         let answer: serde_json::Value = serde_json::from_str(body).expect("a JSON answer");
         (
             answer["status"].as_str().expect("a status").to_string(),
             answer["cause"].as_str().map(str::to_string),
+        )
+    }
+
+    /// Launch, dispatch, and Stop go through the product path. This row does
+    /// not bind an instance or mark one ending. The plan book is the one the
+    /// hostcall closure receives. The guest stays inside its bridge call, so
+    /// the run does not end on its own fuel. The second step is submitted
+    /// while that call is still up. Its refusal is read after `end_instance`
+    /// marks the instance and before `release` drops the admission: a dispatch
+    /// after that drop is `admission_missing` and cannot see the mark.
+    /// Deleting the hostcall's plan book, the bind in `start_loaded` (before
+    /// `watch_activation`), or `mark_stopping` in `end_instance` fails this row.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launched_run_stops_through_the_product_route() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = std::sync::Arc::new(ProbeLaunch::new(&["route"]).await);
+        let agent = home.agents[0].clone();
+        let launched = home.launch(&agent).await.expect("launch").0;
+        assert_eq!(launched.status, crate::runtime::CAPSULE_STARTING);
+        assert_eq!(launched.session_id, launched.id);
+        let session = launched.id.clone();
+        home.wait_pending(&session).await;
+
+        let root = home.root(&agent);
+        let target = format!("{root}/Documents/plan.md");
+        let path =
+            elastos_common::localhost::rooted_localhost_fs_path(&home.data_dir, &target).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            &home.data_dir,
+            &agent,
+            &root,
+            &target,
+            &path,
+            b"before",
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let book = home.runtime.plan_book();
+
+        assert!(
+            crate::runtime::Runtime::plan_instance_is_open(&book, &session, &agent),
+            "the launch did not bind {session} for {agent}"
+        );
+        let first = submit_launched_plan(&home, &session, &agent, &target, vec![1]).await;
+        assert_eq!(
+            crate::resource_bridge::retained_plan_instance_is_open(&first, &session, &agent, &book),
+            "open",
+            "the hostcall context does not see the launched instance"
+        );
+        let second = submit_launched_plan(&home, &session, &agent, &target, vec![2]).await;
+        approve_launched_plan(&home.data_dir, &first);
+        let pause = crate::resource_bridge::arm_plan_dispatch_hold(
+            &first,
+            crate::resource_bridge::PlanDispatchPoint::InEffect,
+        );
+        let state = launched_plan_state(&home);
+        let owner = home.owner.clone();
+        let request = first.clone();
+        let task = tokio::spawn(async move {
+            gateway::dispatch_approved_agent_plan(
+                &state,
+                &gateway::HomeLaunchTokenContext::for_test(
+                    owner,
+                    "session:owner",
+                    None,
+                    "grant:owner",
+                    crate::auth::PrincipalKind::Human,
+                ),
+                &request,
+            )
+            .await
+        });
+        let reached =
+            tokio::time::timeout(std::time::Duration::from_secs(20), pause.entered.notified())
+                .await;
+        if reached.is_err() {
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+            let stored = std::fs::read(
+                home.data_dir
+                    .join("inspect-actions")
+                    .join(format!("{first}.json")),
+            )
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+            panic!("the launched dispatch did not reach its effect: {outcome:?}\n{stored}");
+        }
+
+        let end_pause = crate::runtime::arm_after_plan_end_mark(&session);
+        let _release_end = NotifyOnDrop(std::sync::Arc::clone(&end_pause.release));
+        let stop_home = std::sync::Arc::clone(&home);
+        let stop_agent = agent.clone();
+        let stop_task =
+            tokio::spawn(async move { stop_launched_agent(&stop_home, &stop_agent).await });
+        let marked = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            end_pause.entered.notified(),
+        )
+        .await;
+        if marked.is_err() {
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), stop_task).await;
+            panic!("the stop did not mark the end: {outcome:?}");
+        }
+
+        approve_launched_plan(&home.data_dir, &second);
+        let refused = gateway::dispatch_approved_agent_plan(
+            &launched_plan_state(&home),
+            &gateway::HomeLaunchTokenContext::for_test(
+                home.owner.clone(),
+                "session:owner",
+                None,
+                "grant:owner",
+                crate::auth::PrincipalKind::Human,
+            ),
+            &second,
+        )
+        .await
+        .expect("a refused step still settles");
+        assert!(refused.contains("refused"), "{refused}");
+        let record = std::fs::read(
+            home.data_dir
+                .join("inspect-actions")
+                .join(format!("{second}.json")),
+        )
+        .unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["status"], "refused", "{record}");
+        assert_eq!(record["result"]["code"], "instance ended", "{record}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        end_pause.release.notify_one();
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(20), stop_task)
+            .await
+            .expect("the stop did not answer")
+            .expect("stop task");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let stopping = body["stopping"].as_array().expect("stopping");
+        assert!(
+            stopping
+                .iter()
+                .any(|row| row["session_id"] == session && row["status"] == "stopping"),
+            "{body}"
+        );
+
+        pause.release.notify_one();
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(20), task)
+            .await
+            .expect("the launched effect did not settle");
+        finished.expect("dispatch task").expect("dispatch");
+    }
+
+    /// An effect in flight keeps the live-run token after the end is decided.
+    /// Start is refused until that effect is settled, and the same grant is
+    /// then allowed. An unknown record releases the token on the same path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_waits_until_an_inflight_effect_is_settled() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = std::sync::Arc::new(ProbeLaunch::new(&["token"]).await);
+        let agent = home.agents[0].clone();
+        let launched = home.launch(&agent).await.expect("launch").0;
+        assert_eq!(launched.session_id, launched.id);
+        let session = launched.id.clone();
+        home.wait_pending(&session).await;
+
+        let root = home.root(&agent);
+        let target = format!("{root}/Documents/plan.md");
+        let path =
+            elastos_common::localhost::rooted_localhost_fs_path(&home.data_dir, &target).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            &home.data_dir,
+            &agent,
+            &root,
+            &target,
+            &path,
+            b"before",
+        )
+        .unwrap();
+
+        let first = submit_launched_plan(&home, &session, &agent, &target, vec![1]).await;
+        approve_launched_plan(&home.data_dir, &first);
+        let pause = crate::resource_bridge::arm_plan_dispatch_hold(
+            &first,
+            crate::resource_bridge::PlanDispatchPoint::InEffect,
+        );
+        let state = launched_plan_state(&home);
+        let owner = home.owner.clone();
+        let request = first.clone();
+        let task = tokio::spawn(async move {
+            gateway::dispatch_approved_agent_plan(
+                &state,
+                &gateway::HomeLaunchTokenContext::for_test(
+                    owner,
+                    "session:owner",
+                    None,
+                    "grant:owner",
+                    crate::auth::PrincipalKind::Human,
+                ),
+                &request,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), pause.entered.notified())
+            .await
+            .expect("the effect did not start");
+
+        let (status, body) = stop_launched_agent(&home, &agent).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(
+            home.runtime.agent_live_run_held(&agent),
+            "the end released the token while an effect was in flight"
+        );
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &home.data_dir,
+            &agent,
+            PROBE_HOST,
+            &home.context,
+        )
+        .unwrap();
+        assert_stopping(launch_grant(&home, &home.capsule_dir, &agent, &grant).await);
+        assert!(
+            home.runtime.stop_requested_for_test(&agent),
+            "Start cleared the stop mark while an effect was in flight"
+        );
+
+        pause.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(20), task)
+            .await
+            .expect("the effect did not settle")
+            .expect("dispatch task")
+            .expect("dispatch");
+        assert!(
+            !home.runtime.agent_live_run_held(&agent),
+            "a settled effect left the live run held"
+        );
+        let again = launch_grant(&home, &home.capsule_dir, &agent, &grant)
+            .await
+            .expect("the settled effect allows Start");
+        let _ = stop_launched_agent(&home, &agent).await;
+        assert_ne!(again.0.id, session);
+    }
+
+    /// A timeout resolves the flight. Start is refused while it is landing
+    /// and allowed once the record is unknown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_is_allowed_after_the_effect_is_unknown() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = std::sync::Arc::new(ProbeLaunch::new(&["unknown-start"]).await);
+        let agent = home.agents[0].clone();
+        let launched = home.launch(&agent).await.expect("launch").0;
+        let session = launched.id.clone();
+        home.wait_pending(&session).await;
+        let root = home.root(&agent);
+        let target = format!("{root}/Documents/plan.md");
+        let path =
+            elastos_common::localhost::rooted_localhost_fs_path(&home.data_dir, &target).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            &home.data_dir,
+            &agent,
+            &root,
+            &target,
+            &path,
+            b"before",
+        )
+        .unwrap();
+        let first = submit_launched_plan(&home, &session, &agent, &target, vec![1]).await;
+        approve_launched_plan(&home.data_dir, &first);
+        gateway::set_plan_dispatch_wait_for_test(&first, std::time::Duration::from_secs(2));
+        let pause = crate::resource_bridge::arm_plan_dispatch_hold(
+            &first,
+            crate::resource_bridge::PlanDispatchPoint::InEffect,
+        );
+        let state = launched_plan_state(&home);
+        let owner = home.owner.clone();
+        let request = first.clone();
+        let task = tokio::spawn(async move {
+            gateway::dispatch_approved_agent_plan(
+                &state,
+                &gateway::HomeLaunchTokenContext::for_test(
+                    owner,
+                    "session:owner",
+                    None,
+                    "grant:owner",
+                    crate::auth::PrincipalKind::Human,
+                ),
+                &request,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), pause.entered.notified())
+            .await
+            .expect("the effect did not start");
+        let (status, body) = stop_launched_agent(&home, &agent).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &home.data_dir,
+            &agent,
+            PROBE_HOST,
+            &home.context,
+        )
+        .unwrap();
+        assert_stopping(launch_grant(&home, &home.capsule_dir, &agent, &grant).await);
+        tokio::time::timeout(std::time::Duration::from_secs(20), task)
+            .await
+            .expect("the timeout did not settle")
+            .expect("dispatch task")
+            .expect("dispatch");
+        gateway::clear_plan_dispatch_wait_for_test(&first);
+        let stored = std::fs::read(
+            home.data_dir
+                .join("inspect-actions")
+                .join(format!("{first}.json")),
+        )
+        .unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(record["status"], "unknown", "{record}");
+        let again = launch_grant(&home, &home.capsule_dir, &agent, &grant)
+            .await
+            .expect("an unknown record left Start refused");
+        assert_ne!(again.0.id, session);
+    }
+
+    /// The plan instance is bound before the guest's first line.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guest_that_dispatches_at_once_sees_the_instance() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = std::sync::Arc::new(ProbeLaunch::new(&["dispatch-at-once"]).await);
+        let agent = home.agents[0].clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        crate::runtime::arm_guest_opening(&agent, crate::runtime::GuestOpening::Dispatch(sender));
+        let launched = home.launch(&agent).await.expect("launch").0;
+        let open = tokio::time::timeout(std::time::Duration::from_secs(10), receiver)
+            .await
+            .expect("the guest did not start")
+            .expect("the guest dropped the answer");
+        assert!(
+            open,
+            "the instance was not bound before the guest ran: {}",
+            crate::runtime::Runtime::plan_book_view(&home.runtime.plan_book(), &launched.id)
+        );
+        let _ = stop_launched_agent(&home, &agent).await;
+    }
+
+    /// A guest that ends at once does not leave a plan instance behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guest_that_exits_at_once_does_not_leave_an_instance() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = std::sync::Arc::new(ProbeLaunch::new(&["exit-at-once"]).await);
+        let agent = home.agents[0].clone();
+        crate::runtime::arm_guest_opening(&agent, crate::runtime::GuestOpening::Exit);
+        let launched = home.launch(&agent).await.expect("launch").0;
+        let session = launched.id.clone();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match home.runtime.get_capsule(&session).await {
+                    Some(info) if info.ended_at.is_some() => break,
+                    None => break,
+                    Some(_) => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the guest did not end");
+        assert!(
+            !crate::runtime::Runtime::plan_instance_is_open(
+                &home.runtime.plan_book(),
+                &session,
+                &agent
+            ),
+            "an instance remained: {}",
+            crate::runtime::Runtime::plan_book_view(&home.runtime.plan_book(), &session)
+        );
+    }
+
+    /// Releases a plan-end pause if the row fails before it does.
+    #[cfg(unix)]
+    struct NotifyOnDrop(std::sync::Arc<tokio::sync::Notify>);
+
+    #[cfg(unix)]
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn submit_launched_plan(
+        home: &ProbeLaunch,
+        session: &str,
+        agent: &str,
+        target: &str,
+        content: Vec<u8>,
+    ) -> String {
+        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+        let token = home.capability_manager.grant(
+            session,
+            ResourceId::new("elastos://inspect/submit_agent_plan"),
+            Action::Write,
+            TokenConstraints::default(),
+            None,
+        );
+        let token = token.to_base64().expect("token encodes");
+        let plan = serde_json::json!({
+            "steps": [{
+                "scheme": "localhost",
+                "operation": "write",
+                "request": {"path": target, "content": content}
+            }]
+        });
+        let line = serde_json::json!({
+            "id": 1,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://inspect/submit_agent_plan",
+                "operation": "submit_agent_plan",
+                "body": plan,
+                "token": token,
+            }
+        })
+        .to_string();
+        let runtime = home.runtime.clone();
+        let session = session.to_string();
+        let agent = agent.to_string();
+        let raw = tokio::task::spawn_blocking(move || {
+            runtime.call_component_hostcall_for_test(&line, &session, Some(&agent))
+        })
+        .await
+        .expect("hostcall task")
+        .expect("hostcall");
+        let answer: serde_json::Value = serde_json::from_str(&raw).expect(&raw);
+        answer["response"]["result"]["data"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("submit did not return a request: {answer}"))
+            .to_string()
+    }
+
+    #[cfg(unix)]
+    fn approve_launched_plan(data_dir: &std::path::Path, request_id: &str) {
+        let path = data_dir
+            .join("inspect-actions")
+            .join(format!("{request_id}.json"));
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["status"] = serde_json::json!("approved");
+        std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn launched_plan_state(home: &ProbeLaunch) -> gateway::GatewayState {
+        gateway::GatewayState {
+            provider_registry: Some(home.registry.clone()),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data_dir.clone(),
+            data_dir: home.data_dir.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn stop_launched_agent(
+        home: &ProbeLaunch,
+        agent: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = stop_agent_session(
+            axum::Extension(home.runtime.clone()),
+            axum::Extension(home.audit_log.clone()),
+            axum::body::Bytes::from(
+                serde_json::to_vec(&serde_json::json!({"agent_id": agent})).unwrap(),
+            ),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or(serde_json::json!(
+                    String::from_utf8_lossy(&bytes).to_string()
+                )),
         )
     }
 
@@ -4177,6 +5251,7 @@ pub(crate) mod tests {
     /// compute provider's activation entry and the principal it runs for. The
     /// principal is read here as well as after the end, so the after-row is not
     /// green because the start never bound one.
+    #[cfg(unix)]
     async fn assert_context_filled(home: &ProbeLaunch, instance: &str, principal: &str) {
         let mut left = home.runtime.context_left_for_test(instance).await;
         left.sort_unstable();
@@ -4211,6 +5286,7 @@ pub(crate) mod tests {
     /// record of its session is denied by the Runtime; the provider holds no
     /// entry for it; and its entry leaves the list once its 60 s have passed,
     /// read at an instant rather than waited for.
+    #[cfg(unix)]
     async fn assert_nothing_remains(
         home: &ProbeLaunch,
         instance: &str,
@@ -4260,6 +5336,8 @@ pub(crate) mod tests {
             model_token_ceiling: tables.model_token_ceiling,
             model_budget: None,
             stop: tables.stop,
+            v2_guests: None,
+            plan_book: None,
         };
         let answer = crate::resource_bridge::handle_component_resource_request(&line, ctx)
             .await
@@ -5415,6 +6493,8 @@ pub(crate) mod tests {
             model_token_ceiling: None,
             model_budget: None,
             stop: None,
+            v2_guests: None,
+            plan_book: None,
         };
         let request = serde_json::json!({"path": foreign, "content": "x"});
         let refused = crate::resource_bridge::protected_principal_root_resource_response_for_test(
@@ -5434,12 +6514,14 @@ pub(crate) mod tests {
 
     /// The sentence the bridge uses when a rooted URI names anything but the
     /// caller's own stored root, on both the request and the invoke path.
+    #[cfg(unix)]
     const A9R_SCOPE: &str =
         "localhost://UsersAI roots must use UsersAI/self or the active principal root";
 
     /// The three files A keeps under its own `UsersAI` root in the A9-R rows:
     /// the agent's format-2 journal, its `memory/notes.md`, and one ordinary
     /// file that is neither journal nor memory.
+    #[cfg(unix)]
     fn a9r_own_uris(root: &str) -> (String, String, String) {
         (
             format!("{root}/.AppData/Agents/agent-host/tasks/t1/journal"),
@@ -5450,6 +6532,7 @@ pub(crate) mod tests {
 
     /// Writes A's three files the way production writes a principal-root
     /// object, so each has real bytes before either agent launches.
+    #[cfg(unix)]
     fn a9r_place_own(home: &ProbeLaunch, agent: &str, root: &str, own: &(String, String, String)) {
         let mut journal = b"EAHJ".to_vec();
         journal.extend_from_slice(&2u16.to_le_bytes());
@@ -5478,6 +6561,7 @@ pub(crate) mod tests {
     /// A9-R's fixture: one Home, two stored agents of its owner, each with its
     /// own `UsersAI` root, and the three files A keeps under its own root
     /// before either agent launches.
+    #[cfg(unix)]
     struct A9rRow {
         home: ProbeLaunch,
         a: String,
@@ -5487,6 +6571,7 @@ pub(crate) mod tests {
         own: (String, String, String),
     }
 
+    #[cfg(unix)]
     impl A9rRow {
         async fn new() -> Self {
             let home = ProbeLaunch::new(&["a"]).await;
@@ -5516,6 +6601,7 @@ pub(crate) mod tests {
 
     /// Grants B's requests under either agent root as the shell would. A's
     /// first request stays pending so A remains live throughout B's launch.
+    #[cfg(unix)]
     fn grant_requests_under(
         store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
         manager: Arc<elastos_runtime::capability::CapabilityManager>,
@@ -5574,6 +6660,7 @@ pub(crate) mod tests {
     /// B asks for `target` by the request path and the invoke path, for A's
     /// root as a listing, and once for its own alias as the control that the
     /// alias resolves to B's own root.
+    #[cfg(unix)]
     async fn two_resident_agents_hold_a_while_b_is_refused(
         home: &ProbeLaunch,
         a: &str,
@@ -5728,6 +6815,7 @@ pub(crate) mod tests {
     /// stored bytes are A's, nothing named A's root became a pending record,
     /// the provider was never called, and the two agents ran in two different
     /// sessions.
+    #[cfg(unix)]
     async fn assert_a9r_denial(
         row: &A9rRow,
         a_end: &crate::runtime::RunningCapsuleInfo,
@@ -6001,7 +7089,9 @@ pub(crate) mod tests {
             .unwrap();
         let audit_log = Arc::new(AuditLog::new());
 
-        let context = gateway::local_home_launch_token_context(&data_dir).unwrap();
+        let context =
+            gateway::bind_device_session_grant(&data_dir, &[gateway::HOME_CAPSULE_ID, PROBE_HOST])
+                .unwrap();
         let owner = context.principal_id().to_string();
         crate::auth::store_test_principal_root_protection(&data_dir, &owner);
         make_admin(&data_dir, &owner);
@@ -6086,6 +7176,7 @@ pub(crate) mod tests {
             Extension(runtime),
             Extension(audit_log.clone()),
             Extension(Some(data_dir.clone())),
+            None,
             Json(LaunchRequest {
                 path: forged_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -6126,7 +7217,8 @@ pub(crate) mod tests {
         }
         let home = ProbeLaunch::new(&["a"]).await;
         let agent = home.agents.first().expect("one agent").clone();
-        let context = gateway::local_home_launch_token_context(&home.data_dir).unwrap();
+        let context =
+            gateway::bind_device_session_grant(&home.data_dir, &["another-capsule"]).unwrap();
         let grant = gateway::issue_home_launch_token_with_context(
             &home.data_dir,
             "another-capsule",
@@ -6138,6 +7230,7 @@ pub(crate) mod tests {
             Extension(home.runtime.clone()),
             Extension(home.audit_log.clone()),
             Extension(Some(home.data_dir.clone())),
+            None,
             Json(LaunchRequest {
                 path: home.capsule_dir.to_string_lossy().into_owned(),
                 principal_id: None,
@@ -6238,7 +7331,7 @@ pub(crate) mod tests {
             .expect("the slot stages");
 
         // The shell session's launch token for this folder's capsule.
-        let context = gateway::local_home_launch_token_context(&data_dir).unwrap();
+        let context = gateway::bind_device_session_grant(&data_dir, &[name]).unwrap();
         let owner = context.principal_id().to_string();
         crate::auth::store_test_principal_root_protection(&data_dir, &owner);
         make_admin(&data_dir, &owner);
@@ -6293,6 +7386,7 @@ pub(crate) mod tests {
                 Extension(runtime.clone()),
                 Extension(audit_log.clone()),
                 Extension(Some(data_dir.clone())),
+                None,
                 Json(LaunchRequest {
                     path: folder.to_string_lossy().into_owned(),
                     principal_id: None,
@@ -6540,6 +7634,7 @@ pub(crate) mod tests {
                 Extension(home.runtime.clone()),
                 Extension(home.audit_log.clone()),
                 Extension(Some(home.data_dir.clone())),
+                None,
                 Json(LaunchRequest {
                     path: home.capsule_dir.to_string_lossy().into_owned(),
                     principal_id: None,
@@ -6777,6 +7872,7 @@ pub(crate) mod tests {
         grants.abort();
     }
 
+    #[cfg(unix)]
     async fn admitted_model_agent(
         tokens: Option<u64>,
     ) -> (
@@ -6790,8 +7886,12 @@ pub(crate) mod tests {
         let agent = home.create_agent_for_host("model", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -6804,6 +7904,7 @@ pub(crate) mod tests {
         (home, dir, agent, model)
     }
 
+    #[cfg(unix)]
     async fn ask_model(
         home: &ProbeLaunch,
         dir: &std::path::Path,
@@ -6830,6 +7931,7 @@ pub(crate) mod tests {
         home.results(agent).join("\n")
     }
 
+    #[cfg(unix)]
     fn model_create_line(home: &ProbeLaunch, agent: &str, request_id: &str, extra: &str) -> String {
         model_create_line_for(
             home,
@@ -6841,6 +7943,7 @@ pub(crate) mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn model_create_line_for(
         home: &ProbeLaunch,
         agent: &str,
@@ -6875,6 +7978,39 @@ pub(crate) mod tests {
         format!("send\t{resource}\t{resource}\truns_create\texecute\t{body_uri}")
     }
 
+    #[cfg(unix)]
+    /// A `send` plan line for one run create whose input prompt is the task's
+    /// own text, so the fixture's answer names the task it answers. The body
+    /// file is written under the agent's own root, as
+    /// [`Self::model_create_line_for`] does for its fixed prompt.
+    fn task_create_line(home: &ProbeLaunch, agent: &str, request_id: &str, task: &str) -> String {
+        let resource = crate::provider_resource::build_capability_resource(
+            "model",
+            "runs_create",
+            &serde_json::json!({"offer_id": "offer:fixture"}),
+        )
+        .unwrap();
+        let body = format!(
+            "{{\"offer_id\":\"offer:fixture\",\"operation\":\"text.generate\",\"input\":{{\"schema\":\"elastos.model.input.text/v1\",\"prompt\":\"{task}\"}},\"request_id\":\"{request_id}\"}}"
+        );
+        let root = home.root(agent);
+        let hash = hex::encode(elastos_runtime::signature::hash_content(body.as_bytes()));
+        let body_uri = format!("{root}/memory/model-create-{hash}.json");
+        let body_path =
+            elastos_common::localhost::rooted_localhost_fs_path(&home.data_dir, &body_uri).unwrap();
+        crate::auth::write_principal_root_object(
+            &home.data_dir,
+            agent,
+            &root,
+            &body_uri,
+            &body_path,
+            body.as_bytes(),
+        )
+        .unwrap();
+        format!("send\t{resource}\t{resource}\truns_create\texecute\t{body_uri}")
+    }
+
+    #[cfg(unix)]
     async fn run_model_plan(
         home: &ProbeLaunch,
         dir: &std::path::Path,
@@ -6893,6 +8029,7 @@ pub(crate) mod tests {
         run_model_lines(home, dir, agent, &lines).await
     }
 
+    #[cfg(unix)]
     async fn run_model_lines(
         home: &ProbeLaunch,
         dir: &std::path::Path,
@@ -6910,6 +8047,7 @@ pub(crate) mod tests {
         home.results(agent).join("\n")
     }
 
+    #[cfg(unix)]
     fn create_calls(model: &CapturingModelProvider) -> Vec<serde_json::Value> {
         model
             .requests()
@@ -7082,6 +8220,62 @@ pub(crate) mod tests {
         );
     }
 
+    /// One create through the bridge, as a session that did not Start. The
+    /// account is the one [`crate::runtime::Runtime::model_dispatch_for_test`]
+    /// reads for `session`, which is the live run's agent account when the
+    /// caller has shared it.
+    #[cfg(unix)]
+    async fn invoke_shared_account_create(home: &ProbeLaunch, agent: &str, session: &str) {
+        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+        let resource = crate::provider_resource::build_capability_resource(
+            "model",
+            "runs_create",
+            &serde_json::json!({"offer_id": "offer:fixture"}),
+        )
+        .unwrap();
+        let token = home.capability_manager.grant(
+            session,
+            ResourceId::new(&resource),
+            Action::Execute,
+            TokenConstraints::default(),
+            None,
+        );
+        let line = serde_json::json!({
+            "id": 71,
+            "request": {
+                "type": "resource_invoke",
+                "uri": resource,
+                "operation": "runs_create",
+                "token": token.to_base64().expect("a minted token is base64"),
+                "body": {
+                    "offer_id": "offer:fixture",
+                    "operation": "text.generate",
+                    "input": {
+                        "schema": "elastos.model.input.text/v1",
+                        "prompt": "hi with fixture padding"
+                    },
+                    "request_id": "request:concurrent"
+                },
+            }
+        })
+        .to_string();
+        let ctx = home
+            .runtime
+            .bridge_context_for_test(session, Some(agent.to_string()))
+            .await;
+        crate::resource_bridge::handle_component_resource_request(&line, ctx)
+            .await
+            .expect("the planted session's create reaches the bridge");
+        home.capability_manager
+            .revoke(*token.id(), "planted model create")
+            .await
+            .expect("the planted create grant is revoked");
+    }
+
+    /// Two creates at one moment share one agent's ceiling. The second create
+    /// is a planted session of that agent and did not go through Start. A
+    /// second Start while the run is live is refused. After the run ends, a
+    /// later Start is admitted and completes without another create.
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_creates_share_cap() {
@@ -7094,20 +8288,50 @@ pub(crate) mod tests {
             &agent,
             &[model_create_line(&home, &agent, "request:concurrent", "")],
         );
+        let planted = "planted-model-session";
+        home.runtime
+            .register_capsule(crate::runtime::RunningCapsuleInfo {
+                id: planted.to_string(),
+                name: "planted".to_string(),
+                status: "running".to_string(),
+                capsule_type: elastos_common::CapsuleType::Wasm,
+                handle: None,
+                session_id: planted.to_string(),
+                principal: Some(agent.clone()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        home.runtime
+            .insert_agent_session_for_test(crate::runtime::AgentSessionRecord {
+                agent_id: agent.clone(),
+                owner: "planted-owner".into(),
+                host_cid: "planted".into(),
+                launch_id: "launch:planted-model-session".into(),
+                session_id: planted.to_string(),
+            })
+            .await;
         let grants =
             grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
-        let (first, second) = tokio::join!(
-            home.launch_from(&dir, &agent),
-            home.launch_from(&dir, &agent)
-        );
-        let first = first.unwrap().0;
-        let second = second.unwrap().0;
+        let first = home.launch_from(&dir, &agent).await.unwrap().0;
         assert_eq!(first.status, "starting");
-        assert_eq!(second.status, "starting");
+        home.runtime
+            .share_agent_model_account_for_test(&first.id, planted);
+        let planted_create = invoke_shared_account_create(&home, &agent, planted);
+        let refused = home.launch_from(&dir, &agent);
+        let (_planted_create, refused) = tokio::join!(planted_create, refused);
+        let (code, body) = match refused {
+            Err(err) => err,
+            Ok(_) => panic!("the second Start was admitted"),
+        };
+        assert!(code == StatusCode::CONFLICT && body == "this agent is already running");
         assert_eq!(
             home.wait_ended(&first.id).await.cause.as_deref(),
             Some("completed")
         );
+        home.plan(&agent, &[]);
+        let second = home.launch_from(&dir, &agent).await.unwrap().0;
+        assert_eq!(second.status, "starting");
         assert_eq!(
             home.wait_ended(&second.id).await.cause.as_deref(),
             Some("completed")
@@ -7149,8 +8373,12 @@ pub(crate) mod tests {
         let b = home.create_agent_for_host("model-b", &cid);
         let model = Arc::new(CapturingModelProvider::default());
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry.register(model.clone()).await;
-        registry.register(home.provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
         home.runtime
             .set_provider_registry(
                 registry,
@@ -7355,6 +8583,114 @@ pub(crate) mod tests {
             "the body file's text arrives intact"
         );
     }
+
+    /// Two agents work through one Runtime-issued model grant: each launch
+    /// asks for the runs resource, creates one run, and records the answer
+    /// under its own `UsersAI` root. The recorded answer is that agent's own
+    /// task, and each stamped create names its own agent as the principal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_task_through_bus_model_grant() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&[]).await;
+        let (dir, cid) = home.model_host("model-host", Some(1_140));
+        let a = home.create_agent_for_host("model-a", &cid);
+        let b = home.create_agent_for_host("model-b", &cid);
+        let model = Arc::new(CapturingModelProvider::default());
+        let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
+        crate::provider_claims::replace_builtin(&registry, "test", home.provider.clone())
+            .await
+            .expect("test provider claim");
+        home.runtime
+            .set_provider_registry(
+                registry,
+                home.capability_manager.clone(),
+                home.pending_store.clone(),
+                home.data_dir.clone(),
+            )
+            .await;
+        model.watch(home.runtime.clone());
+
+        let tasks = [
+            (a.as_str(), "request:agent-a", "count the sparks"),
+            (b.as_str(), "request:agent-b", "name the ring"),
+        ];
+        assert_ne!(home.root(&a), home.root(&b), "each agent has its own root");
+        for (agent, request_id, task) in tasks {
+            let lines = [
+                "invoke\telastos://model/offers\telastos://model/offers\toffers_list\tread\t"
+                    .to_string(),
+                task_create_line(&home, agent, request_id, task),
+            ];
+            run_model_lines(&home, &dir, agent, &lines).await;
+            let results = home.results(agent);
+            assert_eq!(results.len(), 2, "{results:?}");
+            assert!(
+                plan_outcome(&results, 0).starts_with("ok"),
+                "the offers list reached the provider: {results:?}"
+            );
+            let outcome = plan_outcome(&results, 1);
+            assert!(outcome.starts_with("ok "), "{results:?}");
+            let (_, body) = outcome.split_once(' ').unwrap();
+            let answer: serde_json::Value =
+                serde_json::from_str(body).unwrap_or_else(|err| panic!("{err}: {outcome}"));
+            assert_eq!(
+                answer["data"]["terminal"]["output"]["text"],
+                serde_json::json!(task),
+                "the answer recorded under {agent}'s own root names its own task: {outcome}"
+            );
+        }
+        // Agent B's turn left agent A's recorded answer where it was.
+        for (agent, _, task) in tasks {
+            let results = home.results(agent);
+            let kept = plan_outcome(&results, 1);
+            let (_, body) = kept.split_once(' ').unwrap();
+            let kept: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                kept["data"]["terminal"]["output"]["text"],
+                serde_json::json!(task),
+                "{agent}'s own answer is still in its own root: {results:?}"
+            );
+        }
+        let calls = create_calls(&model);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0]["runtime_binding"]["principal_id"], a);
+        assert_eq!(calls[1]["runtime_binding"]["principal_id"], b);
+        assert_eq!(calls[0]["input"]["prompt"], "count the sparks");
+        assert_eq!(calls[1]["input"]["prompt"], "name the ring");
+    }
+
+    /// A plan line whose grant names the probe's own journal while the invoke
+    /// still reaches for the model runs resource: the Runtime refuses the
+    /// capability mismatch and the provider records nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_model_call_without_the_grant_is_refused() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let (home, dir, agent, model) = admitted_model_agent(Some(1_140)).await;
+        let granted = task_create_line(&home, &agent, "request:no-grant", "count the sparks");
+        let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/t1/journal";
+        let mut fields: Vec<&str> = granted.split('\t').collect();
+        fields[1] = journal;
+        let outcome = run_model_lines(&home, &dir, &agent, &[fields.join("\t")]).await;
+        assert!(
+            outcome.contains("Capability validation failed"),
+            "{outcome}"
+        );
+        assert!(
+            create_calls(&model).is_empty(),
+            "the refused create never reached the provider"
+        );
+        assert!(model.requests().is_empty(), "{:?}", model.requests());
+    }
+
     #[cfg(unix)]
     /// A signed component that declares no agent has no ceiling entry, and
     /// its model invoke still reaches the provider. One call is recorded.
@@ -7400,7 +8736,9 @@ pub(crate) mod tests {
         let model = Arc::new(CapturingModelProvider::default());
         model.watch(runtime.clone());
         let registry = Arc::new(ProviderRegistry::new());
-        registry.register(model.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", model.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -7664,6 +9002,7 @@ pub(crate) mod tests {
                     host_cid: "cid",
                     launch_id: &launch_id,
                     expires_at: verified_exp,
+                    data_dir: &home.data_dir,
                 },
             )
             .await
@@ -7741,11 +9080,11 @@ pub(crate) mod tests {
             post_agent_grant(&home, agent, &grant)
         );
         let (success, refusal) = match (first, second) {
-            ((StatusCode::OK, success), (StatusCode::BAD_REQUEST, refusal))
-            | ((StatusCode::BAD_REQUEST, refusal), (StatusCode::OK, success)) => (success, refusal),
+            ((StatusCode::OK, success), (StatusCode::CONFLICT, refusal))
+            | ((StatusCode::CONFLICT, refusal), (StatusCode::OK, success)) => (success, refusal),
             other => panic!("double click outcomes: {other:?}"),
         };
-        assert!(refusal.contains("already used"), "{refusal}");
+        assert_eq!(refusal, "this agent is already running", "{refusal}");
         let answer: serde_json::Value = serde_json::from_str(&success).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -7979,6 +9318,1401 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(runtime.list_capsules().await.is_empty());
     }
+
+    /// Storage-grant rows. Their body is compiled only in the agents build.
+    /// The next module is the skip a build without them lists, with the reason.
+    #[cfg(unix)]
+    mod instance_storage_rows;
+    #[cfg(unix)]
+    mod instance_storage_rows_feature_off;
+
+    /// A Stop whose wait ends while the row is still running must say stopping.
+    /// Today the same row is listed under `stopped` with status `running`.
+    #[tokio::test]
+    async fn a_stop_that_does_not_end_says_stopping_not_stopped() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        runtime
+            .plant_open_agent_stop_for_test(agent, "session-held")
+            .await;
+        let _limit = runtime.limit_stop_wait_for_test(std::time::Duration::from_millis(20));
+        let response = stop_agent_session(
+            Extension(runtime.clone()),
+            Extension(Arc::new(AuditLog::new())),
+            axum::body::Bytes::from(format!(r#"{{"agent_id":"{agent}"}}"#)),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ended = runtime
+            .get_capsule("session-held")
+            .await
+            .and_then(|info| info.ended_at);
+        let stopped_rows = body["stopped"].as_array().map(Vec::len).unwrap_or(0);
+        let stopping_status = body["stopping"]
+            .get(0)
+            .and_then(|row| row["status"].as_str());
+        assert!(
+            status == StatusCode::ACCEPTED
+                && stopped_rows == 0
+                && stopping_status == Some("stopping")
+                && body["stopping"][0]["session_id"] == "session-held"
+                && ended.is_none(),
+            "a session that is still running was answered as stopped: {status} {body} ended={ended:?}"
+        );
+    }
+
+    /// Stop marks the agent before it reads the rows, so a Start in that
+    /// window is refused instead of adding a session the Stop never sees.
+    #[tokio::test]
+    async fn stop_marks_the_agent_before_it_reads_rows() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        runtime
+            .plant_open_agent_stop_for_test(agent, "session-held")
+            .await;
+        runtime.arm_stop_mark_probe(agent);
+        let _limit = runtime.limit_stop_wait_for_test(std::time::Duration::from_millis(20));
+        let response = stop_agent_session(
+            Extension(runtime.clone()),
+            Extension(Arc::new(AuditLog::new())),
+            axum::body::Bytes::from(format!(r#"{{"agent_id":"{agent}"}}"#)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            runtime.stop_mark_seen_before_rows(agent),
+            Some(true),
+            "Stop read its rows before the agent was marked stopping"
+        );
+        assert!(
+            !runtime.agent_stop_flag_is_set(agent).await,
+            "the stopping flag stayed set after Stop returned"
+        );
+    }
+
+    async fn start_refused_because_stopping(runtime: &Arc<Runtime>, agent: &str) -> bool {
+        let result = launch_capsule(
+            Extension(runtime.clone()),
+            Extension(Arc::new(AuditLog::new())),
+            Extension(Some(std::path::PathBuf::from("unused-home"))),
+            None,
+            Json(LaunchRequest {
+                path: "unused".to_string(),
+                principal_id: None,
+                launch_grant: None,
+                agent_id: Some(agent.to_string()),
+            }),
+        )
+        .await;
+        match result {
+            Err((StatusCode::CONFLICT, body)) => {
+                body.contains(crate::runtime::Runtime::AGENT_STOPPING)
+                    || body.contains("agent_stopping")
+            }
+            _ => false,
+        }
+    }
+
+    /// A Stop dropped during its wait must not leave Start refused after the
+    /// session ends. While the session still runs, Start stays refused.
+    #[tokio::test]
+    async fn a_dropped_stop_allows_start_after_the_session_ends() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        runtime
+            .plant_open_agent_stop_for_test(agent, "session-held")
+            .await;
+        let _limit = runtime.limit_stop_wait_for_test(std::time::Duration::from_secs(5));
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let agent = agent.to_string();
+            async move {
+                stop_agent_session(
+                    Extension(runtime),
+                    Extension(Arc::new(AuditLog::new())),
+                    axum::body::Bytes::from(format!(r#"{{"agent_id":"{agent}"}}"#)),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if runtime.requested_stop_for_test("session-held").is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Stop did not reach its wait");
+        task.abort();
+        let _ = task.await;
+        assert!(
+            start_refused_because_stopping(&runtime, agent).await,
+            "Start was allowed while the session still runs"
+        );
+        runtime.end_planted_session_for_test("session-held").await;
+        assert!(
+            !start_refused_because_stopping(&runtime, agent).await,
+            "a dropped Stop left Start refused after the session ended"
+        );
+        assert!(
+            !runtime.agent_stop_flag_is_set(agent).await,
+            "a dropped Stop left the stopping mark set"
+        );
+    }
+
+    /// A planted row and its live-run token stay one fact. Ending one planted
+    /// row removes only that row's token.
+    #[tokio::test]
+    async fn a_planted_row_keeps_its_live_run_in_step() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        let other = "agent:v2:fedcba9876543210fedcba9876543210";
+        assert!(!runtime.agent_live_run_held(agent));
+        runtime
+            .plant_open_agent_stop_for_test(agent, "session-held")
+            .await;
+        assert!(
+            runtime.agent_live_run_held(agent),
+            "planting a live row did not admit its run"
+        );
+        assert!(!runtime.agent_live_run_held(other));
+        runtime
+            .plant_open_agent_stop_for_test(agent, "session-other")
+            .await;
+        runtime.end_planted_session_for_test("session-held").await;
+        assert!(
+            runtime.agent_live_run_held(agent),
+            "ending one planted row cleared the other row's run"
+        );
+        runtime.end_planted_session_for_test("session-other").await;
+        assert!(
+            !runtime.agent_live_run_held(agent),
+            "ending the planted rows left the agent live"
+        );
+    }
+
+    /// Agents are turned on for this Home, and one active agent is stored, the
+    /// way the product writes the agent file. Start reads that file first and
+    /// refuses a Home whose agents are off, before it says stopping or
+    /// already running.
+    #[cfg(unix)]
+    fn agents_on_with_one_agent(data_dir: &std::path::Path, owner: &str) -> String {
+        crate::auth::store_test_human_principal(data_dir, owner);
+        let agent = crate::agents::tests::plant_for_dispatch(data_dir, owner, owner);
+        assert!(
+            crate::agents::refuse_start(data_dir, &agent).is_none(),
+            "the planted agent cannot start"
+        );
+        agent
+    }
+
+    /// What `start_agent_once` answers. The launch route returns this sentence
+    /// once admission has passed, and System paints Running or Stopping from it.
+    #[cfg(unix)]
+    async fn start_sentence(
+        runtime: &Arc<Runtime>,
+        data_dir: &std::path::Path,
+        agent: &str,
+        launch_id: &str,
+    ) -> String {
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            + 3600;
+        let err = runtime
+            .start_agent_once(
+                std::path::Path::new("unused"),
+                crate::agent_admission::AdmissionContext::for_test(agent),
+                crate::runtime::AgentStartFacts {
+                    agent_id: agent,
+                    owner: "person:owner",
+                    host_cid: "cid",
+                    launch_id,
+                    expires_at: expires,
+                    data_dir,
+                },
+            )
+            .await
+            .expect_err("Start was accepted");
+        match err {
+            elastos_common::ElastosError::InvalidManifest(message) => message,
+            other => panic!("Start returned {other}"),
+        }
+    }
+
+    /// The launch route System Start calls, before a grant is presented.
+    /// Stopping is decided here. Already running is decided in `start_agent_once`
+    /// after the grant, which this call does not reach.
+    #[cfg(unix)]
+    async fn launch_route_body(runtime: &Arc<Runtime>, agent: &str) -> (StatusCode, String) {
+        match launch_capsule(
+            Extension(runtime.clone()),
+            Extension(Arc::new(AuditLog::new())),
+            Extension(Some(std::path::PathBuf::from("unused-home"))),
+            None,
+            Json(LaunchRequest {
+                path: "unused".to_string(),
+                principal_id: None,
+                launch_grant: None,
+                agent_id: Some(agent.to_string()),
+            }),
+        )
+        .await
+        {
+            Ok(answer) => (StatusCode::OK, answer.0.id),
+            Err((status, body)) => (status, body),
+        }
+    }
+
+    /// The agent's own live run has a plan step in flight. Start says already
+    /// running. The launch route does not say stopping.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_run_with_a_held_step_says_already_running() {
+        let (runtime, dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = &agents_on_with_one_agent(dir.path(), "person:local:r10-live-owner");
+        let session = "session-r10-live";
+        runtime.plant_open_agent_stop_for_test(agent, session).await;
+        let guard =
+            Runtime::try_enter_plan_effect(&runtime.plan_book(), session, agent, "step-r10-live")
+                .expect("the live step enters");
+        assert!(
+            !runtime.agent_is_stopping(agent).await,
+            "a live step made the agent stopping"
+        );
+        assert_eq!(
+            start_sentence(&runtime, dir.path(), agent, "launch:r10-live").await,
+            Runtime::AGENT_ALREADY_RUNNING
+        );
+        let (status, body) = launch_route_body(&runtime, agent).await;
+        assert!(
+            status != StatusCode::CONFLICT || body != Runtime::AGENT_STOPPING,
+            "the launch route said stopping for a live step: {status} {body}"
+        );
+        drop(guard);
+    }
+
+    /// The run has ended and a plan step is still landing. Start says stopping,
+    /// and the launch route says the same sentence.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_run_with_a_landing_step_says_stopping() {
+        let (runtime, dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = &agents_on_with_one_agent(dir.path(), "person:local:r10-land-owner");
+        let session = "session-r10-land";
+        runtime.plant_open_agent_stop_for_test(agent, session).await;
+        let guard =
+            Runtime::try_enter_plan_effect(&runtime.plan_book(), session, agent, "step-r10-land")
+                .expect("the landing step enters");
+        runtime.note_plan_instance_ended(session);
+        assert!(runtime.agent_is_stopping(agent).await);
+        assert_eq!(
+            start_sentence(&runtime, dir.path(), agent, "launch:r10-land").await,
+            Runtime::AGENT_STOPPING
+        );
+        let (status, body) = launch_route_body(&runtime, agent).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body, Runtime::AGENT_STOPPING);
+        drop(guard);
+    }
+
+    /// System Start goes through the launch route. A live step is already
+    /// running. A step that is still landing after the run ended is stopping.
+    /// The page paints Running and Stopping from those two sentences.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_system_list_labels_a_live_step_running_and_a_landing_step_stopping() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&[]).await;
+        let (dir, cid) = home.spin_host();
+        let agent = home.create_agent_for_host("r10-label", &cid);
+        let first = home
+            .launch_from(&dir, &agent)
+            .await
+            .expect("the run starts")
+            .0;
+        home.wait_running(&first.id).await;
+        let guard = Runtime::try_enter_plan_effect(
+            &home.runtime.plan_book(),
+            &first.id,
+            &agent,
+            "step-r10-label",
+        )
+        .expect("the live step enters");
+        assert!(!home.runtime.agent_is_stopping(&agent).await);
+        assert_already_running(home.launch_from(&dir, &agent).await);
+        home.runtime.note_plan_instance_ended(&first.id);
+        assert!(home.runtime.agent_is_stopping(&agent).await);
+        assert_stopping(home.launch_from(&dir, &agent).await);
+        guard.release();
+        let (status, body) = stop_route(&home, &first.id, Some("owner")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[cfg(unix)]
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(message) = payload.downcast_ref::<String>() {
+            return message.clone();
+        }
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            return (*message).to_string();
+        }
+        "panic payload was not a string".to_string()
+    }
+
+    /// A write from a live agent session, through the bridge that session holds.
+    /// `uri` may name `UsersAI/self`; the grant is the concrete root that alias
+    /// becomes. A precondition is merged into the body, so `append` replaces
+    /// the default.
+    #[cfg(unix)]
+    async fn write_in_session(
+        home: &ProbeLaunch,
+        session: &str,
+        principal: &str,
+        uri: &str,
+        content: &[u8],
+        precondition: serde_json::Value,
+    ) -> serde_json::Value {
+        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+        let root = home.root(principal);
+        let concrete = uri.replacen("localhost://UsersAI/self", &root, 1);
+        let tables = home.runtime.bridge_tables_for_test(session);
+        let token = home.capability_manager.grant(
+            session,
+            ResourceId::new(&concrete),
+            Action::Write,
+            TokenConstraints::default(),
+            None,
+        );
+        let mut body = serde_json::json!({ "content": content.to_vec(), "append": false });
+        if let Some(extra) = precondition.as_object() {
+            for (key, value) in extra {
+                body[key] = value.clone();
+            }
+        }
+        let line = serde_json::json!({
+            "id": 70,
+            "request": {
+                "type": "resource_invoke",
+                "uri": uri,
+                "operation": "write",
+                "token": token.to_base64().expect("a minted token is base64"),
+                "body": body,
+            }
+        })
+        .to_string();
+        let ctx = crate::resource_bridge::BridgeContext {
+            provider_registry: home.registry.clone(),
+            capability_manager: home.capability_manager.clone(),
+            pending_store: home.pending_store.clone(),
+            capsule_id: session.to_string(),
+            session_id: session.to_string(),
+            principal_id: Some(principal.to_string()),
+            manifest_capabilities: tables.manifest_capabilities,
+            data_dir: Some(home.data_dir.clone()),
+            launch: tables.launch,
+            model_token_ceiling: tables.model_token_ceiling,
+            model_budget: None,
+            stop: tables.stop,
+            v2_guests: None,
+            plan_book: None,
+        };
+        let answer = crate::resource_bridge::handle_component_resource_request(&line, ctx)
+            .await
+            .expect("the bridge answers a session write");
+        home.capability_manager
+            .revoke(*token.id(), "the session write")
+            .await
+            .expect("the session write grant is revoked");
+        answer
+    }
+
+    #[cfg(unix)]
+    fn write_ok_revision(answer: &serde_json::Value) -> String {
+        assert_eq!(
+            answer["response"]["result"]["status"], "ok",
+            "the session write was refused: {answer}"
+        );
+        answer["response"]["result"]["data"]["revision"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the write named no revision: {answer}"))
+            .to_string()
+    }
+
+    #[cfg(unix)]
+    fn object_bytes(home: &ProbeLaunch, principal: &str, suffix: &str) -> Vec<u8> {
+        let root = home.root(principal);
+        let uri = format!("{root}{suffix}");
+        let path = elastos_common::localhost::rooted_localhost_fs_path(&home.data_dir, &uri)
+            .unwrap_or_else(|| panic!("{uri} is not a rooted path"));
+        crate::auth::read_principal_root_object(&home.data_dir, principal, &root, &uri, &path)
+            .unwrap_or_else(|err| panic!("{uri} is not readable: {err}"))
+    }
+
+    #[cfg(unix)]
+    async fn live_of(home: &ProbeLaunch, agent: &str) -> usize {
+        home.runtime
+            .list_capsules()
+            .await
+            .into_iter()
+            .filter(|info| info.ended_at.is_none() && info.principal.as_deref() == Some(agent))
+            .count()
+    }
+
+    #[cfg(unix)]
+    fn assert_stopping(result: Result<Json<LaunchResponse>, (StatusCode, String)>) {
+        match result {
+            Err((status, body)) => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(body, crate::runtime::Runtime::AGENT_STOPPING);
+            }
+            Ok(answer) => panic!(
+                "a start during a landing effect was accepted: {}",
+                answer.0.id
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_already_running(result: Result<Json<LaunchResponse>, (StatusCode, String)>) {
+        match result {
+            Err((status, body)) => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(body, crate::runtime::Runtime::AGENT_ALREADY_RUNNING);
+            }
+            Ok(answer) => panic!("a second start was accepted: {}", answer.0.id),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn launch_grant(
+        home: &ProbeLaunch,
+        dir: &std::path::Path,
+        agent: &str,
+        grant: &str,
+    ) -> Result<Json<LaunchResponse>, (StatusCode, String)> {
+        launch_capsule(
+            Extension(home.runtime.clone()),
+            Extension(home.audit_log.clone()),
+            Extension(Some(home.data_dir.clone())),
+            None,
+            Json(LaunchRequest {
+                path: dir.to_string_lossy().into_owned(),
+                principal_id: None,
+                launch_grant: Some(grant.to_string()),
+                agent_id: Some(agent.to_string()),
+            }),
+        )
+        .await
+    }
+
+    /// One agent, one live run. A second grant is refused with the stable
+    /// sentence, and that grant is not consumed. The live run can still write.
+    /// A different agent runs beside it. Stop frees the agent, and the refused
+    /// grant can then start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_start_is_refused_while_the_first_run_can_write() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&["other"]).await;
+        let other = home.agents[0].clone();
+        let (spin_dir, spin_cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/t1/journal";
+        let notes = "localhost://UsersAI/self/memory/notes.md";
+        let journal_suffix = "/.AppData/Agents/agent-host/tasks/t1/journal";
+        let notes_suffix = "/memory/notes.md";
+
+        let beside = home.launch(&other).await.unwrap().0;
+        home.wait_pending(&beside.id).await;
+        let first = home.launch_from(&spin_dir, &agent).await.unwrap().0;
+        home.wait_running(&first.id).await;
+        assert_eq!(live_of(&home, &agent).await, 1);
+        assert_eq!(live_of(&home, &other).await, 1);
+        let revision = write_ok_revision(
+            &write_in_session(
+                &home,
+                &first.id,
+                &agent,
+                journal,
+                b"journal v1",
+                serde_json::json!({ "create_only": true }),
+            )
+            .await,
+        );
+        assert_eq!(object_bytes(&home, &agent, journal_suffix), b"journal v1");
+
+        let grant = gateway::issue_home_agent_launch_token_with_context(
+            &home.data_dir,
+            &agent,
+            PROBE_HOST,
+            &home.context,
+        )
+        .unwrap();
+        assert_already_running(launch_grant(&home, &spin_dir, &agent, &grant).await);
+        assert_eq!(live_of(&home, &agent).await, 1);
+        let next = write_ok_revision(
+            &write_in_session(
+                &home,
+                &first.id,
+                &agent,
+                journal,
+                b"journal v2",
+                serde_json::json!({ "if_revision": &revision }),
+            )
+            .await,
+        );
+        assert_ne!(next, revision);
+        assert_eq!(object_bytes(&home, &agent, journal_suffix), b"journal v2");
+        write_ok_revision(
+            &write_in_session(
+                &home,
+                &first.id,
+                &agent,
+                notes,
+                b"one",
+                serde_json::json!({}),
+            )
+            .await,
+        );
+        write_ok_revision(
+            &write_in_session(
+                &home,
+                &first.id,
+                &agent,
+                notes,
+                b"two",
+                serde_json::json!({ "append": true }),
+            )
+            .await,
+        );
+        assert_eq!(object_bytes(&home, &agent, notes_suffix), b"onetwo");
+        assert_eq!(live_of(&home, &other).await, 1);
+        assert_eq!(object_bytes(&home, &agent, journal_suffix), b"journal v2");
+
+        let (status, _) = stop_route(&home, &first.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(live_of(&home, &agent).await, 0);
+        let again = launch_grant(&home, &spin_dir, &agent, &grant)
+            .await
+            .expect("stop frees the agent, and the refused grant was not used");
+        home.wait_running(&again.0.id).await;
+        assert_eq!(live_of(&home, &agent).await, 1);
+        assert_ne!(again.0.id, first.id);
+        let (status, _) = stop_route(&home, &again.0.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+        let grants =
+            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let beside_end = home.wait_ended(&beside.id).await;
+        grants.abort();
+        assert_eq!(beside_end.cause.as_deref(), Some("completed"));
+        assert_eq!(live_of(&home, &other).await, 0);
+    }
+
+    /// Notifies one waiter when dropped, so a pause is released on every path.
+    #[cfg(unix)]
+    struct ReleasePause(Arc<tokio::sync::Notify>);
+
+    #[cfg(unix)]
+    impl Drop for ReleasePause {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    /// The ending drops the token after the row records its end. A later Start
+    /// waits until that drop is visible.
+    #[cfg(unix)]
+    async fn wait_token_clear(home: &ProbeLaunch, agent: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while home.runtime.agent_live_run_held(agent) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{agent} still holds a live run"));
+    }
+
+    /// A guest that fails, then a later Start of the same agent. The failure is
+    /// the probe's peer read. The token is clear before the later Start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guest_failure_then_a_start_is_admitted() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&["x", "y"]).await;
+        let [x, y] = home.agents.as_slice() else {
+            panic!("two agents");
+        };
+        let (root_x, root_y) = (home.root(x), home.root(y));
+        let peer = format!("{root_y}/memory/notes.md");
+        let pointer_uri = format!("{root_x}/memory/peer");
+        let pointer_path =
+            elastos_common::localhost::rooted_localhost_fs_path(&home.data_dir, &pointer_uri)
+                .unwrap();
+        crate::auth::write_principal_root_object(
+            &home.data_dir,
+            x,
+            &root_x,
+            &pointer_uri,
+            &pointer_path,
+            peer.as_bytes(),
+        )
+        .unwrap();
+        let grants =
+            grant_probe_requests(home.pending_store.clone(), home.capability_manager.clone());
+        let first = home.launch(x).await.expect("the first start is admitted").0;
+        let ended = home.wait_ended(&first.id).await;
+        assert_eq!(ended.status, "failed", "{ended:?}");
+        wait_token_clear(&home, x).await;
+        let second = home
+            .launch(x)
+            .await
+            .expect("a Start after the guest fails")
+            .0;
+        assert_eq!(second.status, "starting");
+        assert_ne!(second.id, first.id);
+        let _ = home.wait_ended(&second.id).await;
+        grants.abort();
+    }
+
+    /// A guest that crashes, then a later Start of the same agent. The crash is
+    /// `unreachable` in `run`. The token is clear before the later Start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guest_crash_then_a_start_is_admitted() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&[]).await;
+        let (dir, cid) = home.host_of("crash-host", CRASH_COMPONENT);
+        let agent = home.create_agent_for_host("crashing", &cid);
+        let first = home
+            .launch_from(&dir, &agent)
+            .await
+            .expect("the crashing guest is admitted")
+            .0;
+        let ended = home.wait_ended(&first.id).await;
+        assert_eq!(ended.status, "failed", "{ended:?}");
+        let cause = ended.cause.unwrap_or_default();
+        assert!(
+            cause.contains("unreachable") || cause.contains("trap"),
+            "{cause}"
+        );
+        wait_token_clear(&home, &agent).await;
+        let second = home
+            .launch_from(&dir, &agent)
+            .await
+            .expect("a Start after the guest crashes")
+            .0;
+        assert_eq!(second.status, "starting");
+        assert_ne!(second.id, first.id);
+        let _ = home.wait_ended(&second.id).await;
+    }
+
+    /// Two different agents start at the same moment. Each token stays with
+    /// the launch that admitted it. The first launch is paused after it
+    /// admitted its token and before it takes that token into the activation.
+    /// The second launch runs through that window.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_different_agents_starting_at_once_keep_their_tokens() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&[]).await);
+        let (dir_a, cid_a) = home.host_of("spin-a", SPIN_COMPONENT);
+        let (dir_b, cid_b) = home.host_of("spin-b", SPIN_COMPONENT);
+        let agent_a = home.create_agent_for_host("agent-a", &cid_a);
+        let agent_b = home.create_agent_for_host("agent-b", &cid_b);
+        let pause = home.runtime.arm_live_run_await("entrypoint");
+        let entered = pause.entered.notified();
+        let home_a = Arc::clone(&home);
+        let agent_a_task = agent_a.clone();
+        let started = tokio::spawn(async move { home_a.launch_from(&dir_a, &agent_a_task).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+            .await
+            .expect("the first launch reaches the entrypoint");
+        assert!(
+            home.runtime.agent_live_run_held(&agent_a),
+            "the first start admitted its token"
+        );
+        // The pause is released when this value drops, including a timeout.
+        let release_pause = ReleasePause(Arc::clone(&pause.release));
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            home.launch_from(&dir_b, &agent_b),
+        )
+        .await;
+        let b = match second {
+            Ok(started) => {
+                started
+                    .expect("the other agent starts while the first is still loading")
+                    .0
+            }
+            Err(_elapsed) => panic!("the other agent did not start within 60s"),
+        };
+        assert!(
+            home.runtime.agent_live_run_held(&agent_a),
+            "the first token stays with its own launch"
+        );
+        assert!(home.runtime.agent_live_run_held(&agent_b));
+        drop(release_pause);
+        let a = tokio::time::timeout(std::time::Duration::from_secs(60), started)
+            .await
+            .expect("the paused launch finishes")
+            .expect("the paused launch task joins")
+            .expect("the paused launch is admitted")
+            .0;
+        assert_ne!(a.id, b.id);
+        assert!(home.runtime.agent_live_run_held(&agent_a));
+        assert!(home.runtime.agent_live_run_held(&agent_b));
+        let (status, _) = stop_route(&home, &a.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = stop_route(&home, &b.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A plain write outside `.AppData/Agents` replaces an existing file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plain_write_replaces_an_existing_file_outside_agents() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&[]).await;
+        let (dir, cid) = home.spin_host();
+        let agent = home.create_agent_for_host("notes", &cid);
+        let run = home
+            .launch_from(&dir, &agent)
+            .await
+            .expect("the notes guest starts")
+            .0;
+        home.wait_running(&run.id).await;
+        let notes = "localhost://UsersAI/self/memory/notes.md";
+        let _ = write_ok_revision(
+            &write_in_session(&home, &run.id, &agent, notes, b"one", serde_json::json!({})).await,
+        );
+        let _ = write_ok_revision(
+            &write_in_session(&home, &run.id, &agent, notes, b"two", serde_json::json!({})).await,
+        );
+        assert_eq!(object_bytes(&home, &agent, "/memory/notes.md"), b"two");
+        let (status, _) = stop_route(&home, &run.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Two starts of one agent at the same moment: the launch lock admits one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_starts_at_once_produce_one_run() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&[]).await;
+        let (spin_dir, spin_cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let (first, second) = tokio::join!(
+            home.launch_from(&spin_dir, &agent),
+            home.launch_from(&spin_dir, &agent),
+        );
+        let winner = match (first, second) {
+            (Ok(answer), Err((status, body))) | (Err((status, body)), Ok(answer)) => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(body, crate::runtime::Runtime::AGENT_ALREADY_RUNNING);
+                assert!(!body.contains("already used"));
+                answer.0.id
+            }
+            (Ok(a), Ok(b)) => panic!("both starts were accepted: {} and {}", a.0.id, b.0.id),
+            (Err(a), Err(b)) => panic!("both starts were refused: {a:?} {b:?}"),
+        };
+        home.wait_running(&winner).await;
+        assert_eq!(live_of(&home, &agent).await, 1);
+        let (status, _) = stop_route(&home, &winner, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A launch cancelled at each await after admission frees the agent, and
+    /// the next Start is then admitted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_cancelled_at_each_await_frees_the_agent() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&[]).await);
+        let (spin_dir, spin_cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        for point in crate::runtime::Runtime::LIVE_RUN_AWAIT_POINTS {
+            let pause = home.runtime.arm_live_run_await(point);
+            let route_home = home.clone();
+            let route_dir = spin_dir.clone();
+            let route_agent = agent.clone();
+            let route =
+                tokio::spawn(async move { route_home.launch_from(&route_dir, &route_agent).await });
+            if tokio::time::timeout(std::time::Duration::from_secs(15), pause.entered.notified())
+                .await
+                .is_err()
+            {
+                route.abort();
+                match route.await {
+                    Ok(Ok(answer)) => panic!("{point} finished as {}", answer.0.status),
+                    Ok(Err((status, body))) => panic!("{point} finished as {status} {body}"),
+                    Err(err) => panic!("{point} was not reached: {err}"),
+                }
+            }
+            route.abort();
+            let _ = route.await;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if !home.runtime.agent_live_run_held(&agent)
+                        && live_of(&home, &agent).await == 0
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{point} left the agent live"));
+            let started = match home.launch_from(&spin_dir, &agent).await {
+                Ok(answer) => answer.0,
+                Err((status, body)) => panic!("{point} did not free the agent: {status} {body}"),
+            };
+            assert_eq!(started.status, "starting", "{point}");
+            home.wait_running(&started.id).await;
+            let (status, body) = stop_route(&home, &started.id, Some("user")).await;
+            assert_eq!(status, StatusCode::OK, "{point} stop: {body}");
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if !home.runtime.agent_live_run_held(&agent) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{point} stop left the live run set"));
+        }
+    }
+
+    /// A panic after the run is admitted drops that run, and the next Start
+    /// is admitted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_panic_after_admission_frees_the_agent() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&[]).await);
+        let (spin_dir, spin_cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let _pause = home.runtime.arm_live_run_panic("entrypoint");
+        let route_home = home.clone();
+        let route_dir = spin_dir.clone();
+        let route_agent = agent.clone();
+        let joined =
+            tokio::spawn(async move { route_home.launch_from(&route_dir, &route_agent).await })
+                .await;
+        let Err(joined) = joined else {
+            panic!("the admitted start returned");
+        };
+        let message = panic_message(joined.into_panic());
+        assert!(
+            message.contains("entrypoint"),
+            "the panic was not the admission hook: {message}"
+        );
+        assert!(
+            !home.runtime.agent_live_run_held(&agent),
+            "the panic left the live run set"
+        );
+        let started = home
+            .launch_from(&spin_dir, &agent)
+            .await
+            .expect("a panic frees the agent")
+            .0;
+        assert_eq!(started.status, "starting");
+        home.wait_running(&started.id).await;
+        let (status, _) = stop_route(&home, &started.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A start that is refused after its run was admitted frees the agent.
+    /// The next Start, with a new grant, is admitted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_start_after_admission_frees_the_agent() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&[]).await);
+        let (spin_dir, spin_cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let _armed = home.runtime.arm_refuse_after_live_admit();
+        let refused = home.launch_from(&spin_dir, &agent).await;
+        assert!(refused.is_err(), "the start after admission was accepted");
+        drop(_armed);
+        assert!(
+            !home.runtime.agent_live_run_held(&agent),
+            "the refused start left the live run set"
+        );
+        let started = home
+            .launch_from(&spin_dir, &agent)
+            .await
+            .expect("a refused start frees the agent")
+            .0;
+        assert_eq!(started.status, "starting");
+        home.wait_running(&started.id).await;
+        let (status, _) = stop_route(&home, &started.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The first run has ended. A second run has started. The ended run cannot
+    /// write, and a stale revision of the live run is a conflict.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_run_cannot_write_after_the_next_run_starts() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = ProbeLaunch::new(&[]).await;
+        let (spin_dir, spin_cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/t1/journal";
+        let suffix = "/.AppData/Agents/agent-host/tasks/t1/journal";
+
+        let first = home.launch_from(&spin_dir, &agent).await.unwrap().0;
+        home.wait_running(&first.id).await;
+        let revision = write_ok_revision(
+            &write_in_session(
+                &home,
+                &first.id,
+                &agent,
+                journal,
+                b"journal v1",
+                serde_json::json!({ "create_only": true }),
+            )
+            .await,
+        );
+        let (status, _) = stop_route(&home, &first.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let second = home.launch_from(&spin_dir, &agent).await.unwrap().0;
+        home.wait_running(&second.id).await;
+        let stale = write_in_session(
+            &home,
+            &first.id,
+            &agent,
+            journal,
+            b"from the ended run",
+            serde_json::json!({ "if_revision": &revision }),
+        )
+        .await;
+        assert_eq!(
+            stale["response"]["code"], "manifest_capability_denied",
+            "the ended run wrote after the next run started: {stale}"
+        );
+        assert_eq!(object_bytes(&home, &agent, suffix), b"journal v1");
+
+        let stored = write_ok_revision(
+            &write_in_session(
+                &home,
+                &second.id,
+                &agent,
+                journal,
+                b"journal v2",
+                serde_json::json!({ "if_revision": &revision }),
+            )
+            .await,
+        );
+        assert_eq!(object_bytes(&home, &agent, suffix), b"journal v2");
+        let conflict = write_in_session(
+            &home,
+            &second.id,
+            &agent,
+            journal,
+            b"stale",
+            serde_json::json!({ "if_revision": &revision }),
+        )
+        .await;
+        assert_eq!(
+            conflict["response"]["result"]["code"], "revision_conflict",
+            "a stale revision replaced the journal: {conflict}"
+        );
+        assert_eq!(object_bytes(&home, &agent, suffix), b"journal v2");
+        assert_ne!(stored, revision);
+        let (status, _) = stop_route(&home, &second.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The token is still held when the row records `ended_at`, and it is
+    /// gone once that end has returned.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_token_stays_until_the_row_records_its_end() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&[]).await);
+        let (dir, cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &cid);
+        let run = home
+            .launch_from(&dir, &agent)
+            .await
+            .expect("the spinning guest starts")
+            .0;
+        home.wait_running(&run.id).await;
+        let pause = home.runtime.arm_live_run_await("ended");
+        let entered = pause.entered.notified();
+        let home_stop = Arc::clone(&home);
+        let session = run.id.clone();
+        let stopping =
+            tokio::spawn(async move { stop_route(&home_stop, &session, Some("user")).await });
+        let release_pause = ReleasePause(Arc::clone(&pause.release));
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+            .await
+            .expect("the end reaches the recorded row");
+        let info = home
+            .runtime
+            .get_capsule(&run.id)
+            .await
+            .expect("the row is still listed");
+        assert!(info.ended_at.is_some(), "the row has not recorded its end");
+        assert!(
+            home.runtime.agent_live_run_held(&agent),
+            "the token was released before the row recorded its end"
+        );
+        drop(release_pause);
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(30), stopping)
+            .await
+            .expect("the stop finishes")
+            .expect("the stop task joins");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !home.runtime.agent_live_run_held(&agent),
+            "the token stayed after the end"
+        );
+    }
+
+    /// One live session and one planted session of the same agent, each with
+    /// its own grant, write one journal at the same revision. One write is
+    /// `ok`. The other is `revision_conflict`. The file is the winner's bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_sessions_writing_one_journal_at_one_revision_have_one_winner() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = Arc::new(ProbeLaunch::new(&[]).await);
+        let (dir, cid) = home.spin_host();
+        let agent = home.create_agent_for_host("spinning", &cid);
+        let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/t1/journal";
+        let suffix = "/.AppData/Agents/agent-host/tasks/t1/journal";
+        let run = home
+            .launch_from(&dir, &agent)
+            .await
+            .expect("the live session starts")
+            .0;
+        home.wait_running(&run.id).await;
+        let revision = write_ok_revision(
+            &write_in_session(
+                &home,
+                &run.id,
+                &agent,
+                journal,
+                b"journal v1",
+                serde_json::json!({ "create_only": true }),
+            )
+            .await,
+        );
+        let planted = format!("{}-planted", run.id);
+        home.runtime
+            .register_capsule(crate::runtime::RunningCapsuleInfo {
+                id: planted.clone(),
+                name: "planted".to_string(),
+                status: "running".to_string(),
+                capsule_type: elastos_common::CapsuleType::Wasm,
+                handle: None,
+                session_id: planted.clone(),
+                principal: Some(agent.clone()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        home.runtime
+            .insert_agent_session_for_test(crate::runtime::AgentSessionRecord {
+                agent_id: agent.clone(),
+                owner: "planted-owner".into(),
+                host_cid: "planted".into(),
+                launch_id: format!("launch:{planted}"),
+                session_id: planted.clone(),
+            })
+            .await;
+        home.runtime
+            .share_agent_model_account_for_test(&run.id, &planted);
+        let live_bytes = b"from the live session";
+        let planted_bytes = b"from the planted session";
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let live_home = Arc::clone(&home);
+        let live_session = run.id.clone();
+        let live_agent = agent.clone();
+        let live_journal = journal.to_string();
+        let live_revision = revision.clone();
+        let live_barrier = Arc::clone(&barrier);
+        let planted_home = Arc::clone(&home);
+        let planted_session = planted.clone();
+        let planted_agent = agent.clone();
+        let planted_journal = journal.to_string();
+        let planted_revision = revision.clone();
+        let planted_barrier = barrier;
+        let live_write = tokio::spawn(async move {
+            live_barrier.wait().await;
+            write_in_session(
+                &live_home,
+                &live_session,
+                &live_agent,
+                &live_journal,
+                live_bytes,
+                serde_json::json!({ "if_revision": live_revision }),
+            )
+            .await
+        });
+        let planted_write = tokio::spawn(async move {
+            planted_barrier.wait().await;
+            write_in_session(
+                &planted_home,
+                &planted_session,
+                &planted_agent,
+                &planted_journal,
+                planted_bytes,
+                serde_json::json!({ "if_revision": planted_revision }),
+            )
+            .await
+        });
+        let (live_answer, planted_answer) = tokio::join!(live_write, planted_write);
+        let live_answer = live_answer.expect("the live write task joins");
+        let planted_answer = planted_answer.expect("the planted write task joins");
+        let outcome = |answer: &serde_json::Value| {
+            let result = &answer["response"]["result"];
+            (
+                result["status"] == "ok",
+                result["code"] == "revision_conflict",
+            )
+        };
+        let (live_ok, live_conflict) = outcome(&live_answer);
+        let (planted_ok, planted_conflict) = outcome(&planted_answer);
+        assert!(
+            (live_ok && planted_conflict) || (planted_ok && live_conflict),
+            "one ok and one revision_conflict: live={live_answer} planted={planted_answer}"
+        );
+        let winner: &[u8] = if live_ok { live_bytes } else { planted_bytes };
+        assert_eq!(object_bytes(&home, &agent, suffix), winner);
+        let (status, _) = stop_route(&home, &run.id, Some("user")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Stop has set its mark and has not read the registry. There is no live
+    /// row. Start in that window is refused. After this Stop exits, Start is
+    /// allowed again.
+    #[tokio::test]
+    async fn start_is_refused_while_stop_is_marked_before_rows() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        let pause = runtime.arm_stop_before_rows(agent);
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let agent = agent.to_string();
+            async move {
+                stop_agent_session(
+                    Extension(runtime),
+                    Extension(Arc::new(AuditLog::new())),
+                    axum::body::Bytes::from(format!(r#"{{"agent_id":"{agent}"}}"#)),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), pause.entered.notified())
+            .await
+            .expect("Stop did not pause after its mark");
+        assert!(
+            runtime.list_capsules().await.is_empty(),
+            "a live row was present before Stop read the registry"
+        );
+        assert!(
+            start_refused_because_stopping(&runtime, agent).await,
+            "Start was allowed after the mark and before the rows were read"
+        );
+        pause.release.notify_one();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("Stop did not finish")
+            .expect("Stop panicked");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !runtime.agent_stop_flag_is_set(agent).await,
+            "the mark stayed after Stop returned"
+        );
+        assert!(
+            !start_refused_because_stopping(&runtime, agent).await,
+            "a finished Stop left Start refused"
+        );
+    }
+
+    /// Two Stops at once. The first to exit clears only its own token. The
+    /// mark stays until the second exits.
+    #[tokio::test]
+    async fn two_stops_keep_the_mark_until_both_exit() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        let pause = runtime.arm_stop_before_rows(agent);
+        let first = tokio::spawn({
+            let runtime = runtime.clone();
+            let agent = agent.to_string();
+            async move {
+                stop_agent_session(
+                    Extension(runtime),
+                    Extension(Arc::new(AuditLog::new())),
+                    axum::body::Bytes::from(format!(r#"{{"agent_id":"{agent}"}}"#)),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), pause.entered.notified())
+            .await
+            .expect("the first Stop did not pause after its mark");
+        let second = stop_agent_session(
+            Extension(runtime.clone()),
+            Extension(Arc::new(AuditLog::new())),
+            axum::body::Bytes::from(format!(r#"{{"agent_id":"{agent}"}}"#)),
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::NOT_FOUND);
+        assert!(
+            runtime.agent_stop_flag_is_set(agent).await,
+            "the second Stop cleared the first Stop's mark"
+        );
+        assert!(
+            start_refused_because_stopping(&runtime, agent).await,
+            "Start was allowed while the first Stop still holds its mark"
+        );
+        pause.release.notify_one();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .expect("the first Stop did not finish")
+            .expect("the first Stop panicked");
+        assert_eq!(first.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !runtime.agent_stop_flag_is_set(agent).await,
+            "the mark stayed after both Stops exited"
+        );
+        assert!(
+            !start_refused_because_stopping(&runtime, agent).await,
+            "Start stayed refused after both Stops exited"
+        );
+    }
+
+    /// A panic after the mark drops this Stop's token. Start is allowed again.
+    #[tokio::test]
+    async fn a_panic_in_stop_clears_its_mark() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let agent = "agent:v2:0123456789abcdef0123456789abcdef";
+        runtime.arm_stop_panic_after_mark(agent);
+        let task = tokio::spawn({
+            let runtime = runtime.clone();
+            let agent = agent.to_string();
+            async move {
+                stop_agent_session(
+                    Extension(runtime),
+                    Extension(Arc::new(AuditLog::new())),
+                    axum::body::Bytes::from(format!(r#"{{"agent_id":"{agent}"}}"#)),
+                )
+                .await
+            }
+        });
+        let joined = task.await;
+        assert!(joined.is_err(), "Stop did not panic");
+        assert!(
+            !runtime.agent_stop_flag_is_set(agent).await,
+            "a panic in Stop left the stopping mark set"
+        );
+        assert!(
+            !start_refused_because_stopping(&runtime, agent).await,
+            "a panic in Stop left Start refused"
+        );
+    }
+
+    /// Stop names an unknown step and keeps a failed capsule failed.
+    #[tokio::test]
+    async fn a_failed_stop_keeps_failed_when_it_names_an_unknown_step() {
+        use axum::body::to_bytes;
+
+        let response = capsule_stop_response(
+            "cap".to_string(),
+            "guest".to_string(),
+            "failed".to_string(),
+            "session".to_string(),
+            Some("failed: boom".to_string()),
+            crate::runtime::PlanStopDecision {
+                stopping: false,
+                unknown_steps: vec!["step-9".to_string()],
+            },
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["status"], "failed");
+        assert_eq!(answer["unknown_steps"][0], "step-9");
+
+        let running = capsule_stop_response(
+            "cap".to_string(),
+            "guest".to_string(),
+            "running".to_string(),
+            "session".to_string(),
+            None,
+            crate::runtime::PlanStopDecision {
+                stopping: false,
+                unknown_steps: vec!["step-9".to_string()],
+            },
+        );
+        let running_bytes = to_bytes(running.into_body(), usize::MAX).await.unwrap();
+        let running_answer: serde_json::Value = serde_json::from_slice(&running_bytes).unwrap();
+        assert_eq!(running_answer["status"], "stopped");
+
+        let landing = capsule_stop_response(
+            "cap".to_string(),
+            "guest".to_string(),
+            "failed".to_string(),
+            "session".to_string(),
+            Some("failed: boom".to_string()),
+            crate::runtime::PlanStopDecision {
+                stopping: true,
+                unknown_steps: vec!["step-9".to_string()],
+            },
+        );
+        assert_eq!(landing.status(), StatusCode::ACCEPTED);
+        let landing_bytes = to_bytes(landing.into_body(), usize::MAX).await.unwrap();
+        let landing_answer: serde_json::Value = serde_json::from_slice(&landing_bytes).unwrap();
+        assert_eq!(landing_answer["status"], "stopping");
+    }
 }
 
 /// `POST /api/launch/open` (shell only), `{cid}`: start the content at `cid`
@@ -8167,6 +10901,7 @@ pub async fn kept_launch_page_file(
 #[cfg(test)]
 pub(crate) mod kept_launch_test_tokens {
     /// The person's own Home token.
+    #[cfg(unix)]
     pub(crate) fn home(data_dir: &std::path::Path) -> String {
         let context = super::super::gateway::local_home_launch_token_context(data_dir).unwrap();
         super::super::gateway::issue_home_launch_token_with_context(data_dir, "home", &context)
@@ -8174,7 +10909,8 @@ pub(crate) mod kept_launch_test_tokens {
     }
 
     pub(crate) fn shell(data_dir: &std::path::Path) -> String {
-        let context = super::super::gateway::local_home_launch_token_context(data_dir).unwrap();
+        let context =
+            super::super::gateway::bind_device_session_grant(data_dir, &["home"]).unwrap();
         super::super::gateway::issue_home_projection_launch_token_with_context(
             data_dir,
             "home",
@@ -8185,6 +10921,7 @@ pub(crate) mod kept_launch_test_tokens {
     }
 
     /// A page's token bound to `resource`, with `page` as its executable.
+    #[cfg(unix)]
     pub(crate) fn page(data_dir: &std::path::Path, resource: &str, page: &str) -> String {
         let context = super::super::gateway::local_home_launch_token_context(data_dir).unwrap();
         super::super::gateway::issue_home_projection_launch_token_with_context(
@@ -8194,6 +10931,7 @@ pub(crate) mod kept_launch_test_tokens {
     }
 
     /// The person these tokens are for.
+    #[cfg(unix)]
     pub(crate) fn person(data_dir: &std::path::Path) -> String {
         let context = super::super::gateway::local_home_launch_token_context(data_dir).unwrap();
         context.principal_id().to_string()

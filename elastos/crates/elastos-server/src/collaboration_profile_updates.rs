@@ -10,6 +10,7 @@
 //! by Profile DID because the endpoint is exactly what may be changing, and
 //! folding the two together would give Chat identity authority.
 
+use crate::provider_claims::register_builtin;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -207,7 +208,7 @@ impl CollaborationProfileUpdateService {
         let provider: Arc<dyn Provider> = Arc::new(CollaborationProfileUpdateProvider {
             inner: inner.clone(),
         });
-        registry.register(provider.clone()).await;
+        register_builtin(&registry, "collaboration-profile", provider.clone()).await?;
         registry
             .register_sub_provider(PROFILE_UPDATE_PROVIDER_SCHEME, provider)
             .await?;
@@ -252,6 +253,7 @@ impl CollaborationProfileUpdateService {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[cfg(test)]
     pub(crate) fn register_verified_context_for_test(
         &self,
@@ -281,6 +283,7 @@ impl CollaborationProfileUpdateService {
     /// Announcement is a pure function of the local head and the accepted
     /// contacts, so the only correct behaviour afterwards is a re-announce the
     /// receiver treats as an idempotent replay — which tests prove.
+    #[cfg(unix)]
     #[cfg(test)]
     pub(crate) fn forget_acknowledgements_for_test(&self) {
         if let Ok(mut acknowledged) = self.inner.acknowledged.lock() {

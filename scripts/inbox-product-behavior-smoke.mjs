@@ -376,10 +376,63 @@ async function runInboxHomeChromeSmoke() {
     const facts = descendants(detail).find(node => String(node.className || "").split(/\s+/).includes("entry-facts"));
     assert(Boolean(facts), "Agent plan card is not rendered as facts");
     const buttons = descendants(detail).filter(node => node.tagName === "BUTTON");
-    assert.deepEqual(buttons.map(button => button.textContent), ["Approve"], "Agent plan card offers exactly the approve action");
+    assert.deepEqual(buttons.map(button => button.textContent), ["Approve", "Deny"], "Agent plan card offers approve and deny");
     assert.equal(buttons[0].dataset.actionId, entry.action_ref.action_id);
     assert(!buttons.some(button => String(button.dataset.actionId || "").startsWith("notification-dismiss:")));
   }
+  // Provider install facts retain their exact server binding and use the existing passkey flow.
+  {
+    const binding = { bundle_cid: "bafy-provider", publisher_did: "did:key:publisher", scheme: "provider", operations: ["get"], asks: ["elastos://network/photos/* (read)"], rights: ["storage"] };
+    const entry = {
+      id: "provider-install-request:bafy-provider", kind: "provider_install_request", source_app: "inbox",
+      title: "Install provider", body: "Scheme: provider\nOperations: get\nAsks: elastos://network/photos/* (read)\nRights: storage\nBundle CID: bafy-provider\nPublisher: did:key:publisher",
+      action_ref: { app: "inbox", action_id: "provider-install-approve:bafy-provider" }, request_binding: binding,
+      severity: "attention", read: false, created_at: 0,
+    };
+    assert.equal(context.inboxEntryText(entry, "body", "Review"), entry.body);
+    context.renderDetail(entry);
+    const detail = nodes.get("entry-detail");
+    assert(descendants(detail).some(node => String(node.className).split(/\s+/).includes("entry-facts")));
+    for (const line of entry.body.split("\n")) {
+      assert(descendants(detail).map(node => node.textContent).join("").includes(line), `Install fact lost: ${line}`);
+    }
+    const buttons = descendants(detail).filter(node => node.tagName === "BUTTON");
+    assert.deepEqual(buttons.map(button => button.textContent), ["Approve", "Deny"]);
+    const rail = context.createRailCard(entry);
+    let railButtons = descendants(rail).filter(node => node.tagName === "BUTTON");
+    assert.deepEqual(railButtons.map(button => button.textContent), ["Show all"], "Clipped card exposes approval");
+    await railButtons[0].listeners.get("click")[0](); await settle();
+    railButtons = descendants(rail).filter(node => node.tagName === "BUTTON");
+    assert.deepEqual(railButtons.map(button => button.textContent), ["Approve", "Deny"]);
+    assert(descendants(rail).some(node => String(node.className).split(/\s+/).includes("entry-facts") && String(node.className).split(/\s+/).includes("entry-body")), "Expanded rail lost full wrapping facts");
+    for (const line of entry.body.split("\n")) {
+      assert(descendants(rail).map(node => node.textContent).join("").includes(line), `Rail fact lost: ${line}`);
+    }
+    const saved = { step: context.requestPasskeyStepUp, action: context.inboxAction, load: context.loadInbox };
+    const effects = [];
+    context.requestPasskeyStepUp = async (operation, request) => {
+      assert.equal(operation, "provider.install.approve"); assert.deepEqual(plainJson(request), binding);
+      effects.push("step-up"); return "fresh-proof";
+    };
+    context.inboxAction = async (action, options) => effects.push({ action, options });
+    context.loadInbox = async () => effects.push("refresh");
+    await buttons[0].listeners.get("click")[0](); await settle();
+    assert.deepEqual(plainJson(effects), ["step-up", { action: "provider-install-approve:bafy-provider", options: { step_up_token: "fresh-proof" } }, "refresh"]);
+    effects.length = 0;
+    await buttons[1].listeners.get("click")[0](); await settle();
+    assert.equal(effects[0].action, "provider-install-deny:bafy-provider");
+    assert(!effects.includes("step-up"));
+    effects.length = 0;
+    context.requestPasskeyStepUp = async () => { throw new Error("Passkey verification cancelled."); };
+    await buttons[0].listeners.get("click")[0](); await settle();
+    assert.equal(effects.length, 0, "Cancelled proof saved an approval");
+    assert.equal(nodes.get("status-text").textContent, "Passkey verification cancelled.");
+    Object.assign(context, { requestPasskeyStepUp: saved.step, inboxAction: saved.action, loadInbox: saved.load });
+  }
+  context.setStatus("provider install store is full");
+  assert.equal(nodes.get("status-text").textContent, "This Home has reached its install approval limit.");
+  context.setStatus("provider install request is not pending");
+  assert.equal(nodes.get("status-text").textContent, "This install request has changed. Refresh Inbox and review the current request.");
   context.setStatus("unauthorized provider");
   assert.equal(nodes.get("status-text").textContent, "Inbox action could not be completed.");
 

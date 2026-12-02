@@ -290,7 +290,7 @@ pub(super) async fn home_cli_mint_waiting(
     }
 }
 
-fn home_admin_context(
+pub(super) fn home_admin_context(
     data_dir: &Path,
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
@@ -519,7 +519,7 @@ fn claim_request(
         &gateway_home_token::HomeLaunchContext::projection("home-launch", HOME_CLI_SHELL_ID),
         &context,
         issued_at,
-        Some(issued_at.saturating_add(EXPORT_TTL_SECS)),
+        gateway_home_token::LaunchExpiry::Cap(issued_at.saturating_add(EXPORT_TTL_SECS)),
     )?;
     let request_id = mark_delivered(&record.request_id, nonce)?;
     ticket.disarm();

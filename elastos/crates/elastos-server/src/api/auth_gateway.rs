@@ -226,12 +226,12 @@ pub struct RecoveryKitImportResponse {
 }
 
 #[derive(Debug, Clone)]
-struct RecoveryKitMaterialImport {
-    principal_id: String,
-    localhost_root: String,
-    kit: RecoveryKitV1,
-    did_recovery_proof: Option<DidRecoveryProofV1>,
-    reassign_to_current_principal: bool,
+pub(crate) struct RecoveryKitMaterialImport {
+    pub(crate) principal_id: String,
+    pub(crate) localhost_root: String,
+    pub(crate) kit: RecoveryKitV1,
+    pub(crate) did_recovery_proof: Option<DidRecoveryProofV1>,
+    pub(crate) reassign_to_current_principal: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1091,6 +1091,37 @@ async fn passkey_list_inner(
     })
 }
 
+#[cfg(test)]
+static PASSKEY_REVOKE_FOLLOWUP: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The next last-passkey revoke stores the revocation, then fails the
+/// credential removal before any later audit row.
+#[cfg(test)]
+pub(in crate::api) fn fail_next_passkey_revoke_followup(data_dir: &std::path::Path) {
+    PASSKEY_REVOKE_FOLLOWUP
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(data_dir.to_path_buf());
+}
+
+#[cfg(test)]
+fn take_passkey_revoke_followup(data_dir: &std::path::Path) -> bool {
+    PASSKEY_REVOKE_FOLLOWUP
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(data_dir)
+}
+
+#[cfg(test)]
+#[test]
+fn the_revoke_followup_hook_can_be_armed() {
+    let dir = std::env::temp_dir();
+    fail_next_passkey_revoke_followup(&dir);
+    assert!(take_passkey_revoke_followup(&dir));
+}
+
 async fn passkey_revoke_inner(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1104,40 +1135,73 @@ async fn passkey_revoke_inner(
     // The identity lock serializes every credential-store change with the one
     // auth write that checks and revokes.
     let manager = state.identity_manager()?;
-    let mut manager = manager.lock().await;
+    let manager = manager.lock().await;
     let now = crate::auth::now_ts();
-    crate::auth::revoke_passkey_for_actor(
+    let actor_record =
+        crate::auth::load_principal_for_proof_binding(&state.data_dir, actor_proof_binding_id)?;
+    let gate = super::gateway::grant_answer_gate().lock().await;
+    let revoked = crate::auth::revoke_passkey_for_actor(
         &state.data_dir,
         context.principal_id(),
         actor_proof_binding_id,
         &proof_binding_id,
         now,
     )?;
-    // The credential follows the committed revocation; when an earlier
-    // attempt already removed it, there is nothing left to do.
-    if let Some(credential_id) = manager
+    drop(gate);
+    let credential_id = manager
         .credentials()
         .into_iter()
         .find(|credential| passkey_proof_binding_id(credential) == proof_binding_id)
-        .map(|credential| credential.credential_id)
-    {
-        manager.revoke_credential(&credential_id)?;
-    }
+        .map(|credential| credential.credential_id);
     drop(manager);
-    let actor = context.principal_id().to_string();
-    crate::auth::append_audit_event(
-        &state.data_dir,
-        audit_event(AuditEventInput {
-            event_type: "auth.passkey.revoked",
-            principal_id: Some(actor),
-            proof_binding_id: Some(proof_binding_id.clone()),
-            session_id: Some(context.session_id().to_string()),
-            result: "ok",
-            reason: "passkey credential revoked",
-            occurred_at: now,
-            ..AuditEventInput::default()
-        }),
-    )?;
+    // An owner whose standing cannot be read is treated as no longer admin.
+    let still_admin = crate::agents::owner_is_admin_now(&state.data_dir, &revoked.principal_id);
+    let stopped = if !matches!(still_admin, Ok(true)) {
+        super::gateway::stop_agents_after_admin_lost(
+            &state.data_dir,
+            &context,
+            &actor_record,
+            &revoked.principal_id,
+            "passkey revoked",
+        )
+        .await
+    } else {
+        Ok(())
+    };
+    // Credential removal and the audit row run even when the stop failed.
+    // The stop's error is the one the route reports.
+    let follow_up = async {
+        #[cfg(test)]
+        if take_passkey_revoke_followup(&state.data_dir) {
+            anyhow::bail!("injected passkey revoke follow-up failure");
+        }
+        // The credential follows the committed revocation; when an earlier
+        // attempt already removed it, there is nothing left to do.
+        let manager = state.identity_manager()?;
+        let mut manager = manager.lock().await;
+        if let Some(credential_id) = credential_id {
+            manager.revoke_credential(&credential_id)?;
+        }
+        drop(manager);
+        let actor = context.principal_id().to_string();
+        crate::auth::append_audit_event(
+            &state.data_dir,
+            audit_event(AuditEventInput {
+                event_type: "auth.passkey.revoked",
+                principal_id: Some(actor),
+                proof_binding_id: Some(proof_binding_id.clone()),
+                session_id: Some(context.session_id().to_string()),
+                result: "ok",
+                reason: "passkey credential revoked",
+                occurred_at: now,
+                ..AuditEventInput::default()
+            }),
+        )?;
+        Ok(())
+    }
+    .await;
+    stopped.and(follow_up)?;
+    still_admin?;
 
     let clear_current_cookie = context.proof_binding_id() == Some(proof_binding_id.as_str());
     Ok((
@@ -1218,12 +1282,19 @@ async fn passkey_demote_guest_inner(
     }
 
     let now = crate::auth::now_ts();
-    let demoted = crate::auth::demote_passkey_to_guest(&state.data_dir, &proof_binding_id, now)?;
-    crate::auth::append_audit_event(
+    // An Inbox approval reads the owner's role under this same gate.
+    // The route stops the agents itself, so the direct-demote hook stays quiet.
+    let gate = super::gateway::grant_answer_gate().lock().await;
+    let demoted = {
+        let _hold = crate::agents::OwnerDemotedHold::suppress();
+        crate::agents::demote_passkey_and_stop_owner(&state.data_dir, &proof_binding_id, now)?
+    };
+    drop(gate);
+    let audited = crate::auth::append_audit_event(
         &state.data_dir,
         audit_event(AuditEventInput {
             event_type: "auth.passkey.demoted",
-            principal_id: Some(actor.principal_id),
+            principal_id: Some(actor.principal_id.clone()),
             proof_binding_id: Some(demoted.proof_binding_id.clone()),
             session_id: Some(context.session_id().to_string()),
             result: "ok",
@@ -1231,7 +1302,17 @@ async fn passkey_demote_guest_inner(
             occurred_at: now,
             ..AuditEventInput::default()
         }),
-    )?;
+    );
+    let stopped = super::gateway::stop_agents_after_admin_lost(
+        &state.data_dir,
+        &context,
+        &actor,
+        &demoted.principal_id,
+        "owner demoted",
+    )
+    .await;
+    audited?;
+    stopped?;
 
     Ok(PasskeyDemoteResponse {
         status: "demoted".to_string(),
@@ -1304,6 +1385,7 @@ pub(in crate::api) fn principal_root_recovery_status_for_verified_principal(
         }
         status.objects_needing_attention = objects_needing_attention;
         status.objects_needing_attention_count = objects_needing_attention_count;
+        status.agents_built = crate::agents::build_allows();
         return Ok(status);
     };
     // Header-level only: contents are authenticated when each file is opened.
@@ -1338,6 +1420,7 @@ pub(in crate::api) fn principal_root_recovery_status_for_verified_principal(
         recovery_configured,
         recovery_download_available,
         protection_configured,
+        agents_built: crate::agents::build_allows(),
         required_actions,
         crypto: protection.crypto,
         objects_needing_attention,
@@ -1412,6 +1495,9 @@ pub(in crate::api) fn principal_root_recovery_readiness_for_verified_principal(
 pub fn verify_configured_principal_roots_ready(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<Vec<String>> {
+    if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
+        return Ok(Vec::new());
+    }
     let declarations = configured_principal_root_upgrade_declarations(data_dir)?;
     crate::auth::verify_declared_principal_roots_ready(data_dir, &declarations)
 }
@@ -1666,6 +1752,7 @@ static FULL_RECOVERY_SCAN_DELAY_HOOKS: std::sync::LazyLock<
 
 /// Test hook: the next export scan for `data_dir` takes longer than the
 /// approval's lifetime (the step-up validation clock moves 200 s on).
+#[cfg(unix)]
 #[cfg(test)]
 pub(in crate::api) fn delay_next_full_recovery_scan_for_test(data_dir: &std::path::Path) {
     FULL_RECOVERY_SCAN_DELAY_HOOKS
@@ -1701,6 +1788,18 @@ fn full_recovery_bundle_establish_kit(
         "label": input.label,
         "download_password": input.download_password,
     });
+    let _agent_writer = if crate::auth::load_principal_root_protection(
+        &state.data_dir,
+        &principal.principal_id,
+        &principal.localhost_root,
+    )?
+    .is_some_and(|protection| recovery_archive_from_protection(&protection).is_none())
+    {
+        let guard = crate::agents::hold_unarchived(&state.data_dir, &principal.principal_id)?;
+        Some(guard)
+    } else {
+        None
+    };
     // The approval is validated and consumed before the scan, so a scan of
     // any length cannot outlive it. A refusal after this point costs one
     // more passkey approval: nothing was written yet, and the used approval
@@ -1761,6 +1860,19 @@ fn full_recovery_bundle_establish_kit(
         );
     }
     Ok(kit)
+}
+
+const AGENTS_STAY_ON_THIS_HOME: &str = "Agents and their data stay on the Home where you created them; this bundle does not carry them.";
+
+fn full_recovery_bundle_instructions() -> Vec<&'static str> {
+    let mut instructions = vec![
+        "Keep this Full Recovery Bundle offline. Anyone with it can recover this ElastOS user root, included built-in Wallet accounts, and the signed People identity with its contacts.",
+        "Import it only through ElastOS System recovery on a runtime you control.",
+    ];
+    if crate::agents::build_allows() {
+        instructions.push(AGENTS_STAY_ON_THIS_HOME);
+    }
+    instructions
 }
 
 async fn full_recovery_bundle_export_inner(
@@ -1834,10 +1946,7 @@ async fn full_recovery_bundle_export_inner(
             "people_identity": people_identity_included
         },
         "created_at": now,
-        "instructions": [
-            "Keep this Full Recovery Bundle offline. Anyone with it can recover this ElastOS user root, included built-in Wallet accounts, and the signed People identity with its contacts.",
-            "Import it only through ElastOS System recovery on a runtime you control."
-        ]
+        "instructions": full_recovery_bundle_instructions()
     });
     if let Some(people_identity) = people_identity {
         bundle
@@ -3013,7 +3122,7 @@ fn b64_decode_field(value: &Value, field: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("full recovery bundle package invalid {field}"))
 }
 
-async fn recovery_kit_import_inner(
+pub(crate) async fn recovery_kit_import_inner(
     state: &GatewayState,
     headers: &HeaderMap,
     input: RecoveryKitMaterialImport,
@@ -3148,6 +3257,36 @@ async fn recovery_kit_import_inner(
         },
         None => None,
     };
+    // Every import that stores a protection takes the writer first. The
+    // stored protection is loaded inside that writer, and the writer is held
+    // until the store below returns. A same-owner import still stores, so it
+    // is not a no-op that can skip the writer. The DID provider wait above
+    // is finished, so the writer is not held across it.
+    let next_owner_id = if input.reassign_to_current_principal {
+        kit.principal_id.as_str()
+    } else {
+        principal.principal_id.as_str()
+    };
+    let _agent_writer = crate::agents::hold_agent_writer_for_root_change(
+        &state.data_dir,
+        &principal.principal_id,
+        next_owner_id,
+        || {
+            crate::auth::load_principal_root_protection(
+                &state.data_dir,
+                &principal.principal_id,
+                &principal.localhost_root,
+            )
+            .map(|stored| stored.is_some_and(|stored| stored.data_key_id != kit.data_key_id))
+        },
+    )?;
+    if !crate::auth::load_principal_for_proof_binding(&state.data_dir, &principal.proof_binding_id)
+        .is_ok_and(|record| record.principal_id == principal.principal_id)
+    {
+        return Err(
+            crate::agents::Refused(crate::agents::PASSKEY_NO_LONGER_NAMES.to_string()).into(),
+        );
+    }
     let protected_object_inventory =
         principal_root_protected_object_inventory(&state.data_dir, &kit.localhost_root);
     let _protection_activation =
@@ -3508,6 +3647,38 @@ async fn verify_did_recovery_import_proof(
     protector.verified_at = Some(now);
     protector.archive = None;
     Ok(protector)
+}
+
+pub(crate) fn agent_key_open(
+    data_dir: &std::path::Path,
+    owner_id: &str,
+    protection: &PrincipalRootProtectionV1,
+) -> Option<bool> {
+    let root = crate::auth::principal_stored_localhost_root(Some(data_dir), owner_id).ok()?;
+    let owner = crate::auth::load_principal_root_protection(data_dir, owner_id, &root).ok()??;
+    let archive = recovery_archive_from_protection(&owner)?;
+    let path =
+        elastos_common::localhost::rooted_localhost_fs_path(data_dir, "ElastOS/System/Auth")?
+            .join("recovery-archive.key");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() != 32 {
+        return None;
+    }
+    let kit = crate::auth::recovery_kit_from_archive(data_dir, archive).ok()?;
+    crate::auth::verify_recovery_kit_material(&kit).ok()?;
+    if kit.principal_id != owner.principal_id
+        || kit.localhost_root != owner.localhost_root
+        || kit.data_key_id != owner.data_key_id
+    {
+        return None;
+    }
+    crate::auth::recovery_kit_data_key(&kit).ok()?;
+    let (_, nonce, wrapped) = crate::agents::stored_wrap(data_dir, protection).ok()?;
+    let key = crate::auth::owner_root_wrap_key(data_dir, owner_id, &root, protection).ok()??;
+    let opened = crate::auth::decrypt_aes256_gcm_bytes(key.as_slice(), &nonce, &wrapped).ok();
+    Some(opened.is_some_and(|bytes| {
+        bytes.len() == 32 && crate::auth::principal_data_key_id(&bytes) == protection.data_key_id
+    }))
 }
 
 fn recovery_archive_from_protection(
@@ -4734,6 +4905,7 @@ fn required_string_array(data: &Value, field: &str) -> anyhow::Result<Vec<String
         .collect()
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn issue_passkey_session_grant(
     state: &GatewayState,
@@ -4856,7 +5028,7 @@ pub(in crate::api) fn auth_error_response(err: anyhow::Error) -> Response {
         )
             .into_response();
     }
-    if err.is::<RecoveryKitPreparationRefused>() {
+    if err.is::<RecoveryKitPreparationRefused>() || crate::agents::refusal_text(&err).is_some() {
         return (StatusCode::CONFLICT, err.to_string()).into_response();
     }
     let text = err.to_string();
@@ -4980,7 +5152,9 @@ fn random_hex(bytes_len: usize) -> String {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    #[cfg(unix)]
     use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
+    #[cfg(unix)]
     use std::sync::Arc;
 
     #[test]
@@ -5023,6 +5197,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn test_gateway_state(data_dir: &std::path::Path) -> GatewayState {
         GatewayState {
             provider_registry: None,
@@ -5273,6 +5448,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn did_recovery_test_gateway_state(
         data_dir: &std::path::Path,
         did_provider_valid: bool,
@@ -5300,11 +5476,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct MockDidRecoveryProvider {
         valid: bool,
     }
 
     #[async_trait::async_trait]
+    #[cfg(unix)]
     impl Provider for MockDidRecoveryProvider {
         async fn handle(
             &self,
@@ -5349,6 +5527,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn test_credential() -> StoredCredential {
         StoredCredential {
             credential_id: "credential-1".to_string(),
@@ -5358,6 +5537,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn test_credential_2() -> StoredCredential {
         StoredCredential {
             credential_id: "credential-2".to_string(),
@@ -5367,6 +5547,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn store_test_credential(data_dir: &std::path::Path, credential: StoredCredential) {
         let mut store = elastos_identity::IdentityStore::new(data_dir).unwrap();
         store.load().unwrap();
@@ -5374,6 +5555,7 @@ mod tests {
         store.save().unwrap();
     }
 
+    #[cfg(unix)]
     fn seed_test_passkey_principal(
         state: &GatewayState,
         credential: &StoredCredential,
@@ -5713,6 +5895,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn assert_guest_registration_rejects_missing_admin(direct: bool, after_begin: bool) {
         use super::super::handlers::identity::{self, IdentityState};
         use axum::{
@@ -5870,6 +6053,7 @@ mod tests {
         assert_guest_registration_rejects_missing_admin(true, true).await;
     }
 
+    #[cfg(unix)]
     fn copy_test_auth_root(source: &std::path::Path, destination: &std::path::Path) {
         let state = crate::auth::load_auth_state(source).unwrap();
         std::fs::create_dir_all(destination.join("identity")).unwrap();
@@ -5881,6 +6065,7 @@ mod tests {
         crate::auth::save_auth_state(destination, &state, None).unwrap();
     }
 
+    #[cfg(unix)]
     fn home_token_headers(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -5908,6 +6093,7 @@ mod tests {
         headers
     }
 
+    #[cfg(unix)]
     fn home_session_cookie_headers(token: &str) -> HeaderMap {
         let mut headers = home_token_headers(token);
         headers.remove("x-elastos-home-token");
@@ -5951,6 +6137,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn guided_owner_test_router(state: GatewayState) -> axum::Router {
         axum::Router::new()
             .route("/begin", axum::routing::post(passkey_register_begin))
@@ -5958,6 +6145,7 @@ mod tests {
             .with_state(state)
     }
 
+    #[cfg(unix)]
     async fn guided_owner_http(
         app: &axum::Router,
         path: &str,
@@ -7504,6 +7692,7 @@ mod tests {
         assert!(err.contains("home launch token"));
     }
 
+    #[cfg(unix)]
     fn root_protection_for(
         principal_id: &str,
         localhost_root: &str,
@@ -7536,6 +7725,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn recovery_kit_for(
         principal_id: &str,
         localhost_root: &str,
@@ -7561,10 +7751,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn did_recovery_subject() -> &'static str {
         "did:key:z6Mkh11111111111111111111111111111111111111111"
     }
 
+    #[cfg(unix)]
     fn did_recovery_proof_for(
         kit: &elastos_runtime::auth::RecoveryKitV1,
     ) -> elastos_runtime::auth::DidRecoveryProofV1 {
@@ -7582,6 +7774,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn did_root_protection_for(
         kit: &elastos_runtime::auth::RecoveryKitV1,
     ) -> elastos_runtime::auth::PrincipalRootProtectionV1 {
@@ -9080,8 +9273,10 @@ mod tests {
     // themselves. The Kit may only name a person id this Runtime mints; any
     // other id is refused before anything is read or written. Without that
     // rule the import renames the Guest's record to the named principal.
+    #[cfg(unix)]
     const SEC_KIT_REFUSAL: &str = "principal is not a person id this Runtime mints";
 
+    #[cfg(unix)]
     struct SecKitHome {
         temp: tempfile::TempDir,
         guest: PasskeyVerifyResponse,
@@ -9090,6 +9285,7 @@ mod tests {
     }
 
     /// An Admin, a signed-in Guest (the importer) and this Runtime's own DID.
+    #[cfg(unix)]
     fn sec_kit_home() -> SecKitHome {
         let temp = tempfile::tempdir().unwrap();
         let state = test_gateway_state(temp.path());
@@ -9127,6 +9323,7 @@ mod tests {
     }
 
     /// Every file under the data dir with its bytes.
+    #[cfg(unix)]
     fn sec_kit_snapshot(
         root: &std::path::Path,
     ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
@@ -9148,6 +9345,7 @@ mod tests {
 
     /// The production HTTP handler, called with the Guest's own session and a
     /// plain bundle that asks for reassignment.
+    #[cfg(unix)]
     async fn sec_kit_import_over_http(
         home: &SecKitHome,
         kit: &RecoveryKitV1,
@@ -9185,6 +9383,7 @@ mod tests {
     /// name on the HTTP route and on the Kit import it calls. No file under
     /// the data dir changes (auth state, key material, the named root), and
     /// nothing at the named root is scanned, opened or read.
+    #[cfg(unix)]
     async fn sec_kit_assert_refused(home: &SecKitHome, principal_id: &str, decoy: bool) {
         let data_dir = home.temp.path();
         let root = crate::auth::principal_localhost_root(principal_id);
@@ -9488,6 +9687,7 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(unix)]
     fn local_profile_fixture_root() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -9498,6 +9698,7 @@ mod tests {
         root
     }
 
+    #[cfg(unix)]
     fn local_profile_owner_grant(
         data_dir: &std::path::Path,
     ) -> (StoredCredential, AuthSessionGrantV1) {
@@ -9558,6 +9759,7 @@ mod tests {
         (identity.credentials()[0].clone(), grant)
     }
 
+    #[cfg(unix)]
     fn local_profile_sign_in(
         data_dir: &std::path::Path,
         credential: &StoredCredential,
@@ -11097,6 +11299,7 @@ mod tests {
         assert!(err.contains("revoked"));
     }
 
+    #[cfg(unix)]
     struct PasskeyAddAccount {
         principal_id: String,
         localhost_root: String,
@@ -11106,6 +11309,7 @@ mod tests {
 
     /// A signed-in account on `localhost` with a Home session and the System
     /// launch Home hosts for it, as the real Add passkey journey has.
+    #[cfg(unix)]
     fn passkey_add_account(
         data_dir: &std::path::Path,
         credential_id: &str,
@@ -11188,6 +11392,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn passkey_add_approval(data_dir: &std::path::Path, account: &PasskeyAddAccount) -> String {
         super::super::gateway::issue_passkey_step_up_token_for_test(
             data_dir,
@@ -11199,6 +11404,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
     async fn begin_passkey_add_for(
         state: &GatewayState,
         account: &PasskeyAddAccount,
@@ -11216,6 +11422,7 @@ mod tests {
         .await
     }
 
+    #[cfg(unix)]
     async fn complete_passkey_add_for(
         state: &GatewayState,
         account: &PasskeyAddAccount,
@@ -11241,6 +11448,7 @@ mod tests {
         .await
     }
 
+    #[cfg(unix)]
     fn records_for(
         data_dir: &std::path::Path,
         principal_id: &str,
@@ -11341,7 +11549,7 @@ mod tests {
 
         // The role stays one per account: the owner's other passkey is not
         // "another admin" that lets the owner be demoted.
-        let err = crate::auth::demote_passkey_to_guest(
+        let err = crate::agents::demote_passkey_and_stop_owner(
             temp.path(),
             &added.proof_binding_id,
             crate::auth::now_ts(),
@@ -11355,7 +11563,7 @@ mod tests {
             crate::auth::now_ts(),
         )
         .unwrap();
-        crate::auth::demote_passkey_to_guest(
+        crate::agents::demote_passkey_and_stop_owner(
             temp.path(),
             &added.proof_binding_id,
             crate::auth::now_ts(),
@@ -11367,10 +11575,12 @@ mod tests {
     }
 
     /// Every credential in this Home's identity store.
+    #[cfg(unix)]
     async fn stored_credentials(state: &GatewayState) -> Vec<StoredCredential> {
         state.identity_manager().unwrap().lock().await.credentials()
     }
 
+    #[cfg(unix)]
     fn sign_in_with(
         data_dir: &std::path::Path,
         credential: &StoredCredential,
@@ -11448,8 +11658,12 @@ mod tests {
         let owner_binding = records_for(temp.path(), &owner.principal_id)[0]
             .proof_binding_id
             .clone();
-        crate::auth::demote_passkey_to_guest(temp.path(), &owner_binding, crate::auth::now_ts())
-            .unwrap();
+        crate::agents::demote_passkey_and_stop_owner(
+            temp.path(),
+            &owner_binding,
+            crate::auth::now_ts(),
+        )
+        .unwrap();
         let err = complete_passkey_add_for(&state, &owner, &begin, b"late-passkey")
             .await
             .err()
@@ -11566,6 +11780,33 @@ mod tests {
         assert_eq!(
             crate::auth::active_admin_passkey_principal_count(temp.path()).unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn recovery_bundle_instructions_name_agents_only_when_this_build_has_them() {
+        let lines = full_recovery_bundle_instructions();
+        let stay = AGENTS_STAY_ON_THIS_HOME;
+        if crate::agents::build_allows() {
+            assert_eq!(lines.last().copied(), Some(stay));
+        } else {
+            assert!(lines.iter().all(|line| *line != stay));
+        }
+        assert!(lines.len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn an_agent_refusal_answers_conflict() {
+        let response = auth_error_response(
+            crate::agents::Refused(crate::agents::agents_would_stop_opening(1)).into(),
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(body.to_vec()).unwrap(),
+            crate::agents::agents_would_stop_opening(1)
         );
     }
 }

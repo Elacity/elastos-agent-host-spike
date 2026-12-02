@@ -3,11 +3,13 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
+#[cfg(unix)]
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -30,8 +32,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::auth_state_files::{
+    ensure_regular_auth_parent, home_key, home_mutex, observe_optional_regular_file_identity,
+    open_regular_lock_file, regular_file_identity_from_metadata, sync_parent_directory,
+    write_secret_bytes_atomic, write_secret_json_atomic, HomeMutexes, RegularFileIdentity,
+};
 use crate::host_lock::FileLock;
 
+#[cfg(any(unix, test))]
+use crate::auth_state_files::set_secret_file_permissions;
+
+pub(crate) mod envelope_bound;
+mod object_adapter;
+pub(crate) use object_adapter::{
+    principal_root_object_content_bound, protect_legacy_plaintext_principal_root_object,
+};
+use object_adapter::{
+    read_principal_root_object_locked, read_protected_principal_root_object_file,
+    write_principal_root_object_locked_unchecked,
+};
 mod verified_launch_token_signer;
 pub(crate) use verified_launch_token_signer::{
     VerifiedLaunchTokenSigner, HOME_LAUNCH_TOKEN_DOMAIN,
@@ -81,6 +100,7 @@ pub(crate) mod principal_object_io {
         RAW_READS.lock().unwrap().push(path.to_path_buf());
     }
 
+    #[cfg(unix)]
     pub(crate) fn reads(data_dir: &Path) -> Vec<PathBuf> {
         let mut reads = OPS
             .lock()
@@ -99,6 +119,7 @@ pub(crate) mod principal_object_io {
         reads
     }
 
+    #[cfg(unix)]
     pub(crate) fn writes(data_dir: &Path) -> Vec<PathBuf> {
         OPS.lock()
             .unwrap()
@@ -126,7 +147,7 @@ const AUDIT_CHAIN_ACTIVATION_SCHEMA: &str = "elastos.audit.chain-activation/v2";
 const AUDIT_CHAIN_ACTIVATION_DOMAIN: &str = "elastos.audit.chain-activation.v2";
 const AUDIT_RETENTION_LIMIT: usize = 512;
 const RECOVERY_DESCRIPTOR_SCHEMA: &str = "elastos.principal.root-descriptor/v1";
-const PRINCIPAL_ROOT_OBJECT_SCHEMA: &str = "elastos.principal-root.object/v1";
+pub(crate) const PRINCIPAL_ROOT_OBJECT_SCHEMA: &str = "elastos.principal-root.object/v1";
 pub const PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED: &str =
     "protected principal-root object is not encrypted";
 pub const PROTECTED_PRINCIPAL_ROOT_OBJECT_DAMAGED: &str =
@@ -146,12 +167,13 @@ const PRINCIPAL_ROOT_MIGRATION_RECEIPT_FILE: &str = "receipt.json";
 const PRINCIPAL_ROOT_UPGRADE_RECEIPT_FILE: &str = "upgrade-receipt.json";
 const PRINCIPAL_ROOT_MIGRATION_CLEANUP_SCHEMA: &str = "elastos.principal-root.migration-cleanup/v1";
 const PRINCIPAL_ROOT_MIGRATION_CLEANUP_DIR: &str = "principal-root-migration-cleanup";
+#[cfg(unix)]
 const PRINCIPAL_ROOT_LIFECYCLE_LOCK_FILE: &str = "principal-root-lifecycle.lock";
 const MAX_MIGRATION_CLEANUP_RECORDS: usize = 128;
 const MAX_PRINCIPAL_ROOT_INVENTORY_DECLARATIONS: usize = 128;
 pub(crate) const MAX_PRINCIPAL_ROOT_INVENTORY_DEPTH: usize = 16;
 const MAX_MIGRATION_OBJECTS: usize = 64;
-const MAX_MIGRATION_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_MIGRATION_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MIGRATION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes a scan reads beyond each file's 64 KiB head to classify files that
 /// carry no label, in total. The plaintext limit plus one file, so selected
@@ -160,11 +182,8 @@ const MAX_MIGRATION_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PRINCIPAL_ROOT_SCAN_PROBE_BYTES: u64 =
     MAX_MIGRATION_TOTAL_BYTES + MAX_MIGRATION_OBJECT_BYTES;
 
-static AUTH_STATE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static AUDIT_CHAIN_ACTIVATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
-    OnceLock::new();
-static PRINCIPAL_ROOT_OBJECT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
-    OnceLock::new();
+static AUDIT_CHAIN_ACTIVATION_LOCKS: HomeMutexes = OnceLock::new();
+static PRINCIPAL_ROOT_OBJECT_LOCKS: HomeMutexes = OnceLock::new();
 static VERIFIED_AUTH_STATE_CACHE: OnceLock<Mutex<HashMap<PathBuf, VerifiedAuthStateCacheEntry>>> =
     OnceLock::new();
 
@@ -197,6 +216,7 @@ fn record_principal_root_scan_probe(
     record(probes.entry(data_dir.to_path_buf()).or_default());
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn principal_root_scan_probes(data_dir: &Path) -> PrincipalRootScanProbes {
     PRINCIPAL_ROOT_SCAN_PROBES
@@ -213,6 +233,7 @@ pub(crate) fn principal_root_scan_probes(data_dir: &Path) -> PrincipalRootScanPr
 static PRINCIPAL_ROOT_OBJECT_OPENS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Vec<String>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn principal_root_object_opens(data_dir: &Path) -> Vec<String> {
     PRINCIPAL_ROOT_OBJECT_OPENS
@@ -225,14 +246,17 @@ pub(crate) fn principal_root_object_opens(data_dir: &Path) -> Vec<String> {
 
 /// Test hook: replace one selected object's bytes after preflight, just
 /// before migration prepare reads it.
+#[cfg(unix)]
 #[cfg(test)]
 type PrincipalRootPrepareSwap = (String, Vec<u8>);
 
+#[cfg(unix)]
 #[cfg(test)]
 static PRINCIPAL_ROOT_PREPARE_SWAP_HOOKS: std::sync::LazyLock<
     Mutex<HashMap<PathBuf, PrincipalRootPrepareSwap>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn inject_principal_root_prepare_swap(
     data_dir: &Path,
@@ -245,6 +269,7 @@ pub(crate) fn inject_principal_root_prepare_swap(
         .insert(data_dir.to_path_buf(), (object_uri.to_string(), bytes));
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn run_principal_root_prepare_swap_hook(
     data_dir: &Path,
@@ -280,17 +305,6 @@ struct VerifiedAuthStateCacheBoundaryHook {
     resume: std::sync::mpsc::Receiver<()>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RegularFileIdentity {
-    dev: u64,
-    ino: u64,
-    mtime_secs: i64,
-    mtime_nanos: i64,
-    ctime_secs: i64,
-    ctime_nanos: i64,
-    len: u64,
-}
-
 #[derive(Debug, Clone)]
 struct VerifiedAuthStateCacheEntry {
     auth_state_identity: Option<AuthStateFileIdentity>,
@@ -299,6 +313,7 @@ struct VerifiedAuthStateCacheEntry {
     state: AuthState,
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrincipalRootMigrationTestFault {
@@ -311,6 +326,7 @@ pub(crate) enum PrincipalRootMigrationTestFault {
     CrashAfterCommit(usize),
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 static PRINCIPAL_ROOT_MIGRATION_TEST_FAULTS: OnceLock<
     Mutex<HashMap<PathBuf, PrincipalRootMigrationTestFault>>,
@@ -331,6 +347,7 @@ static RECOVERY_REASSIGNMENT_TEST_FAULTS: OnceLock<
     Mutex<HashMap<PathBuf, RecoveryReassignmentTestFault>>,
 > = OnceLock::new();
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn inject_recovery_reassignment_test_fault(
     data_dir: &Path,
@@ -359,6 +376,7 @@ pub(crate) fn consume_recovery_reassignment_test_fault(
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn inject_principal_root_migration_test_fault(
     data_dir: &Path,
@@ -371,6 +389,7 @@ pub(crate) fn inject_principal_root_migration_test_fault(
         .insert(data_dir.to_path_buf(), fault);
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn consume_principal_root_migration_test_fault(
     data_dir: &Path,
@@ -390,6 +409,7 @@ fn consume_principal_root_migration_test_fault(
     Ok(())
 }
 
+#[cfg(unix)]
 fn maybe_inject_principal_root_migration_indexed_fault(
     data_dir: &Path,
     stage: PrincipalRootMigrationIndexedFaultStage,
@@ -421,29 +441,6 @@ fn maybe_inject_principal_root_migration_indexed_fault(
         let _ = (data_dir, stage, index);
     }
     Ok(())
-}
-
-fn auth_state_mutation_lock() -> &'static Mutex<()> {
-    AUTH_STATE_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
-}
-
-/// One mutex per Home. The mutex is leaked so a held guard can be `'static`.
-/// The process keeps one entry for each data directory it opens.
-fn home_mutex(
-    locks: &'static OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>>,
-    data_dir: &Path,
-) -> &'static Mutex<()> {
-    let key = auth_state_cache_key(data_dir);
-    let mut locks = locks
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(mutex) = locks.get(&key).copied() {
-        return mutex;
-    }
-    let mutex: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
-    locks.insert(key, mutex);
-    mutex
 }
 
 fn audit_chain_activation_mutex(data_dir: &Path) -> &'static Mutex<()> {
@@ -482,6 +479,7 @@ fn principal_root_object_mutation_lock(data_dir: &Path) -> &'static Mutex<()> {
     home_mutex(&PRINCIPAL_ROOT_OBJECT_LOCKS, data_dir)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn hold_principal_root_lock_for_test(
     data_dir: &Path,
@@ -529,7 +527,7 @@ fn verified_auth_state_cache() -> &'static Mutex<HashMap<PathBuf, VerifiedAuthSt
 }
 
 fn auth_state_cache_key(data_dir: &Path) -> PathBuf {
-    std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+    home_key(data_dir)
 }
 
 #[cfg(not(unix))]
@@ -539,51 +537,6 @@ fn unsupported_on_this_platform() -> anyhow::Error {
         "unsupported on this platform",
     )
     .into()
-}
-
-#[cfg(unix)]
-fn regular_file_identity_from_metadata(
-    metadata: &std::fs::Metadata,
-    label: &str,
-) -> anyhow::Result<RegularFileIdentity> {
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        anyhow::bail!("{label} must be a regular non-symlink file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(RegularFileIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            mtime_secs: metadata.mtime(),
-            mtime_nanos: metadata.mtime_nsec(),
-            ctime_secs: metadata.ctime(),
-            ctime_nanos: metadata.ctime_nsec(),
-            len: metadata.len(),
-        })
-    }
-}
-
-#[cfg(not(unix))]
-fn regular_file_identity_from_metadata(
-    _metadata: &std::fs::Metadata,
-    _label: &str,
-) -> anyhow::Result<RegularFileIdentity> {
-    Err(unsupported_on_this_platform())
-}
-
-fn observe_optional_regular_file_identity(
-    path: &Path,
-    label: &str,
-) -> anyhow::Result<Option<RegularFileIdentity>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to inspect {label} {path:?}"));
-        }
-    };
-    Ok(Some(regular_file_identity_from_metadata(&metadata, label)?))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,6 +623,7 @@ fn invalidate_verified_auth_state_cache(data_dir: &Path) {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn invalidate_verified_auth_state_cache_for_test(data_dir: &Path) {
     invalidate_verified_auth_state_cache(data_dir);
@@ -718,27 +672,9 @@ fn take_verified_auth_state_cache_hit(
 }
 
 #[cfg(test)]
-type AuthStateWriteHook = Box<dyn FnOnce(&Path) -> anyhow::Result<()> + Send>;
-#[cfg(test)]
-static AUTH_STATE_WRITE_HOOKS: OnceLock<Mutex<HashMap<PathBuf, AuthStateWriteHook>>> =
-    OnceLock::new();
-
-#[cfg(test)]
-fn run_auth_state_write_hook(path: &Path) -> anyhow::Result<()> {
-    let hook = AUTH_STATE_WRITE_HOOKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .remove(path);
-    if let Some(hook) = hook {
-        hook(path)?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
 static AUDIT_SIGNATURE_VERIFICATIONS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
 
+#[cfg(unix)]
 #[cfg(test)]
 fn audit_signature_count(data_dir: &Path) -> usize {
     *AUDIT_SIGNATURE_VERIFICATIONS
@@ -760,6 +696,7 @@ fn record_audit_signature(data_dir: &Path) {
 }
 
 /// Releases the cache lock before the caller asserts, so a failed assertion cannot poison it.
+#[cfg(unix)]
 #[cfg(test)]
 fn verified_auth_state_cache_contains(data_dir: &Path) -> bool {
     verified_auth_state_cache()
@@ -768,6 +705,7 @@ fn verified_auth_state_cache_contains(data_dir: &Path) -> bool {
         .contains_key(&auth_state_cache_key(data_dir))
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn verify_audit_chain_call_count(data_dir: &Path) -> usize {
     let key = auth_state_cache_key(data_dir);
@@ -790,6 +728,7 @@ fn record_verify_audit_chain_call(data_dir: &Path) {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn install_verified_auth_state_cache_fill_hook(
     data_dir: &Path,
@@ -831,6 +770,7 @@ fn run_verified_auth_state_cache_fill_hook(data_dir: &Path) -> anyhow::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn install_verified_auth_state_cache_hit_hook(
     data_dir: &Path,
@@ -874,15 +814,15 @@ fn run_verified_auth_state_cache_hit_hook(data_dir: &Path) -> anyhow::Result<()>
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PrincipalRootObjectEnvelopeV1 {
-    schema: String,
-    principal_id: String,
-    localhost_root: String,
-    data_key_id: String,
-    object_uri: String,
-    cipher: String,
-    nonce: String,
-    ciphertext: String,
+pub(crate) struct PrincipalRootObjectEnvelopeV1 {
+    pub(crate) schema: String,
+    pub(crate) principal_id: String,
+    pub(crate) localhost_root: String,
+    pub(crate) data_key_id: String,
+    pub(crate) object_uri: String,
+    pub(crate) cipher: String,
+    pub(crate) nonce: String,
+    pub(crate) ciphertext: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1047,6 +987,7 @@ struct PrincipalRootMigrationCleanupV1 {
     backup_inode: u64,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct PreparedPrincipalRootMigrationObject {
     journal: PrincipalRootMigrationJournalObjectV1,
@@ -1054,6 +995,7 @@ struct PreparedPrincipalRootMigrationObject {
     encrypted: Vec<u8>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
 enum PrincipalRootMigrationIndexedFaultStage {
     Backup,
@@ -2710,6 +2652,7 @@ thread_local! {
     static OWNER_ENROLLMENT_TEST_FAULT: std::cell::RefCell<Option<(PathBuf, OwnerEnrollmentTestFault)>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn fail_owner_enrollment_once_for_test(
     data_dir: &Path,
@@ -2775,6 +2718,7 @@ pub(crate) fn passkey_attestation_with_id_for_test(
     serde_json::from_value(serde_json::json!({"id": URL_SAFE_NO_PAD.encode(id), "rawId": URL_SAFE_NO_PAD.encode(id), "type": "public-key", "response": {"clientDataJson": URL_SAFE_NO_PAD.encode(serde_json::json!({"type": "webauthn.create", "challenge": challenge, "origin": origin, "crossOrigin": false}).to_string()), "attestationObject": URL_SAFE_NO_PAD.encode(attestation)}})).unwrap()
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod guest_registration_tests {
     use super::*;
@@ -3209,6 +3153,7 @@ mod guest_registration_tests {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod owner_recovery_tests {
     use super::*;
@@ -3625,6 +3570,7 @@ mod owner_recovery_tests {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod owner_enrollment_tests {
     use super::*;
@@ -4703,77 +4649,6 @@ fn audit_chain_activation_lock_path(data_dir: &Path) -> anyhow::Result<PathBuf> 
         .map(|path| path.with_file_name(format!("{AUDIT_CHAIN_REQUIRED_FILE}.lock")))
 }
 
-#[cfg(unix)]
-fn open_new_secret_file(path: &Path) -> anyhow::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    options
-        .open(path)
-        .with_context(|| format!("failed to create secret state file {path:?}"))
-}
-
-#[cfg(not(unix))]
-fn open_new_secret_file(_path: &Path) -> anyhow::Result<File> {
-    Err(unsupported_on_this_platform())
-}
-
-#[cfg(unix)]
-pub(crate) fn ensure_regular_auth_parent(data_dir: &Path, parent: &Path) -> anyhow::Result<()> {
-    let relative = parent
-        .strip_prefix(data_dir)
-        .map_err(|_| anyhow!("auth state path escaped its data root"))?;
-    let mut current = data_dir.to_path_buf();
-    for component in relative.components() {
-        current.push(component);
-        let metadata = match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                std::fs::create_dir(&current)
-                    .with_context(|| format!("failed to create auth state path {current:?}"))?;
-                std::fs::symlink_metadata(&current).with_context(|| {
-                    format!("failed to inspect created auth state path {current:?}")
-                })?
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to inspect auth state path {current:?}"));
-            }
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            anyhow::bail!("auth state path must use regular non-symlink directories");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn ensure_regular_auth_parent(_data_dir: &Path, _parent: &Path) -> anyhow::Result<()> {
-    Err(unsupported_on_this_platform())
-}
-
-#[cfg(unix)]
-pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> anyhow::Result<File> {
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let file = options
-        .open(path)
-        .with_context(|| format!("failed to open {label} lock {path:?}"))?;
-    if !file.metadata()?.is_file() {
-        anyhow::bail!("{label} lock must be a regular non-symlink file");
-    }
-    set_secret_file_permissions(path)?;
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn open_regular_lock_file(_path: &Path, _label: &str) -> anyhow::Result<File> {
-    Err(unsupported_on_this_platform())
-}
-
 fn open_auth_state_lock(data_dir: &Path) -> anyhow::Result<File> {
     let path = auth_state_lock_path(data_dir)?;
     if let Some(parent) = path.parent() {
@@ -4898,7 +4773,7 @@ fn mutate_auth_state<T>(
     data_dir: &Path,
     mutation: impl FnOnce(&mut AuthState) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let _guard = auth_state_mutation_lock()
+    let _guard = crate::auth_state_files::auth_state_mutation_lock(data_dir)
         .lock()
         .map_err(|_| anyhow!("auth state mutation lock poisoned"))?;
     let lock = lock_auth_state_file(open_auth_state_lock(data_dir)?)?;
@@ -4942,23 +4817,6 @@ pub fn load_or_create_recovery_archive_key(data_dir: &Path) -> anyhow::Result<[u
 
 #[cfg(not(unix))]
 pub fn load_or_create_recovery_archive_key(_data_dir: &Path) -> anyhow::Result<[u8; 32]> {
-    Err(unsupported_on_this_platform())
-}
-
-#[cfg(unix)]
-fn set_secret_file_permissions(path: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, permissions)
-            .with_context(|| format!("failed to restrict secret file permissions for {path:?}"))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_secret_file_permissions(_path: &Path) -> anyhow::Result<()> {
     Err(unsupported_on_this_platform())
 }
 
@@ -5033,6 +4891,7 @@ fn with_audit_chain_activation_lock<T>(
     Ok(value)
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn load_audit_chain_activation(data_dir: &Path) -> anyhow::Result<Option<AuditChainActivationV2>> {
     with_audit_chain_activation_lock(data_dir, || load_audit_chain_activation_unlocked(data_dir))
@@ -5102,61 +4961,6 @@ fn validate_checkpoint_progress(
         _ => {}
     }
     Ok(true)
-}
-
-#[cfg(unix)]
-fn sync_parent_directory(path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_parent_directory(_path: &Path) -> anyhow::Result<()> {
-    Err(unsupported_on_this_platform())
-}
-
-fn write_secret_json_atomic(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
-    write_secret_bytes_atomic(path, &serde_json::to_vec_pretty(value)?).map(|_| ())
-}
-
-fn write_secret_bytes_atomic(
-    path: &Path,
-    bytes: &[u8],
-) -> anyhow::Result<Option<RegularFileIdentity>> {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| anyhow!("secret state path has no file name"))?;
-    let temp = path.with_file_name(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        unique
-    ));
-    let result = (|| -> anyhow::Result<Option<RegularFileIdentity>> {
-        let mut file = open_new_secret_file(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)?;
-        set_secret_file_permissions(path)?;
-        sync_parent_directory(path)?;
-        #[cfg(test)]
-        run_auth_state_write_hook(path)?;
-        let held = regular_file_identity_from_metadata(&file.metadata()?, "secret state")?;
-        Ok(
-            (observe_optional_regular_file_identity(path, "secret state")? == Some(held))
-                .then_some(held),
-        )
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
 }
 
 pub fn load_auth_state(data_dir: &Path) -> anyhow::Result<AuthState> {
@@ -5931,6 +5735,7 @@ fn note_quarantined_agent(principal_id: &str, reason: &'static str) {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn plant_principal_kind(
     data_dir: &Path,
@@ -5955,6 +5760,7 @@ fn plant_principal_kind(
     invalidate_verified_auth_state_cache(data_dir);
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn edit_malformed_agent(agent: &mut PrincipalRecord, case: usize) -> &'static str {
     match case {
@@ -6015,6 +5821,7 @@ fn edit_malformed_agent(agent: &mut PrincipalRecord, case: usize) -> &'static st
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 const MALFORMED_AGENT_CASES: usize = 10;
 
@@ -7112,126 +6919,6 @@ pub(crate) fn read_protected_principal_root_object(
     .map(Some)
 }
 
-// Caller holds principal_root_object_mutation_lock, including conditional writes.
-fn read_principal_root_object_locked(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    path: &Path,
-) -> anyhow::Result<Vec<u8>> {
-    let Some(protection) = load_principal_root_protection(data_dir, principal_id, localhost_root)?
-    else {
-        let (mut file, _) = open_principal_root_object_file(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .with_context(|| format!("failed to read {path:?}"))?;
-        return Ok(bytes);
-    };
-    read_protected_principal_root_object_file(
-        data_dir,
-        principal_id,
-        localhost_root,
-        object_uri,
-        path,
-        &protection,
-    )
-}
-
-/// Opens a protected object under the root's protection. No byte of the file
-/// leaves here unless the whole envelope passes AES-GCM with its binding. A
-/// file that is not clearly plaintext is never reported as plaintext, so no
-/// caller re-wraps it; a non-canonical but authentic envelope still opens.
-fn read_protected_principal_root_object_file(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    path: &Path,
-    protection: &PrincipalRootProtectionV1,
-) -> anyhow::Result<Vec<u8>> {
-    #[cfg(test)]
-    PRINCIPAL_ROOT_OBJECT_OPENS
-        .lock()
-        .expect("principal-root object open lock")
-        .entry(data_dir.to_path_buf())
-        .or_default()
-        .push(object_uri.to_string());
-    let (mut file, len) = open_principal_root_object_file(path)?;
-    let expected = PrincipalRootObjectExpectation {
-        principal_id,
-        localhost_root,
-        object_uri,
-        data_key_id: Some(&protection.data_key_id),
-    };
-    let mut whole_read_budget = MAX_MIGRATION_OBJECT_BYTES;
-    let probe =
-        classify_principal_root_object_file(&mut file, len, &expected, &mut whole_read_budget)
-            .with_context(|| format!("failed to read {path:?}"))?;
-    let damage = match probe.class {
-        PrincipalRootObjectFileClass::Plaintext
-        | PrincipalRootObjectFileClass::UnconfirmedPlaintext => {
-            anyhow::bail!(
-                "{PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED}: {}",
-                printable_text(object_uri)
-            );
-        }
-        PrincipalRootObjectFileClass::Envelope => PrincipalRootObjectDamage::FailedCheck,
-        PrincipalRootObjectFileClass::Damaged(damage) => damage,
-    };
-    let damaged = |damage| {
-        principal_root_object_damaged_error(&PrincipalRootObjectNotice::new(
-            data_dir,
-            localhost_root,
-            object_uri,
-            damage,
-        ))
-    };
-    if principal_root_object_label_never_opens(&damage) {
-        return Err(damaged(damage));
-    }
-    let data_key = principal_root_data_key_from_protection(data_dir, protection)?;
-    let bytes = read_principal_root_object_rest(&mut file, probe.prefix)
-        .with_context(|| format!("failed to read {path:?}"))?;
-    decrypt_principal_root_object_envelope_bytes(&data_key, &expected, &bytes)
-        .map_err(|_| damaged(damage))
-}
-
-/// The most content a Library read of this object can return, judged from
-/// its head and tail only, never its body (#481). A canonical envelope bound
-/// here under the current key opens only by decrypting, which returns less
-/// than three quarters of its length: the base64 ciphertext's share. Anything
-/// else counts its whole length, since a plaintext file is read whole.
-pub(crate) fn principal_root_object_content_bound(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    path: &Path,
-    data_key_id: Option<&str>,
-) -> anyhow::Result<u64> {
-    validate_principal_root_object_binding_in_state(
-        data_dir,
-        principal_id,
-        localhost_root,
-        object_uri,
-    )?;
-    let (mut file, len) = open_principal_root_object_file(path)?;
-    let expected = PrincipalRootObjectExpectation {
-        principal_id,
-        localhost_root,
-        object_uri,
-        data_key_id,
-    };
-    let mut no_whole_reads = 0;
-    let probe = classify_principal_root_object_file(&mut file, len, &expected, &mut no_whole_reads)
-        .with_context(|| format!("failed to read {path:?}"))?;
-    Ok(match probe.class {
-        PrincipalRootObjectFileClass::Envelope => len / 4 * 3,
-        _ => len,
-    })
-}
-
 /// A file whose canonical label names another format, Home, place or key is
 /// refused without reading past the label (#450 L9). It can never open: the
 /// full parse (`deny_unknown_fields`, which also refuses a repeated field)
@@ -7239,7 +6926,7 @@ pub(crate) fn principal_root_object_content_bound(
 /// and `validate_principal_root_object_envelope` refuses that same mismatch
 /// before AES-GCM. An unreadable label is still read whole: an authentic
 /// envelope written in another layout opens.
-fn principal_root_object_label_never_opens(damage: &PrincipalRootObjectDamage) -> bool {
+pub(crate) fn principal_root_object_label_never_opens(damage: &PrincipalRootObjectDamage) -> bool {
     matches!(
         damage,
         PrincipalRootObjectDamage::UnsupportedFormat { .. }
@@ -7251,7 +6938,7 @@ fn principal_root_object_label_never_opens(damage: &PrincipalRootObjectDamage) -
 }
 
 /// Full parse, binding and AES-GCM over an envelope's whole bytes.
-fn decrypt_principal_root_object_envelope_bytes(
+pub(crate) fn decrypt_principal_root_object_envelope_bytes(
     data_key: &[u8; 32],
     expected: &PrincipalRootObjectExpectation<'_>,
     bytes: &[u8],
@@ -7284,7 +6971,7 @@ fn decrypt_principal_root_object_envelope_bytes(
 /// a FIFO swapped in after the walk from blocking the open while the caller
 /// holds its locks (#450 L8); it does not change reads of a regular file.
 #[cfg(unix)]
-fn open_principal_root_object_file(path: &Path) -> anyhow::Result<(File, u64)> {
+pub(crate) fn open_principal_root_object_file(path: &Path) -> anyhow::Result<(File, u64)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -7302,77 +6989,8 @@ fn open_principal_root_object_file(path: &Path) -> anyhow::Result<(File, u64)> {
 }
 
 #[cfg(not(unix))]
-fn open_principal_root_object_file(_path: &Path) -> anyhow::Result<(File, u64)> {
+pub(crate) fn open_principal_root_object_file(_path: &Path) -> anyhow::Result<(File, u64)> {
     Err(unsupported_on_this_platform())
-}
-
-/// Lazy protection of a legacy plaintext Library file. Only a file of at
-/// most 16 MiB whose whole bytes are plaintext is encrypted; damaged or
-/// envelope bytes are never wrapped.
-pub(crate) fn protect_legacy_plaintext_principal_root_object(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    path: &Path,
-) -> anyhow::Result<Vec<u8>> {
-    validate_principal_root_object_binding_in_state(
-        data_dir,
-        principal_id,
-        localhost_root,
-        object_uri,
-    )?;
-    let too_large = || {
-        anyhow!(
-            "{PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED}: {} is not encrypted and is larger \
-             than 16 MiB, so Home will not encrypt it in place. Move it out of {}, then upload \
-             it again in Library.",
-            principal_root_home_relative_path(localhost_root, object_uri),
-            principal_root_disk_folder(data_dir, object_uri),
-        )
-    };
-    let (file, len) = open_principal_root_object_file(path)?;
-    if len > MAX_MIGRATION_OBJECT_BYTES {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_MIGRATION_OBJECT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read legacy plaintext library object {path:?}"))?;
-    if bytes.len() as u64 > MAX_MIGRATION_OBJECT_BYTES {
-        return Err(too_large());
-    }
-    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?
-        .ok_or_else(|| anyhow!("principal-root protection is missing"))?;
-    let expected = PrincipalRootObjectExpectation {
-        principal_id,
-        localhost_root,
-        object_uri,
-        data_key_id: Some(&protection.data_key_id),
-    };
-    match classify_principal_root_object_bytes(&bytes, &expected) {
-        PrincipalRootObjectClass::Plaintext => {}
-        PrincipalRootObjectClass::Envelope => {
-            return Err(principal_root_object_changed_error(
-                localhost_root,
-                object_uri,
-            ));
-        }
-        PrincipalRootObjectClass::Damaged(damage) => {
-            return Err(principal_root_object_damaged_error(
-                &PrincipalRootObjectNotice::new(data_dir, localhost_root, object_uri, damage),
-            ));
-        }
-    }
-    write_principal_root_object(
-        data_dir,
-        principal_id,
-        localhost_root,
-        object_uri,
-        path,
-        &bytes,
-    )?;
-    Ok(bytes)
 }
 
 pub fn write_principal_root_object(
@@ -7776,102 +7394,6 @@ fn write_principal_root_object_locked(
     )
 }
 
-fn write_principal_root_object_locked_unchecked(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-    path: &Path,
-    plaintext: &[u8],
-    options: PrincipalRootObjectWriteOptions<'_>,
-) -> anyhow::Result<()> {
-    // Every writer that shares this function refuses a path that passes
-    // through a symlink. The protected writer keeps its own, stricter parent
-    // check below (and its own error); the others get this one.
-    if !options.require_protection {
-        ensure_no_symlink_components(data_dir, path)?;
-    }
-    if let Some(precondition) = options.precondition {
-        let exists = match std::fs::symlink_metadata(path) {
-            Ok(_) => true,
-            Err(err) if err.kind() == ErrorKind::NotFound => false,
-            Err(err) => return Err(err.into()),
-        };
-        let matches = match precondition {
-            PrincipalRootObjectPrecondition::Absent => !exists,
-            PrincipalRootObjectPrecondition::Revision(expected) => {
-                exists
-                    && principal_root_object_revision(
-                        principal_id,
-                        object_uri,
-                        &read_principal_root_object_locked(
-                            data_dir,
-                            principal_id,
-                            localhost_root,
-                            object_uri,
-                            path,
-                        )?,
-                    ) == expected
-            }
-        };
-        if !matches {
-            return Err(PrincipalRootObjectWriteConflict.into());
-        }
-    }
-    let protection = load_principal_root_protection(data_dir, principal_id, localhost_root)?;
-    if protection.is_none() {
-        if options.kept_elsewhere {
-            return Err(ProtectedRecordKeptElsewhere.into());
-        }
-        if options.require_protection {
-            anyhow::bail!(
-                "protected principal-root object requires active principal-root protection"
-            );
-        }
-    }
-    let bytes = if let Some(protection) = protection {
-        let data_key = principal_root_data_key_from_protection(data_dir, &protection)?;
-        let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let mut envelope = PrincipalRootObjectEnvelopeV1 {
-            schema: PRINCIPAL_ROOT_OBJECT_SCHEMA.to_string(),
-            principal_id: principal_id.to_string(),
-            localhost_root: localhost_root.to_string(),
-            data_key_id: protection.data_key_id,
-            object_uri: object_uri.to_string(),
-            cipher: DEFAULT_PRINCIPAL_ROOT_CIPHER.to_string(),
-            nonce: b64_url(&nonce),
-            ciphertext: String::new(),
-        };
-        envelope.ciphertext = encrypt_aes256_gcm_bytes_with_aad(
-            &data_key,
-            &nonce,
-            plaintext,
-            principal_root_object_aad(&envelope).as_bytes(),
-        )?;
-        serde_json::to_vec_pretty(&envelope)?
-    } else {
-        plaintext.to_vec()
-    };
-    if options.require_protection {
-        ensure_protected_principal_root_object_parent(data_dir, path)?;
-    }
-    if options.create_owner_only_parent {
-        if let Some(parent) = path.parent() {
-            create_owner_only_dir_all(data_dir, parent)?;
-        }
-    }
-    if options.create_only {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_owner_only_new_file(path, &bytes)?;
-        sync_parent_directory(path)?;
-        return Ok(());
-    }
-    atomic_write(path, &bytes)
-}
-
 pub(crate) fn recovery_archive_from_kit(
     data_dir: &Path,
     kit: &RecoveryKitV1,
@@ -8138,7 +7660,7 @@ pub fn revoke_passkey_binding(
     })
 }
 
-fn active_passkey(principal: &PrincipalRecord) -> bool {
+pub(crate) fn active_passkey(principal: &PrincipalRecord) -> bool {
     principal
         .proof_binding
         .passkey
@@ -8250,12 +7772,12 @@ pub fn promote_passkey_to_admin(
     })
 }
 
-pub fn demote_passkey_to_guest(
+pub(crate) fn demote_passkey_to_guest(
     data_dir: &Path,
     proof_binding_id: &str,
     updated_at: u64,
 ) -> anyhow::Result<PrincipalRecord> {
-    mutate_auth_state(data_dir, |state| {
+    let demoted = mutate_auth_state(data_dir, |state| {
         let index = active_passkey_role_target(state, proof_binding_id)?;
         let target = &state.principals[index];
         if target.role != RuntimePrincipalRole::Admin {
@@ -8279,7 +7801,8 @@ pub fn demote_passkey_to_guest(
             RuntimePrincipalRole::Guest,
             updated_at,
         ))
-    })
+    })?;
+    Ok(demoted)
 }
 
 pub fn ensure_recovered_root_reassignable(
@@ -9448,7 +8971,7 @@ pub fn now_ts() -> u64 {
         .as_secs()
 }
 
-fn principal_root_data_key_from_protection(
+pub(crate) fn principal_root_data_key_from_protection(
     data_dir: &Path,
     protection: &PrincipalRootProtectionV1,
 ) -> anyhow::Result<[u8; 32]> {
@@ -9560,7 +9083,7 @@ fn validate_principal_root_object_binding_for_kind(
     Ok(())
 }
 
-fn object_uri_is_under_root(localhost_root: &str, object_uri: &str) -> bool {
+pub(crate) fn object_uri_is_under_root(localhost_root: &str, object_uri: &str) -> bool {
     object_uri
         .strip_prefix(localhost_root)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -9628,7 +9151,7 @@ fn validate_principal_root_object_binding_in_state(
     validate_principal_root_object_binding_for_kind(principal_id, localhost_root, object_uri, kind)
 }
 
-fn validate_principal_root_object_path(
+pub(crate) fn validate_principal_root_object_path(
     data_dir: &Path,
     object_uri: &str,
     path: &Path,
@@ -10307,7 +9830,10 @@ pub(crate) fn principal_root_object_damaged_error(
     anyhow!("{PROTECTED_PRINCIPAL_ROOT_OBJECT_DAMAGED}: {notice}")
 }
 
-fn principal_root_object_changed_error(localhost_root: &str, object_uri: &str) -> anyhow::Error {
+pub(crate) fn principal_root_object_changed_error(
+    localhost_root: &str,
+    object_uri: &str,
+) -> anyhow::Error {
     anyhow!(
         "{} changed while Home was preparing to encrypt it. Nothing was changed; try again.",
         principal_root_home_relative_path(localhost_root, object_uri)
@@ -10324,7 +9850,7 @@ pub(crate) fn principal_root_home_relative_path(localhost_root: &str, object_uri
     )
 }
 
-fn principal_root_disk_folder(data_dir: &Path, object_uri: &str) -> String {
+pub(crate) fn principal_root_disk_folder(data_dir: &Path, object_uri: &str) -> String {
     printable_path(
         rooted_localhost_fs_path(data_dir, object_uri)
             .as_deref()
@@ -10731,7 +10257,10 @@ fn read_principal_root_object_tail(file: &mut File, len: u64) -> std::io::Result
 }
 
 /// Reads the rest of the file after an already-read prefix.
-fn read_principal_root_object_rest(file: &mut File, prefix: Vec<u8>) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_principal_root_object_rest(
+    file: &mut File,
+    prefix: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
     use std::io::{Seek, SeekFrom};
     let mut bytes = prefix;
     file.seek(SeekFrom::Start(bytes.len() as u64))?;
@@ -10762,7 +10291,7 @@ fn validate_principal_root_object_envelope(
     Ok(())
 }
 
-fn principal_root_object_aad(envelope: &PrincipalRootObjectEnvelopeV1) -> String {
+pub(crate) fn principal_root_object_aad(envelope: &PrincipalRootObjectEnvelopeV1) -> String {
     format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         PRINCIPAL_ROOT_OBJECT_AAD_DOMAIN,
@@ -10797,7 +10326,7 @@ fn decrypt_root_descriptor(kit: &RecoveryKitV1, data_key: &[u8]) -> anyhow::Resu
     serde_json::from_slice(&plaintext).map_err(Into::into)
 }
 
-fn encrypt_aes256_gcm_bytes_with_aad(
+pub(crate) fn encrypt_aes256_gcm_bytes_with_aad(
     key: &[u8],
     nonce: &[u8],
     plaintext: &[u8],
@@ -11459,7 +10988,8 @@ fn validate_principal_root_migration_plan(
     Ok(())
 }
 
-fn encrypt_principal_root_object_bytes(
+#[cfg(unix)]
+pub(crate) fn encrypt_principal_root_object_bytes(
     principal_id: &str,
     localhost_root: &str,
     object_uri: &str,
@@ -11561,6 +11091,7 @@ fn decrypt_migration_backup(
     )
 }
 
+#[cfg(unix)]
 fn verify_plaintext_migration_target(
     data_dir: &Path,
     object: &PreparedPrincipalRootMigrationObject,
@@ -11581,6 +11112,7 @@ fn principal_root_migration_journal_path(data_dir: &Path) -> anyhow::Result<Path
     Ok(auth_state.with_file_name(PRINCIPAL_ROOT_MIGRATION_JOURNAL_FILE))
 }
 
+#[cfg(unix)]
 fn write_principal_root_migration_journal(
     data_dir: &Path,
     journal: &PrincipalRootMigrationJournalV1,
@@ -12574,7 +12106,10 @@ fn open_migration_backup_directory(path: &Path) -> anyhow::Result<File> {
         anyhow::bail!("migration backup directory must be a real owner-only directory");
     }
     #[cfg(not(unix))]
-    anyhow::bail!("migration backup cleanup requires directory-relative filesystem support");
+    {
+        let _ = file;
+        anyhow::bail!("migration backup cleanup requires directory-relative filesystem support");
+    }
     #[allow(unreachable_code)]
     Ok(file)
 }
@@ -12587,7 +12122,10 @@ fn migration_file_identity(file: &File) -> anyhow::Result<(u64, u64)> {
         Ok((metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
-    anyhow::bail!("migration backup identity requires directory-relative filesystem support")
+    {
+        let _ = file;
+        anyhow::bail!("migration backup identity requires directory-relative filesystem support")
+    }
 }
 
 fn read_migration_cleanup_file(
@@ -12939,7 +12477,7 @@ fn ensure_auth_owner_only_directory(_path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn write_owner_only_new_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_owner_only_new_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -12951,7 +12489,7 @@ fn write_owner_only_new_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_owner_only_new_file(_path: &Path, _bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_owner_only_new_file(_path: &Path, _bytes: &[u8]) -> anyhow::Result<()> {
     Err(unsupported_on_this_platform())
 }
 
@@ -13034,6 +12572,7 @@ pub(crate) fn store_test_principal_root_protection(
 
 /// Forgets every protection the sign-in file stores, as a Home whose owner
 /// lost the key. Agent-file protections stay where they are. Test-only.
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn clear_test_principal_root_protections(data_dir: &Path) {
     mutate_auth_state(data_dir, |state| {
@@ -13114,6 +12653,7 @@ pub(crate) mod valid_agent {
     /// Hand SHA-256 of `ID`, first 12 bytes, under `UsersAI`.
     pub const ROOT: &str = "localhost://UsersAI/ba287e12925d9408db0f24e3";
     /// The same digest under `Users`. This is the id rule for `ID`.
+    #[cfg(unix)]
     pub const USERS_ROOT: &str = "localhost://Users/ba287e12925d9408db0f24e3";
     pub const OWNER_ID: &str = "person:local:owner";
 
@@ -13163,6 +12703,7 @@ fn insert_principal_into_auth_file(data_dir: &Path, record: &PrincipalRecord) {
     write_auth_state_value(data_dir, &value);
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn admit_passkey_principal_as_agent(
     data_dir: &Path,
@@ -13199,6 +12740,7 @@ fn admit_passkey_principal_as_agent(
     write_auth_state_value(data_dir, &value);
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn test_person_record(principal_id: &str) -> PrincipalRecord {
     PrincipalRecord {
@@ -13220,12 +12762,14 @@ fn test_person_record(principal_id: &str) -> PrincipalRecord {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn insert_test_agent(data_dir: &Path) {
     store_test_human_principal(data_dir, "person:local:owner");
     insert_principal_into_auth_file(data_dir, &test_agent_record(TEST_AGENT_ID));
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn auth_state_file_bytes(data_dir: &Path) -> Vec<u8> {
     std::fs::read(auth_state_path(data_dir).unwrap()).unwrap()
@@ -13239,6 +12783,7 @@ pub(crate) mod r4_fixture {
     pub const AGENT_ID: &str = super::valid_agent::ID;
     pub const AGENT_ROOT: &str = super::valid_agent::ROOT;
     /// Id-rule root of `AGENT_ID`. A decoy placed here shows the stored root was used.
+    #[cfg(unix)]
     pub const USERS_ROOT: &str = super::valid_agent::USERS_ROOT;
 
     pub fn principal_id(kind: PrincipalKind) -> &'static str {
@@ -13260,6 +12805,7 @@ pub(crate) mod r4_fixture {
         }
     }
 
+    #[cfg(unix)]
     pub fn remove(data_dir: &Path, principal_id: &str) {
         let path = super::auth_state_path(data_dir).unwrap();
         let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -13268,10 +12814,11 @@ pub(crate) mod r4_fixture {
             .unwrap()
             .retain(|item| item["principal_id"] != principal_id);
         std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-        super::set_secret_file_permissions(&path).unwrap();
+        crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
         super::invalidate_verified_auth_state_cache(data_dir);
     }
 
+    #[cfg(unix)]
     pub fn set_kind(data_dir: &Path, principal_id: &str, kind: PrincipalKind, root: &str) {
         // Rewrites kind and root on a record that is already stored. Kind Agent
         // here has no admission binding, so load quarantines it. A stored-root
@@ -13426,10 +12973,12 @@ pub(crate) fn store_test_principal_root_protection_for(
     protection
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "auth/object_class_tests.rs"]
 mod object_class_tests;
 
+#[cfg(unix)]
 #[cfg(test)]
 #[path = "auth/scan_tests.rs"]
 mod scan_tests;
@@ -13437,6 +12986,12 @@ mod scan_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use crate::auth_state_files::AUTH_STATE_WRITE_HOOKS;
+
+    #[cfg(unix)]
+    use crate::auth_state_files::ensure_regular_auth_parent;
 
     #[cfg(unix)]
     #[test]
@@ -14050,6 +13605,7 @@ pub(crate) mod tests {
         assert!(!error.to_string().is_empty());
     }
 
+    #[cfg(unix)]
     fn test_audit_event(index: u64) -> RuntimeAuditEventV1 {
         RuntimeAuditEventV1 {
             schema: RuntimeAuditEventV1::SCHEMA.to_string(),
@@ -14068,6 +13624,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn refresh_audit(grant: &AuthSessionGrantV1, index: u64) -> RuntimeAuditEventV1 {
         RuntimeAuditEventV1 {
             event_type: "auth.session.refreshed".into(),
@@ -14080,6 +13637,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn refresh_fixture(data_dir: &Path, events: u64) -> AuthSessionGrantV1 {
         let now = now_ts();
         let principal =
@@ -14125,6 +13683,7 @@ pub(crate) mod tests {
         grant
     }
 
+    #[cfg(unix)]
     fn refresh_persisted_bytes(data_dir: &Path) -> (Vec<u8>, Vec<u8>) {
         (
             std::fs::read(auth_state_path(data_dir).unwrap()).unwrap(),
@@ -14132,6 +13691,7 @@ pub(crate) mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn assert_own_write_cache_matches_disk(data: &Path) {
         assert!(
             verified_auth_state_cache_contains(data),
@@ -14638,10 +14198,12 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn passkey_binding(sign_count: u32, created_at: u64, last_used_at: u64) -> ProofBinding {
         passkey_binding_with_credential("credential-1", sign_count, created_at, last_used_at)
     }
 
+    #[cfg(unix)]
     fn passkey_binding_with_credential(
         credential_id: &str,
         sign_count: u32,
@@ -14661,6 +14223,7 @@ pub(crate) mod tests {
         })
     }
 
+    #[cfg(unix)]
     fn recovered_root_reassignment_fixture(
         data_dir: &Path,
     ) -> (
@@ -17138,6 +16701,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct OfflineMigrationFixture {
         data_dir: tempfile::TempDir,
         operator_dir: tempfile::TempDir,
@@ -17150,6 +16714,7 @@ pub(crate) mod tests {
         backup_dir: PathBuf,
     }
 
+    #[cfg(unix)]
     impl OfflineMigrationFixture {
         fn new(object_count: usize) -> Self {
             let data_dir = tempfile::tempdir().unwrap();
@@ -17300,6 +16865,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn fill_migration_cleanup_slots(data_dir: &Path, count: usize) -> Vec<PathBuf> {
         let directory = principal_root_migration_cleanup_dir(data_dir).unwrap();
         ensure_regular_auth_parent(data_dir, directory.parent().unwrap()).unwrap();
@@ -18978,6 +18544,7 @@ pub(crate) mod tests {
     /// owner, and package stay as they were, so the record is quarantined
     /// unless that id was already a valid agent. Stored-root fixtures call
     /// `valid_agent::plant`.
+    #[cfg(unix)]
     pub(crate) fn mint_agent_record(
         data_dir: &Path,
         principal_id: &str,
@@ -20322,6 +19889,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn install_older_device_key(data_dir: &Path) {
         let identity = data_dir.join("identity");
         std::fs::create_dir_all(&identity).unwrap();
@@ -20335,6 +19903,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn person_record_bytes(state: &AuthState) -> Vec<Vec<u8>> {
         state
             .principals
@@ -20410,6 +19979,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn passkey_credential() -> elastos_identity::StoredCredential {
         elastos_identity::StoredCredential {
             credential_id: "credential-1".to_string(),
@@ -20419,6 +19989,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn sign_in_passkey(data_dir: &std::path::Path) -> anyhow::Result<AuthSessionGrantV1> {
         let credential = passkey_credential();
         grant_passkey_session(
@@ -20435,6 +20006,7 @@ pub(crate) mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn seeded_passkey_agent(role: RuntimePrincipalRole) -> tempfile::TempDir {
         let data_dir = tempfile::tempdir().unwrap();
         let now = now_ts();
@@ -20454,6 +20026,7 @@ pub(crate) mod tests {
         data_dir
     }
 
+    #[cfg(unix)]
     fn assert_auth_change_refused(
         data_dir: &std::path::Path,
         before: &[u8],
@@ -20553,6 +20126,7 @@ pub(crate) mod tests {
         assert_eq!(auth_state_file_bytes(data_dir.path()), before);
     }
 
+    #[cfg(unix)]
     fn every_agent_permit() -> [Option<AgentAdmissionOperation>; 6] {
         [
             None,
@@ -20564,6 +20138,7 @@ pub(crate) mod tests {
         ]
     }
 
+    #[cfg(unix)]
     fn bare_protection(
         principal_id: &str,
         root: &str,
@@ -20581,6 +20156,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn human_person_id_and_root(state: &AuthState) -> (String, String) {
         let human = state
             .principals
@@ -20590,6 +20166,7 @@ pub(crate) mod tests {
         (human.principal_id.clone(), human.localhost_root.clone())
     }
 
+    #[cfg(unix)]
     fn owner_root_in_sign_in_file_protection(
         principal_id: &str,
         root: &str,
@@ -20611,6 +20188,7 @@ pub(crate) mod tests {
         protection
     }
 
+    #[cfg(unix)]
     fn bare_session(principal_id: &str, session_id: &str) -> StoredAuthSession {
         let now = now_ts();
         StoredAuthSession {
@@ -20628,6 +20206,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn agent_root_in(state: &AuthState) -> String {
         state
             .principals
@@ -20928,6 +20507,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn person_file_with_agent() -> tempfile::TempDir {
         let data_dir = tempfile::tempdir().unwrap();
         let now = now_ts();
@@ -20941,6 +20521,7 @@ pub(crate) mod tests {
         data_dir
     }
 
+    #[cfg(unix)]
     fn refuse_agent_field_edit(label: &str, reason: &str, edit: impl FnOnce(&mut PrincipalRecord)) {
         let data_dir = person_file_with_agent();
         let before = auth_state_file_bytes(data_dir.path());
@@ -21046,6 +20627,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn assert_invalid_agent_refused(reason: &str, edit: impl FnOnce(&mut PrincipalRecord)) {
         let data_dir = tempfile::tempdir().unwrap();
         store_test_human_principal(data_dir.path(), "person:local:owner");
@@ -21253,6 +20835,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn refuse_duplicate_agent_records(
         label: &str,
         reason: &str,
@@ -21443,6 +21026,7 @@ pub(crate) mod tests {
     }
 
     /// A signer proved by a real signature over a Home launch-token envelope.
+    #[cfg(unix)]
     fn verified_device_signer_for_tests(
         seed: [u8; 32],
     ) -> super::verified_launch_token_signer::VerifiedLaunchTokenSigner {
@@ -21464,6 +21048,7 @@ pub(crate) mod tests {
 
     /// Each of the three held-root write functions, on its own path under
     /// `root`, with the address and path it wrote or tried to write.
+    #[cfg(unix)]
     fn held_root_write_results(
         data_dir: &Path,
         root: &ResolvedPrincipalRoot,
@@ -21520,6 +21105,7 @@ pub(crate) mod tests {
 
     /// A data directory with the owner-only permissions a protected write
     /// requires of its own root.
+    #[cfg(unix)]
     fn owner_only_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -21698,9 +21284,9 @@ pub(crate) mod tests {
 #[cfg(all(test, not(unix)))]
 mod windows_unprotected_secret_refusal {
     use super::{
-        atomic_write, create_owner_only_dir, durable_atomic_replace, open_new_secret_file,
-        open_regular_lock_file, write_owner_only_new_file,
+        atomic_write, create_owner_only_dir, durable_atomic_replace, write_owner_only_new_file,
     };
+    use crate::auth_state_files::{open_new_secret_file, open_regular_lock_file};
     use std::io::ErrorKind;
 
     fn assert_unsupported(err: anyhow::Error) {

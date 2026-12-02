@@ -2458,8 +2458,11 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
     let open_id = first_accepted["open_id"].as_str().unwrap();
-    let mut completed = None;
-    for _ in 0..20 {
+    // The mock launch alone waits 250 ms; under load, completing the launch
+    // can outlast 20 polls. Match the sibling async test's deadlock guard and
+    // wait for the job's state instead of limiting its scheduling window.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let completed = loop {
         let status_response = app
             .clone()
             .oneshot(
@@ -2471,18 +2474,22 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
             )
             .await
             .unwrap();
+        assert_eq!(status_response.status(), StatusCode::OK);
         let status_body = axum::body::to_bytes(status_response.into_body(), usize::MAX)
             .await
             .unwrap();
         let status: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status["schema"], "elastos.browser.open-status/v1");
         if status["status"] == "completed" {
-            completed = Some(status);
-            break;
+            break status;
         }
-        assert_eq!(status["status"], "pending");
+        assert_eq!(status["status"], "pending", "{status}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coalesced Browser open did not complete in time; last status: {status}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let completed = completed.expect("coalesced Browser open should complete");
+    };
     let page_id = completed["result"]["engine_page"]["page_id"]
         .as_str()
         .unwrap();
@@ -3557,8 +3564,8 @@ async fn test_browser_async_open_reports_structured_post_dispatch_cleanup() {
     let accepted: serde_json::Value = serde_json::from_slice(&accepted).unwrap();
     let open_id = accepted["open_id"].as_str().unwrap();
 
-    let mut failed = None;
-    for _ in 0..20 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let failed = loop {
         let response = app
             .clone()
             .oneshot(
@@ -3575,12 +3582,14 @@ async fn test_browser_async_open_reports_structured_post_dispatch_cleanup() {
             .unwrap();
         let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
         if status["status"] == "failed" {
-            failed = Some(status);
-            break;
+            break status;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "async Browser open did not reach a terminal failure in time; last status: {status}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let failed = failed.expect("async Browser open should return a terminal failure");
+    };
     assert_eq!(
         failed["error"]["outcome"]["state"],
         "terminal_post_effect_cleanup"
@@ -8461,6 +8470,7 @@ async fn test_browser_open_runtime_stream_relays_to_exit_ipc_without_host_networ
         browser_engine_attached_test_state_with_relay(
             dir.path(),
             Some(relay_path.to_string_lossy().to_string()),
+            true,
         )
         .await,
     );
@@ -9231,6 +9241,7 @@ async fn test_browser_readiness_denial_precedes_profile_and_launch_effects() {
         let authority = passkey_authority(dir.path());
         let token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
         let state = net_exit_test_state(dir.path()).await;
+        crate::setup::install_signed_browser_vm_image_fixture(dir.path());
         let inventory = MockBrowserEngineProvider
             .send_raw(&json!({"op":"status","principal_id":"person:readiness"}))
             .await
@@ -9379,7 +9390,6 @@ async fn display_attach_test_app(
         gate: TokioMutex::new(gate),
         entered: tokio::sync::Notify::new(),
     });
-    seed_test_browser_capsules(dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -9400,6 +9410,7 @@ async fn display_attach_test_app(
         .await
         .unwrap();
     let mut state = test_state(dir);
+    crate::setup::install_signed_browser_vm_image_fixture(dir);
     state.provider_registry = Some(registry);
     state.browser_internet = granted_browser_internet(dir);
     (gateway_router(state), provider)
@@ -9884,10 +9895,12 @@ async fn test_browser_operator_admission_separate_session_quota_replay_and_hando
         State(crate::api::handlers::attach::AttachState {
             session_registry: sessions.clone(),
             secret: "private-test-attach".into(),
+            shells: crate::api::handlers::attach::AttachShells::default(),
         }),
         Json(crate::api::handlers::attach::AttachRequest {
             secret: "private-test-attach".into(),
             scope: "client".into(),
+            principal: String::new(),
         }),
     )
     .await
@@ -10904,18 +10917,31 @@ async fn browser_open_repairs_helpers_after_viewer_load(
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let source = serde_json::from_value(json!({"name":"fixture",
-        "publisher_dids":[elastos_identity::derive_did(&[217;32]).1],
-        "connect_ticket":"", "publisher_node_id":""}))
-    .unwrap();
-    let (_, server, serving) =
-        crate::setup::tests::carrier_cid_source(&data, &source, artifacts).await;
     let owner = passkey_authority_with_name(&data, Some("helper-repair"));
     // The viewer already holds its launch token. Open must repair independently
     // of the capsule's earlier Home launch preparation.
     let token = app_token_for_authority(&data, BROWSER_CAPSULE_ID, &owner);
     let authority = runtime_wallet_authority_for_app_token(&data, BROWSER_CAPSULE_ID, &token);
-    let state = browser_engine_attached_test_state(&data).await;
+    let state = browser_engine_attached_test_state_with_relay(&data, None, false).await;
+    if enabled {
+        // Admit helper repair through a signed release without installing an
+        // image: host refusal must follow repair before image preparation.
+        crate::installed_release::tests::sign_test_install(&data);
+    }
+    let source = if enabled {
+        crate::sources::load_trusted_sources(&data)
+            .unwrap()
+            .default_source()
+            .unwrap()
+            .clone()
+    } else {
+        serde_json::from_value(json!({"name":"fixture",
+            "publisher_dids":[elastos_identity::derive_did(&[217;32]).1],
+            "connect_ticket":"", "publisher_node_id":""}))
+        .unwrap()
+    };
+    let (_, server, serving) =
+        crate::setup::tests::carrier_cid_source(&data, &source, artifacts).await;
     for (_, relative, bytes) in helpers {
         if stale {
             std::fs::write(data.join(relative), vec![b'x'; bytes.len()]).unwrap();
@@ -11356,6 +11382,7 @@ async fn internet_stop_barrier(before: bool) {
     let inbox_revoke = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &authority);
     let mut state = internet_test_state(dir.path());
     seed_test_browser_capsules(dir.path());
+    crate::setup::install_signed_browser_vm_image_fixture(dir.path());
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))

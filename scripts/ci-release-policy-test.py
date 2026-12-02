@@ -34,15 +34,22 @@ CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
 SOURCE_HOME_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux"}
+# Jobs that share the nightly-managed Swatinem compile-cache namespace (the action's
+# own platform suffix keeps the ARM entry separate); macOS keeps a lockfile-hashed key.
+JOURNEY_CACHE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
+# Jobs that carry only the journey release profile (the per-arch musl release checks).
+MUSL_CHECK_JOBS = {"musl-check-linux", "musl-check-linux-arm64"}
 # Jobs whose guard skips a spark/* pull request. Quick checks are the rest.
 FULL_PROOF_JOBS = {
     "engine-llama-amd64", "engine-llama-arm64", "test-elastos", "test-capsules",
     "custody-harness-smoke", "release-upstream-paths", "release-upstream-assets",
     "installed-app-paths", "source-home-linux", "source-home-linux-arm64", "source-home-macos", "update-hop-linux",
+    "musl-check-linux", "musl-check-linux-arm64",
 }
 # Jobs that build and drive the whole installed app. A pull request that changes only
 # notes and lab files skips them: installed-app-paths decides, and answers run otherwise.
-INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
+INSTALLED_APP_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+                      "musl-check-linux", "musl-check-linux-arm64"}
 SPARK_SKIP = "!(github.event_name == 'pull_request' && startsWith(github.head_ref, 'spark/'))"
 # Jobs that run only after merge (pushes and the nightly schedule), never on a PR, batch or baseline run.
 POST_MERGE_JOBS = {"source-home-macos"}
@@ -53,8 +60,8 @@ POST_MERGE_GUARD = "${{ github.event_name == 'push' || github.event_name == 'sch
 REQUIRED_NEEDS = ("source-gate", "fork-gate", "pr-substance", "test-behaviour", "cargo-audit", "core-size", "engine-llama-amd64",
                   "engine-llama-arm64",
                   "lint", "lab-gates", "lab-standin", "lab-operator-effects-macos", "lab-wasm-capsule", "test-elastos", "test-capsules", "custody-harness-smoke", "release-upstream-paths",
-                  "release-upstream-assets", "installed-app-paths", "source-home-linux", "source-home-linux-arm64",
-                  "source-home-macos", "update-hop-linux")
+                  "release-upstream-assets", "installed-app-paths", "archive-viewer-paths", "archive-viewer-parser", "source-home-linux", "source-home-linux-arm64",
+                  "source-home-macos", "update-hop-linux", "musl-check-linux", "musl-check-linux-arm64")
 # Read the fixed job/step indentation used here; actionlint checks YAML syntax.
 def jobs(source):
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)",
@@ -120,6 +127,9 @@ def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
         "github.head_ref": head_ref,
         # installed-app-paths answers run on every event but a notes-only pull request.
         "needs.installed-app-paths.outputs.run": "true",
+        # archive-viewer-paths answers run on a merge queue, a manual run, and a
+        # pull request whose decision step did not say run=false.
+        "needs.archive-viewer-paths.outputs.run": "true",
     }
     context.update(extra)
     return context
@@ -223,6 +233,8 @@ CACHE_WRITERS = {("push", "refs/heads/spike/agent-host"), ("push", "refs/heads/d
 TRUSTED_WRITER = ("(github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || "
                   "github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && "
                   "github.ref == 'refs/heads/spike/agent-host')")
+# The journey compile caches narrow the writer condition to the nightly alone.
+NIGHTLY_WRITER = "github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host'"
 # Shapes no writer guard may admit: other pushes, queues, dispatches and every pull request.
 NON_WRITER_CASES = [
     ("push", "refs/heads/feature", "branch", "", True),
@@ -234,8 +246,12 @@ NON_WRITER_CASES = [
 ]
 # Linux journey jobs build the PR profile on the nightly too, so its caches match PR runs;
 # macOS, which no PR runs, keeps the shipped profile on every push and nightly.
-NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux"}
+NIGHTLY_PR_PROFILE_JOBS = {"source-home-linux", "source-home-linux-arm64", "update-hop-linux",
+                           "musl-check-linux", "musl-check-linux-arm64"}
 RUST_CACHE_KEY = "-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}"
+# The shared-key input both x64 journey Swatinem caches set, replacing the action's
+# automatic job-id key so they resolve one cache entry.
+JOURNEY_SHARED_KEY = "journey"
 # rustsec/rustsec release cargo-audit/v0.22.2, x86_64-unknown-linux-musl archive.
 AUDIT_ARCHIVE_SHA256 = "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428"
 # A restored non-Rust input and the step that checks it against its pinned hash.
@@ -540,7 +556,8 @@ def validate_cache_credential_scope(source, action):
 
 
 def save_sites(source):
-    """Every step that can write the Actions cache, with the guard that decides it."""
+    """Every step that can write the Actions cache, with the guard that decides it
+    and whether the step is a Swatinem journey compile cache."""
     workflow_jobs = jobs(source)
     sites = []
     for job in workflow_jobs:
@@ -549,7 +566,8 @@ def save_sites(source):
                 raise AssertionError(f"{job} uses actions/cache, which saves on every run")
             if "actions/cache/save@" in step or "Swatinem/rust-cache@" in step:
                 guard = field(step, "save-if" if "Swatinem/rust-cache@" in step else "if")
-                sites.append((job, guard.removeprefix("${{").removesuffix("}}").strip()))
+                sites.append((job, guard.removeprefix("${{").removesuffix("}}").strip(),
+                              "Swatinem/rust-cache@" in step))
     if not sites:
         raise AssertionError("missing cache writers")
     return sites
@@ -563,22 +581,43 @@ def adversarial_contexts(guard, context):
 
 
 def validate_cache_writers(source):
-    """Only CACHE_WRITERS runs write any shared cache, decided by github context alone."""
+    """Only CACHE_WRITERS runs write any shared cache, decided by github context alone.
+    The journey compile caches narrow this further: only their Swatinem sites save on
+    the nightly alone, a guard naming another job leaves an aliased site restore-only,
+    and every other save site keeps the trusted writer condition."""
     if re.search(r"type=gha|cache-to", source):
         raise AssertionError("BuildKit layers bypass pinned-hash checks; no remote layer cache")
-    for job, guard in save_sites(source):
+    nightly_guard = re.compile(r"^\((?P<guard>" + re.escape(NIGHTLY_WRITER) + r")\) && github\.job == '(?P<job>[\w-]+)'$")
+    for job, guard, rust_cache in save_sites(source):
         # A step can set env through GITHUB_ENV; only github context is fixed for the run.
         if re.search(r"\b(?:env|inputs|vars|needs|matrix)\.", guard):
             raise AssertionError(f"save guard in {job} reads context a step or input can change: {guard}")
-        # Step outputs may only narrow the writer condition, never widen it.
+        if (guard == NIGHTLY_WRITER or nightly_guard.fullmatch(guard)) \
+                and not (rust_cache and job in JOURNEY_CACHE_JOBS):
+            raise AssertionError(
+                f"nightly-only save guard outside the journey compile caches in {job}: {guard}")
         if guard != TRUSTED_WRITER and not (guard.startswith(f"({TRUSTED_WRITER}) && ")
-                                            and "||" not in guard[len(TRUSTED_WRITER) + 2:]):
-            raise AssertionError(f"save guard in {job} is not the trusted writer condition: {guard}")
+                                            and "||" not in guard[len(TRUSTED_WRITER) + 2:]) \
+                and guard != NIGHTLY_WRITER and not nightly_guard.fullmatch(guard):
+            raise AssertionError(f"save guard in {job} is not a trusted or nightly writer condition: {guard}")
         for event, ref, ref_type, override, _ in [*CASES, *NON_WRITER_CASES]:
             context = event_context(event, ref, ref_type, override)
+            context["github.job"] = job
             if (event, ref) not in CACHE_WRITERS:
                 if any(evaluate(guard, values) for values in adversarial_contexts(guard, context)):
                     raise AssertionError(f"{job} saves a cache on {event} {ref}")
+            elif guard == NIGHTLY_WRITER or nightly_guard.fullmatch(guard):
+                # Nightly-only guards skip the trusted push runs by design; the
+                # nightly must still save where the guard's own job allows it.
+                if (event, ref) != ("schedule", "refs/heads/spike/agent-host"):
+                    continue
+                match = nightly_guard.fullmatch(guard)
+                if match and match["job"] != job:
+                    # A guard naming another job leaves this aliased site restore-only.
+                    if evaluate(guard, {**context, **NO_CACHE_HIT}):
+                        raise AssertionError(f"{job} saves the journey cache on the nightly {ref}")
+                elif not evaluate(guard, {**context, **NO_CACHE_HIT}):
+                    raise AssertionError(f"{job} never saves on the nightly {ref}")
             elif not evaluate(guard, {**context, **NO_CACHE_HIT}):
                 raise AssertionError(f"{job} never saves on {event} {ref}")
 
@@ -588,7 +627,8 @@ def validate_pull_requests_restore_only(source):
     its own steps write to GITHUB_ENV or their outputs."""
     for head_ref in ("feature", "spark/lane", "batch/20261108"):
         context = event_context("pull_request", "refs/pull/7/merge", "branch", "", head_ref)
-        for job, guard in save_sites(source):
+        for job, guard, _ in save_sites(source):
+            context["github.job"] = job
             if any(evaluate(guard, values) for values in adversarial_contexts(guard, context)):
                 raise AssertionError(f"a pull_request run saves a cache: {job} ({head_ref})")
 
@@ -650,12 +690,26 @@ def validate_rust_cache_keys(source):
     if not caches:
         raise AssertionError("missing Rust caches")
     for job, step in caches:
-        # rust-cache's fallback restore key is prefix-key, job, OS and the rustc
-        # environment hash; its lockfile hash covers only the named workspace.
-        if not field(step, "prefix-key").endswith(RUST_CACHE_KEY):
+        if job in JOURNEY_CACHE_JOBS:
+            # The journey compile caches share one nightly-managed namespace; the
+            # action's own platform suffix keeps the ARM entry separate.
+            if field(step, "prefix-key") != "source-home-registry":
+                raise AssertionError(f"{job} Rust cache must share the journey namespace")
+            # The shared key replaces the action's automatic job-id key, so the x64
+            # journeys resolve one cache entry.
+            shared = re.search(r"(?m)^\s+shared-key: (\S+)$", step)
+            if not shared or shared[1] != JOURNEY_SHARED_KEY:
+                raise AssertionError(f"{job} Rust cache must pin the shared journey key")
+        # rust-cache's fallback restore key is prefix-key, the shared or job key, the
+        # runner OS and CPU architecture, and the rustc environment hash; its lockfile
+        # hash covers only the named workspace.
+        elif not field(step, "prefix-key").endswith(RUST_CACHE_KEY):
             raise AssertionError(f"{job} Rust cache prefix lacks every lockfile and the toolchain")
-        if re.search(r"(?m)^\s+(?:add-rust-environment-hash-key|add-job-id-key|key|shared-key):", step):
-            raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
+        allowed = {"shared-key": JOURNEY_SHARED_KEY} if job in JOURNEY_CACHE_JOBS else {}
+        for name in ("add-rust-environment-hash-key", "add-job-id-key", "key", "shared-key"):
+            match = re.search(rf"(?m)^\s+{re.escape(name)}:(?:\s+(\S+))?\s*$", step)
+            if match and allowed.get(name) != (match[1] or ""):
+                raise AssertionError(f"{job} Rust cache key must keep its compiler and job parts")
 
 
 def validate_restores_are_verified(source):
@@ -779,17 +833,28 @@ def validate_journey_builds(source, release_source):
         if key in release_source or key in source.split("\njobs:\n", 1)[0]:
             raise AssertionError("journey profiles belong only to CI journey jobs")
     for job, block in jobs(source).items():
-        if job not in SOURCE_HOME_CACHE_JOBS:
+        if job not in SOURCE_HOME_CACHE_JOBS | MUSL_CHECK_JOBS:
             if any(key in block for key in overrides):
                 raise AssertionError(f"journey profile override in {job}")
+            continue
+        job_steps = steps(job, jobs(source))
+        profile, = [step for step in job_steps if step.startswith("name: use CI journey release profile\n")]
+        for event, ref, ref_type, override, _ in CASES:
+            context = event_context(event, ref, ref_type, override)
+            expected = event in ("pull_request", "merge_group") or (event == "push" and ref == "refs/heads/develop") \
+                or (event == "schedule" and job in NIGHTLY_PR_PROFILE_JOBS)
+            if evaluate(field(profile, "if"), context) != expected:
+                raise AssertionError(f"journey profile changes shipped build: {job} {event} {ref}")
+        if job in MUSL_CHECK_JOBS:
+            # The musl check carries only the journey release profile; the build
+            # directory, cache and freshness rules stay source-home specific.
             continue
         # Runner paths are available in steps, not in job-level env expressions.
         environment = re.search(r"(?ms)^    env:\n(.*?)(?=^    \S|\Z)", block)
         if environment and re.search(r"CARGO_(?:TARGET_DIR|BUILD_BUILD_DIR):|runner\.temp", environment[1]):
             raise AssertionError(f"runner build paths belong in the first step: {job}")
-        job_steps = steps(job, jobs(source))
         step_source = "\n".join(job_steps)
-        directory_job = "source-home-linux" if job == "source-home-linux-arm64" else job
+        directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
         paths, = [step for step in job_steps if step.startswith("name: set job build directories\n")]
         if paths != job_steps[0] or re.search(r"(?m)^        if:", paths):
             raise AssertionError(f"build paths must be set by the first unconditional step: {job}")
@@ -797,16 +862,9 @@ def validate_journey_builds(source, release_source):
                            "CARGO_BUILD_BUILD_DIR": "$RUNNER_TEMP/" + directory_job + "-build"}.items():
             if f'echo "{key}={value}" >> "$GITHUB_ENV"' not in paths or step_source.count(key + "=") != 1:
                 raise AssertionError(f"one shared job build setting required: {job} {key}")
-        profile, = [step for step in job_steps if step.startswith("name: use CI journey release profile\n")]
         for key, value in overrides.items():
             if f'echo "{key}={value}" >> "$GITHUB_ENV"' not in profile or step_source.count(key) != 1:
                 raise AssertionError(f"missing journey profile setting: {job} {key}")
-        for event, ref, ref_type, override, _ in CASES:
-            context = event_context(event, ref, ref_type, override)
-            expected = event in ("pull_request", "merge_group") or (event == "push" and ref == "refs/heads/develop") \
-                or (event == "schedule" and job in NIGHTLY_PR_PROFILE_JOBS)
-            if evaluate(field(profile, "if"), context) != expected:
-                raise AssertionError(f"journey profile changes shipped build: {job} {event} {ref}")
         cache, = [step for step in job_steps if "Swatinem/rust-cache@" in step]
         # Only the action's content-addressed sccache objects join Cargo inputs.
         if field(cache, "cache-targets") != "false" or "source-home-registry" not in cache or \
@@ -852,11 +910,10 @@ def validate_release_builds_are_hermetic(source):
 class ReleasePolicyTests(unittest.TestCase):
     def test_musl_gate_covers_both_native_linux_release_sets(self):
         root = WORKFLOW.parents[2]
-        for job in ("source-home-linux", "source-home-linux-arm64"):
+        for job, target in (("musl-check-linux", "x86_64-unknown-linux-musl"),
+                            ("musl-check-linux-arm64", "aarch64-unknown-linux-musl")):
             gate, = [step for step in steps(job) if "name: check native musl release crates" in step]
-            self.assertIn("X64) target=x86_64-unknown-linux-musl", gate)
-            self.assertIn("ARM64) target=aarch64-unknown-linux-musl", gate)
-            self.assertIn('bash scripts/check-release-musl.sh "$target"', gate)
+            self.assertIn(f"bash scripts/check-release-musl.sh {target}", gate)
             self.assertIn("timeout-minutes: 30", gate)
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
@@ -1149,6 +1206,13 @@ class ReleasePolicyTests(unittest.TestCase):
         source_gate = JOBS["source-gate"]
         self.assertNotRegex(source_gate, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
         self.assertIn("run: ./scripts/test-source-gate.sh release", source_gate)
+        self.assertIn("run: ./scripts/test-source-gate.sh audit", source_gate)
+        self.assertIn("run: ./scripts/test-source-gate.sh trusted", source_gate)
+        self.assertIn("python3 -I scripts/audit-re-review.py", SOURCE_GATE)
+        self.assertIn("python3 -I scripts/trusted-code-test.py", SOURCE_GATE)
+        self.assertIn('output="$(python3 -I scripts/trusted-code.py)"', SOURCE_GATE)
+        self.assertNotIn("trusted-code.py >/dev/null", SOURCE_GATE)
+        self.assertIn("printf '%s\\n' \"$output\" >&2", SOURCE_GATE)
         self.assertNotIn("python3 scripts/install-bootstrap-test.py", SOURCE_GATE)
         self.assertEqual(SOURCE_GATE.count("python3 scripts/release-platform-input-test.py"), 1)
         nested = (WORKFLOW.parents[2] / "scripts/release-platform-input-test.py").read_text()
@@ -1483,7 +1547,7 @@ class ReleasePolicyTests(unittest.TestCase):
                     subprocess.run(["bash", "-e", "-c", exports], env=env, check=True)
                     env.update(dict(line.split("=", 1) for line in (root / "env").read_text().splitlines()))
                     target, build = Path(env["CARGO_TARGET_DIR"]), Path(env["CARGO_BUILD_BUILD_DIR"])
-                    directory_job = "source-home-linux" if job == "source-home-linux-arm64" else job
+                    directory_job = "source-home-linux" if job in ("source-home-linux-arm64", "update-hop-linux") else job
                     self.assertEqual(target, root / (directory_job + "-target"))
                     self.assertEqual(build, root / (directory_job + "-build"))
                     self.assertFalse(target.exists())
@@ -1604,6 +1668,13 @@ class ReleasePolicyTests(unittest.TestCase):
                                              capture_output=True, text=True)
                     self.assertEqual(refused.returncode, 19)
                     self.assertEqual(refused.stdout, "")
+
+    def test_lab_standin_runs_componentize_unit_tests_and_formatting(self):
+        step, = [step for step in steps("lab-standin")
+                 if step.startswith("name: componentize unit tests and formatting\n")]
+        self.assertIn("cargo test --locked --manifest-path elastos/tools/componentize/Cargo.toml\n", step)
+        self.assertIn("cargo fmt --manifest-path elastos/tools/componentize/Cargo.toml -- --check", step)
+        self.assertNotIn("working-directory:", step)
 
     def test_component_build_and_componentizer_share_the_job_target(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1751,6 +1822,13 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertFalse(glob_regex("elastos/crates/elastos-protected-content-*/**").match("elastos/crates/x/elastos-protected-content-a/b"))
 
     def test_only_pr_runs_share_a_cancellable_concurrency_group(self):
+        # A burst of pushes to spike/agent-host shares one group and does not
+        # cancel a run that has started, so the header must not say every merge.
+        self.assertNotIn("runs for every merge onto this branch", SOURCE)
+        self.assertIn(
+            "the macOS proof runs for that started merge and for the newest merge still queued on this branch",
+            SOURCE,
+        )
         concurrency = SOURCE.split("\nconcurrency:\n", 1)[1].split("\nenv:\n", 1)[0]
         group = field(concurrency, "group")
         for event, ref, _, _, _ in CASES:
@@ -1842,11 +1920,17 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertNotEqual(changed, SOURCE, name)
             with self.subTest(mutation=name), self.assertRaisesRegex(AssertionError, "a pull_request run"):
                 validate_pull_requests_restore_only(changed)
+        journey_guards = {
+            "source-home-linux": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
+            "source-home-linux-arm64": "${{ (" + NIGHTLY_WRITER + ") && github.job == 'source-home-linux' }}",
+            "update-hop-linux": "${{ " + NIGHTLY_WRITER + " }}",
+        }
         for job in JOBS:
             for step in steps(job):
                 if "Swatinem/rust-cache@" in step:
-                    self.assertEqual(field(step, "save-if"), "${{ " + TRUSTED_WRITER + " }}",
-                                     f"rust-cache in {job} must use the trusted writer guard")
+                    self.assertEqual(field(step, "save-if"),
+                                     journey_guards.get(job, "${{ " + TRUSTED_WRITER + " }}"),
+                                     f"rust-cache in {job} must use its pinned writer guard")
                 if "actions/cache@" in step:
                     self.fail(f"{job} uses actions/cache, which also saves from PR runs")
 
@@ -1986,6 +2070,12 @@ class ReleasePolicyTests(unittest.TestCase):
                 f"if: ({TRUSTED_WRITER}) || steps.kubo-cache.outputs.cache-hit != 'true'", 1),
             "BuildKit restores remote layers": SOURCE.replace(
                 "            --load \\\n", "            --cache-from type=gha \\\n            --load \\\n", 1),
+            "the Kubo save goes nightly-only": SOURCE.replace(
+                f"if: ({TRUSTED_WRITER}) && steps.kubo-cache.outputs.cache-hit != 'true'",
+                f"if: {NIGHTLY_WRITER}", 1),
+            "an engine apt save goes nightly-only": SOURCE.replace(
+                f"if: ({TRUSTED_WRITER}) && steps.apt-prerequisites.outputs.changed == 'true'",
+                f"if: {NIGHTLY_WRITER}", 1),
         }
         for name, changed in mutations.items():
             self.assertNotEqual(changed, SOURCE, name)
@@ -2024,6 +2114,10 @@ class ReleasePolicyTests(unittest.TestCase):
                                                            "hashFiles('elastos/Cargo.lock', 'rust-toolchain.toml')", 1),
             "the compiler leaves the key": SOURCE.replace(
                 "          cache-bin: false\n", "          cache-bin: false\n          add-rust-environment-hash-key: false\n", 1),
+            "a journey cache drops the shared key": SOURCE.replace("          shared-key: journey\n", "", 1),
+            "another job joins the shared key": SOURCE.replace(
+                "prefix-key: ${{ runner.os }}-elastos-bd" + RUST_CACHE_KEY,
+                "prefix-key: ${{ runner.os }}-elastos-bd" + RUST_CACHE_KEY + "\n          shared-key: journey", 1),
         }
         for name, changed in mutations.items():
             self.assertNotEqual(changed, SOURCE, name)
@@ -2076,12 +2170,16 @@ class ReleasePolicyTests(unittest.TestCase):
             "release-upstream-paths": ("release-upstream-paths", "ubuntu-24.04"),
             "release-upstream-assets": ("release-upstream-assets (${{ matrix.platform }})", "${{ matrix.os }}"),
             "installed-app-paths": ("installed-app-paths", "ubuntu-24.04"),
+            "archive-viewer-paths": ("archive-viewer-paths", "ubuntu-24.04"),
+            "archive-viewer-parser": ("archive-viewer-parser", "ubuntu-24.04"),
             "source-home-linux": ("source-home-linux (${{ matrix.os }})", "${{ matrix.os }}"),
             "source-home-linux-arm64": ("source-home-linux (${{ matrix.check_name || matrix.os }})", "${{ matrix.os }}"),
             "source-home-macos": ("source-home-macos", "macos-15"),
             "cancel-on-failure": ("cancel-on-failure", "ubuntu-24.04"),
             # Anders decides whether this becomes a required check (#320).
             "update-hop-linux": ("update-hop-linux", "ubuntu-24.04"),
+            "musl-check-linux": ("musl-check-linux", "ubuntu-24.04"),
+            "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
             # Anders decides whether this becomes a required check (#311 D2).
             "cargo-audit": ("cargo-audit", "ubuntu-24.04"),
             "lab-gates": ("lab-gates", "macos-15"),
@@ -2145,13 +2243,17 @@ class ReleasePolicyTests(unittest.TestCase):
             "lab-gates": "fork-gate", "lab-standin": "fork-gate", "lab-operator-effects-macos": "fork-gate", "lab-wasm-capsule": "fork-gate", "test-elastos": "fork-gate", "test-capsules": "fork-gate",
             "custody-harness-smoke": "fork-gate",
             "release-upstream-paths": None, "release-upstream-assets": "[release-upstream-paths, engine-llama-arm64]",
-            "installed-app-paths": None, "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
+            "installed-app-paths": None, "archive-viewer-paths": None,
+            "archive-viewer-parser": "[archive-viewer-paths, fork-gate]",
+            "source-home-linux": "[installed-app-paths, engine-llama-amd64]",
             "source-home-linux-arm64": "[installed-app-paths, engine-llama-arm64]",
-            "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]", "cancel-on-failure": None,
+            "source-home-macos": "source-gate", "update-hop-linux": "[installed-app-paths, fork-gate]",
+            "musl-check-linux": "[installed-app-paths, fork-gate]", "musl-check-linux-arm64": "[installed-app-paths, fork-gate]",
+            "cancel-on-failure": None,
             "required": "[source-gate, fork-gate, pr-substance, test-behaviour, cargo-audit, core-size, engine-llama-amd64, engine-llama-arm64, "
                         "lint, lab-gates, lab-standin, lab-operator-effects-macos, lab-wasm-capsule, test-elastos, test-capsules, custody-harness-smoke, release-upstream-paths, "
-                        "release-upstream-assets, installed-app-paths, source-home-linux, source-home-linux-arm64, source-home-macos, "
-                        "update-hop-linux]",
+                        "release-upstream-assets, installed-app-paths, archive-viewer-paths, archive-viewer-parser, source-home-linux, source-home-linux-arm64, source-home-macos, "
+                        "update-hop-linux, musl-check-linux, musl-check-linux-arm64]",
         }
         graph = {job: (re.search(r"(?m)^    needs: (.+)$", block) or [None, None])[1] for job, block in JOBS.items()}
         self.assertEqual(graph, expected)
@@ -2201,9 +2303,10 @@ class ReleasePolicyTests(unittest.TestCase):
             self.assertEqual(self.run_fork_gate([None, conclusion, "success"]), (1, 2),
                              f"a source-gate {conclusion} must stop a fork pull request's compile jobs")
 
-    def run_required(self, context, results, upstream="false", installed="true"):
+    def run_required(self, context, results, upstream="false", installed="true", archive=None):
         """Run the required job's check as Actions would for this context; return its exit status.
-        installed is the installed-app-paths output; None leaves the output out."""
+        installed is the installed-app-paths output; None leaves the output out.
+        archive is the archive-viewer-paths output; None leaves that output out."""
         step, = steps("required")
         env = {name: str(evaluate(field(step, name), context)).lower()
                for name in ("SPARK_PULL_REQUEST", "POST_MERGE", "PULL_REQUEST", "CUSTODY_EVENT")}
@@ -2211,6 +2314,8 @@ class ReleasePolicyTests(unittest.TestCase):
         needs["release-upstream-paths"]["outputs"]["run"] = upstream
         if installed is not None:
             needs["installed-app-paths"]["outputs"]["run"] = installed
+        if archive is not None:
+            needs["archive-viewer-paths"]["outputs"]["run"] = archive
         for job, result in results.items():
             needs[job]["result"] = result
         # The run block is its 10-space lines; the next job's leading comment follows it.
@@ -2251,6 +2356,7 @@ class ReleasePolicyTests(unittest.TestCase):
             ("upstream assets skipped though their inputs changed", pr, {**mac, **assets}, "true", 1),
             ("a cancelled job", pr, {**mac, **assets, "lint": "cancelled"}, "false", 1),
             ("custody skipped on a PR", pr, {**mac, **assets, "custody-harness-smoke": "skipped"}, "false", 1),
+            ("core-size failed", pr, {**mac, **assets, "core-size": "failure"}, "false", 1),
         ]
         for name, context, results, upstream, expected in cases:
             self.assertEqual(self.run_required(context, results, upstream), expected, name)
@@ -2281,6 +2387,82 @@ class ReleasePolicyTests(unittest.TestCase):
             cases.append((f"only {job} skipped on an ordinary PR", pr, {**base, job: "skipped"}, "true", 1))
         for name, context, results, answer, expected in cases:
             self.assertEqual(self.run_required(context, results, installed=answer), expected, name)
+
+    def test_archive_parser_skips_only_on_exact_run_false_for_a_pull_request_or_after_merge(self):
+        pr = event_context("pull_request", "refs/pull/9/merge")
+        push = event_context("push", "refs/heads/spike/agent-host")
+        merge = event_context("merge_group", "refs/heads/gh-readonly-queue/develop/pr-1")
+        manual = event_context("workflow_dispatch", "refs/heads/main")
+        mac, assets = {"source-home-macos": "skipped"}, {"release-upstream-assets": "skipped"}
+        skipped = {"archive-viewer-parser": "skipped"}
+        after = {**assets, "pr-substance": "skipped"}
+        # The exact answer run=false may skip on a pull request and after the merge.
+        self.assertEqual(self.run_required(pr, {**mac, **assets, **skipped}, archive="false"), 0)
+        self.assertEqual(self.run_required(push, {**after, **skipped}, archive="false"), 0)
+        # An empty answer and a missing answer do not allow the skip.
+        self.assertEqual(self.run_required(pr, {**mac, **assets, **skipped}, archive=""), 1)
+        self.assertEqual(self.run_required(pr, {**mac, **assets, **skipped}, archive=None), 1)
+        self.assertEqual(self.run_required(push, {**after, **skipped}, archive=""), 1)
+        self.assertEqual(self.run_required(push, {**after, **skipped}, archive=None), 1)
+        # A merge queue does not skip, including when the answer is run=false.
+        self.assertEqual(self.run_required(merge, {**after, **skipped}, archive="false"), 1)
+        self.assertEqual(self.run_required(merge, {**after, **skipped}, archive=""), 1)
+        self.assertEqual(self.run_required(merge, {**after, **skipped}, archive=None), 1)
+        # A manual run does not skip either. The word true still means the parser ran.
+        self.assertEqual(self.run_required(manual, {**after, **skipped}, archive="false"), 1)
+        self.assertEqual(self.run_required(pr, {**mac, **assets, **skipped}, archive="true"), 1)
+        self.assertEqual(self.run_required(pr, {**mac, **assets, **skipped}, archive="False"), 1)
+        self.assertEqual(self.run_required(pr, {**mac, **assets}, archive="true"), 0)
+        self.assertEqual(self.run_required(merge, {**after, **skipped}, archive="true"), 1)
+
+    def test_source_gate_shows_trusted_code_output_when_it_fails(self):
+        start = SOURCE_GATE.index("trusted() {\n")
+        end = SOURCE_GATE.index("\n}\n", start)
+        function = SOURCE_GATE[start:end] + "\n}\n"
+        script = "set -euo pipefail\n" + function + "\ntrusted\n"
+        stub = textwrap.dedent("""\
+            #!/bin/bash
+            printf '%s\\n' "$*" >> "$CALLS"
+            case "$*" in
+              *trusted-code-test.py*) exit 0 ;;
+              *trusted-code.py*)
+                if [ "$TRUSTED_MODE" = fail ]; then
+                  printf '%s\\n' "missing file: planted.rs"
+                  exit 1
+                fi
+                printf '%s\\n' "trusted-code report"
+                exit 0
+                ;;
+              *) exit 9 ;;
+            esac
+            """)
+
+        def run(mode):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                python = bindir / "python3"
+                python.write_text(stub)
+                python.chmod(0o755)
+                calls = root / "calls"
+                result = subprocess.run(
+                    ["bash", "-c", script], cwd=root, capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+                         "CALLS": str(calls), "TRUSTED_MODE": mode})
+                return result, calls.read_text()
+
+        failed, calls = run("fail")
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("missing file: planted.rs", failed.stderr)
+        self.assertNotIn("missing file: planted.rs", failed.stdout)
+        self.assertIn("-I scripts/trusted-code.py", calls)
+        self.assertIn("-I scripts/trusted-code-test.py", calls)
+        passed, calls = run("pass")
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertNotIn("trusted-code report", passed.stdout)
+        self.assertNotIn("trusted-code report", passed.stderr)
+        self.assertIn("-I scripts/trusted-code.py", calls)
 
     def test_installed_app_jobs_skip_only_on_a_notes_only_pull_request(self):
         paths_job = JOBS["installed-app-paths"]
@@ -2421,8 +2603,14 @@ class ReleasePolicyTests(unittest.TestCase):
         spec.loader.exec_module(rule)
         for job in sorted(INSTALLED_APP_JOBS):
             inputs = job_inputs(WORKFLOW, SOURCE, job)
-            self.assertIn("scripts/setup-source-home.sh", inputs, job)
-            self.assertIn("capsules/model-provider/Cargo.toml", inputs, job)
+            if job in MUSL_CHECK_JOBS:
+                # The musl check reads the release crates and packaging scripts,
+                # not the source-home installer.
+                self.assertIn("scripts/check-release-musl.sh", inputs, job)
+                self.assertNotIn("scripts/setup-source-home.sh", inputs, job)
+            else:
+                self.assertIn("scripts/setup-source-home.sh", inputs, job)
+                self.assertIn("capsules/model-provider/Cargo.toml", inputs, job)
             if job.startswith("source-home-"):
                 self.assertIn("lab/agent-conformance/Cargo.toml", inputs, job)
             self.assertNotIn("lab/agent-conformance/standin-runtime/provider_launcher.rs", inputs, job)
@@ -2436,15 +2624,18 @@ class ReleasePolicyTests(unittest.TestCase):
                               ('cat "${REPO_ROOT}/PRINCIPLES.md"', "PRINCIPLES.md")):
             changed = SOURCE.replace(call, f"          {planted}\n{call}")
             self.assertNotEqual(changed, SOURCE)
-            for job in sorted(INSTALLED_APP_JOBS):
+            for job in sorted(INSTALLED_APP_JOBS - MUSL_CHECK_JOBS):
                 found = {name for name in job_inputs(WORKFLOW, changed, job) if rule.is_notes_or_lab(name)}
                 self.assertIn(path, found, (job, planted))
         # Line by line: the jobs' steps and every script they reach name no notes path but in two
-        # messages, and build one test target, in the elastos workspace, which names no lab crate.
+        # messages, and build two test targets, in the elastos workspace, which name no lab crate.
         messages = {("scripts/check-versioning.sh", "docs/VERSIONING.md"), ("scripts/publish-release.sh", "docs/VERSIONING.md")}
         test_targets = {("scripts/pinned-model-consumer-proof.sh",
                          'env "${PROOF_ENV[@]}" "$CARGO_BIN" test --locked -p elastos-server --lib -- --ignored --nocapture '
-                         '--exact "$test_id"')}
+                         '--exact "$test_id"'),
+                        ("scripts/musl-helper-fence.sh",
+                         "cargo test --locked -p elastos-server --lib -- --exact --nocapture "
+                         "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
 
         def seen(source=SOURCE, texts=None):
             lines = installed_app_lines(source, texts)
@@ -2511,7 +2702,8 @@ class ReleasePolicyTests(unittest.TestCase):
         # cargo-audit, and core-size's budget verdict alone, report in their own red job without cancelling.
         verdict = "core size against elastos/CORE-BUDGET"
         tests = [("core-size tests", "success"), ("measure the core", "success"), (verdict, "failure")]
-        for job in (("cargo-audit", "completed", "failure"), ("core-size", "completed", "failure", tests)):
+        for job in (("cargo-audit", "completed", "failure"), ("core-size", "completed", "failure", tests),
+                    ("required", "completed", "failure")):
             red = [watch, gate, job, ("source-home-macos", "completed", "success")]
             self.assertEqual(self.run_cancel_watcher([red, red]), (0, [], 2), job)
         # Any other core-size failure cancels: its counter tests, a refusal while measuring, a timeout.
@@ -2521,10 +2713,11 @@ class ReleasePolicyTests(unittest.TestCase):
             settled = [watch, gate, job, ("source-home-macos", "completed", "success")]
             status, cancels, used = self.run_cancel_watcher([[watch, gate, job, macos], settled, settled])
             self.assertEqual((status, cancels, used), (0, ["repos/elastos/elastos-runtime/actions/runs/7/cancel"], 1))
-        # The budget mode is the job's: advisory warns and passes, so the verdict-only failure above is
-        # the enforce-mode case. Refusals and an unknown mode fail the measure step in both modes.
-        self.assertIn("    env:\n      # advisory until the M1 hardening pass; set to enforce then (Sash, 8 Nov)\n"
-                      "      CORE_BUDGET_MODE: advisory\n", JOBS["core-size"])
+        # The budget mode is the job's: enforce, so a failed verdict is the verdict-only failure above.
+        # Refusals and an unknown mode fail the measure step in both modes.
+        self.assertIn("    env:\n      # enforced since 25 Nov 2026 (Sash); it was advisory before\n"
+                      "      CORE_BUDGET_MODE: enforce\n", JOBS["core-size"])
+        self.assertNotRegex(JOBS["core-size"], r"(?m)^\s+(?:if|continue-on-error):")
         self.assertNotRegex("".join(steps("core-size")), r"CORE_BUDGET_MODE\s*[:=]")  # no step overrides it
         # The filter names the verdict step, which only runs --check; measuring, with --base, comes first.
         names = [step.splitlines()[0] for step in steps("core-size")]
@@ -3729,7 +3922,7 @@ class ModelRepairJourneyTests(unittest.TestCase):
                 102: {"role": "guard", "ppid": 101}, 101: {"role": "model_provider", "ppid": 100}}
         with mock.patch.dict(owner.engine_running.__globals__, {"process_rows": lambda: [],
                 "owned_processes": lambda *_: rows, "linux_process_identity": mock.Mock(side_effect=identities),
-                "pidfd_exited": lambda _: False}), \
+                "pidfd_exited": lambda _, timeout=0: False}), \
                 mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
                 mock.patch.object(os, "close") as closed:
             with self.assertRaisesRegex(RuntimeError, "changed during pidfd binding"):
@@ -3857,7 +4050,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                             if Path(path).name == "cmdline" else " ".join(map(str, rows)),
             "linux_process_identity": lambda pid, **_: dict(rows[pid]),
             "cgroup_membership": lambda pid, *_: "/outside" if pid in owner.outside else owner.binding["ControlGroup"],
-            "pidfd_exited": lambda _: False,
+            "pidfd_exited": lambda _, timeout=0: False,
         })
 
     def test_finite_readers_bound_control_data_and_preserve_unsafe_paths(self):
@@ -4034,7 +4227,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     else:
                         rows.pop(103)
                         if fault == "omitted_exited":
-                            self.globals["pidfd_exited"] = lambda fd: fd == owner.fds[103]
+                            self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == owner.fds[103]
                             self.assertNotIn(103, owner.observe_once())
                             self.assertIn(103, owner.fds)
                             continue
@@ -4094,13 +4287,55 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     rows[99] = owner.known[99]
                     owner.metric_fds = {name: index + 2000 for index, name in enumerate(values)}
                     self.journey["private_json"](owner.control / "runtime-stopped.json", {"reaped": True})
-                    self.globals["pidfd_exited"] = lambda descriptor: descriptor not in (1099, fd)
+                    self.globals["pidfd_exited"] = lambda descriptor, timeout=0: descriptor not in (1099, fd)
                     with mock.patch.object(os, "close"):
                         receipt = owner.finish()
                     self.assertEqual(receipt["status"], "failed")
                     self.assertEqual(receipt["failure_phase"], "native_cleanup")
                     self.assertIsNone(owner.census_gap)
                     owner.command.assert_called_once_with("systemctl", "stop", owner.unit)
+
+    def test_finite_census_waits_for_a_dying_child_before_calling_it_a_gap(self):
+        # CI 24 Nov: llama-server had left cgroup.procs while /proc still
+        # showed state R. Only an exit inside the bounded pidfd wait excuses
+        # it; a child whose pidfd stays quiet is still a census gap.
+        for exits in (True, False):
+            with self.subTest(exits=exits), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                rows = self.process_rows(owner)
+                for row in rows.values():
+                    row["uid"] = os.getuid()
+                proc = Path(temp) / "proc"
+                child = self.proc_process(proc, pid=103, ticks=803, state="R", parent=102)
+                (child / "cmdline").write_text("")
+                (child / "cgroup").write_text("0::" + owner.binding["ControlGroup"] + "\n")
+                read = self.journey["bounded_text"]
+                with self.observations(owner, rows), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
+                    owner.observe_once()
+                    fd = owner.fds[103]
+                    rows.pop(103)
+                    observe = self.globals["bounded_text"]
+                    self.globals["bounded_text"] = lambda path, limit: (
+                        read(child / Path(path).name, limit) if Path(path).parent == Path("/proc/103")
+                        else observe(path, limit))
+                    waits = []
+
+                    def exited(descriptor, timeout=0):
+                        if descriptor == fd and timeout:
+                            waits.append(timeout)
+                            return exits
+                        return False
+
+                    self.globals["pidfd_exited"] = exited
+                    if exits:
+                        self.assertNotIn(103, owner.observe_once())
+                        self.assertIsNone(owner.census_gap)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "live child left its unit census"):
+                            owner.observe_once()
+                        self.assertIsNotNone(owner.census_gap)
+                    self.assertEqual(waits, [250])
 
     def test_finite_census_accepts_same_birth_exec_and_never_rebinds_an_exited_pidfd(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -4114,7 +4349,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 rows[103] = engine
                 self.assertEqual(owner.engines(owner.observe_once()), [103])
                 self.assertEqual(opened.call_count, len(rows))
-                self.globals["pidfd_exited"] = lambda fd: fd == owner.fds[103]
+                self.globals["pidfd_exited"] = lambda fd, timeout=0: fd == owner.fds[103]
                 self.assertNotIn(103, owner.observe_once())
                 self.assertEqual(opened.call_count, len(rows))
 
@@ -4221,8 +4456,10 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True):
                     owner.observe_once()
                     rows.pop(103)
-                    polls = iter((False, True))
-                    def exited(fd):
+                    # The census check polls once, then waits once (250 ms) for an exit
+                    # before it records a gap; the gap diagnostics poll last.
+                    polls = iter((False, False, True))
+                    def exited(fd, timeout=0):
                         if fd != 1103:
                             return False
                         value = next(polls)
@@ -4312,7 +4549,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         if pid == 102 and len(reads) == 2 and fault in ("parent_gone", "parent_denied"):
                             raise (FileNotFoundError if fault == "parent_gone" else PermissionError)("private parent")
                         return "/outside" if pid == 900 else owner.binding["ControlGroup"]
-                    def exited(fd):
+                    def exited(fd, timeout=0):
                         if len(reads) != 2:
                             return False
                         if fd == 1102 and fault in ("parent_gone", "parent_denied"):
@@ -4370,7 +4607,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 self.journey["private_json"](root / "launch.json", payload)
                 observed = dict(identity, start_ticks=72) if fault == "owner" else identity
                 with mock.patch.dict(self.globals, {"linux_process_identity": lambda *_: observed,
-                                                    "pidfd_exited": lambda _: False}), \
+                                                    "pidfd_exited": lambda _, timeout=0: False}), \
                         mock.patch.object(os, "pidfd_open", return_value=77, create=True) as opened, \
                         mock.patch.object(os, "close") as closed, \
                         mock.patch.object(signal, "signal"), \
@@ -4452,7 +4689,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             owner.known = rows
             owner.fds = {pid: pid + 1000 for pid in rows}
             owner.observe_once = mock.Mock(return_value=rows)
-            with mock.patch.dict(self.globals, {"pidfd_exited": lambda _: False}), \
+            with mock.patch.dict(self.globals, {"pidfd_exited": lambda _, timeout=0: False}), \
                     mock.patch.object(signal, "pidfd_send_signal", create=True) as kill, \
                     mock.patch.object(os, "kill") as numeric_kill:
                 owner.action({"id": 1, "action": "engine_running"})
@@ -4467,7 +4704,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         self.assertRaisesRegex(RuntimeError, "group exit is unconfirmed"):
                     owner.action({"id": 3, "action": "engine_stopped"})
                 self.assertEqual(owner.last_action, 2)
-            with mock.patch.dict(self.globals, {"pidfd_exited": lambda _: True}):
+            with mock.patch.dict(self.globals, {"pidfd_exited": lambda _, timeout=0: True}):
                 owner.action({"id": 3, "action": "engine_stopped"})
             self.assertEqual([row["action"] for row in owner.actions], ["engine_running", "crash_engine", "engine_stopped"])
 
@@ -4500,7 +4737,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 owner.observe_once.side_effect = observe
                 owner.stop.wait.side_effect = wait
                 with mock.patch.dict(self.globals, {"time": clock,
-                        "pidfd_exited": lambda fd: fd != owner.fds[102] or len(samples) >= 2}):
+                        "pidfd_exited": lambda fd, timeout=0: fd != owner.fds[102] or len(samples) >= 2}):
                     owner.action({"id": 2, "action": action})
                 self.assertEqual(samples, [1, 2])
                 owner.stop.wait.assert_called_once_with(.1)
@@ -4529,7 +4766,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     removed = 103 if engine_exited_early else 102
                     return {pid: row for pid, row in rows.items() if pid != removed}
 
-                def exited(fd):
+                def exited(fd, timeout=0):
                     if len(samples) >= 2:
                         return True
                     return fd == owner.fds[103 if engine_exited_early else 102]
@@ -4557,7 +4794,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 now, clock = [0], mock.Mock()
                 clock.monotonic.side_effect = lambda: now[0]
                 owner.stop.wait.side_effect = lambda _: now.__setitem__(0, limit)
-                with mock.patch.dict(self.globals, {"time": clock, "pidfd_exited": lambda _: False}), \
+                with mock.patch.dict(self.globals, {"time": clock, "pidfd_exited": lambda _, timeout=0: False}), \
                         self.assertRaisesRegex(RuntimeError, "group exit is unconfirmed"):
                     owner.action({"id": 1, "action": action})
                 owner.stop.wait.assert_called_once_with(.1)
@@ -4578,7 +4815,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 if fault == "interrupted":
                     owner.stop.wait.side_effect = lambda _: setattr(owner.stop.is_set, "return_value", True)
                 expected = "child escaped" if fault == "census" else "stage interrupted"
-                with mock.patch.dict(self.globals, {"time": clock, "pidfd_exited": lambda _: False}), \
+                with mock.patch.dict(self.globals, {"time": clock, "pidfd_exited": lambda _, timeout=0: False}), \
                         self.assertRaisesRegex(RuntimeError, expected):
                     owner.action({"id": 1, "action": "engine_stopped"})
                 owner.stop.wait.assert_called_once_with(.1)
@@ -4715,7 +4952,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 if phase.startswith("stage"):
                     self.journey["private_json"](owner.control / "request.json", {"id": 1, "action": "engine_running"})
                 self.journey["private_json"](owner.control / "runtime-stopped.json", {"reaped": True})
-                with mock.patch.dict(self.globals, {"pidfd_exited": lambda fd: exited and fd == 1100}), \
+                with mock.patch.dict(self.globals, {"pidfd_exited": lambda fd, timeout=0: exited and fd == 1100}), \
                         mock.patch.object(os, "close"):
                     owner.observe()
                     expected = {"phase": phase, "type": "RuntimeError", "message": str(error), "runtime_exited": exited}
@@ -4733,14 +4970,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             owner, _ = self.finite_owner(Path(temp))
             owner.started, owner.fds = time.monotonic(), {100: 1100}
-            with mock.patch.dict(self.globals, {"pidfd_exited": lambda fd: False}), mock.patch.object(os, "close"):
+            with mock.patch.dict(self.globals, {"pidfd_exited": lambda fd, timeout=0: False}), mock.patch.object(os, "close"):
                 self.assertIsNone(owner.poll())
                 owner.error = "finite_resource_observation_failed"
                 self.assertIs(owner.poll(), self.journey["EXIT_STATUS_UNKNOWN"])
                 self.assertFalse(isinstance(owner.poll(), int))
                 owner.error = None
                 self.assertIsNone(owner.poll())
-            with mock.patch.dict(self.globals, {"pidfd_exited": lambda fd: fd == 1100}), mock.patch.object(os, "close"):
+            with mock.patch.dict(self.globals, {"pidfd_exited": lambda fd, timeout=0: fd == 1100}), mock.patch.object(os, "close"):
                 self.assertIs(owner.poll(), self.journey["EXIT_STATUS_UNKNOWN"])
                 self.assertFalse(isinstance(owner.poll(), int))
 
@@ -5017,7 +5254,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     return result
 
                 patches = {"private_json": control,
-                           "pidfd_exited": lambda fd: (fd != owner.fds[99] or released)
+                           "pidfd_exited": lambda fd, timeout=0: (fd != owner.fds[99] or released)
                                            and (fault != "live_sibling" or fd != owner.fds[103])}
                 if fault in ("reap_timeout", "helper_release_timeout"):
                     if fault == "helper_release_timeout":
@@ -5081,7 +5318,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             with self.observations(owner, rows), mock.patch.dict(self.globals, {
                     "private_json": control,
                     "bounded_text": lambda path, *_: "fixture\0" if Path(path).name == "cmdline" else " ".join(map(str, live)),
-                    "pidfd_exited": lambda fd: fd - 1000 not in live,
+                    "pidfd_exited": lambda fd, timeout=0: fd - 1000 not in live,
                     "linux_process_identity": lambda pid, **_: dict(owner.known[pid])}), \
                     mock.patch.object(os, "close"), \
                     mock.patch.object(signal, "pidfd_send_signal", side_effect=lambda fd, _: live.discard(fd - 1000), create=True) as kill:
@@ -5121,7 +5358,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 clock = mock.Mock()
                 clock.monotonic.side_effect = [0, 1, 2, 3] if exit_during_signal else [0, 1, 17, 18, 19, 20]
                 with mock.patch.dict(self.globals, {"private_json": control, "time": clock,
-                                                   "pidfd_exited": lambda fd: fd - 1000 not in live}), \
+                                                   "pidfd_exited": lambda fd, timeout=0: fd - 1000 not in live}), \
                         mock.patch.object(os, "close"), \
                         mock.patch.object(signal, "pidfd_send_signal", side_effect=terminate, create=True) as kill:
                     receipt = owner.finish()
@@ -5152,7 +5389,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
 
             releasing.wait.side_effect = release
             with mock.patch.dict(self.globals, {"linux_process_identity": lambda pid: identity,
-                                               "pidfd_exited": lambda _: False}), \
+                                               "pidfd_exited": lambda _, timeout=0: False}), \
                     mock.patch.object(os, "pidfd_open", return_value=77, create=True), \
                     mock.patch.object(os, "close") as closed, mock.patch.object(signal, "signal"), \
                     mock.patch.object(self.globals["threading"], "Event", side_effect=[stopping, releasing]), \

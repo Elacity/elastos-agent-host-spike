@@ -14,6 +14,7 @@ use std::io::Read as _;
 #[cfg(unix)]
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 mod browser_config;
@@ -41,6 +42,11 @@ mod browser_vm_image;
 #[cfg(windows)]
 #[path = "setup/browser_vm_image_windows.rs"]
 mod browser_vm_image;
+#[cfg(all(test, windows))]
+pub(crate) use browser_vm_image::install_signed_browser_vm_image_fixture;
+#[cfg(all(test, unix))]
+pub(crate) use browser_vm_image::tests::install_signed_browser_vm_image_fixture;
+pub(crate) use browser_vm_image::BrowserVmImageInvalid;
 #[cfg(unix)]
 pub mod verified_executable;
 #[cfg(windows)]
@@ -890,6 +896,7 @@ async fn admit_installed_setup_metadata(
     Ok(Some(metadata))
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 fn load_manifest() -> anyhow::Result<ComponentsManifest> {
     Ok(load_manifest_with_path()?.1)
@@ -991,7 +998,7 @@ fn missing_manifest_message() -> String {
 
 /// The owner's explicit opt-in: `dev_mode = true` (a TOML bool) in a regular,
 /// non-symlink `{data_dir}/config.toml`. Read-only; anything else is no opt-in.
-fn source_home_dev_mode(data_dir: &Path) -> bool {
+pub(crate) fn source_home_dev_mode(data_dir: &Path) -> bool {
     const MAX_CONFIG: u64 = 64 * 1024;
     #[cfg(windows)]
     {
@@ -1017,12 +1024,12 @@ fn source_home_dev_mode(data_dir: &Path) -> bool {
     read().unwrap_or(false)
 }
 
-fn missing_trusted_source_error() -> anyhow::Error {
+pub(crate) fn missing_trusted_source_error() -> anyhow::Error {
     anyhow::anyhow!(
         "No trusted source configured.\n\
          `elastos setup` installs first-party artifacts from a trusted source over Carrier.\n\
          For a published install, run the stamped installer first.\n\
-         For a source checkout, create your own trusted source or add one with `elastos source add ...`."
+         For a source checkout, set `dev_mode = true` in config.toml, or create your own trusted source or add one with `elastos source add ...`."
     )
 }
 
@@ -1503,10 +1510,49 @@ async fn ensure_browser_vm_image_in_context(
     data_dir: &Path,
     context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
+    ensure_browser_vm_image_in_context_for_platform(data_dir, context, detect_platform()).await
+}
+
+async fn ensure_browser_vm_image_in_context_for_platform(
+    data_dir: &Path,
+    context: FirstPartyCarrierContext,
+    platform: String,
+) -> anyhow::Result<()> {
+    if !source_home_dev_mode(data_dir) || installed_release_source(data_dir)?.is_some() {
+        // Read and admit the installed signed release before accepting even a
+        // cached image. Its components bytes are checked on every local launch.
+        let admitted = admit_installed_components(data_dir, context)?
+            .context("Browser local Engine requires an installed signed release")?;
+        let info = browser_vm_image::component_info(&admitted.manifest, &platform)
+            .map_err(BrowserVmImageInvalid::new)?;
+        match browser_vm_image::signed_image(info) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(BrowserVmImageInvalid::new(anyhow::anyhow!(
+                    "Browser local Engine requires a signed VM image entry"
+                ))
+                .into())
+            }
+            Err(error) => return Err(BrowserVmImageInvalid::new(error).into()),
+        }
+        let dest = data_dir.join(browser_vm_image::INSTALL_PATH);
+        if browser_vm_image::verify_installed(data_dir, info, &platform).is_ok() {
+            return Ok(());
+        }
+        let row = admitted_row(
+            data_dir,
+            Some(&admitted),
+            &admitted.manifest,
+            browser_vm_image::NAME,
+            info,
+        )?;
+        return download_component(data_dir, &row, &dest, context).await;
+    }
     let check_dir = data_dir.to_path_buf();
+    let check_platform = platform.clone();
     let pending =
         tokio::task::spawn_blocking(move || -> anyhow::Result<Option<ComponentsManifest>> {
-            let platform = detect_platform();
+            let platform = check_platform;
             let manifest_path = check_dir.join("components.json");
             if !manifest_path.exists() {
                 browser_vm_image::verify_legacy_or_missing_release(&check_dir, &platform)?;
@@ -1517,7 +1563,8 @@ async fn ensure_browser_vm_image_in_context(
                 browser_vm_image::verify_legacy_or_missing_release(&check_dir, &platform)?;
                 return Ok(None);
             }
-            let info = browser_vm_image::component_info(&manifest, &platform)?;
+            let info = browser_vm_image::component_info(&manifest, &platform)
+                .map_err(BrowserVmImageInvalid::new)?;
             let missing = browser_vm_image::verify_installed(&check_dir, info, &platform).is_err();
             Ok(missing.then_some(manifest))
         })
@@ -1527,12 +1574,12 @@ async fn ensure_browser_vm_image_in_context(
     };
     // The image row comes from the admitted release, not the earlier read; a
     // Runtime caller holds the writer until the image is written.
-    let platform = detect_platform();
     let admitted = admit_installed_components(data_dir, context)?;
     let manifest = admitted
         .as_ref()
         .map_or(&local, |admitted| &admitted.manifest);
-    let info = browser_vm_image::component_info(manifest, &platform)?;
+    let info = browser_vm_image::component_info(manifest, &platform)
+        .map_err(BrowserVmImageInvalid::new)?;
     if browser_vm_image::verify_installed(data_dir, info, &platform).is_ok() {
         return Ok(());
     }
@@ -2292,6 +2339,8 @@ fn write_cache_metadata(
     name: &str,
     dest: &Path,
 ) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    let _ = platform;
     if !dest.is_dir() {
         return Ok(());
     }
@@ -2350,15 +2399,15 @@ fn write_cache_metadata(
 }
 
 // Linux AArch64 HWCAP: FP16 scalar, FP16 SIMD and dot product.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), all(test, unix)))]
 const ARM64_MODEL_HWCAP: u64 = (1 << 9) | (1 << 10) | (1 << 20);
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), all(test, unix)))]
 fn arm64_model_cpu_features_available(hwcap: u64) -> bool {
     hwcap & ARM64_MODEL_HWCAP == ARM64_MODEL_HWCAP
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), all(test, unix)))]
 fn arm64_model_elf_compatible(header: &[u8]) -> bool {
     header.len() >= 20
         && header.starts_with(b"\x7fELF\x02\x01\x01")
@@ -2378,6 +2427,7 @@ pub(crate) enum LocalModelExecutionUnavailable {
 }
 
 impl LocalModelExecutionUnavailable {
+    #[cfg(unix)]
     pub(crate) fn public_class(self) -> &'static str {
         match self {
             Self::UnsupportedHost => "unsupported_host",
@@ -2399,6 +2449,7 @@ impl std::fmt::Display for LocalModelExecutionUnavailable {
 
 impl std::error::Error for LocalModelExecutionUnavailable {}
 
+#[cfg(unix)]
 fn local_model_engine_acquisition_refusal(
     info: &PlatformInfo,
 ) -> Option<LocalModelExecutionUnavailable> {
@@ -2409,7 +2460,7 @@ fn local_model_engine_acquisition_refusal(
     .then_some(LocalModelExecutionUnavailable::SourceEngineRequired)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(any(all(target_os = "linux", target_arch = "aarch64"), all(test, unix)))]
 fn require_arm64_model_cpu_features(hwcap: u64) -> anyhow::Result<()> {
     if !arm64_model_cpu_features_available(hwcap) {
         return Err(anyhow::anyhow!(
@@ -2455,6 +2506,7 @@ pub(crate) fn verify_arm64_model_host(platform: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -2520,6 +2572,7 @@ fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn local_model_engine_receipt_args<'a>(
     component: &'a Component,
     platform_info: &'a PlatformInfo,
@@ -2946,14 +2999,14 @@ fn folder_name(dir: &Path) -> Option<std::ffi::OsString> {
 /// canonical path and the walk CID its install recorded. The Home reads this
 /// file, not a file beside the folder, so the folder's parent directory alone
 /// cannot name an install.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn install_cid_ledger(data_dir: &Path) -> PathBuf {
     data_dir.join("capsules").join("install-cids.json")
 }
 
 /// The canonical path of `dir`, whether or not it exists yet: a path whose
 /// last name does not exist is keyed under its canonical parent.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn canonical_install_folder(dir: &Path) -> Option<PathBuf> {
     fs::canonicalize(dir).ok().or_else(|| {
         let parent = fs::canonicalize(dir.parent()?).ok()?;
@@ -2961,7 +3014,7 @@ fn canonical_install_folder(dir: &Path) -> Option<PathBuf> {
     })
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn read_install_cid_ledger(data_dir: &Path) -> std::collections::BTreeMap<String, String> {
     fs::read_to_string(install_cid_ledger(data_dir))
         .ok()
@@ -3441,6 +3494,7 @@ pub(crate) fn catalog_head_cid(bytes: &[u8]) -> anyhow::Result<String> {
     Ok(cid::Cid::new_v1(0x55, hash).to_string())
 }
 
+#[cfg(unix)]
 fn verify_catalog_head(head_cid: &str, bytes: &[u8]) -> anyhow::Result<()> {
     let actual = catalog_head_cid(bytes)?;
     if actual != head_cid {
@@ -3451,6 +3505,7 @@ fn verify_catalog_head(head_cid: &str, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn resolve_model_catalog_source(manifest_path: &Path, dest: &Path) -> anyhow::Result<PathBuf> {
     let sibling = manifest_path
         .parent()
@@ -4157,6 +4212,7 @@ struct SupportUpdate<'a> {
     name: &'a str,
     component: &'a Component,
     info: &'a PlatformInfo,
+    #[cfg(unix)]
     old: Option<&'a Component>,
     /// Install or replace the component's own artifact.
     artifact: bool,
@@ -4225,6 +4281,7 @@ fn plan_update_support<'a>(
                 name,
                 component,
                 info,
+                #[cfg(unix)]
                 old: old_component,
                 artifact,
                 metadata,
@@ -4237,6 +4294,7 @@ fn plan_update_support<'a>(
 /// Install and refresh support after the updater installs the verified manifest
 /// bytes, from standalone setup. The publisher owns that manifest; setup's local
 /// stamping stays separate.
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) async fn refresh_installed_components_for_update(
     data_dir: &Path,
@@ -4597,6 +4655,7 @@ pub(crate) async fn stage_update_support(
 
 /// The bytes of one admitted release row through an update's fetcher, checked
 /// against the row's signed checksum and size before they are used.
+#[cfg(unix)]
 async fn fetch_admitted_row(
     fetch: &crate::update::FetchFn,
     row: &crate::capsule_record::AdmittedRow,
@@ -4885,6 +4944,12 @@ async fn download_component(
     install_first_party_component_via_carrier(data_dir, row, dest, carrier_context)
         .await
         .map_err(|err| {
+            // An invalid-image refusal keeps its typed error so the gateway's
+            // Engine gate reports ArtifactInvalid; only a fetch-phase failure
+            // is reported as a Carrier fetch failure.
+            if err.downcast_ref::<BrowserVmImageInvalid>().is_some() {
+                return err;
+            }
             anyhow::anyhow!(
                 "Trusted source Carrier fetch failed for {} ({}): {}",
                 name,
@@ -4961,6 +5026,7 @@ fn verify_checksum(name: &str, data: &[u8], platform_info: &PlatformInfo) -> any
 
 /// Component installs keep the shared free-space reserve. A tarball is written
 /// and unpacked under the system temp directory, then copied to `dest`.
+#[cfg(unix)]
 fn require_component_space(dest: &Path, bytes: &[u8], is_tarball: bool) -> anyhow::Result<()> {
     let temp = is_tarball
         .then(|| crate::install_transaction::volume_space(&std::env::temp_dir()))
@@ -4969,6 +5035,7 @@ fn require_component_space(dest: &Path, bytes: &[u8], is_tarball: bool) -> anyho
 }
 
 /// `temp` and `dest` are (device, available bytes); `temp` is set for a tarball.
+#[cfg(unix)]
 fn component_space_fits(
     bytes: &[u8],
     temp: Option<(u64, u128)>,
@@ -4997,6 +5064,7 @@ fn component_space_fits(
 
 /// Extract the bytes of one admitted row; component archives are extracted only
 /// for admitted rows.
+#[cfg(unix)]
 fn extract_from_tarball(
     data: &[u8],
     dest: &Path,
@@ -5140,6 +5208,7 @@ fn sibling_scratch(dest: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
     Ok((parent.to_path_buf(), tmp))
 }
 
+#[cfg(unix)]
 fn sync_path(path: &Path) -> std::io::Result<()> {
     fs::File::open(path)?.sync_all()
 }
@@ -5906,14 +5975,10 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        // The data dir is injected rather than resolved from HOME/XDG env so
-        // this test can never write into the live user installation and never
-        // poisons concurrently running tests through process-global env.
+        // The explicit data directory keeps installation writes in this fixture.
         let data_dir = xdg_data_home.join("elastos");
         let original_manifest = std::env::var_os(COMPONENTS_MANIFEST_ENV);
-        let original_path = std::env::var_os("PATH");
         std::env::set_var(COMPONENTS_MANIFEST_ENV, &manifest_path);
-        std::env::set_var("PATH", "");
 
         let result = run_with_data_dir(
             data_dir.clone(),
@@ -5930,12 +5995,12 @@ pub(crate) mod tests {
             Some(value) => std::env::set_var(COMPONENTS_MANIFEST_ENV, value),
             None => std::env::remove_var(COMPONENTS_MANIFEST_ENV),
         }
-        match original_path {
-            Some(value) => std::env::set_var("PATH", value),
-            None => std::env::remove_var("PATH"),
-        }
-
-        assert!(result.unwrap_err().to_string().contains("media-tools"));
+        // The manifest omits media-tools, so prerequisite admission fails before
+        // tool discovery. Keep PATH intact for concurrent image preflight tests.
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Home media-tools component is missing; run the installer again"
+        );
         assert!(!data_dir.join("bin/effect").exists());
     }
 
@@ -6750,6 +6815,7 @@ pub(crate) mod tests {
         let err = missing_trusted_source_error();
         let message = err.to_string();
         assert!(message.contains("elastos setup"));
+        assert!(message.contains("dev_mode = true"));
         assert!(message.contains("elastos source add"));
     }
 
@@ -10040,9 +10106,14 @@ pub(crate) mod tests {
         let error = ensure_browser_vm_image_in_context(&data, FirstPartyCarrierContext::Runtime)
             .await
             .unwrap_err();
+        // The stale manifest is refused at the signed components descriptor,
+        // under the operator repair guidance.
+        let error = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("Installed release inputs require repair"),
-            "{error:#}"
+            error.contains("Installed release inputs require repair")
+                && error.contains("Installed component manifest verification failed")
+                && error.contains("Installed artifact differs from its signed checksum"),
+            "{error}"
         );
         assert!(!data.join(browser_vm_image::INSTALL_PATH).exists());
         server.close().await;
