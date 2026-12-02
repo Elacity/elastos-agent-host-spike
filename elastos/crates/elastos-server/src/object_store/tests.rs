@@ -569,3 +569,40 @@ fn row_canonical_path_outside_principal_root_is_refused() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
     fixture.assert_auth_blocked();
 }
+
+#[test]
+fn bounded_protected_read_caps_before_decrypt_and_after_growth() {
+    use std::io::Write;
+    let fixture = Fixture::new();
+    let envelope = fixture.existing_envelope(b"small authenticated document");
+    fs::write(&fixture.path, &envelope).unwrap();
+    let store = fixture.store();
+    let cap = envelope.len() as u64;
+    assert!(store
+        .open_protected_bounded(cap - 1)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("too large"));
+    assert_eq!(
+        store
+            .open_protected_bounded(cap)
+            .unwrap()
+            .read(&fixture.key)
+            .unwrap(),
+        b"small authenticated document"
+    );
+    let held = store.open_protected_bounded(cap).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap()
+        .write_all(&vec![b'x'; 256 * 1024])
+        .unwrap();
+    assert!(held
+        .read(&fixture.key)
+        .unwrap_err()
+        .to_string()
+        .contains("too large"));
+    fixture.assert_auth_blocked();
+}

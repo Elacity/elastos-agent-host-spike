@@ -387,6 +387,7 @@ pub(crate) struct ProtectedRead<'a> {
     file: File,
     prefix: Vec<u8>,
     damage: auth::PrincipalRootObjectDamage,
+    max_bytes: u64,
 }
 
 /// Encoding finishes before the adapter applies its existing parent policy.
@@ -444,9 +445,18 @@ impl ObjectStore<'_> {
     }
 
     pub(crate) fn open_protected(&self) -> anyhow::Result<ProtectedRead<'_>> {
+        self.open_protected_bounded(u64::MAX)
+    }
+
+    /// Bound the envelope on the same descriptor used for classification and read.
+    pub(crate) fn open_protected_bounded(
+        &self,
+        max_bytes: u64,
+    ) -> anyhow::Result<ProtectedRead<'_>> {
         self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
+        anyhow::ensure!(len <= max_bytes, "agent document too large");
         let mut whole_read_budget = auth::MAX_MIGRATION_OBJECT_BYTES;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -475,6 +485,7 @@ impl ObjectStore<'_> {
             file,
             prefix: probe.prefix,
             damage,
+            max_bytes,
         })
     }
 
@@ -587,8 +598,23 @@ impl ObjectStore<'_> {
 impl ProtectedRead<'_> {
     pub(crate) fn read(mut self, data_key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         let path = self.store.path;
-        let bytes = auth::read_principal_root_object_rest(&mut self.file, self.prefix)
-            .with_context(|| format!("failed to read {path:?}"))?;
+        let bytes = if self.max_bytes == u64::MAX {
+            auth::read_principal_root_object_rest(&mut self.file, self.prefix)
+                .with_context(|| format!("failed to read {path:?}"))?
+        } else {
+            use std::io::{Seek, SeekFrom};
+            let mut bytes = self.prefix;
+            self.file.seek(SeekFrom::Start(bytes.len() as u64))?;
+            Read::by_ref(&mut self.file)
+                .take(self.max_bytes.saturating_sub(bytes.len() as u64) + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("failed to read {path:?}"))?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= self.max_bytes,
+                "agent document too large"
+            );
+            bytes
+        };
         auth::decrypt_principal_root_object_envelope_bytes(data_key, &self.store.expected, &bytes)
             .map_err(|_| self.store.damaged(self.damage))
     }

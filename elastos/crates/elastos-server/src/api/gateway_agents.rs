@@ -456,68 +456,89 @@ pub(super) async fn agents_document(
     agents_response((|| -> anyhow::Result<serde_json::Value> {
         let owner = agents_owner(&state, &headers)?;
         let request: AgentDocumentRequest = agents_request(&body)?;
-        let agent = crate::agents::stored_agent(
+        let agent = crate::agents::stored_agent_for_document(
             &state.data_dir,
             &owner.principal.principal_id,
             &request.agent_id,
         )?;
-        // A single direct document name excludes journals, private app state,
-        // traversal and alternative URI spellings before any filesystem access.
-        let name = request
-            .path
-            .strip_prefix("Documents/")
-            .filter(|name| {
-                !name.is_empty()
-                    && *name != "."
-                    && *name != ".."
-                    && !name.contains(['/', '\\', '%', ':', '\0'])
-            })
-            .ok_or_else(|| anyhow::anyhow!("agent document path required"))?;
-        anyhow::ensure!(name.len() <= 255, "agent document name too long");
-        if let Some(content) = &request.content {
-            anyhow::ensure!(
-                request.path == "Documents/task.txt",
-                "only the task input is writable"
-            );
-            anyhow::ensure!(content.len() <= 16 * 1024, "agent task too large");
-        }
-        let root = &agent.record.localhost_root;
-        let uri = format!("{}/{}", root.trim_end_matches('/'), request.path);
-        let path = rooted_localhost_fs_path(&state.data_dir, &uri)
-            .ok_or_else(|| anyhow::anyhow!("agent document URI is invalid"))?;
-        append_agent_lifecycle_audit(
-            &state.data_dir,
-            "agent.document.requested",
-            &owner,
-            AgentAuditIds {
-                challenge_id: None,
-                capsule_id: None,
-                session_id: None,
-            },
-            "requested",
-            serde_json::json!({"agent_id": request.agent_id,
-                "path": request.path, "operation": if request.content.is_some() { "write" } else { "read" }}),
-        )?;
-        if let Some(content) = &request.content {
-            crate::auth::write_protected_principal_root_object(
+        let details = serde_json::json!({"agent_id": request.agent_id,
+            "operation": if request.content.is_some() { "write" } else { "read" }});
+        let audit = |event, outcome| {
+            append_agent_lifecycle_audit(
+                &state.data_dir,
+                event,
+                &owner,
+                AgentAuditIds {
+                    challenge_id: None,
+                    capsule_id: None,
+                    session_id: None,
+                },
+                outcome,
+                details.clone(),
+            )
+        };
+        audit("agent.document.requested", "requested")?;
+        let result = (|| -> anyhow::Result<serde_json::Value> {
+            // A direct document name stays within the agent's protected root.
+            let name = request
+                .path
+                .strip_prefix("Documents/")
+                .filter(|name| {
+                    !name.is_empty()
+                        && *name != "."
+                        && *name != ".."
+                        && !name.contains(['/', '\\', '%', ':', '\0'])
+                })
+                .ok_or_else(|| Refused("agent document path required".into()))?;
+            if name.len() > 255 {
+                return Err(Refused("agent document name too long".into()).into());
+            }
+            if let Some(content) = &request.content {
+                if request.path != "Documents/task.txt" {
+                    return Err(Refused("only the task input is writable".into()).into());
+                }
+                if content.len() > 16 * 1024 {
+                    return Err(Refused("agent task too large".into()).into());
+                }
+            }
+            let root = &agent.record.localhost_root;
+            let uri = format!("{}/{}", root.trim_end_matches('/'), request.path);
+            let path = rooted_localhost_fs_path(&state.data_dir, &uri)
+                .ok_or_else(|| Refused("agent document URI is invalid".into()))?;
+            if let Some(content) = &request.content {
+                crate::auth::write_protected_principal_root_object(
+                    &state.data_dir,
+                    &request.agent_id,
+                    root,
+                    &uri,
+                    &path,
+                    content.as_bytes(),
+                )
+                .map_err(|_| Refused("agent document write refused".into()))?;
+            }
+            let bytes = crate::auth::read_protected_agent_document(
                 &state.data_dir,
                 &request.agent_id,
                 root,
                 &uri,
                 &path,
-                content.as_bytes(),
-            )?;
-        }
-        let bytes = crate::auth::read_protected_principal_root_object(
-            &state.data_dir,
-            &request.agent_id,
-            root,
-            &uri,
-            &path,
-        )?
-        .ok_or_else(|| anyhow::anyhow!("protected agent document unavailable"))?;
-        anyhow::ensure!(bytes.len() <= 64 * 1024, "agent document too large");
-        Ok(serde_json::json!({"path": request.path, "content": String::from_utf8(bytes)?}))
+            )
+            .map_err(|_| {
+                Refused("agent document read refused (missing, invalid or too large)".into())
+            })?;
+            let content = String::from_utf8(bytes)
+                .map_err(|_| Refused("agent document text required".into()))?;
+            Ok(serde_json::json!({"path": request.path, "content": content}))
+        })();
+        audit(
+            if result.is_ok() {
+                "agent.document.completed"
+            } else {
+                "agent.document.refused"
+            },
+            if result.is_ok() { "ok" } else { "refused" },
+        )?;
+        result
     })())
 }
 

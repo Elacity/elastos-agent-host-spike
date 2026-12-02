@@ -199,6 +199,10 @@ mod off {
 
         let create = json!({"display_name": "Helper", "agent_host": "agent-host", "request_id": "request-2"});
         let routes = [
+            (
+                "/api/apps/system/agents/document",
+                Some(json!({"agent_id": &agent_id, "path": "Documents/task.txt"})),
+            ),
             (ENABLE, None),
             (DISABLE, None),
             (CREATE, Some(create)),
@@ -959,6 +963,9 @@ mod on {
             "approved answer"
         );
         for bad in [
+            "Documents/",
+            "Documents/.",
+            "Documents/..",
             "Documents/../task.txt",
             "Documents/%2e%2e",
             ".AppData/journal",
@@ -966,20 +973,20 @@ mod on {
         ] {
             let mut body = request.clone();
             body["path"] = json!(bad);
-            assert_ne!(
+            assert_eq!(
                 call(&installed.app, route, &owner.system_token, Some(body))
                     .await
                     .0,
-                StatusCode::OK
+                StatusCode::CONFLICT
             );
         }
         let mut output = request.clone();
         output["path"] = json!("Documents/session-summary.txt");
-        assert_ne!(
+        assert_eq!(
             call(&installed.app, route, &owner.system_token, Some(output))
                 .await
                 .0,
-            StatusCode::OK
+            StatusCode::CONFLICT
         );
         let other = passkey_authority_with_name_role_credential(
             data,
@@ -987,7 +994,7 @@ mod on {
             crate::auth::RuntimePrincipalRole::Admin,
             "document-other-admin",
         );
-        assert_ne!(
+        assert_eq!(
             call(
                 &installed.app,
                 route,
@@ -996,13 +1003,90 @@ mod on {
             )
             .await
             .0,
-            StatusCode::OK
+            StatusCode::CONFLICT
         );
-        assert_ne!(
-            call(&installed.app, route, "invalid", Some(request))
+        assert_eq!(
+            call(&installed.app, route, "invalid", Some(request.clone()))
                 .await
                 .0,
-            StatusCode::OK
+            StatusCode::FORBIDDEN
+        );
+        // Both active and stopped records retain owner document access.
+        for active in [true, false] {
+            crate::agents::set_active(data, &caller, &id, active, now_ts()).unwrap();
+            assert_eq!(
+                call(
+                    &installed.app,
+                    route,
+                    &owner.system_token,
+                    Some(json!({"agent_id": id, "path": "Documents/task.txt"}))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        for size in [64 * 1024, 64 * 1024 + 1, 256 * 1024] {
+            crate::auth::write_protected_principal_root_object(
+                data,
+                &id,
+                &agent.record.localhost_root,
+                &output_uri,
+                &output_path,
+                &vec![b'x'; size],
+            )
+            .unwrap();
+            let (status, _) = call(
+                &installed.app,
+                route,
+                &owner.system_token,
+                Some(json!({"agent_id": id, "path": "Documents/session-summary.txt"})),
+            )
+            .await;
+            assert_eq!(
+                status,
+                if size == 64 * 1024 {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CONFLICT
+                }
+            );
+        }
+        for body in [
+            json!({"agent_id": id, "path": "Documents/missing.txt"}),
+            json!({"agent_id": id, "path": "Documents/task.txt", "content": "x".repeat(16 * 1024 + 1)}),
+            json!({"agent_id": id, "path": format!("Documents/{}", "x".repeat(256))}),
+        ] {
+            assert_eq!(
+                call(&installed.app, route, &owner.system_token, Some(body))
+                    .await
+                    .0,
+                StatusCode::CONFLICT
+            );
+        }
+        // Audit holds terminal outcomes for successful and refused operations.
+        let audit = std::fs::read_to_string(crate::auth::auth_state_path(data).unwrap()).unwrap();
+        assert!(audit.contains("agent.document.completed"));
+        assert!(audit.contains("agent.document.refused"));
+        crate::agents::set_enabled(data, &caller, false, now_ts()).unwrap();
+        assert_eq!(
+            call(
+                &installed.app,
+                route,
+                &owner.system_token,
+                Some(request.clone())
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        crate::agents::set_enabled(data, &caller, true, now_ts()).unwrap();
+        crate::agents::retire(data, &caller, &id, now_ts()).unwrap();
+        assert_eq!(
+            call(&installed.app, route, &owner.system_token, Some(request))
+                .await
+                .0,
+            StatusCode::CONFLICT
         );
         assert_eq!(std::fs::read(path).unwrap(), disk);
     }

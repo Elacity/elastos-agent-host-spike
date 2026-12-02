@@ -733,6 +733,7 @@ async fn agent_runtime_refuses_every_non_agent_start() {
     let plane = home.plane().await;
     let token = plane.token().await;
     let client = reqwest::Client::new();
+    assert!(!home.data.join("agent-capability-audit.jsonl").exists());
     let post = |path: &str, body: Value| {
         let client = client.clone();
         let url = format!("{}{path}", plane.url);
@@ -773,12 +774,12 @@ async fn agent_runtime_refuses_every_non_agent_start() {
         "/api/capability/request",
         "/api/capability/requests",
         "/api/capability/revoke-all",
-        "/api/audit",
         "/api/test/create-session",
     ] {
         let (status, text) = post(path, json!({})).await;
         assert_eq!(status.as_u16(), 404, "{path} {status} {text}");
     }
+    assert_eq!(post("/api/audit", json!({})).await.0.as_u16(), 405);
     let (status, text) = post(
         "/api/capability/grant",
         json!({"request_id": "missing-ask"}),
@@ -826,6 +827,26 @@ async fn agent_runtime_refuses_every_non_agent_start() {
         .await
         .unwrap();
     assert_eq!(anonymous.status().as_u16(), 401);
+    // The bounded audit view has the same attach-shell authority as asks.
+    for (bearer, expected) in [
+        (Some(token.as_str()), 200),
+        (Some(app_token), 403),
+        (None, 401),
+    ] {
+        let mut request = client.get(format!(
+            "{}/api/audit?limit=100000&type=capability_grant",
+            plane.url
+        ));
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+        if expected == 200 {
+            let body: Value = response.json().await.unwrap();
+            assert!(body["events"].as_array().unwrap().len() <= 1000);
+        }
+    }
     let listed = client
         .get(format!("{}/api/capsules", plane.url))
         .header("authorization", format!("Bearer {token}"))

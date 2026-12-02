@@ -4070,10 +4070,16 @@ fn model_invoke(
 #[cfg(any(test, target_arch = "wasm32"))]
 const MODEL_OFFER: &str = "model:openrouter";
 
+#[cfg(any(test, target_arch = "wasm32"))]
+const BOOKING_OFFER: &str = "model:hosted-f574ed93bde0d6ba918744f8261a6d28";
+#[cfg(any(test, target_arch = "wasm32"))]
+const BOOKING_OFFER_DIGEST: &str =
+    "be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5";
+
+#[cfg(any(test, target_arch = "wasm32"))]
 /// Ask for the offers read, list the offers, and return the openrouter runs
 /// resource. This is the only step before a run is dispatched: a refused
 /// grant or an unlisted offer means the model path never opened.
-#[cfg(any(test, target_arch = "wasm32"))]
 fn model_offers_open(bus: &mut impl ResourceBus) -> Result<String, String> {
     let offers = model_call(
         bus,
@@ -4082,13 +4088,13 @@ fn model_offers_open(bus: &mut impl ResourceBus) -> Result<String, String> {
         "offers_list",
         serde_json::json!({}),
     )?;
-    if offers["offers"].as_array().is_some_and(|rows| {
-        rows.iter()
-            .any(|offer| offer["id"] == "offer:sparks-deepseek")
-    }) {
+    if offers["offers"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|offer| offer["id"] == BOOKING_OFFER))
+    {
         return Ok(format!(
             "elastos://model/offers/sha256/{}/runs",
-            hex_digest(&sha256(b"offer:sparks-deepseek"))
+            BOOKING_OFFER_DIGEST
         ));
     }
     if !offers["offers"]
@@ -4131,10 +4137,8 @@ fn model_turn_after_offers(
     prompt: &str,
     offers_runs: &str,
 ) -> Result<String, String> {
-    let offer = if offers_runs
-        .contains("f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8")
-    {
-        "offer:sparks-deepseek"
+    let offer = if offers_runs.contains(BOOKING_OFFER_DIGEST) {
+        BOOKING_OFFER
     } else {
         MODEL_OFFER
     };
@@ -4248,7 +4252,7 @@ fn model_document_plan(
         // planner's prepared step is the caller's fallback.
         Err(_) => return Ok(None),
     };
-    if resource.contains("f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8") {
+    if resource.contains(BOOKING_OFFER_DIGEST) {
         let task_resource = "localhost://UsersAI/self/Documents/task.txt";
         let grant = ask_model_grant(bus, task_resource, "read")?;
         let bytes = bus
@@ -9211,7 +9215,7 @@ struct ManifestDeclaredAsk {
 
 #[cfg(test)]
 fn manifest_resource_refusal(resource: &str) -> Option<&'static str> {
-    if resource == "elastos://model/offers/sha256/f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8/runs"
+    if resource == "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs"
         || resource == "elastos://inspect/submit_agent_plan"
         || resource == "elastos://model/offers"
         || resource == "elastos://model/runs/sha256/*"
@@ -10430,13 +10434,31 @@ mod tests {
     }
 
     #[test]
+    fn booking_offer_digest_matches_hosted_id_and_manifest() {
+        assert_eq!(
+            BOOKING_OFFER_DIGEST,
+            hex_digest(&sha256(BOOKING_OFFER.as_bytes()))
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../capsule.json")).unwrap();
+        assert_eq!(
+            manifest["asks"][7]["resource"],
+            format!("elastos://model/offers/sha256/{BOOKING_OFFER_DIGEST}/runs")
+        );
+        assert_eq!(
+            BOOKING_OFFER.strip_prefix("model:hosted-").unwrap().len(),
+            32
+        );
+    }
+
+    #[test]
     fn booking_reads_task_and_submits_only_the_sparks_answer() {
         let task = "List the three questions the owner must answer before booking. Return only three short questions.";
         let mut answer = model_answer("When? Where? How many people?");
-        answer["offer_id"] = serde_json::json!("offer:sparks-deepseek");
+        answer["offer_id"] = serde_json::json!("model:hosted-f574ed93bde0d6ba918744f8261a6d28");
         let mut bus = model_bus(vec![]);
         bus.replies = std::collections::VecDeque::from([
-            serde_json::json!({"offers": [{"id": "offer:sparks-deepseek"}]}),
+            serde_json::json!({"offers": [{"id": "model:hosted-f574ed93bde0d6ba918744f8261a6d28"}]}),
             serde_json::json!({"content": task.as_bytes()}),
             answer,
         ]);
@@ -10448,7 +10470,10 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(task));
-        assert_eq!(bus.calls[2].1["offer_id"], "offer:sparks-deepseek");
+        assert_eq!(
+            bus.calls[2].1["offer_id"],
+            "model:hosted-f574ed93bde0d6ba918744f8261a6d28"
+        );
         assert_eq!(
             plan["steps"][0]["request"]["path"],
             "localhost://UsersAI/self/Documents/booking-questions.txt"
@@ -10459,7 +10484,7 @@ mod tests {
         );
         let mut bus = model_bus(vec![]);
         bus.replies = std::collections::VecDeque::from([
-            serde_json::json!({"offers": [{"id": "offer:sparks-deepseek"}]}),
+            serde_json::json!({"offers": [{"id": "model:hosted-f574ed93bde0d6ba918744f8261a6d28"}]}),
             serde_json::json!({"content": b"unknown task".as_slice()}),
         ]);
         assert_eq!(
@@ -10480,10 +10505,10 @@ mod tests {
         admit_user(&mut journal, "Bangkok");
         admit_assistant(&mut journal, "Which date?");
         let mut answer = model_answer("Three people need a booking in Bangkok; the date is open.");
-        answer["offer_id"] = serde_json::json!("offer:sparks-deepseek");
+        answer["offer_id"] = serde_json::json!("model:hosted-f574ed93bde0d6ba918744f8261a6d28");
         let mut bus = model_bus(vec![]);
         bus.replies = std::collections::VecDeque::from([
-            serde_json::json!({"offers": [{"id": "offer:sparks-deepseek"}]}),
+            serde_json::json!({"offers": [{"id": "model:hosted-f574ed93bde0d6ba918744f8261a6d28"}]}),
             serde_json::json!({"content": task.as_bytes()}),
             answer,
         ]);

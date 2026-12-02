@@ -911,6 +911,7 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(runtime.clone()))
         .layer(Extension(crate::api::routes::AgentsOnly(true)));
     let asks = Router::new()
+        .route("/api/audit", get(crate::api::handlers::get_audit_log))
         .route("/api/capability/pending", get(list_owner_pending))
         .route("/api/capability/grant", post(grant_if_asker_is_live))
         .route(
@@ -1179,21 +1180,8 @@ async fn listen(
     runtime
         .configure_capsule_admission(&data_dir, &loaded.trusted_keys, loaded.dev_mode)
         .await?;
-    // The agent plane has no general audit HTTP entrance. Keep its capability
-    // evidence in the existing AuditLog store for the local installed verifier.
-    let audit_path = data_dir.join("agent-capability-audit.jsonl");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&audit_path)?;
-    }
-    let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::with_file(
-        &audit_path,
-    )?);
+    // The shell reads recent capability evidence through the bounded memory log.
+    let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
     let sessions = std::sync::Arc::new(elastos_runtime::session::SessionRegistry::new(
         audit.clone(),
     ));

@@ -43,7 +43,7 @@
       "actions": ["read"]
     },
     {
-      "resource": "elastos://model/offers/sha256/f574ed93bde0d6ba918744f8261a6d286097da1cd07f2ceca7ae193b989420d8/runs",
+      "resource": "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs",
       "actions": ["execute"]
     }
   ],

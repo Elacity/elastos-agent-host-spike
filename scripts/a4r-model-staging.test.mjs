@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ('runtime', 'provider', 'did', 'shell', 'wasm', 'model_provider'):
         inputs[name] = root / name
         inputs[name].write_bytes(name.encode())
-    manifest = root / 'capsule.json'; manifest.write_text('{}')
+    manifest = root / 'capsule.json'; manifest.write_text('{"resources":{"model_tokens":100352}}')
     args = argparse.Namespace(**inputs, home=root/'home', data=root/'home/data', manifest=manifest,
         model_url='http://127.0.0.1:18080/v1/chat/completions', out=root/'install.json')
     def run(cmd, *unused):
@@ -26,11 +26,15 @@ with tempfile.TemporaryDirectory() as tmp:
     component = json.loads((args.data/'components.json').read_text())['external']['model-provider']
     expected = hashlib.sha256(b'model_provider').hexdigest()
     assert receipt['model_provider_sha256'] == expected
+    assert receipt['agent_manifest_sha256'] == hashlib.sha256((args.data/'capsules/agent-host/capsule.json').read_bytes()).hexdigest()
     assert component['platforms'][m.component_platform()]['checksum'] == 'sha256:'+expected
     assert component['provider_runtime']['provides'] == 'elastos://model/*'
     config_dir = args.data/'providers/model-provider'
     config = json.loads((config_dir/'config.json').read_text())
-    assert config['offers'][0]['id'] == 'offer:sparks-deepseek'
+    assert config['offers'][0]['id'] == 'model:hosted-f574ed93bde0d6ba918744f8261a6d28'
+    offer_id = config['offers'][0]['id']
+    assert offer_id.startswith('model:hosted-') and len(offer_id.removeprefix('model:hosted-')) == 32
+    assert json.loads((args.data/'capsules/agent-host/capsule.json').read_text())['resources']['model_tokens'] == 50176
     policy = config['offers'][0]['policy']
     assert policy['input_bytes_limit'] == 32768
     assert policy['inline_output_bytes_limit'] == 65536
@@ -51,6 +55,18 @@ with tempfile.TemporaryDirectory() as tmp:
         try: m.stage(args)
         except SystemExit: pass
         else: raise AssertionError('accepted invalid endpoint')
+    # The default a15r path retains the source manifest and component set.
+    args.model_provider = None
+    args.model_url = None
+    args.home = root/'default-home'
+    args.data = args.home/'data'
+    args.out = root/'default-install.json'
+    m.stage(args)
+    assert (args.data/'capsules/agent-host/capsule.json').read_bytes() == manifest.read_bytes()
+    default = json.loads(args.out.read_text())
+    assert 'model_provider_sha256' not in default and 'agent_manifest_sha256' not in default
+    components = json.loads((args.data/'components.json').read_text())['external']
+    assert 'model-provider' not in components and 'assistant' not in components
 `], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });

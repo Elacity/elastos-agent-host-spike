@@ -161,7 +161,7 @@ def stage(args):
         chmod(data / "providers", 0o700)
         chmod(model_root, 0o700)
         config = {"offers": [{
-            "id": "offer:sparks-deepseek", "title": "Sparks DeepSeek", "operation": "text.generate",
+            "id": "model:hosted-f574ed93bde0d6ba918744f8261a6d28", "title": "Sparks DeepSeek", "operation": "text.generate",
             "input_modalities": ["text/plain"], "output_modalities": ["text/plain"], "enabled": True,
             "policy": {"concurrency_limit": 1, "input_bytes_limit": 32768,
                        "inline_output_bytes_limit": 65536, "event_bytes_limit": 32768,
@@ -182,7 +182,13 @@ def stage(args):
 
     capsule = data / "capsules" / "agent-host"
     capsule.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(manifest_src, capsule / "capsule.json")
+    if model_dest:
+        # This isolated booking fixture narrows the signed ceiling to one create.
+        manifest = json.loads(manifest_src.read_text())
+        manifest.setdefault("resources", {})["model_tokens"] = 50176
+        write_bytes(capsule / "capsule.json", canonical(manifest), 0o644)
+    else:
+        shutil.copy2(manifest_src, capsule / "capsule.json")
     shutil.copy2(wasm_src, capsule / "agent-host.component.wasm")
     chmod(capsule / "capsule.json", 0o644)
     chmod(capsule / "agent-host.component.wasm", 0o644)
@@ -286,6 +292,7 @@ def stage(args):
             "profiles": {},
         }
         if model_dest:
+            components["external"]["assistant"] = ui_component("assistant")
             components["external"]["model-provider"] = file_component(
                 "model-provider", sha256(model_dest), model_dest.stat().st_size,
                 "Model provider for the isolated A4-R Home", "elastos://model/*")
@@ -361,6 +368,7 @@ def stage(args):
     finally:
         key.unlink(missing_ok=True)
     if model_dest:
+        install["agent_manifest_sha256"] = sha256(capsule / "capsule.json")
         install["model_provider_sha256"] = sha256(model_dest)
         install["model_url"] = model_url
     install["key_deleted"] = not key.exists()
