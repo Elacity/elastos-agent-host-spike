@@ -245,6 +245,16 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Scaffold hints probe rustc and rustup from PATH without byte admission.
+        row(
+            "elastos-server/src/init.rs",
+            "init_component_capsule_in",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            2,
+        ),
         row(
             "elastos-server/src/chat_cmd.rs",
             "return_to_home_if_requested",
