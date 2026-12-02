@@ -1322,3 +1322,5 @@ fn a_new_home_has_minted_no_agent_launch_grant() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(agent_launch_grants_minted_for_test(dir.path()), 0);
 }
+
+mod publisher_trust;

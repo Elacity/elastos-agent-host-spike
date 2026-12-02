@@ -86,6 +86,7 @@ pub(crate) mod page_launch;
 pub mod protected_content_config;
 pub mod protected_content_runtime;
 pub mod provider_resource;
+pub mod publisher_key;
 #[cfg(unix)]
 pub mod release_publication;
 #[cfg(windows)]
@@ -118,3 +119,5 @@ pub mod provider_claims;
 
 #[cfg(test)]
 pub mod provider_claims_tests;
+
+pub mod config_file;

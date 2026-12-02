@@ -89,4 +89,9 @@
 # the verified inode.
 # +1: an empty scheme is refused as "empty scheme claim", not as a full interner.
 # Measured 2 Dec 2026.
-13851
+# +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
+# on the runtime config and on the signature verifier, so the bundle check can
+# read the fingerprint the person approved. The accept-or-refuse decision stays
+# in elastos-server. Measured 2 Dec 2026.
+# Merged with main 2 Dec 2026: slice 4 (13851) + KT3 c2.3 (+36) = 13887, measured on the merged tree.
+13887
