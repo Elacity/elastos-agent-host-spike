@@ -751,6 +751,19 @@ async fn register_media_provider(
 /// While an update is in progress and files need moving, each tick reads that state again.
 const LOCALHOST_UPDATE_TICK: Duration = Duration::from_secs(1);
 
+// Each test runtime owns its observer; parallel Homes keep separate signals.
+#[cfg(all(test, unix))]
+thread_local! {
+    static LOCALHOST_CHECK_TASK: std::cell::RefCell<Option<LocalhostCheckTask>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+struct LocalhostCheckTask {
+    waiting: tokio::sync::mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 async fn lc_check(
     registry: &Arc<provider::ProviderRegistry>,
     data_dir: &Path,
@@ -797,7 +810,9 @@ async fn refuse_localhost(
     }
     let (registry, data_dir) = (registry.clone(), data_dir.to_path_buf());
     let device_key = zeroize::Zeroizing::new(*device_key);
-    tokio::spawn(async move {
+    #[cfg(all(test, unix))]
+    let (waiting_tx, waiting) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
         async fn say(
             registry: &Arc<provider::ProviderRegistry>,
             data_dir: &Path,
@@ -940,9 +955,17 @@ async fn refuse_localhost(
             if !std::mem::replace(&mut said, true) {
                 apply(&registry, &data_dir, &helper, bringup).await;
             }
+            #[cfg(all(test, unix))]
+            let _ = waiting_tx.send(());
             tokio::time::sleep(LOCALHOST_UPDATE_TICK).await;
         }
     });
+    #[cfg(all(test, unix))]
+    LOCALHOST_CHECK_TASK.with(|slot| {
+        *slot.borrow_mut() = Some(LocalhostCheckTask { waiting, task });
+    });
+    #[cfg(not(all(test, unix)))]
+    drop(task);
 }
 
 #[cfg(all(test, unix))]
@@ -10648,7 +10671,68 @@ fn main() {
         planted
     }
 
-    #[tokio::test]
+    // Blocking file work uses host time. Keep the paused Tokio clock fixed while
+    // waiting for its real signal, so an idle executor cannot spend the retry budget.
+    async fn localhost_check_signal<T>(
+        limit: Duration,
+        signal: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut signal = std::pin::pin!(signal);
+        let deadline = Instant::now() + limit;
+        std::future::poll_fn(|cx| {
+            assert!(
+                Instant::now() < deadline,
+                "localhost check signal timed out"
+            );
+            let result = std::future::Future::poll(signal.as_mut(), cx);
+            if result.is_pending() {
+                cx.waker().wake_by_ref();
+            }
+            result
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_file_work_keeps_the_update_retry_clock_fixed() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("finished");
+        let output = path.clone();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            held.recv().unwrap();
+            fs::write(output, b"finished").unwrap();
+        });
+        let mut release = Some(release);
+        let mut observed_pending = false;
+        // Inject a pending observation while the file worker is held. Its next
+        // poll releases the worker; only real worker completion can finish it.
+        let completion = std::future::poll_fn(|cx| {
+            if !std::mem::replace(&mut observed_pending, true) {
+                assert!(!path.exists());
+                return std::task::Poll::Pending;
+            }
+            if let Some(release) = release.take() {
+                release.send(()).unwrap();
+                return std::task::Poll::Pending;
+            }
+            std::future::Future::poll(std::pin::Pin::new(&mut worker), cx)
+        });
+        let started = tokio::time::Instant::now();
+        // Without the signal wait's clock control, Tokio skips to this deadline
+        // while the worker is held, and the regression fails with Elapsed.
+        localhost_check_signal(
+            Duration::from_secs(30),
+            tokio::time::timeout(LOCALHOST_UPDATE_TICK * 5, completion),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"finished");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_finished_system_update_turns_local_apps_on_with_no_restart() {
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x2a; 32];
@@ -10684,14 +10768,16 @@ fn main() {
             // Home answers, and the sentence arrives with no wait on update state.
             let body = elastos_server::api::routes::health().await;
             assert_eq!(serde_json::to_value(body.0).unwrap()["status"], "ok");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while elastos_server::local_apps::local_apps_refusal(data).as_deref() != Some(pending) {
-                assert!(
-                    Instant::now() < deadline,
-                    "{kind} never said the update sentence"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            let mut check = LOCALHOST_CHECK_TASK.with(|slot| slot.borrow_mut().take().unwrap());
+            assert_eq!(
+                localhost_check_signal(Duration::from_secs(10), check.waiting.recv()).await,
+                Some(())
+            );
+            assert_eq!(
+                elastos_server::local_apps::local_apps_refusal(data).as_deref(),
+                Some(pending),
+                "{kind} never said the update sentence"
+            );
             assert!(registry.get("localhost").await.is_some(), "{kind}");
             let nothing_moved = || {
                 for (path, bytes) in paths.iter().zip(&planted) {
@@ -10708,15 +10794,23 @@ fn main() {
             for path in &state {
                 fs::remove_file(path).unwrap();
             }
-            let finished = Instant::now();
+            let finished = tokio::time::Instant::now();
             let deadline = finished + Duration::from_secs(30);
-            while elastos_server::local_apps::local_apps_refusal(data).is_some()
-                || registry.get("localhost").await.is_some()
-            {
-                assert!(Instant::now() < deadline, "{kind} apps stayed off");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            tokio::time::advance(LOCALHOST_UPDATE_TICK).await;
+            localhost_check_signal(Duration::from_secs(30), check.task)
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{kind} apps stayed off"
+            );
+            assert!(
+                elastos_server::local_apps::local_apps_refusal(data).is_none(),
+                "{kind}"
+            );
+            assert!(registry.get("localhost").await.is_none(), "{kind}");
             assert!(finished.elapsed() < LOCALHOST_UPDATE_TICK * 5, "{kind}");
+            assert_eq!(finished.elapsed(), LOCALHOST_UPDATE_TICK, "{kind}");
             for path in &paths {
                 assert_envelope_opens_with_exactly_one_key(path, b"kept", &device_key, &file_key);
             }
