@@ -597,6 +597,16 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
+            function: "start_resident_by_bundle_observed",
+            call: "component.load_admitted",
+            class: "n/a",
+            trust_root: "staged-cid",
+            verified_when: "at-stage-and-start",
+            evidence: ["component.l", "oad_admitted"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/runtime.rs",
             function: "start_loaded",
             call: "provider.start",
             class: "n/a",
@@ -1812,8 +1822,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     // and is not added into this number.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    assert_eq!(columns.len(), 106);
-    assert_eq!(classes.get("n/a"), Some(&56));
+    // Resident bundle starts add one staged-cid component.load_admitted row.
+    assert_eq!(columns.len(), 107);
+    assert_eq!(classes.get("n/a"), Some(&57));
     assert_eq!(classes.get("os-tool"), Some(&2));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -1835,7 +1846,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
-    assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("staged-cid"), Some(&9));
     #[cfg(not(windows))]
     assert_eq!(times.get("at-every-start"), Some(&41));
     #[cfg(windows)]
@@ -1845,7 +1856,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
-    assert_eq!(times.get("at-stage-and-start"), Some(&9));
+    assert_eq!(times.get("at-stage-and-start"), Some(&10));
     assert_eq!(times.get("never"), Some(&49));
     assert_eq!(to_gate, 32);
 }

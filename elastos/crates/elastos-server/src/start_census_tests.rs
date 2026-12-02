@@ -132,6 +132,13 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            label_of("component", &admitted),
+            1,
+            "resident start by CID: verified v2 bundle CID and closure",
+        ),
+        place(
+            "elastos-server/src/runtime.rs",
             "start_loaded",
             label_of("provider", &start),
             1,
