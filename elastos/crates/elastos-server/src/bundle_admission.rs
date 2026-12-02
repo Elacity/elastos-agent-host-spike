@@ -555,6 +555,11 @@ pub struct BundleAuthoritySurface {
     pub authority: Option<ProviderAuthority>,
 }
 
+#[rustfmt::skip]
+impl BundleAuthoritySurface {
+    pub(crate) fn provider_scheme(&self) -> anyhow::Result<&str> { self.provides.as_deref().and_then(|s| s.strip_prefix("elastos://")).map(|s| s.strip_suffix("/*").unwrap_or(s)).ok_or_else(|| anyhow::anyhow!("provider scheme missing")) }
+}
+
 /// The manifest and the entrypoint of a bundle that a start by CID takes.
 #[derive(Debug, Clone)]
 pub struct AdmittedBundle {

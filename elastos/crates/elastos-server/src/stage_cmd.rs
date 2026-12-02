@@ -70,6 +70,7 @@ pub async fn stage_bundle(
 
 /// [`stage_bundle`], telling `after_walk` when the one walk of `folder` is
 /// done. Tests change the folder at that moment, as another process could.
+#[rustfmt::skip]
 async fn stage_bundle_observed(
     runtime: &Runtime,
     data_dir: &Path,
@@ -89,6 +90,14 @@ async fn stage_bundle_observed(
     // and hands back the bytes it checked.
     let accepted = runtime.check_bundle_signature(signature, &cid).await?;
 
+    let provider = if bundle.entry("capsule.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).is_some_and(|m| m["role"] == "provider") {
+        let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle)?;
+        if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
+        Some(admitted.surface)
+    } else { None };
+    // Hold install custody across preflight and all bundle writes. A refused publisher
+    // or unapprovable card leaves the first publisher's slot and signature intact.
+    let persist = || -> anyhow::Result<bool> {
     let slot = bundle_slot(data_dir, &cid);
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
@@ -102,7 +111,7 @@ async fn stage_bundle_observed(
             return Err(BundleRefusal::SlotDiffers {
                 cid: cid.to_string(),
                 found,
-            });
+            }.into());
         }
         false
     } else {
@@ -118,6 +127,13 @@ async fn stage_bundle_observed(
     file.persist(&signature_path)
         .map_err(|error| store(error.error))?;
 
+    Ok(files_written)
+    };
+    let files_written = if let Some(surface) = provider {
+        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, persist)
+    } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
+        Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
+    })?;
     Ok(Staged {
         cid: cid.to_string(),
         signer_did: accepted.signer_did,
