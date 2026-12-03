@@ -1287,7 +1287,7 @@ pub fn verified_source_bootstrap_ticket(
 
 /// Fetch current endpoint coordinates from the trusted-source gateway.
 pub async fn live_source_bootstrap_ticket(source: &TrustedSource) -> Option<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(SOURCE_BOOTSTRAP_TIMEOUT)
         .build()
         .ok()?;
@@ -2018,16 +2018,18 @@ fn short_lived_endpoint_builder(
     );
     let builder = match network {
         CarrierNodeNetwork::Isolated => apply_isolated_endpoint_policy(
-            Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(secret_key),
+            Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .crypto_provider(crate::tls_provider::process_provider())
+                .secret_key(secret_key),
         ),
         CarrierNodeNetwork::Public => apply_public_relay_map(
-            Endpoint::builder(iroh::endpoint::presets::N0).secret_key(secret_key),
+            Endpoint::builder(iroh::endpoint::presets::N0)
+                .crypto_provider(crate::tls_provider::process_provider())
+                .secret_key(secret_key),
             approved_relay,
         ),
     };
-    Ok(builder
-        .crypto_provider(crate::tls_provider::process_provider())
-        .transport_config(carrier_transport_config()))
+    Ok(builder.transport_config(carrier_transport_config()))
 }
 
 fn carrier_transport_config() -> iroh::endpoint::QuicTransportConfig {
@@ -4256,7 +4258,7 @@ impl CarrierPeerAttestationExchangeEndpoint {
         &self,
         request_payload: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| format!("peer-attestation exchange client build failed: {err}"))?;

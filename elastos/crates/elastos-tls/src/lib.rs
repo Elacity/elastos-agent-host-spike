@@ -31,11 +31,13 @@ impl TlsPaths {
 
 /// Load or create the TLS configuration.
 ///
-/// Returns an `axum_server::tls_rustls::RustlsConfig` ready to use.
-/// On first boot, generates a CA and leaf cert. On subsequent boots,
-/// reuses the CA and regenerates the leaf cert if IPs changed.
+/// Returns an `axum_server::tls_rustls::RustlsConfig` built with `provider`
+/// rather than the process-wide global default. On first boot, generates a CA
+/// and leaf cert. On subsequent boots, reuses the CA and regenerates the leaf
+/// cert if IPs changed.
 pub async fn load_or_create_tls_config(
     data_dir: &Path,
+    provider: std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
 ) -> anyhow::Result<axum_server::tls_rustls::RustlsConfig> {
     fs::create_dir_all(data_dir)?;
     let paths = TlsPaths::new(data_dir);
@@ -72,11 +74,33 @@ pub async fn load_or_create_tls_config(
         tracing::info!("Reusing existing TLS leaf certificate");
     }
 
-    // Build rustls config from PEM files
+    // Build rustls config from PEM files with the explicit provider.
+    let mut server_config = build_server_config(&paths.leaf_cert, &paths.leaf_key, provider)?;
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let config =
-        axum_server::tls_rustls::RustlsConfig::from_pem_file(&paths.leaf_cert, &paths.leaf_key)
-            .await?;
+        axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(server_config));
 
+    Ok(config)
+}
+
+fn build_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+    provider: std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
+) -> anyhow::Result<tokio_rustls::rustls::ServerConfig> {
+    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| anyhow::anyhow!("failed to read cert PEM {}: {e}", cert_path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("failed to parse cert PEM: {e}"))?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| anyhow::anyhow!("failed to read/parse key PEM {}: {e}", key_path.display()))?;
+
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
     Ok(config)
 }
 
@@ -307,28 +331,13 @@ pub async fn start_tls_proxy(
     target_port: u16,
     cert_path: &Path,
     key_path: &Path,
+    provider: std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
 ) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
     use tokio_rustls::TlsAcceptor;
 
-    // PEM parsing stays within the active Rustls type stack. The wire format is
-    // identical PEM; the returned types are the same ones we previously
-    // constructed manually.
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .map_err(|e| anyhow::anyhow!("failed to read cert PEM {}: {e}", cert_path.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("failed to parse cert PEM: {e}"))?;
-    let key: PrivatePkcs8KeyDer<'static> = PrivatePkcs8KeyDer::from_pem_file(key_path)
-        .map_err(|e| anyhow::anyhow!("failed to read/parse key PEM {}: {e}", key_path.display()))?;
-
-    let config = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            certs,
-            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(key),
-        )?;
+    let config = build_server_config(cert_path, key_path, provider)?;
 
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
     let listener = TcpListener::bind(format!("0.0.0.0:{}", listen_port)).await?;

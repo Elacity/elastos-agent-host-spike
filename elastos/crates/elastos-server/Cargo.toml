@@ -31,10 +31,12 @@ tower-http = { version = "0.5", features = ["cors", "fs"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 
 # TLS. aws-lc-rs with prefer-post-quantum offers X25519MLKEM768 first.
-# ELASTOS_TLS_PQ=off keeps X25519, then SECP256R1, on the process provider.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
+# ELASTOS_TLS_PQ=off keeps X25519, SECP256R1, then SECP384R1, on the process provider.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+webpki-roots = "1"
 
-# HTTP client (for IPFS operations)
+# HTTP client. Product builders pass our aws-lc-rs ClientConfig explicitly via
+# `ClientBuilder::use_preconfigured_tls` (see `crate::tls_provider`).
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 
 # CLI

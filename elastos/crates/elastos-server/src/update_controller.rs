@@ -1157,7 +1157,7 @@ impl Controller {
         let child = self.child.as_ref().context("controller host missing")?;
         let pid = child.pid();
         let start = process_start(pid).context("Home exited before readiness")?;
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(2))
@@ -2557,7 +2557,7 @@ async fn finalize_principal_root_migrations_after_ready(
     let port = url::Url::parse(&coords.home_url)?
         .port()
         .context("accepted Home listener port is missing")?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(2))

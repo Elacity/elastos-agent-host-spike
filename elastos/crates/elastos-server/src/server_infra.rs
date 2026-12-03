@@ -1390,7 +1390,12 @@ async fn setup_server_infrastructure_impl(
         audit_log.clone(),
     ));
 
-    let tls_config = match elastos_tls::load_or_create_tls_config(&data_dir).await {
+    let tls_config = match elastos_tls::load_or_create_tls_config(
+        &data_dir,
+        elastos_server::tls_provider::process_provider(),
+    )
+    .await
+    {
         Ok(config) => {
             tracing::info!("TLS enabled (self-signed CA)");
             Some(config)

@@ -1813,6 +1813,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wasmparser",
+ "webpki-roots",
  "zeroize",
  "zip",
 ]

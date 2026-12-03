@@ -1842,6 +1842,7 @@ dependencies = [
  "wasm-encoder 0.254.2",
  "wasmparser 0.254.2",
  "wat",
+ "webpki-roots 1.0.10",
  "x-wing",
  "zeroize",
  "zip",

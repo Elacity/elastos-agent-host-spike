@@ -1474,10 +1474,10 @@ fn frame_slot() -> &'static tokio::sync::Mutex<FrameSlot> {
     static SLOT: OnceLock<tokio::sync::Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
         tokio::sync::Mutex::new(FrameSlot {
-            client: reqwest::Client::builder()
+            client: crate::tls_provider::reqwest_client_builder()
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .unwrap_or_else(|_| crate::tls_provider::reqwest_client()),
             shells: Vec::new(),
             prefix: String::new(),
         })

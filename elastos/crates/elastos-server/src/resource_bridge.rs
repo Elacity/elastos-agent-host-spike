@@ -4523,7 +4523,7 @@ pub async fn handle_remote_request_with_audit_dir(
     } else {
         Ok(api_base?)
     };
-    let client = reqwest::Client::new();
+    let client = crate::tls_provider::reqwest_client();
 
     let response = match request_type {
         "resource_invoke" => {

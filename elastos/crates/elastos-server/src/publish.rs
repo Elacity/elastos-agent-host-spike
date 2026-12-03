@@ -536,7 +536,7 @@ async fn publication_raw_block_put(
         .as_str()
         .context("Qualified Kubo API endpoint missing")?;
     let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
-    let client = reqwest::Client::builder()
+    let client = elastos_server::tls_provider::reqwest_client_builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
@@ -706,7 +706,7 @@ impl PublicationProvider {
             .as_str()
             .context("Model repository API endpoint missing")?;
         let base = elastos_server::local_http::LoopbackHttpBaseUrl::parse(endpoint)?;
-        let client = reqwest::Client::builder()
+        let client = elastos_server::tls_provider::reqwest_client_builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
