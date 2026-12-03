@@ -2402,7 +2402,7 @@ pub(crate) fn open_browser(url: &str) {
     #[cfg(target_os = "linux")]
     {
         // Try WSL browser opener first, then xdg-open
-        for cmd in &["wslview", "xdg-open"] {
+        for cmd in &["/usr/bin/wslview", "/usr/bin/xdg-open"] {
             if std::process::Command::new(cmd)
                 .arg(url)
                 .stdout(std::process::Stdio::null())
@@ -2416,7 +2416,7 @@ pub(crate) fn open_browser(url: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open")
+        let _ = std::process::Command::new("/usr/bin/open")
             .arg(url)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2480,6 +2480,17 @@ pub(crate) async fn create_runtime(
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_browser_opener_ignores_path_substitute() {
+        crate::test_support::fixed_tool_path_test(&["open", "xdg-open", "wslview"], || {
+            super::open_browser("--help");
+            // The opener starts asynchronously. Allow its script to finish.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+    }
+
     use super::verify_component_binary_with_data_dir;
 
     /// `run --bundle <cid>` is its own path: it takes the CID and nothing

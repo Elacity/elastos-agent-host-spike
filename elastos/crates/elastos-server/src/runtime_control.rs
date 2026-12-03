@@ -250,7 +250,7 @@ fn current_process_child_pids() -> Vec<u32> {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn current_process_child_pids() -> Vec<u32> {
     let parent_pid = std::process::id();
-    let Ok(output) = std::process::Command::new("ps")
+    let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
         .output()
     else {
@@ -292,7 +292,7 @@ fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn process_env_contains_runtime_kind(pid: u32, runtime_kind: &str) -> bool {
     let _ = runtime_kind;
-    let Ok(output) = std::process::Command::new("ps")
+    let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
     else {
@@ -1908,6 +1908,16 @@ fn reserve_managed_chat_addr() -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn fixed_ps_ignores_path_substitute() {
+        crate::test_support::fixed_tool_path_test(&["ps"], || {
+            let _ = current_process_child_pids();
+            assert!(!process_env_contains_runtime_kind(u32::MAX, "fixture"));
+        });
+    }
+
     use super::*;
     use axum::{routing::get, Json, Router};
 

@@ -5088,7 +5088,7 @@ fn extract_from_tarball(
     let tar_path = tmp_dir.path().join("archive.tar.gz");
     fs::write(&tar_path, data)?;
 
-    let output = Command::new("tar")
+    let output = Command::new("/usr/bin/tar")
         .args([
             "xzf",
             &tar_path.to_string_lossy(),
@@ -5536,6 +5536,29 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> anyhow::Result<()> {
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_tar_ignores_path_substitute() {
+        crate::test_support::fixed_tool_path_test(&["tar"], || {
+            let temp = tempfile::tempdir().unwrap();
+            let info: PlatformInfo = serde_json::from_value(serde_json::json!({
+                "extract_path": "fixture", "release_path": "fixture.tar.gz"
+            }))
+            .unwrap();
+            let error = extract_from_tarball(
+                b"invalid archive",
+                &temp.path().join("out"),
+                &crate::capsule_record::AdmittedRow::for_test("fixture", &info),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("tar extraction failed"),
+                "{error}"
+            );
+        });
+    }
+
     use super::*;
     use crate::sources::{save_trusted_sources, TrustedSource, TrustedSourcesConfig};
     use elastos_common::{CapsuleManifest, CapsuleRole};

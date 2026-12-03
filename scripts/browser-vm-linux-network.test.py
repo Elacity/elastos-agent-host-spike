@@ -21,6 +21,28 @@ trusted_json = network.trusted_json
 
 
 class NetworkTest(unittest.TestCase):
+    def test_fixed_tools_ignore_path_substitutes(self):
+        import os
+        import subprocess
+        tools = ['ip', 'iptables', 'ip6tables', 'modprobe', 'sysctl', 'setfacl', 'getfacl', 'systemctl', 'udevadm']
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / 'marker'
+            for tool in tools:
+                trap = Path(directory) / tool
+                trap.write_text('#!/bin/sh\nprintf planted > "$ELASTOS_FIXED_TOOL_MARKER"\n')
+                trap.chmod(0o755)
+                subprocess.run([str(trap)], check=True, env={**os.environ, 'ELASTOS_FIXED_TOOL_MARKER': str(marker)})
+                self.assertTrue(marker.is_file())
+                marker.unlink()
+            with patch.dict(os.environ, PATH=directory, ELASTOS_FIXED_TOOL_MARKER=str(marker)):
+                for tool in tools:
+                    try:
+                        network.run(tool, '--version', optional=True)
+                    except RuntimeError as error:
+                        self.assertIn('Install the OS tool', str(error))
+                self.assertFalse(marker.exists())
+
+
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
@@ -368,7 +390,7 @@ class NetworkTest(unittest.TestCase):
         exists = Path.exists
         with patch.object(Path, 'exists', lambda p:
                 False if str(p) == '/dev/vhost-vsock' else exists(p)), \
-                patch.object(network.shutil, 'which', return_value='/usr/sbin/modprobe'), \
+                patch.object(network, 'system_tool', return_value='/usr/sbin/modprobe'), \
                 patch.object(network, 'write_json'), patch.object(network.os, 'chown'), \
                 patch.object(network, 'trusted_path'):
             network.restore(user)
@@ -396,7 +418,7 @@ class NetworkTest(unittest.TestCase):
         state = network.RUN.parent / 'new-setup-state'
         user = SimpleNamespace(pw_uid=self.uid, pw_gid=self.uid, pw_name='fixture')
         with patch.object(network, 'STATE', state), patch.object(network, 'trusted_path'), \
-                patch.object(network.shutil, 'which', return_value='/usr/bin/tool'), \
+                patch.object(network, 'system_tool', return_value='/usr/bin/tool'), \
                 patch.object(network, 'prepare_transport', side_effect=RuntimeError('vhost_vsock is unavailable')):
             with self.assertRaisesRegex(RuntimeError, 'vhost_vsock is unavailable'):
                 network.configure(user)
@@ -546,7 +568,7 @@ class NetworkTest(unittest.TestCase):
                 patch.object(network, 'STATE', state_dir), patch.object(network, 'HELPER', helper), \
                 patch.object(network, 'Path', side_effect=local_path), patch.object(network, 'trusted_path'), \
                 patch.object(network.os, 'chown'), \
-                patch.object(network.shutil, 'which', side_effect=lambda command: f'/usr/bin/{command}'), \
+                patch.object(network, 'system_tool', side_effect=lambda command: f'/usr/bin/{command}'), \
                 patch.object(network, 'trusted_json', side_effect=lambda file: json.loads(file.read_text())):
             if legacy_state is not None:
                 before = state.read_bytes()

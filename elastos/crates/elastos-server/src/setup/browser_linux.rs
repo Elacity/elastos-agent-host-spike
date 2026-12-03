@@ -168,6 +168,10 @@ fn run_host_command(
     payload: Option<&[u8]>,
     quiet: bool,
 ) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        matches!(program, "/usr/bin/python3" | "/usr/bin/sudo"),
+        "Browser setup requires an OS-owned tool"
+    );
     let mut command = Command::new(program);
     command.args(args);
     if quiet {
@@ -243,6 +247,64 @@ fn setup_host_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fixed_network_tools_ignore_path_substitutes() {
+        let tools = [
+            "ip",
+            "iptables",
+            "ip6tables",
+            "modprobe",
+            "sysctl",
+            "setfacl",
+            "getfacl",
+            "systemctl",
+            "udevadm",
+        ];
+        crate::test_support::fixed_tool_path_test(&tools, || {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../scripts/browser-vm-linux-network.py");
+            let probe = "import runpy,sys; m=runpy.run_path(sys.argv[1]);\nfor tool in sys.argv[2:]:\n try: m['run'](tool, '--version', optional=True)\n except RuntimeError: pass\n";
+            let result = Command::new("/usr/bin/python3")
+                .args(["-I", "-B", "-c", probe])
+                .arg(script)
+                .args(tools)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        });
+    }
+
+    #[test]
+    fn fixed_host_tools_ignore_path_substitutes() {
+        crate::test_support::fixed_tool_path_test(&["python3", "sudo", "id"], || {
+            let args = [std::ffi::OsStr::new("--version")];
+            assert!(run_host_command("python3", &args, None, true).is_err());
+            assert!(run_host_command("/usr/bin/python3", &args, None, true).unwrap());
+            match run_host_command("/usr/bin/sudo", &args, None, true) {
+                Ok(success) => assert!(success),
+                Err(error) => {
+                    assert_eq!(
+                        error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(|error| error.raw_os_error()),
+                        Some(libc::EPERM)
+                    );
+                    eprintln!("Sandbox refused the fixed sudo probe; PATH marker remains absent");
+                }
+            }
+            assert!(Command::new("/usr/bin/id")
+                .arg("-un")
+                .output()
+                .unwrap()
+                .status
+                .success());
+        });
+    }
+
     use super::*;
     use std::cell::RefCell;
 
