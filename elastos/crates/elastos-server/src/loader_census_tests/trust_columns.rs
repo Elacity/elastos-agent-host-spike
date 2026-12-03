@@ -188,9 +188,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "command",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&com", "mand_spec.program)"].concat(),
+            trust_root: "release-signature or OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -198,9 +198,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "spawn()",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&com", "mand_spec.program)"].concat(),
+            trust_root: "release-signature or OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1823,12 +1823,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&49));
+        assert_eq!(roots.get("none"), Some(&47));
         assert_eq!(roots.get("release-signature"), Some(&32));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&54));
+        assert_eq!(roots.get("none"), Some(&52));
         assert_eq!(roots.get("release-signature"), Some(&27));
     }
     assert_eq!(
@@ -1836,18 +1836,22 @@ fn trust_column_counts_and_chokepoint_queue() {
         Some(&1)
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(
+        roots.get("release-signature or OS-owned /etc/shells class"),
+        Some(&2)
+    );
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&41));
+    assert_eq!(times.get("at-every-start"), Some(&43));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&36));
+        assert_eq!(times.get("at-every-start"), Some(&38));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&49));
-    assert_eq!(to_gate, 32);
+    assert_eq!(times.get("never"), Some(&47));
+    assert_eq!(to_gate, 30);
 }
 
 #[test]

@@ -187,7 +187,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "command",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -196,7 +196,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "spawn()",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -1113,6 +1113,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "admitted binary+OS gate+confined storage"
                 | "checked storage+Seatbelt profile"
                 | "none"
+                | "admitted Runtime or OS-owned shell"
                 | "admitted rights+checked directory+bound executable"
         ));
         assert!(!row.kind.is_empty());
