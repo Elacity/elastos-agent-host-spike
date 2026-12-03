@@ -719,6 +719,13 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
                  <name> matching [a-z][a-z0-9-]{{0,62}}"
             )));
         }
+        let scheme = provides
+            .strip_prefix("elastos://")
+            .map(|rest| rest.strip_suffix("/*").unwrap_or(rest))
+            .unwrap_or("");
+        if elastos_runtime::provider::scheme_is_reserved(scheme) {
+            return Err(invalid(format!("provider_scheme_reserved: {scheme}")));
+        }
         for ask in &manifest.asks {
             if ask_reaches_a_runtime_resource(&ask.resource) {
                 return Err(invalid(format!(

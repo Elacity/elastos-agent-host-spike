@@ -1331,6 +1331,13 @@ fn rows() -> Vec<HeldRow> {
         mark("dkm", "decrypt spawn", "decrypt provider", "The decrypt provider is spawned through the generic bridge"),
     ),
     row(
+        "elastos-server/src/provider_install.rs",
+        "verify_approval",
+        "load_existing_did",
+        1,
+        mark("home-own", "provider install approval", "Home", "Home checks the saved approval against this device key"),
+    ),
+    row(
         "elastos-server/src/provider_host.rs",
         "compose",
         "load_or_create_device_key",

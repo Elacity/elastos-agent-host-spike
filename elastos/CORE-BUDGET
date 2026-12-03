@@ -74,8 +74,38 @@
 # +4: P2-10 S1 round 3 refuses whitespace-padded schemes before the atomic claim.
 # -1: round 5 measures 13,612 after the main merge; the claim guard adds +44
 # against its baseline. Round 5 changes server policy and tests only.
+# +101: P2-10 slice 4 adds confined bundle-provider routing, explicit rights,
+# exit notification, Linux read-only executable copies, and bounded scheme interning.
+# +74: P2-10 slice 4 round 2 refuses a reserved or full scheme before spawn,
+# drops the provider registry after shutdown, and answers a bundle namespace
+# only through elastos://. Measured 1 Dec 2026.
+# +7: P2-10 slice 4 round 3 reports a bundle provider that is not a top-level
+# scheme as elastos-sub-provider from registrations(). Measured 1 Dec 2026.
+# +48: P2-10 slice 4 round 4 refuses a full scheme interner by the name
+# provider_scheme_interner_full, on the provider and at registration.
+# Measured 1 Dec 2026.
+# +8: P2-10 slice 4 round 5 copies an approved bundle executable into its
+# private slot even when that file is executable. Every other provider keeps
+# the verified inode.
+# +1: an empty scheme is refused as "empty scheme claim", not as a full interner.
+# Measured 2 Dec 2026.
+# -98: host process ownership, group signals and reaping move to the non-core elastos-provider-fence crate (rounds 1-6). Measured 1 Dec 2026 after merging main.
+# +88: a macOS provider script starts only through an absolute interpreter with at
+# most one argument, taken from the bytes verified at spawn. A relative
+# interpreter, a second argument, a missing newline, non-ASCII whitespace, or
+# an overlong header is refused. Measured 2 Dec 2026.
+# -88: production spawn starts the checked executable. Shebang parsing stays in
+# the test helper that writes provider scripts. Measured 2 Dec 2026.
 # +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
 # on the runtime config and on the signature verifier, so the bundle check can
 # read the fingerprint the person approved. The accept-or-refuse decision stays
 # in elastos-server. Measured 2 Dec 2026.
-13648
+# Merged with main 2 Dec 2026: slice 4 (13851) + KT3 c2.3 (+36) = 13887, measured on the merged tree.
+# -13: merged main (3 Dec 03:2x, after #1951 and #1895); measured after the merge.
+# Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
+# -13: merged main (2 Dec 23:40); measured after the merge.
+# Merge resolution retains slice 4 behavior through the non-core fence; measured on the merged tree.
+# +25: copy recovery keeps its liveness lock until content removal succeeds,
+# and explicitly unlocks a recovery descriptor before the next retry.
+# Measured 3 Dec 2026.
+13797
