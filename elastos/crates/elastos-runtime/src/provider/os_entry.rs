@@ -39,8 +39,6 @@ pub(super) struct ChildStdio {
     pub from_child: OwnedFd,
 }
 
-const WORKER_STDERR_LIMIT: usize = 16 * 1024;
-
 #[derive(Debug, Default)]
 struct WorkerStderrCapture {
     bytes: Vec<u8>,
@@ -70,6 +68,7 @@ impl WorkerStderr {
         )
     ))]
     pub(super) fn spawn(fd: OwnedFd) -> Result<Self, String> {
+        const WORKER_STDERR_LIMIT: usize = 16 * 1024;
         let captured =
             std::sync::Arc::new(std::sync::Mutex::new(Some(WorkerStderrCapture::default())));
         let shared = std::sync::Arc::clone(&captured);
