@@ -1,4 +1,4 @@
-use hpke::rand_core::{CryptoRng, RngCore};
+use rand09::rand_core::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
 
 use elastos_protected_content_contracts::{
