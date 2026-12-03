@@ -1,6 +1,7 @@
 //! Tests of the start by CID. Each row goes through `Runtime::run_by_bundle`
 //! (or its observed form, which only adds the moment after each walk and a
-//! budget a test can reach) on a bundle put into the store by `stage_bundle`,
+//! budget a test can reach) on a bundle put into the store by `stage_bundle`
+//! or planted with `force_staged` when staging refuses the hostile closure,
 //! and asserts the exact code of a refusal. The bundles are built here; their CIDs come from the crate,
 //! whose own vectors the lab's suite and the staging tests hold to recorded
 //! values. Signatures are made by hand (`bundle_admission::tests::signed`).
@@ -178,6 +179,30 @@ impl Home {
     ) -> String {
         let folder = self.bundle(folder, manifest, component);
         self.stage(&folder, key).await
+    }
+
+    /// Plant a hostile slot that staging now refuses, so the row exercises
+    /// the start's own closure check. Ordinary fixtures still use `stage`.
+    async fn force_staged(
+        &self,
+        folder: &str,
+        manifest: &str,
+        component: &[u8],
+        key: &SigningKey,
+    ) -> String {
+        let folder = self.bundle(folder, manifest, component);
+        let cid = bundle_cid(&folder).unwrap();
+        let slot = bundle_slot(&self.data(), &cid.parse().unwrap());
+        fs::create_dir_all(&slot).unwrap();
+        for name in ["capsule.json", ENTRYPOINT] {
+            fs::copy(folder.join(name), slot.join(name)).unwrap();
+        }
+        fs::write(
+            bundle_signature_path(&self.data(), &cid.parse().unwrap()),
+            signed(&cid, key),
+        )
+        .unwrap();
+        cid
     }
 
     /// Start by CID under `budget`: the name that ran or the refusal, and
@@ -1751,7 +1776,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         2
     );
     assert!(!member.contains("signature_verifier"));
-    assert!(!member.contains("self.check_bundle_signature"));
+    assert!(!member.contains("self.check_staged_bundle"));
     let let_go = start.find("drop(trust);").expect("let go");
     assert!(start.find(reading).unwrap() < start.find(".admit_closure_member(").unwrap());
     assert!(start.rfind(".admit_closure_member(").unwrap() < let_go);
@@ -1800,7 +1825,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     callers.sort();
     assert_eq!(callers, ["bundle_start_tests.rs", "runtime.rs"]);
     // The start itself is called by the observed form and by the open for a
-    // page, and nowhere else; the open hands over the same one budget.
+    // page, and nowhere else; the open keeps the smaller page-file budget.
     let start_itself = ["start_by", "_bundle("].concat();
     let mut callers: Vec<String> = files
         .iter()
@@ -1819,7 +1844,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let open = include_str!("page_launch.rs");
     assert_eq!(open.matches(&start_itself).count(), 1);
     assert_eq!(
-        open.matches("let budget = crate::bundle_admission::BUNDLE_WALK_BUDGET;")
+        open.matches("let budget = crate::bundle_admission::PAGE_WALK_BUDGET;")
             .count(),
         1
     );
@@ -2150,7 +2175,7 @@ async fn a_pinned_bundle_that_is_not_in_the_store_refuses_the_start() {
     let absent = "bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q";
     let needs = manifest_pinning("needs", &[("needed", absent)]);
     let root = home
-        .staged("needs", &needs, &quiet_component(), &publisher)
+        .force_staged("needs", &needs, &quiet_component(), &publisher)
         .await;
 
     let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
@@ -2373,7 +2398,7 @@ async fn the_bundle_under_a_pin_carries_the_requirements_name() {
         .staged("other", &manifest("other"), &quiet, &publisher)
         .await;
     let wrong = manifest_pinning("wrong", &[("needed", &member)]);
-    let wrong = home.staged("wrong", &wrong, &quiet, &publisher).await;
+    let wrong = home.force_staged("wrong", &wrong, &quiet, &publisher).await;
     let refusal = home.run(&wrong, None).await.unwrap_err();
     assert_eq!(
         refusal,
@@ -2419,7 +2444,7 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
     ];
     for (name, requires) in rows {
         let unpinned = manifest_with(name, "requires", requires);
-        let root = home.staged(name, &unpinned, &quiet, &publisher).await;
+        let root = home.force_staged(name, &unpinned, &quiet, &publisher).await;
         let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
         let refusal = result.unwrap_err();
         assert_eq!(
@@ -2437,7 +2462,7 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
     {
         let name = format!("odd-{row}");
         let root = manifest_pinning(&name, &[(odd, &member)]);
-        let root = home.staged(&name, &root, &quiet, &publisher).await;
+        let root = home.force_staged(&name, &root, &quiet, &publisher).await;
         let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
         let refusal = result.unwrap_err();
         assert_eq!(
@@ -2451,9 +2476,9 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
 
     // A pinned bundle's own manifest is held to the same rule.
     let inner = manifest_with("inner", "requires", serde_json::json!([loose]));
-    let inner = home.staged("inner", &inner, &quiet, &publisher).await;
+    let inner = home.force_staged("inner", &inner, &quiet, &publisher).await;
     let outer = manifest_pinning("outer", &[("inner", &inner)]);
-    let outer = home.staged("outer", &outer, &quiet, &publisher).await;
+    let outer = home.force_staged("outer", &outer, &quiet, &publisher).await;
     assert_eq!(
         home.run(&outer, None).await.unwrap_err(),
         under(
@@ -2744,7 +2769,11 @@ async fn a_closure_is_limited_in_depth_and_in_number() {
     for level in (1..5).rev() {
         let (name, below) = (format!("n{level}"), format!("n{}", level + 1));
         let pinning = manifest_pinning(&name, &[(&below, chain.last().unwrap())]);
-        chain.push(home.staged(&name, &pinning, &quiet, &publisher).await);
+        chain.push(if level == 1 {
+            home.force_staged(&name, &pinning, &quiet, &publisher).await
+        } else {
+            home.staged(&name, &pinning, &quiet, &publisher).await
+        });
     }
     chain.reverse();
     let (ran, walked) = home.run_watched(&chain[1], None, BUNDLE_WALK_BUDGET).await;
@@ -2778,7 +2807,7 @@ async fn a_closure_is_limited_in_depth_and_in_number() {
     assert_eq!(walked.len(), 16);
     let seventeen = manifest_pinning("seventeen", &pins);
     let seventeen = home
-        .staged("seventeen", &seventeen, &quiet, &publisher)
+        .force_staged("seventeen", &seventeen, &quiet, &publisher)
         .await;
     let (result, walked) = home.run_watched(&seventeen, None, BUNDLE_WALK_BUDGET).await;
     let refusal = result.unwrap_err();
@@ -2872,7 +2901,9 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
     // The second reach under another name. `left` reaches the shared bundle
     // first, as `shared`; the root then pins the same bundle as `alias`.
     let alias = manifest_pinning("alias-root", &[("left", &left_cid), ("alias", &shared_cid)]);
-    let alias = home.staged("alias-root", &alias, &quiet, &publisher).await;
+    let alias = home
+        .force_staged("alias-root", &alias, &quiet, &publisher)
+        .await;
     let (result, walked) = home.run_watched(&alias, None, BUNDLE_WALK_BUDGET).await;
     assert_eq!(
         result.unwrap_err(),
@@ -2902,7 +2933,9 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
         [&at_four, &shared_cid, &b, &c]
     );
     let at_five = manifest_pinning("at-five", &[("shared", &shared_cid), ("a", &a)]);
-    let at_five = home.staged("at-five", &at_five, &quiet, &publisher).await;
+    let at_five = home
+        .force_staged("at-five", &at_five, &quiet, &publisher)
+        .await;
     let (result, walked) = home.run_watched(&at_five, None, BUNDLE_WALK_BUDGET).await;
     assert_eq!(
         result.unwrap_err(),
@@ -2917,7 +2950,7 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
     // and it is refused the same.
     let long_first = manifest_pinning("long-first", &[("a", &a), ("shared", &shared_cid)]);
     let long_first = home
-        .staged("long-first", &long_first, &quiet, &publisher)
+        .force_staged("long-first", &long_first, &quiet, &publisher)
         .await;
     let (result, walked) = home
         .run_watched(&long_first, None, BUNDLE_WALK_BUDGET)
@@ -2966,7 +2999,11 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
                 .collect();
             let name = format!("{order}-{levels}");
             let root = manifest_pinning(&name, &pins);
-            let root = home.staged(&name, &root, &quiet, &publisher).await;
+            let root = if refused {
+                home.force_staged(&name, &root, &quiet, &publisher).await
+            } else {
+                home.staged(&name, &root, &quiet, &publisher).await
+            };
             let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
             match refused {
                 true => assert_eq!(
@@ -3057,7 +3094,7 @@ async fn one_reading_of_trust_judges_every_bundle_of_a_start() {
     // A start that is refused part-way lets its reading go too.
     let missing = manifest_pinning("lonely", &[("gone", crate::bundle_admission::tests::CID_A)]);
     let missing = home
-        .staged("lonely", &missing, &quiet_component(), &publisher)
+        .force_staged("lonely", &missing, &quiet_component(), &publisher)
         .await;
     assert_eq!(code(home.run(&missing, None).await), "bundle_missing");
     assert!(home.runtime.trust_can_change_now());
@@ -3354,9 +3391,10 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
     );
     // A page: exactly one pin, and it is a program.
     let over = |page: String| {
-        let (home, staged) = (&home, &staged);
+        let (home, bytes, publisher) = (&home, &bytes, &publisher);
         async move {
-            let cid = staged("over", content_manifest("over", &[("page", &page)])).await;
+            let manifest = content_manifest("over", &[("page", &page)]).to_string();
+            let cid = home.force_staged("over", &manifest, bytes, publisher).await;
             home.run(&cid, None).await.unwrap_err().to_string()
         }
     };

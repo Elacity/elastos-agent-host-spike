@@ -113,6 +113,8 @@ enum ProviderRoute {
 
 /// The capsule supervisor manages lifecycle for all capsule VMs.
 pub struct Supervisor {
+    #[cfg(test)]
+    before_vm_admission: Option<fn(&Path)>,
     /// Where capsule artifacts are stored (~/.local/share/elastos/capsules/)
     capsules_dir: PathBuf,
     /// Where external tools are stored (~/.local/share/elastos/)
@@ -342,6 +344,8 @@ impl Supervisor {
             .with_rootfs_cache_dir(data_dir.join("rootfs-cache"));
 
         Self {
+            #[cfg(test)]
+            before_vm_admission: None,
             capsules_dir,
             data_dir,
             registry,
@@ -775,7 +779,11 @@ impl Supervisor {
     /// Ensure a capsule artifact is locally available. Downloads if missing.
     async fn ensure_capsule(&self, name: &str) -> Result<PathBuf> {
         let capsule_dir = self.capsules_dir.join(name);
-        if cached_capsule_matches(&capsule_dir, registry_entry(&self.registry, name)?) {
+        if cached_capsule_matches(
+            &self.data_dir,
+            &capsule_dir,
+            registry_entry(&self.registry, name)?,
+        ) {
             return Ok(capsule_dir);
         }
 
@@ -792,7 +800,7 @@ impl Supervisor {
                 .map_or(&self.registry, |admitted| &admitted.manifest),
             name,
         )?;
-        if cached_capsule_matches(&capsule_dir, entry) {
+        if cached_capsule_matches(&self.data_dir, &capsule_dir, entry) {
             return Ok(capsule_dir);
         }
         let row = match &admitted {
@@ -893,6 +901,20 @@ impl Supervisor {
             .map_err(|e| anyhow::anyhow!("elastos://content/fetch unavailable: {}", e))
     }
 
+    async fn admitted_vm_manifest(
+        &self,
+        name: &str,
+        folder: &Path,
+    ) -> Result<elastos_common::CapsuleManifest> {
+        let manifest = crate::runtime::Runtime::admit_home_folder(&self.data_dir, folder).await?;
+        anyhow::ensure!(
+            manifest.name == name,
+            "launch_name_not_walked: requested '{name}', walked '{}'",
+            manifest.name
+        );
+        Ok(manifest)
+    }
+
     /// Launch a capsule in a crosvm VM. Returns (handle, vsock_cid).
     ///
     /// `config` is an opaque JSON payload from the CLI command. For the shell
@@ -914,12 +936,17 @@ impl Supervisor {
                 .map(crate::resource_bridge::BridgePrincipal::principal_str),
         )?;
         let (capsule_dir, manifest) = self.load_capsule_manifest(name).await?;
+        #[cfg(test)]
+        if let Some(plant) = self.before_vm_admission {
+            plant(&capsule_dir);
+        }
         // A manifest that declares an agent runs only through the component
         // admission. A VM launch would put its launcher's principal on the
         // bridge while the manifest's agent stayed unbound.
         if manifest.agent.is_some() {
             bail!("{}", crate::agent_admission::NO_VM_AGENT);
         }
+        let manifest = self.admitted_vm_manifest(name, &capsule_dir).await?;
         if principal_id.is_some() && !manifest.role.is_shell_launchable() {
             bail!("principal launch grants are only valid for shell-launchable capsules");
         }
@@ -1543,8 +1570,16 @@ fn registry_entry<'a>(registry: &'a ComponentsManifest, name: &str) -> Result<&'
 }
 
 /// The cached capsule at `dir` holds exactly `entry`'s bytes.
-fn cached_capsule_matches(dir: &Path, entry: &CapsuleEntry) -> bool {
+fn cached_capsule_matches(data: &Path, dir: &Path, entry: &CapsuleEntry) -> bool {
     if !dir.join("capsule.json").is_file() {
+        return false;
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+    #[cfg(unix)]
+    if !matches!(crate::setup::installed_release_source(data), Ok(None))
+        && crate::setup::recorded_install_cid(data, dir).is_none()
+    {
         return false;
     }
     let cached_cid = std::fs::read_to_string(dir.join(CACHED_CID_FILE))
@@ -1556,6 +1591,189 @@ fn cached_capsule_matches(dir: &Path, entry: &CapsuleEntry) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_checks_the_admitted_role_after_a_manifest_swap() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Good).await;
+        std::fs::write(f.folder.join(CACHED_CID_FILE), "fixture-cid").unwrap();
+        let mut supervisor = make_test_supervisor();
+        supervisor.data_dir = f.home.path().to_path_buf();
+        supervisor.capsules_dir = f.home.path().join("capsules");
+        supervisor.registry.capsules.insert(
+            "folder-entry".into(),
+            CapsuleEntry {
+                extra: Default::default(),
+                cid: "fixture-cid".into(),
+                sha256: String::new(),
+                size: 0,
+                repository: None,
+                platforms: Vec::new(),
+            },
+        );
+        supervisor.before_vm_admission = Some(|folder| {
+            use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
+            let mut manifest: elastos_common::CapsuleManifest =
+                serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap())
+                    .unwrap();
+            assert!(manifest.role.is_shell_launchable());
+            manifest.role = elastos_common::CapsuleRole::Provider;
+            manifest.provides = Some("elastos://fixture".into());
+            manifest.authority = Some(serde_json::from_value(serde_json::json!({
+                "reason": "fixture provider", "capabilities": [{"resource": "elastos://fixture/*",
+                    "actions": ["read"], "operations": ["get"]}], "audit_events": ["fixture.get"]
+            })).unwrap());
+            manifest.validate().unwrap();
+            let payload = std::fs::read(folder.join(&manifest.entrypoint)).unwrap();
+            sign_capsule(
+                &SigningKey::from_bytes(&[42; 32]),
+                &mut manifest,
+                &hash_content(&payload),
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            crate::setup::write_install_cid(
+                folder.parent().unwrap().parent().unwrap(),
+                folder,
+                folder,
+            )
+            .unwrap();
+        });
+        let error = supervisor
+            .launch_capsule(
+                "folder-entry",
+                serde_json::json!({}),
+                false,
+                Vec::new(),
+                Some(crate::resource_bridge::BridgePrincipal::for_test(
+                    "person:local:alice",
+                )),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "principal launch grants are only valid for shell-launchable capsules"
+        );
+        let admitted = supervisor
+            .admitted_vm_manifest("folder-entry", &f.folder)
+            .await
+            .unwrap();
+        assert!(!admitted.role.is_shell_launchable());
+        assert!(supervisor.running.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn supervisor_microvm_unsigned_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unsigned).await;
+        let result = {
+            let mut supervisor = make_test_supervisor();
+            supervisor.data_dir = f.home.path().to_path_buf();
+            supervisor
+                .admitted_vm_manifest("folder-entry", &f.folder)
+                .await
+        };
+        f.check(Case::Unsigned, result).await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_microvm_wrongly_signed_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::WrongSigner).await;
+        let result = {
+            let mut supervisor = make_test_supervisor();
+            supervisor.data_dir = f.home.path().to_path_buf();
+            supervisor
+                .admitted_vm_manifest("folder-entry", &f.folder)
+                .await
+        };
+        f.check(Case::WrongSigner, result).await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_microvm_dependency_broken_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::BrokenDependency).await;
+        let result = {
+            let mut supervisor = make_test_supervisor();
+            supervisor.data_dir = f.home.path().to_path_buf();
+            supervisor
+                .admitted_vm_manifest("folder-entry", &f.folder)
+                .await
+        };
+        f.check(Case::BrokenDependency, result).await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_microvm_good_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Good).await;
+        let result = {
+            let mut supervisor = make_test_supervisor();
+            supervisor.data_dir = f.home.path().to_path_buf();
+            supervisor
+                .admitted_vm_manifest("folder-entry", &f.folder)
+                .await
+        };
+        f.check(Case::Good, result).await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_microvm_cid_unrecorded_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        let result = {
+            let mut supervisor = make_test_supervisor();
+            supervisor.data_dir = f.home.path().to_path_buf();
+            supervisor
+                .admitted_vm_manifest("folder-entry", &f.folder)
+                .await
+        };
+        f.check(Case::Unrecorded, result).await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_target_admits_its_own_folder_before_host_checks() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        for case in [
+            Case::Unsigned,
+            Case::WrongSigner,
+            Case::BrokenDependency,
+            Case::Unrecorded,
+        ] {
+            let f = Fixture::new("microvm", case).await;
+            std::fs::write(f.folder.join(CACHED_CID_FILE), "fixture-cid").unwrap();
+            if !matches!(case, Case::Unrecorded) {
+                f.store_folder();
+            }
+            let mut supervisor = make_test_supervisor();
+            supervisor.data_dir = f.home.path().to_path_buf();
+            supervisor.capsules_dir = f.home.path().join("capsules");
+            supervisor.registry.capsules.insert(
+                "folder-entry".into(),
+                CapsuleEntry {
+                    extra: Default::default(),
+                    cid: "fixture-cid".into(),
+                    sha256: String::new(),
+                    size: 0,
+                    repository: None,
+                    platforms: vec![],
+                },
+            );
+            let result = supervisor
+                .launch_capsule("folder-entry", serde_json::json!({}), false, vec![], None)
+                .await
+                .map(|_| unreachable!("a refused folder launches no VM"));
+            f.check(case, result).await;
+            assert!(supervisor.running.read().await.is_empty());
+        }
+    }
+
     use super::*;
     use crate::setup::{Component, PlatformInfo};
     use base64::Engine as _;
@@ -1567,6 +1785,30 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_cached_capsule_requires_a_verified_install_cid() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        std::fs::write(f.folder.join(CACHED_CID_FILE), "legacy-archive").unwrap();
+        let entry: CapsuleEntry =
+            serde_json::from_value(serde_json::json!({"cid":"legacy-archive","sha256":""}))
+                .unwrap();
+        assert!(
+            cached_capsule_matches(f.home.path(), &f.folder, &entry),
+            "source Home keeps its cache rule"
+        );
+        std::fs::write(
+            f.home.path().join("components.json"),
+            br#"{"external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        crate::installed_release::tests::sign_test_install(f.home.path());
+        assert!(!cached_capsule_matches(f.home.path(), &f.folder, &entry));
+        crate::setup::write_install_cid(f.home.path(), &f.folder, &f.folder).unwrap();
+        assert!(cached_capsule_matches(f.home.path(), &f.folder, &entry));
+    }
 
     #[cfg(unix)]
     #[tokio::test]

@@ -180,16 +180,21 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
         elastos_server::content::prepare_capsule_from_content_provider(&content_registry, &cid)
             .await?;
     let addr = crate::choose_local_open_addr(port)?;
-    open_capsule_dir(capsule_dir, &addr, browser).await
+    open_capsule_dir(capsule_dir, &addr, browser, Some(&cid)).await
 }
 
 /// Serves a fetched shared capsule on Runtime storage under the Home.
-async fn open_capsule_dir(capsule_dir: PathBuf, addr: &str, browser: bool) -> anyhow::Result<()> {
+async fn open_capsule_dir(
+    capsule_dir: PathBuf,
+    addr: &str,
+    browser: bool,
+    cid: Option<&str>,
+) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let _host_lock =
         elastos_server::host_lock::acquire_host_process_lock(&data_dir, "share", addr)?;
     let runtime = crate::create_runtime(data_dir.join("storage")).await?;
-    crate::serve_web_capsule(runtime, capsule_dir, addr, browser, None).await
+    crate::serve_web_capsule(runtime, capsule_dir, addr, browser, None, cid).await
 }
 
 async fn open_release_object_if_applicable(
@@ -320,7 +325,7 @@ mod tests {
         let storage = home.join(".local/share/elastos/storage");
         std::fs::create_dir_all(storage.parent().unwrap()).unwrap();
         std::fs::write(&storage, b"not a directory").unwrap();
-        let open = super::open_capsule_dir(temp.path().to_path_buf(), "127.0.0.1:0", false);
+        let open = super::open_capsule_dir(temp.path().to_path_buf(), "127.0.0.1:0", false, None);
         let deadline = std::time::Duration::from_secs(60);
         // A spawned task turns any panic past the storage step into an outcome.
         let outcome = tokio::time::timeout(deadline, tokio::spawn(open)).await;

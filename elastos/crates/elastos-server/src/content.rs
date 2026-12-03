@@ -16294,6 +16294,131 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    async fn cid_data_admission(case: crate::folder_entry_tests::Case, installed: bool) {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", case).await;
+        if installed {
+            let mut manifest: elastos_common::CapsuleManifest =
+                serde_json::from_slice(&std::fs::read(f.folder.join("capsule.json")).unwrap())
+                    .unwrap();
+            let payload = std::fs::read(f.folder.join("payload.bin")).unwrap();
+            elastos_runtime::signature::sign_capsule(
+                &ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]),
+                &mut manifest,
+                &elastos_runtime::signature::hash_content(&payload),
+            )
+            .unwrap();
+            std::fs::write(
+                f.folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                f.home.path().join("components.json"),
+                br#"{"external":{},"capsules":{},"profiles":{}}"#,
+            )
+            .unwrap();
+            crate::installed_release::tests::sign_test_install(f.home.path());
+            f.runtime
+                .configure_capsule_admission(f.home.path(), &[], true)
+                .await
+                .unwrap();
+        }
+        let capsule = std::fs::read(f.folder.join("capsule.json")).unwrap();
+        let payload = std::fs::read(f.folder.join("payload.bin")).unwrap();
+        let object = ContentObjectManifest {
+            schema: OBJECT_MANIFEST_SCHEMA.to_string(),
+            kind: "share".to_string(),
+            content_digest: "sha256:test".to_string(),
+            files: vec![
+                object_file("capsule.json", &capsule),
+                object_file("payload.bin", &payload),
+            ],
+            links: Vec::new(),
+            object_did: None,
+            publisher_did: None,
+        };
+        let object = serde_json::to_vec(&object).unwrap();
+        std::fs::write(f.folder.join(OBJECT_MANIFEST_PATH), &object).unwrap();
+        let requested = crate::stage_cmd::bundle_cid(&f.folder).unwrap();
+        let (_data, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        {
+            let mut files = ipfs.cat_files.lock().await;
+            files.insert("capsule.json".into(), capsule);
+            files.insert("payload.bin".into(), payload);
+            files.insert(OBJECT_MANIFEST_PATH.into(), object);
+        }
+        let folder = prepare_capsule_from_content_provider(&registry, &requested)
+            .await
+            .unwrap();
+        f.check(
+            if matches!(case, Case::Unrecorded) {
+                Case::Good
+            } else {
+                case
+            },
+            f.runtime
+                .admit_content_folder(&folder, &requested)
+                .await
+                .map_err(Into::into),
+        )
+        .await;
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_unsigned_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::Unsigned, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_wrongly_signed_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::WrongSigner, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_dependency_broken_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::BrokenDependency, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_good_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::Good, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_unrecorded_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::Unrecorded, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetched_data_on_an_installed_release_home_needs_no_install_receipt() {
+        cid_data_admission(crate::folder_entry_tests::Case::Unrecorded, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetched_data_must_match_the_requested_cid_even_if_it_has_a_valid_slot() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::Good).await;
+        let error = f
+            .runtime
+            .admit_content_folder(&f.folder, TEST_CID)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("differs from requested"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn content_prepare_data_capsule_materializes_verified_manifest_files() {
         let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;

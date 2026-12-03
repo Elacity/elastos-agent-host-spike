@@ -503,7 +503,7 @@ fn rows() -> Vec<Row> {
             "run_local_admitted_mode",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -512,7 +512,7 @@ fn rows() -> Vec<Row> {
             "run_local_with_signer",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -538,8 +538,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "run_signer",
             "provider.load",
-            "capsule compute",
-            "none",
+            "folder capsule",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -575,7 +575,7 @@ fn rows() -> Vec<Row> {
             "start_local_with_signer",
             "folder start",
             "folder capsule",
-            "none",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -655,8 +655,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/serve_cmd.rs",
             "load_microvm_capsule",
             "provider.load",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "folder capsule",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -664,8 +664,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "vm_provider.start",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "folder capsule",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -949,7 +949,7 @@ fn rows() -> Vec<Row> {
             "stage_bundle",
             "signed stage",
             "bundle stage",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -957,8 +957,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/supervisor.rs",
             "handle_request",
             "launch_capsule",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "folder capsule",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -966,8 +966,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/supervisor.rs",
             "launch_capsule",
             "vm.start",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "folder capsule",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1476,7 +1476,23 @@ struct Bind {
 fn binds() -> Vec<Bind> {
     let mut binds = Vec::new();
     for row in rows() {
-        if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+        if row.checks == "CID+DID+closure" && !matches!(row.function, "run_signer" | "stage_bundle")
+        {
+            if row.kind == "folder capsule" {
+                for needle in [
+                    "admit_folder_start(",
+                    "verify_capsule_signature(",
+                    "requirement.name",
+                ] {
+                    binds.push(Bind {
+                        file: row.file,
+                        function: row.function,
+                        call: row.call.clone(),
+                        needle: needle.to_owned(),
+                    });
+                }
+                continue;
+            }
             let agent_host = ["verify_agent_host"];
             let release_artifact = [
                 "ensure_home_target_package",
@@ -1511,10 +1527,10 @@ fn binds() -> Vec<Bind> {
     // and the slot-accept check. The refusal text is a string, so code-only
     // blanks it; `requirement.name` is the value that refusal formats.
     for needle in [
-        "walk_folder_start(",
+        "admit_folder_start(",
         "requirement.name",
         "verify_capsule_signature(",
-        "accept_folder_start(",
+        "recorded_install_cid(",
     ] {
         binds.push(Bind {
             file: "elastos-server/src/runtime.rs",
@@ -1529,7 +1545,7 @@ fn binds() -> Vec<Bind> {
     let within_reported = ["checked_bundle", "_within_reported("].concat();
     binds.push(Bind {
         file: "elastos-server/src/runtime.rs",
-        function: "walk_folder_start",
+        function: "admit_folder_start",
         call: String::new(),
         needle: within,
     });
@@ -1537,6 +1553,7 @@ fn binds() -> Vec<Bind> {
         within_reported,
         "empty_folders".to_string(),
         "check_bundle_signature(".to_string(),
+        "judge_release_closure(".to_string(),
     ] {
         binds.push(Bind {
             file: "elastos-server/src/stage_cmd.rs",
@@ -1629,12 +1646,12 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             .iter()
             .filter(|row| row.function == "run_signer" && row.checks == "CID+DID+closure")
             .count(),
-        1
+        2
     );
     assert_eq!(
         rows()
             .iter()
-            .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID")
+            .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID+closure")
             .count(),
         1
     );
@@ -1681,7 +1698,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        24,
+        46,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

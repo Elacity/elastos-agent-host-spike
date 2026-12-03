@@ -7,22 +7,26 @@ use std::sync::Arc;
 use elastos_compute::ComputeProvider;
 #[cfg(unix)]
 use elastos_crosvm::{CrosvmConfig, CrosvmProvider};
-#[cfg(unix)]
-use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::{bootstrap, session};
 use sha2::Digest as _;
 
 #[cfg(unix)]
-async fn load_microvm_capsule(
-    provider: &dyn ComputeProvider,
+async fn load_microvm_capsule<P: ComputeProvider>(
+    runtime: &crate::Runtime,
     capsule_dir: &Path,
-    manifest: elastos_common::CapsuleManifest,
-) -> anyhow::Result<elastos_compute::CapsuleHandle> {
-    check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
-    provider
-        .load(capsule_dir, manifest)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to load capsule: {}", e))
+    make_provider: impl AsyncFnOnce() -> anyhow::Result<P>,
+) -> anyhow::Result<(P, elastos_compute::CapsuleHandle)> {
+    let manifest = runtime.admit_folder(capsule_dir).await?;
+    let provider = make_provider().await?;
+    let handle = provider.load(capsule_dir, manifest).await?;
+    Ok((provider, handle))
+}
+
+#[cfg(unix)]
+async fn microvm_provider() -> anyhow::Result<CrosvmProvider> {
+    let provider = CrosvmProvider::new(CrosvmConfig::default())?;
+    provider.init().await?;
+    Ok(provider)
 }
 
 #[rustfmt::skip]
@@ -114,20 +118,16 @@ pub async fn run_serve(
 
             #[cfg(windows)]
             if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
+                runtime.admit_folder(&capsule_dir).await?;
                 return Err(elastos_server::supervisor::MicroVmUnavailable.into());
             }
 
             #[cfg(unix)]
             if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
+                let (vm_provider, handle) =
+                    load_microvm_capsule(&runtime, &capsule_dir, microvm_provider).await?;
+                let manifest = handle.manifest.clone();
                 tracing::info!("Launching MicroVM capsule: {}", manifest.name);
-
-                let vm_provider = CrosvmProvider::new(CrosvmConfig::default())
-                    .map_err(|e| anyhow::anyhow!("Failed to create crosvm provider: {}", e))?;
-                vm_provider
-                    .init()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
-
                 let infra = crate::setup_server_infrastructure(&runtime).await?;
                 let shutdown_registry = infra.provider_registry.clone();
                 let runtime = Arc::new(runtime);
@@ -140,9 +140,6 @@ pub async fn run_serve(
                     let capability_manager = infra.capability_manager.clone();
                     let pending_store = infra.pending_store.clone();
                     let tls_config = infra.tls_config;
-
-                    let handle =
-                        load_microvm_capsule(&vm_provider, &capsule_dir, manifest.clone()).await?;
 
                     if let Some(vm_id) = vm_provider.get_vm_id(&handle.id).await {
                         let vm_session = create_initial_vm_session(&session_registry, &vm_id).await;
@@ -359,7 +356,8 @@ pub async fn run_serve(
         }
 
         tracing::info!("Serving web capsule from: {}", capsule_dir.display());
-        return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None).await;
+        return crate::serve_web_capsule(runtime, capsule_dir, &addr, false, None, cid.as_deref())
+            .await;
     }
 
     let infra = crate::setup_server_infrastructure(&runtime).await?;
@@ -638,6 +636,71 @@ fn current_binary_sha256() -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_unsigned_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unsigned).await;
+        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+            Ok(crate::folder_entry_tests::Compute)
+        })
+        .await
+        .map(|(_, handle)| handle.manifest);
+        f.check(Case::Unsigned, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_wrongly_signed_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::WrongSigner).await;
+        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+            Ok(crate::folder_entry_tests::Compute)
+        })
+        .await
+        .map(|(_, handle)| handle.manifest);
+        f.check(Case::WrongSigner, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_dependency_broken_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::BrokenDependency).await;
+        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+            Ok(crate::folder_entry_tests::Compute)
+        })
+        .await
+        .map(|(_, handle)| handle.manifest);
+        f.check(Case::BrokenDependency, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_good_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Good).await;
+        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+            Ok(crate::folder_entry_tests::Compute)
+        })
+        .await
+        .map(|(_, handle)| handle.manifest);
+        f.check(Case::Good, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_microvm_cid_unrecorded_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+            Ok(crate::folder_entry_tests::Compute)
+        })
+        .await
+        .map(|(_, handle)| handle.manifest);
+        f.check(Case::Unrecorded, result).await;
+    }
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -647,6 +710,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[cfg(unix)]
+    #[derive(Debug)]
     struct LoadMustNotRun;
 
     #[cfg(unix)]
@@ -705,7 +769,22 @@ mod tests {
         let manifest: elastos_common::CapsuleManifest =
             serde_json::from_str(include_str!("../../../capsules/shell/capsule.json")).unwrap();
 
-        let error = load_microvm_capsule(&LoadMustNotRun, &capsule, manifest)
+        std::fs::write(
+            capsule.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = crate::Runtime::with_providers_and_component(storage, vec![], None);
+        runtime
+            .configure_capsule_admission(dir.path(), &[], true)
+            .await
+            .unwrap();
+        let error = load_microvm_capsule(&runtime, &capsule, async || Ok(LoadMustNotRun))
             .await
             .unwrap_err();
         assert!(

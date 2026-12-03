@@ -59,7 +59,7 @@ pub const VARIANT_PLATFORMS: [&str; 4] = [
 
 // The profile: Kubo v0.40.1's import flags as
 // `capsules/ipfs-provider/src/directory_hash.rs` `ADD_OPTIONS` sends them, for
-// files of up to one tree level and no HAMT shard, computed by the lab (no
+// balanced file trees and no HAMT shard, computed by the lab (no
 // Kubo runs here). Each
 // one changes the CID or the refusal, and each has a falsifier. There is no
 // inline setting: no CID here uses the identity multihash, whatever the size of the block.
@@ -75,10 +75,9 @@ const RAW_CODEC: u8 = 0x55;
 /// The codec of a directory block, dag-pb.
 const DAG_PB_CODEC: u8 = 0x70;
 /// The largest file one raw leaf holds (`chunker: size-262144`). A larger
-/// file is split into leaves of this size under one file root.
+/// file is split into leaves of this size under balanced file roots.
 const CHUNK_SIZE: usize = 262_144;
-/// The most leaves one file root links (`max-file-links: 174`). A file of
-/// more leaves would need a second tree level, which the lab refuses.
+/// The most children each file root links (`max-file-links: 174`).
 const MAX_FILE_LINKS: usize = 174;
 /// The UnixFS data type of a directory, written in its block as `08 01`.
 const DIRECTORY_TYPE: u8 = 1;
@@ -212,10 +211,6 @@ pub enum Refusal {
     /// larger file is named from its bytes, by [`encode_entries`] or
     /// [`lab_cid`]. `length` is the listed size.
     FileOverChunkLimit { path: String, length: usize },
-    /// A file needs more leaves than one file root links, 174 of 262144
-    /// bytes. The lab names no deeper file tree. `length` is the file's
-    /// length.
-    FileOverLeafLimit { path: String, length: usize },
     /// A directory's encoded block is longer than 262144 bytes; `.` is the
     /// bundle root. The lab names no HAMT-sharded directory. `length` is the
     /// block's length.
@@ -353,11 +348,6 @@ impl fmt::Display for Refusal {
             Refusal::FileOverChunkLimit { path, length } => write!(
                 f,
                 "{path} is {length} bytes, over the {CHUNK_SIZE}-byte limit of one raw leaf: a listed file's one SHA-256 names a single raw leaf, so a larger file is named from its bytes (encode_entries or lab_cid)"
-            ),
-            Refusal::FileOverLeafLimit { path, length } => write!(
-                f,
-                "{path} is {length} bytes, over the {MAX_FILE_LINKS}-leaf limit of one file root ({} bytes): the lab names no deeper file tree",
-                MAX_FILE_LINKS * CHUNK_SIZE
             ),
             Refusal::DirectoryOverBlockLimit { path, length } => write!(
                 f,
@@ -840,13 +830,13 @@ pub struct ListedFile {
 
 /// The lab CID of `entries`, given in any order: each entry's node made from
 /// its bytes by `file_node` (one raw leaf, or a balanced file root over its
-/// leaves; a file over 174 leaves is refused), then `encode_tree`, the one
+/// leaves, with at most 174 children per node), then `encode_tree`, the one
 /// tree builder, which [`encode_listed_files`] shares. Leaves, file roots and
 /// directory blocks all hash with the one naming hash, `naming_hash`.
 pub fn encode_entries(entries: &[BundleEntry]) -> Result<LabCid, Refusal> {
     let mut files = Vec::new();
     for entry in entries {
-        files.push((entry.path.as_str(), file_node(entry)?));
+        files.push((entry.path.as_str(), file_node(entry)));
     }
     encode_tree(files)
 }
@@ -896,14 +886,14 @@ fn encode_tree(files: Vec<(&str, Child)>) -> Result<LabCid, Refusal> {
 /// The node a directory links for `entry`, made from its bytes: one raw leaf
 /// for at most [`CHUNK_SIZE`] bytes (an empty file is an empty leaf), else
 /// the balanced file root over its leaves.
-fn file_node(entry: &BundleEntry) -> Result<Child, Refusal> {
+fn file_node(entry: &BundleEntry) -> Child {
     let content = &entry.content;
     let (cid, tsize) = if content.len() <= CHUNK_SIZE {
         raw_leaf(&naming_hash(content), content.len() as u64)
     } else {
-        file_root(&entry.path, content)?
+        file_root(content)
     };
-    Ok(Child::File { cid, tsize })
+    Child::File { cid, tsize }
 }
 
 /// A raw leaf's CID bytes and Tsize: CIDv1, raw codec and `sha256`, the
@@ -913,34 +903,46 @@ fn raw_leaf(sha256: &[u8; 32], size: u64) -> (Vec<u8>, u64) {
     (cid_bytes(RAW_CODEC, sha256), size)
 }
 
-/// The CID bytes and Tsize of the balanced file root of `content`, the bytes
-/// of the file at `path`, which is over one leaf. The bytes are split into
-/// [`CHUNK_SIZE`]-byte raw leaves, the last one shorter, all linked from one
-/// dag-pb block, so the tree has one level. A file of more than
-/// [`MAX_FILE_LINKS`] leaves would need a second level and is refused with
-/// its path and length. The root's Tsize is its block's length plus its
-/// leaves' lengths.
-fn file_root(path: &str, content: &[u8]) -> Result<(Vec<u8>, u64), Refusal> {
-    if content.len().div_ceil(CHUNK_SIZE) > MAX_FILE_LINKS {
-        return Err(Refusal::FileOverLeafLimit {
-            path: path.to_owned(),
-            length: content.len(),
-        });
-    }
-    let leaves: Vec<Link<'_>> = content
+/// The balanced file tree: each node links at most 174 children. A partial
+/// final group keeps its file parent, including a group of one raw leaf.
+fn file_root(content: &[u8]) -> (Vec<u8>, u64) {
+    let mut level: Vec<(Link<'_>, u64)> = content
         .chunks(CHUNK_SIZE)
         .map(|chunk| {
             let (cid, tsize) = raw_leaf(&naming_hash(chunk), chunk.len() as u64);
-            Link {
-                name: "",
-                cid,
-                tsize,
-            }
+            (
+                Link {
+                    name: "",
+                    cid,
+                    tsize,
+                },
+                chunk.len() as u64,
+            )
         })
         .collect();
-    let block = file_root_block(&leaves, content.len() as u64);
-    let tsize = block.len() as u64 + leaves.iter().map(|leaf| leaf.tsize).sum::<u64>();
-    Ok((cid_bytes(DAG_PB_CODEC, &naming_hash(&block)), tsize))
+    while level.len() > MAX_FILE_LINKS {
+        level = level.chunks(MAX_FILE_LINKS).map(file_parent).collect();
+    }
+    let (root, _) = file_parent(&level);
+    (root.cid, root.tsize)
+}
+
+/// UnixFS blocksizes count payload bytes; PBLink Tsize also counts each
+/// child's encoded blocks. Keep these sizes distinct at every tree level.
+fn file_parent(children: &[(Link<'_>, u64)]) -> (Link<'static>, u64) {
+    let links: Vec<_> = children.iter().map(|(link, _)| link.clone()).collect();
+    let sizes: Vec<_> = children.iter().map(|(_, size)| *size).collect();
+    let length = sizes.iter().sum();
+    let block = file_root_block(&links, &sizes);
+    let tsize = block.len() as u64 + links.iter().map(|link| link.tsize).sum::<u64>();
+    (
+        Link {
+            name: "",
+            cid: cid_bytes(DAG_PB_CODEC, &naming_hash(&block)),
+            tsize,
+        },
+        length,
+    )
 }
 
 /// The one naming hash: the SHA-256 of a leaf, of a file root block or of a
@@ -1020,6 +1022,7 @@ impl Directory {
 
 /// One link of a directory block or a file root: the child's name (empty
 /// under a file root), CID bytes and Tsize.
+#[derive(Clone)]
 struct Link<'a> {
     name: &'a str,
     cid: Vec<u8>,
@@ -1076,18 +1079,18 @@ fn directory_block(links: &[Link<'_>]) -> Vec<u8> {
 
 /// A file root's dag-pb block: its leaves as links (`put_links`, each name
 /// empty), then the UnixFS data as field 1: its type `08 02`, a file, the
-/// file's `length` as filesize (field 3, `0x18`), and each leaf's length as
+/// file's payload length as filesize (field 3, `0x18`), and each child's payload as
 /// one blocksize (field 4, `0x20`, one tag per value, not packed). The data
 /// has no Data field (field 2): the bytes are in the leaves.
-fn file_root_block(leaves: &[Link<'_>], length: u64) -> Vec<u8> {
+fn file_root_block(leaves: &[Link<'_>], sizes: &[u64]) -> Vec<u8> {
     let mut block = Vec::new();
     put_links(&mut block, leaves);
     let mut data = vec![1 << 3, FILE_TYPE];
     data.push(3 << 3);
-    put_varint(&mut data, length);
-    for leaf in leaves {
+    put_varint(&mut data, sizes.iter().sum());
+    for size in sizes {
         data.push(4 << 3);
-        put_varint(&mut data, leaf.tsize);
+        put_varint(&mut data, *size);
     }
     put_length_delimited(&mut block, 1, &data);
     block
@@ -1370,6 +1373,11 @@ fn read_file(handle: OwnedFd, path: &str, tally: &mut Tally) -> Result<Vec<u8>, 
 /// else parses `capsule.json`. A pin is checked for its form only: nothing
 /// here looks for the capsule it names.
 fn check_manifest(bytes: &[u8]) -> Result<(bool, String, String), Refusal> {
+    if bytes.len() as u64 > elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES {
+        return Err(Refusal::ManifestInvalid(
+            "capsule.json exceeds 64 MiB".into(),
+        ));
+    }
     let manifest = PinnedManifest::parse(bytes).map_err(|error| match error {
         PinnedManifestError::Unparsed(error) => Refusal::ManifestUnparsed(error),
         PinnedManifestError::Invalid(error) => Refusal::ManifestInvalid(error),
@@ -1416,3 +1424,6 @@ fn unreadable(path: &str, reason: impl Into<io::Error>) -> Refusal {
         reason: reason.into().to_string(),
     }
 }
+
+#[cfg(test)]
+mod manifest_limit_tests;

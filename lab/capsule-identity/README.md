@@ -46,10 +46,9 @@ directories. This crate runs no Kubo, and no Kubo is installed on this Mac.
 So the lab CID follows the Kubo v0.40.1 profile, computed by the lab: no Kubo has
 computed any pin, and [Claim scope](#claim-scope) states the gate before the
 lab CID may be called more than that.
-The tests pin only the non-sharded subset of that profile with files of up to
-one tree level: a file of one raw leaf, a file of 2 to 174 raw leaves under one
-balanced file root (trickle off, `max-file-links` 174; task 048), and one
-block per directory. Anything bigger is refused, not named another way. The
+The tests pin the non-sharded subset with balanced file trees: one raw leaf
+for a small file, then file nodes with at most 174 children each (trickle off).
+Each directory has one block. The walk bounds total file bytes. The
 file root's bytes are the lab's reading of the profile, which no Kubo has
 checked (see [Claim scope](#claim-scope)).
 
@@ -74,8 +73,8 @@ To recompute a lab CID by hand:
    packed). There is no Data field (field 2). The root's CID is
    `01 70 12 20` and the SHA-256 of its block, and the Tsize of a link to it
    is its block's length plus its leaves' lengths. A file needing more than
-   174 leaves (`max-file-links`), so more than 45613056 bytes, would need a
-   second tree level and is refused with its path, its length and the limit.
+   174 leaves gains another level. Every file node has at most 174 children;
+   blocksizes count payload bytes while Tsize includes encoded child blocks.
 4. Each path part but the last is a **directory**: `browser/app.js` is a
    directory `browser` with a link named `app.js`. The root is the directory
    of the bundle's entries. No empty directory is ever made.
@@ -220,7 +219,7 @@ rules and not from the Rust code, in
 | Directory codec `0x70`, dag-pb | `lab_cid_matches_the_pinned_value_for_each_fixture` | F-CI18r (`0x71`) |
 | Chunk size 262144: a file of exactly that size is one block | `single_block_at_the_chunk_limit_has_the_pinned_cid` | F-CI18d (262143) |
 | A file over one leaf is a balanced root of raw leaves: empty link names, type 2, filesize, blocksizes, and a Tsize of its block and its leaves | `file_over_one_leaf_has_the_pinned_cid` | F-CI48a (no name field), F-CI48b (no blocksizes), F-CI48c (no filesize), F-CI48d (Tsize without the root block) |
-| At most 174 leaves; one more is refused | `file_of_174_leaves_is_named_and_one_byte_more_is_refused` | F-CI18e (no leaf-limit refusal), F-CI48e (the limit is 175) |
+| Balanced file nodes have at most 174 children | `balanced_file_levels_match_offline_kubo_pins` | F-CI18e (extra levels omitted), F-CI48e (the limit is 175) |
 | The listing call names a file of at most one leaf; a listed file over one chunk is refused and named from its bytes instead | `listed_file_over_the_chunk_limit_is_refused`, `listed_file_over_one_leaf_names_the_bytes_call` | F-CI47c (`encode_listed_files` has no size refusal) |
 | Links sorted by name bytes | `lab_cid_matches_the_pinned_value_for_each_fixture`, `lab_cid_does_not_depend_on_listing_order` | F-CI18f (reverse), F-CI1a (no sort) |
 | Directory type 1 | `lab_cid_matches_the_pinned_value_for_each_fixture` | F-CI18g (5) |
@@ -253,8 +252,9 @@ leaves, 262144 and 1 bytes) is
 is `bafybeidpgwbsi22cbsmthqupvn37xphujhs6fnzyuy64uc6nsauc6bftqe`. Both were
 first computed by a `python3 -I` script written from the hand rules above,
 before any Rust code named them; that script used Python's own `base64` for
-the printed form and gave `content-sample`'s pin too. The 174-leaf test builds
-a 45613056-byte file and one of 45613057 bytes in memory and pins no value.
+the printed form and gave `content-sample`'s pin too. The balanced-file test pins zero-filled files of 45,613,056, 45,613,057 and
+431,013,888 bytes. These vectors come from the earlier S4 implementation at
+`129e8f424`; this suite reproduces them without a network import.
 The directory-block test builds 1100 empty files with 200-byte names in a temp
 dir.
 
@@ -1705,8 +1705,7 @@ README's Python block, written from the byte rules: the committed test
 `readme_python_recomputes_every_lab_cid_pin` runs it with `python3 -I` (Python
 3.9.6 on this Mac) and requires it to give every pin and the Rust encoder's
 value for the same files. The tests pin the non-sharded subset of the
-profile only, with files of up to one tree level (one raw leaf, or since task
-048 a balanced file root over 2 to 174 raw leaves). The file root's bytes are
+profile only, with balanced file trees of at most 174 children per node. The file root's bytes are
 the lab's reading of the profile, and Kubo has not checked them either.
 
 The claim is "Kubo v0.40.1 profile, computed by the lab", and nothing more.

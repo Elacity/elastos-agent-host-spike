@@ -489,7 +489,7 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
         &["stage_bundle_observed", "write_slot"],
         &[
             &write_slot,
-            &join(&["check_bundle_", "signature"]),
+            &join(&["check_staged_", "bundle"]),
             &run_by,
             &registration_or_answer[0],
             &registration_or_answer[1],
@@ -530,7 +530,7 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
     launch_calls.extend(calls_in_functions(
         runtime_file,
         &[
-            "check_bundle_signature",
+            "check_staged_bundle",
             "configure_capsule_admission",
             "run_by_bundle",
             "run_by_bundle_observed",

@@ -2773,18 +2773,18 @@
     },
     {
       "id": "F-CI18e",
-      "title": "the leaf-limit refusal is removed: a file of more than 174 leaves gets one file root (retargeted by task 048: the one-leaf refusal it once removed is no longer in the walk's path)",
+      "title": "the balanced file tree omits its additional levels",
       "command": "capsule-identity",
       "expect": "caught",
       "edits": [
         {
           "file": "../../elastos/crates/elastos-bundle-identity/src/lib.rs",
-          "old": "    if content.len().div_ceil(CHUNK_SIZE) > MAX_FILE_LINKS {\n        return Err(Refusal::FileOverLeafLimit {\n            path: path.to_owned(),\n            length: content.len(),\n        });\n    }\n",
-          "new": ""
+          "old": "    while level.len() > MAX_FILE_LINKS {",
+          "new": "    while false {"
         }
       ],
       "tests": [
-        "file_of_174_leaves_is_named_and_one_byte_more_is_refused"
+        "balanced_file_levels_match_offline_kubo_pins"
       ]
     },
     {
@@ -4468,7 +4468,7 @@
       "edits": [
         {
           "file": "../../elastos/crates/elastos-bundle-identity/src/lib.rs",
-          "old": "    for leaf in leaves {\n        data.push(4 << 3);\n        put_varint(&mut data, leaf.tsize);\n    }\n",
+          "old": "    for size in sizes {\n        data.push(4 << 3);\n        put_varint(&mut data, *size);\n    }\n",
           "new": ""
         }
       ],
@@ -4500,8 +4500,8 @@
       "edits": [
         {
           "file": "../../elastos/crates/elastos-bundle-identity/src/lib.rs",
-          "old": "    let tsize = block.len() as u64 + leaves.iter().map(|leaf| leaf.tsize).sum::<u64>();\n",
-          "new": "    let tsize = leaves.iter().map(|leaf| leaf.tsize).sum::<u64>();\n"
+          "old": "    let tsize = block.len() as u64 + links.iter().map(|link| link.tsize).sum::<u64>();\n",
+          "new": "    let tsize = links.iter().map(|link| link.tsize).sum::<u64>();\n"
         }
       ],
       "tests": [
@@ -4521,7 +4521,7 @@
         }
       ],
       "tests": [
-        "file_of_174_leaves_is_named_and_one_byte_more_is_refused"
+        "balanced_file_levels_match_offline_kubo_pins"
       ]
     },
     {

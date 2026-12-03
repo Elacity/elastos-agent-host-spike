@@ -22,7 +22,7 @@
 //! so until an offline Kubo cross-check prints the same value as a committed
 //! pin, it is not called equal to the Runtime's CID or to Kubo's output.
 //! This crate runs no Kubo and pins only the non-sharded subset of that
-//! profile, with files of up to one tree level:
+//! profile, with balanced file trees:
 //!
 //! 1. Each regular file of at most 262144 bytes (`CHUNK_SIZE`) is one raw
 //!    leaf: its block is the file's bytes (an empty file is an empty block),
@@ -35,8 +35,8 @@
 //!    (type file), the file's length (field 3) and each leaf's length (field
 //!    4, one tag per value). Its CID is `01 70 12 20` and the SHA-256 of that
 //!    block, and its Tsize is the block's length plus its leaves' lengths. A
-//!    file of more than 174 leaves (`max-file-links`), over 45613056 bytes,
-//!    would need a second tree level and is refused.
+//!    file of more than 174 leaves gains another level of at most 174
+//!    children per node. Blocksizes count payload bytes; Tsize includes child blocks.
 //! 2. A bundle path such as `browser/app.js` is a directory `browser` that
 //!    links `app.js`. Each directory's block is dag-pb: one link per child,
 //!    sorted by name bytes, each as protobuf field 2 holding the child's CID

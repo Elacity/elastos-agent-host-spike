@@ -88,7 +88,8 @@ async fn stage_bundle_observed(
 
     // The check reads the signature file itself, at its place in the order,
     // and hands back the bytes it checked.
-    let accepted = runtime.check_bundle_signature(signature, &cid).await?;
+    let left = crate::bundle_admission::budget_after(BUNDLE_WALK_BUDGET, &report);
+    let accepted = runtime.check_staged_bundle(signature, &bundle, left, data_dir).await?;
 
     let provider = if bundle.entry("capsule.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).is_some_and(|m| m["role"] == "provider") {
         let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle)?;
@@ -280,6 +281,139 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_refuses_an_over_depth_closure_before_writing_the_root() {
+        let publisher = key(21);
+        let home = Home::trusting(&[&publisher], false).await;
+        let mut pin = None;
+        for depth in 1..=5 {
+            let source = home.dir.path().join(format!("source-{depth}"));
+            copy_of(&fixture("web-app"), &source);
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(source.join("capsule.json")).unwrap()).unwrap();
+            manifest["name"] = serde_json::json!(format!("member-{depth}"));
+            if let Some(cid) = &pin {
+                manifest["requires"] = serde_json::json!([{"name":format!("member-{}",depth-1),"kind":"capsule","cid":cid}]);
+            }
+            fs::write(
+                source.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let cid = bundle_cid(&source).unwrap();
+            let signature = home.write("root.sig.json", &signed(&cid, &publisher));
+            let before = if home.store().exists() {
+                files_of(&home.store())
+            } else {
+                vec![]
+            };
+            let result = home.stage(&source, &signature).await;
+            if depth == 5 {
+                assert_eq!(result.unwrap_err().code(), "bundle_closure_too_deep");
+                assert_eq!(files_of(&home.store()), before);
+                assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+            } else {
+                result.unwrap();
+                pin = Some(cid);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn stage_requirement_refused(case: &str) {
+        let publisher = key(21);
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("source");
+        copy_of(&fixture("web-app"), &source);
+        let dependency = home.dir.path().join("dependency");
+        copy_of(&fixture("web-app"), &dependency);
+        let mut member: serde_json::Value =
+            serde_json::from_slice(&fs::read(dependency.join("capsule.json")).unwrap()).unwrap();
+        member["name"] = serde_json::json!("needed");
+        fs::write(
+            dependency.join("capsule.json"),
+            serde_json::to_vec(&member).unwrap(),
+        )
+        .unwrap();
+        let pin = bundle_cid(&dependency).unwrap();
+        if case != "missing" && case != "unpinned" {
+            let signature = home.write("member.sig.json", &signed(&pin, &publisher));
+            home.stage(&dependency, &signature).await.unwrap();
+        }
+        if case == "changed" {
+            let path = bundle_slot(&home.data(), &pin.parse().unwrap()).join("browser/app.js");
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            fs::write(path, b"changed").unwrap();
+        }
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let name = if case == "name" { "another" } else { "needed" };
+        let mut requirement = serde_json::json!({"name":name,"kind":"capsule"});
+        if case != "unpinned" {
+            requirement["cid"] = serde_json::json!(pin);
+        }
+        manifest["requires"] = serde_json::json!([requirement]);
+        fs::write(
+            source.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let cid = bundle_cid(&source).unwrap();
+        let signature = home.write("root.sig.json", &signed(&cid, &publisher));
+        let before = if home.store().exists() {
+            files_of(&home.store())
+        } else {
+            Vec::new()
+        };
+        let names = home.store_names();
+        let error = home.stage(&source, &signature).await.unwrap_err();
+        let code = match case {
+            "unpinned" => "bundle_requirement_unpinned",
+            "missing" => "bundle_missing",
+            "changed" => "bundle_cid_mismatch",
+            "name" => "bundle_requirement_mismatch",
+            _ => unreachable!(),
+        };
+        assert_eq!(error.code(), code, "{error}");
+        assert!(error.to_string().contains(name), "{error}");
+        assert_eq!(home.store_names(), names);
+        let after = if home.store().exists() {
+            files_of(&home.store())
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            after, before,
+            "staging preserves every store byte on refusal"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_refuses_an_unpinned_requirement_and_writes_nothing() {
+        stage_requirement_refused("unpinned").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_refuses_a_pin_the_store_lacks_and_writes_nothing() {
+        stage_requirement_refused("missing").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_refuses_a_pinned_member_whose_bytes_changed_and_writes_nothing() {
+        stage_requirement_refused("changed").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_refuses_a_pin_that_names_another_bundle_and_writes_nothing() {
+        stage_requirement_refused("name").await;
     }
 
     #[tokio::test]
@@ -641,11 +775,11 @@ mod tests {
         )
         .await;
 
-        // Bytes: a file that would take the total past 64 MiB is refused
+        // Bytes: a file that would take the total past the walk budget is refused
         // from its size, before it is read. The same folder with a small
         // file passes. (The crate's own tests hold the exact boundary.)
         let folder = bundle_with(&home, "bytes-over", |folder| {
-            sized(folder, 64 * 1024 * 1024)
+            sized(folder, BUNDLE_WALK_BUDGET.max_total_bytes)
         });
         assert_past(&home, &folder, "total bytes").await;
         sized(&folder, 1024);
@@ -771,10 +905,12 @@ mod tests {
         // walks the signed bundle once before it confines the executable.
         assert_eq!(walks, 9, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all seventeen calls: the bundle verifiers,
-        // folder walks, artifact closure, legacy archive root and acquired
-        // capsule checks. Release payload parity streams file digests; an
-        // explicit bundle CID still enters the bounded identity walk.
+        // Seventeen calls name a budget. Folder admission, artifact closure
+        // and acquired capsule checks name BUNDLE_WALK_BUDGET. The legacy
+        // archive root, an artifact with no declared size, names
+        // RELEASE_FILE_WALK_BUDGET, the original 64 MiB file walk. Release
+        // payload parity streams file digests; an explicit bundle CID still
+        // enters the bounded identity walk.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
@@ -900,7 +1036,10 @@ mod tests {
     }
 
     fn closure_budget_is_named(span: &str, signature: &str, in_test: bool) -> bool {
-        if span.contains("BUNDLE_WALK_BUDGET") || span.contains("*left") {
+        if span.contains("BUNDLE_WALK_BUDGET")
+            || span.contains("RELEASE_FILE_WALK_BUDGET")
+            || span.contains("*left")
+        {
             return true;
         }
         let names_budget = span

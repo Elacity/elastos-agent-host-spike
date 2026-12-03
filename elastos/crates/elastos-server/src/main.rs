@@ -7,6 +7,10 @@ mod capsule_publish_cmd;
 mod chat_cmd;
 mod config_cmd;
 mod content_cmd;
+#[cfg(all(test, unix))]
+mod folder_entry_tests;
+#[cfg(all(test, unix))]
+pub(crate) use elastos_server::stage_cmd;
 mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
@@ -1959,6 +1963,37 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     Ok(TunnelBridge::new(Arc::new(bridge)))
 }
 
+async fn web_capsule_roots(
+    runtime: &Runtime,
+    capsule_dir: &std::path::Path,
+    content_cid: Option<&str>,
+) -> anyhow::Result<(elastos_common::CapsuleManifest, PathBuf, Option<PathBuf>)> {
+    let manifest = match content_cid {
+        Some(cid) => runtime.admit_content_folder(capsule_dir, cid).await?,
+        None => runtime.admit_folder(capsule_dir).await?,
+    };
+    // Resolve viewer: if manifest has a viewer field, serve viewer as web root
+    // and data capsule files at /capsule-data/
+    let (serve_dir, data_dir) = match manifest.viewer.as_ref() {
+        Some(viewer_path) => {
+            // Try relative path first (e.g. "../gba-emulator"), then search standard locations
+            let relative_dir = capsule_dir.join(viewer_path);
+            let viewer_dir = if relative_dir.exists() {
+                relative_dir.canonicalize().unwrap_or(relative_dir)
+            } else {
+                elastos_server::ipfs::find_viewer_dir(viewer_path)?
+            };
+            runtime.admit_folder(&viewer_dir).await?;
+            tracing::info!("Viewer capsule: {}", viewer_dir.display());
+            tracing::info!("Data capsule: {}", capsule_dir.display());
+            (viewer_dir, Some(capsule_dir.to_path_buf()))
+        }
+        None => (capsule_dir.to_path_buf(), None),
+    };
+
+    Ok((manifest, serve_dir, data_dir))
+}
+
 /// Serve a web capsule (or data capsule with viewer) with full runtime infrastructure.
 ///
 /// Sets up sessions, shell, storage providers, and the API server.
@@ -1969,18 +2004,11 @@ async fn serve_web_capsule(
     addr: &str,
     auto_open_browser: bool,
     public_preview_timeout_secs: Option<u64>,
+    content_cid: Option<&str>,
 ) -> anyhow::Result<()> {
-    // Read manifest if present (may have viewer field)
-    let manifest_path = capsule_dir.join("capsule.json");
-    let manifest: Option<elastos_common::CapsuleManifest> = if manifest_path.exists() {
-        let data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
-        let m: elastos_common::CapsuleManifest = serde_json::from_slice(&data)?;
-        m.validate()
-            .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
-        Some(m)
-    } else {
-        None
-    };
+    let (manifest, serve_dir, data_dir) =
+        web_capsule_roots(&runtime, &capsule_dir, content_cid).await?;
+    let manifest = Some(manifest);
 
     let infra = setup_server_infrastructure(&runtime).await?;
     let shutdown_registry = infra.provider_registry.clone();
@@ -1998,24 +2026,6 @@ async fn serve_web_capsule(
                 None
             }
         });
-
-        // Resolve viewer: if manifest has a viewer field, serve viewer as web root
-        // and data capsule files at /capsule-data/
-        let (serve_dir, data_dir) = match manifest.as_ref().and_then(|m| m.viewer.as_ref()) {
-            Some(viewer_path) => {
-                // Try relative path first (e.g. "../gba-emulator"), then search standard locations
-                let relative_dir = capsule_dir.join(viewer_path);
-                let viewer_dir = if relative_dir.exists() {
-                    relative_dir.canonicalize().unwrap_or(relative_dir)
-                } else {
-                    elastos_server::ipfs::find_viewer_dir(viewer_path)?
-                };
-                tracing::info!("Viewer capsule: {}", viewer_dir.display());
-                tracing::info!("Data capsule: {}", capsule_dir.display());
-                (viewer_dir, Some(capsule_dir.clone()))
-            }
-            None => (capsule_dir.clone(), None),
-        };
 
         // Create sessions
         let shell_session = infra
@@ -2497,6 +2507,34 @@ pub(crate) async fn create_runtime(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_web_data_and_its_shipped_viewer_work_on_a_source_home() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::Good).await;
+        f.runtime
+            .configure_capsule_admission(f.home.path(), &[], true)
+            .await
+            .unwrap();
+        use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
+        let _guard = HOME_CMD_ENV_LOCK.lock().await;
+        let _home = ScopedEnvVar::set("HOME", f.home.path().as_os_str().to_os_string());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", f.home.path().join("data"));
+        let viewers = elastos_server::sources::default_data_dir().join("capsules");
+        std::fs::create_dir_all(&viewers).unwrap();
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/gba-emulator");
+        std::os::unix::fs::symlink(source, viewers.join("gba-emulator")).unwrap();
+        let data =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/gba-nonogram");
+        let (manifest, viewer, data_root) = super::web_capsule_roots(&f.runtime, &data, None)
+            .await
+            .unwrap();
+        assert_eq!(manifest.name, "gba-nonogram");
+        assert_eq!(viewer.file_name().unwrap(), "gba-emulator");
+        assert_eq!(data_root.as_deref(), Some(data.as_path()));
+    }
+
     use super::verify_component_binary_with_data_dir;
 
     /// `run --bundle <cid>` is its own path: it takes the CID and nothing
@@ -3039,11 +3077,13 @@ mod tests {
         let capsule = directory.path().join("capsule");
         fs::create_dir_all(&capsule).unwrap();
         fs::write(capsule.join("capsule.json"), PINNED).unwrap();
-        let error = super::serve_web_capsule(runtime, capsule, "127.0.0.1:0", false, None)
+        let error = super::serve_web_capsule(runtime, capsule, "127.0.0.1:0", false, None, None)
             .await
             .unwrap_err();
         assert!(
-            error.to_string().starts_with("unknown field `cid`"),
+            error
+                .to_string()
+                .starts_with("Invalid manifest: Failed to parse capsule.json: unknown field `cid`"),
             "{error}"
         );
     }

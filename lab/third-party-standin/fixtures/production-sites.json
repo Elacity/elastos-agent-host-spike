@@ -220,7 +220,7 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/stage_cmd.rs",
       "function": "stage_bundle_observed",
-      "label": "check_bundle_signature"
+      "label": "check_staged_bundle"
     },
     {
       "count": 1,
