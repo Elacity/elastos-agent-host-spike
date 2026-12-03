@@ -91,4 +91,11 @@
 # +19: worker-only Wasmtime alternate signal stack query and update forms.
 # +5: worker-only signal return for Wasmtime trap continuation on Linux.
 # +15: worker-only membarrier commands 32 and 64 with flags 0, for aarch64 JIT publication.
-13916
+# +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
+# on the runtime config and on the signature verifier, so the bundle check can
+# read the fingerprint the person approved. The accept-or-refuse decision stays
+# in elastos-server. Measured 2 Dec 2026.
+# Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
+# -13: merged main (2 Dec 23:40); measured after the merge.
+# Merged provider-fence supervision with the confined worker; measured 13,939 code lines on 3 Dec 2026.
+13939

@@ -387,7 +387,7 @@ enum Commands {
         /// Name of the capsule to create
         name: String,
 
-        /// Capsule type: wasm (default) or content/data object
+        /// Capsule type: wasm (default), bus2 (draft), or content/data object
         #[arg(long, default_value = "wasm")]
         r#type: String,
     },
@@ -467,6 +467,16 @@ enum Commands {
         /// When --key is provided, the file MUST exist (no auto-generation).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
+    },
+
+    /// Sign a bundle's CID with this Home's publisher key
+    #[command(name = "sign-bundle", hide = true)]
+    SignBundle {
+        /// The bundle's folder
+        folder: PathBuf,
+        /// Signature file to write. It must sit outside the folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 
     /// Put a signed bundle into this Home's store of bundles named by CID
@@ -1575,6 +1585,10 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::SignPayload { domain, key } => {
             trust_cmd::run_sign_payload(domain, key)?;
+        }
+
+        Commands::SignBundle { folder, out } => {
+            trust_cmd::run_sign_bundle(folder, out)?;
         }
 
         Commands::StageBundle {

@@ -165,7 +165,7 @@ mod native {
             "reason":"worker Ready replacement", "capabilities":[], "audit_events":[], "rights":[]
         }))
         .unwrap();
-        let (input, output, stdio) = ProviderBridge::protocol_pipes().unwrap();
+        let stdio = ProviderBridge::protocol_pipes().unwrap();
         let launched = crate::provider::os_entry::start_path_allow(
             "elastos-component-worker",
             &authority,
@@ -174,7 +174,6 @@ mod native {
             stdio,
         )
         .unwrap();
-        drop((input, output));
         let pid = launched.pid;
         let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         #[cfg(target_os = "macos")]
@@ -313,7 +312,7 @@ int main(void) {
         .unwrap();
         // Launch includes synchronous OS setup. Start the pipe-progress deadline
         // after the fenced replacement has executed, as in the failure rows.
-        let (input, output, stdio) = ProviderBridge::protocol_pipes().unwrap();
+        let stdio = ProviderBridge::protocol_pipes().unwrap();
         let launched = crate::provider::os_entry::start_path_allow(
             "elastos-component-worker",
             &authority,
@@ -322,7 +321,6 @@ int main(void) {
             stdio,
         )
         .unwrap();
-        drop((input, output));
         let mut bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         bridge.tail.worker = true;
         let mut booted = [0];
@@ -418,7 +416,7 @@ int main(void) {
             "reason":"worker large stderr exit", "capabilities":[], "audit_events":[], "rights":[]
         }))
         .unwrap();
-        let (input, output, stdio) = ProviderBridge::protocol_pipes().unwrap();
+        let stdio = ProviderBridge::protocol_pipes().unwrap();
         let launched = crate::provider::os_entry::start_path_allow(
             "elastos-component-worker",
             &authority,
@@ -427,7 +425,6 @@ int main(void) {
             stdio,
         )
         .unwrap();
-        drop((input, output));
         let pid = launched.pid;
         let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         #[cfg(target_os = "macos")]

@@ -5203,7 +5203,17 @@ async fn provider_trust_precedes_manifest_admission() {
     json["capabilities"] = serde_json::json!([]);
     json["asks"] = serde_json::json!([]);
     let folder = home.bundle("trust", &json.to_string(), b"native fixture");
-    let cid = home.stage(&folder, &publisher).await;
+    // An older store can contain a provider the current staging gate refuses.
+    let cid = bundle_cid(&folder).unwrap();
+    let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
+    fs::create_dir_all(&slot).unwrap();
+    fs::copy(folder.join("capsule.json"), slot.join("capsule.json")).unwrap();
+    fs::copy(folder.join(ENTRYPOINT), slot.join(ENTRYPOINT)).unwrap();
+    fs::write(
+        bundle_signature_path(&home.data(), &cid.parse().unwrap()),
+        signed(&cid, &publisher),
+    )
+    .unwrap();
     assert_eq!(
         home.run(&cid, None).await.unwrap_err(),
         BundleRefusal::ManifestFieldRefused("capabilities".into())
@@ -5514,4 +5524,374 @@ async fn provider_pins_stay_inert_under_program_content_and_page() {
     );
     assert!(home.calls().is_empty());
     assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+/// S3 staging reads only the admitted surface, and every CID keeps its own decision.
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_cids() {
+    use crate::provider_install::{self as install, Grant};
+    use elastos_bundle_identity::checked_bundle_within as walk;
+    let publisher = key(123);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    manifest["description"] = "HOSTILE description".into();
+    manifest["author"] = "HOSTILE author".into();
+    manifest["authority"]["reason"] = "HOSTILE reason".into();
+    manifest["authority"]["capabilities"][0]["operations"] =
+        serde_json::json!(["put", "get", "get"]);
+    manifest["asks"][0]["actions"] = serde_json::json!(["write", "read"]);
+    manifest["authority"]["rights"] = serde_json::json!([
+        {"id":"storage","rules":["HOSTILE rules"]},
+        {"id":"bound-executable","rules":["HOSTILE rules"]}
+    ]);
+    let source = home.bundle("install", &manifest.to_string(), b"native fixture");
+    let cid = home.stage(&source, &publisher).await;
+    assert_eq!(home.stage(&source, &publisher).await, cid);
+    let pending = install::pending(&home.data()).unwrap();
+    assert_eq!(pending.len(), 1);
+    let request = &pending[0];
+    assert_eq!(request.bundle_cid, cid);
+    let signer = home
+        .runtime
+        .check_bundle_signature(
+            &bundle_signature_path(&home.data(), &cid.parse().unwrap()),
+            &cid.parse().unwrap(),
+        )
+        .await
+        .unwrap()
+        .signer_did;
+    assert_eq!(request.publisher_did, signer);
+    assert_eq!(request.scheme, "example");
+    assert_eq!(request.operations, ["get", "put"]);
+    assert_eq!(request.asks, [format!("{PROBE} (read, write)")]);
+    assert_eq!(request.rights, ["bound-executable", "storage"]);
+    assert!(!serde_json::to_string(request).unwrap().contains("HOSTILE"));
+    let now = crate::auth::now_ts();
+    let principal = crate::auth::upsert_principal_for_binding_as_role(
+        &home.data(),
+        elastos_runtime::auth::ProofBinding::passkey_webauthn(
+            elastos_runtime::auth::PasskeyWebAuthnBinding {
+                credential_id: "provider-card-owner".into(),
+                public_key: "provider-card-test-key".into(),
+                sign_count: 1,
+                user_verified: true,
+                origin: "http://localhost:61180".into(),
+                rp_id: "localhost".into(),
+                created_at: now,
+                last_used_at: now,
+                revoked_at: None,
+            },
+        ),
+        crate::auth::passkey_credential_principal_id("localhost", "provider-card-owner").unwrap(),
+        crate::auth::RuntimePrincipalRole::Admin,
+        now,
+    )
+    .unwrap();
+    let cards = crate::api::gateway::inbox_request_entries_for_test(
+        &home.data(),
+        &principal.principal_id,
+        Some(&principal.proof_binding_id),
+        crate::auth::PrincipalKind::Human,
+    )
+    .await;
+    let cards: Vec<_> = cards
+        .into_iter()
+        .filter(|card| card.1 == "provider_install_request")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].0, format!("provider-install-request:{cid}"));
+    assert_eq!(cards[0].2, format!("Scheme: example\nOperations: get, put\nAsks: {PROBE} (read, write)\nRights: bound-executable, storage\nBundle CID: {cid}\nPublisher: {signer}"));
+    assert!(!cards[0].2.contains("HOSTILE"));
+    install::with_store(&home.data(), false, |store| {
+        store.grants.insert(
+            cid.clone(),
+            Grant {
+                request: request.clone(),
+                granted_by_principal_id: "fixture-owner".into(),
+                proof_binding_id: "fixture-proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        store.pending.remove(&cid);
+        Ok(((), true))
+    })
+    .unwrap();
+    home.stage(&source, &publisher).await;
+    assert!(install::pending(&home.data()).unwrap().is_empty());
+    let admitted =
+        crate::bundle_admission::admit_bundle_manifest(&walk(&source, BUNDLE_WALK_BUDGET).unwrap())
+            .unwrap();
+    assert!(install::record_staged_provider(
+        &home.data(),
+        &cid,
+        "did:key:other",
+        &admitted.surface
+    )
+    .is_err());
+    manifest["asks"][0]["resource"] = "elastos://network/new/*".into();
+    let source = home.bundle("edited", &manifest.to_string(), b"native fixture");
+    let next = home.stage(&source, &publisher).await;
+    assert_ne!(next, cid);
+    let pending = install::pending(&home.data()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].bundle_cid, next);
+    assert_eq!(pending[0].asks, ["elastos://network/new/* (read, write)"]);
+    install::with_store(&home.data(), false, |s| {
+        assert!(s.grants.contains_key(&cid));
+        assert!(!s.grants.contains_key(&next));
+        Ok(((), false))
+    })
+    .unwrap();
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+    assert!(home
+        .run(&cid, None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("a provider"));
+}
+
+/// S3 admits after signature verification and before creating any stored slot or card.
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_overbroad_and_unknown_fields_before_slot() {
+    let publisher = key(124);
+    let home = Home::trusting(&[&publisher]).await;
+    for (index, wide) in [false, true].into_iter().enumerate() {
+        let mut manifest = provider_manifest();
+        if wide {
+            manifest["asks"][0]["resource"] = "elastos://*".into();
+        } else {
+            manifest["interfaces"] = serde_json::json!([]);
+        }
+        let source = home.bundle(
+            &format!("unsafe-{index}"),
+            &manifest.to_string(),
+            b"native fixture",
+        );
+        let cid = bundle_cid(&source).unwrap();
+        let sig = home.dir.path().join("install.sig.json");
+        fs::write(&sig, signed(&cid, &publisher)).unwrap();
+        let refusal = stage_bundle(&home.runtime, &home.data(), &source, &sig)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal.code(),
+            if wide {
+                "bundle_ask_too_wide"
+            } else {
+                "bundle_manifest_field_refused"
+            }
+        );
+        assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+        assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+        assert!(crate::provider_install::pending(&home.data())
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_records_only_after_signature_commit() {
+    let publisher = key(125);
+    let home = Home::trusting(&[&publisher]).await;
+    let source = home.bundle(
+        "signature-commit",
+        &provider_manifest().to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let sig = home.dir.path().join("install.sig.json");
+    fs::write(&sig, signed(&cid, &publisher)).unwrap();
+    let signature_path = bundle_signature_path(&home.data(), &cid.parse().unwrap());
+    fs::create_dir_all(&signature_path).unwrap();
+    assert!(stage_bundle(&home.runtime, &home.data(), &source, &sig)
+        .await
+        .is_err());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(!home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json")
+        .exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_second_trusted_publisher_preserves_first_signature() {
+    let first = key(126);
+    let second = key(127);
+    let home = Home::trusting(&[&first, &second]).await;
+    let source = home.bundle(
+        "publisher-collision",
+        &provider_manifest().to_string(),
+        b"native fixture",
+    );
+    let cid = home.stage(&source, &first).await;
+    let signature = bundle_signature_path(&home.data(), &cid.parse().unwrap());
+    let before = fs::read(&signature).unwrap();
+    let store = home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    let store_before = fs::read(&store).unwrap();
+    let next_signature = home.dir.path().join("second.sig.json");
+    fs::write(&next_signature, signed(&cid, &second)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("provider publisher changed"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(signature).unwrap(),
+        before,
+        "refused publisher replaced the first signature"
+    );
+    assert_eq!(fs::read(&store).unwrap(), store_before);
+    // The same refusal protects an already approved CID.
+    crate::provider_install::with_store(&home.data(), false, |s| {
+        let request = s.pending.remove(&cid).unwrap();
+        s.grants.insert(
+            cid.clone(),
+            crate::provider_install::Grant {
+                request,
+                granted_by_principal_id: "fixture-owner".into(),
+                proof_binding_id: "fixture-proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        Ok(((), true))
+    })
+    .unwrap();
+    let granted_before = fs::read(&store).unwrap();
+    assert!(
+        stage_bundle(&home.runtime, &home.data(), &source, &next_signature)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("provider publisher changed")
+    );
+    assert_eq!(
+        fs::read(bundle_signature_path(&home.data(), &cid.parse().unwrap())).unwrap(),
+        before
+    );
+    assert_eq!(fs::read(&store).unwrap(), granted_before);
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before_writes() {
+    let publisher = key(128);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    // Each quote occupies two JSON bytes. Raw field length is below 64 KiB,
+    // while the actual canonical approval request is above that limit.
+    manifest["authority"]["capabilities"][0]["operations"] =
+        serde_json::json!(["\"".repeat(33_000)]);
+    let source = home.bundle("oversize-card", &manifest.to_string(), b"native fixture");
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("oversize.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("install approval request exceeds the passkey request limit"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!home
+        .data()
+        .join("ElastOS/System/Auth/provider-install-grants.json")
+        .exists());
+    assert!(home.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_refuses_unapprovable_10800_operations_by_name() {
+    let publisher = key(129);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let operations: Vec<String> = (0..10_800)
+        .map(|n| {
+            String::from_utf8(vec![
+                alphabet[n / 1296],
+                alphabet[n / 36 % 36],
+                alphabet[n % 36],
+            ])
+            .unwrap()
+        })
+        .collect();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(operations);
+    let source = home.bundle(
+        "unapprovable-card",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("unapprovable.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("provider example"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("install approval store limit (MAX_BYTES)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
+    assert!(home.runtime.list_capsules().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn provider_install_stage_names_operation_count_limit() {
+    let publisher = key(130);
+    let home = Home::trusting(&[&publisher]).await;
+    let mut manifest = provider_manifest();
+    manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!(vec!["get"; 16_385]);
+    let source = home.bundle(
+        "too-many-operations",
+        &manifest.to_string(),
+        b"native fixture",
+    );
+    let cid = bundle_cid(&source).unwrap();
+    let signature = home.dir.path().join("operations.sig.json");
+    fs::write(&signature, signed(&cid, &publisher)).unwrap();
+    let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("provider example install operations exceed MAX_OPERATIONS (16384)"),
+        "{error}"
+    );
+    assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(!bundle_signature_path(&home.data(), &cid.parse().unwrap()).exists());
+    assert!(crate::provider_install::pending(&home.data())
+        .unwrap()
+        .is_empty());
+    assert!(home.calls().is_empty());
 }

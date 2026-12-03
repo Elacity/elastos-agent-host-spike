@@ -290,7 +290,7 @@ pub(super) async fn home_cli_mint_waiting(
     }
 }
 
-fn home_admin_context(
+pub(super) fn home_admin_context(
     data_dir: &Path,
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {

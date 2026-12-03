@@ -525,5 +525,24 @@ and commits the original signed head again, so cached HTTP reads can admit the
 restored set. A restoration, cleanup or final-head failure reports incomplete
 recovery and retains the attempt directory for operator inspection. A committed
 set can be retried to finish its ledger. The HTTP
-gateway serves each release file when the saved public pin and complete signed
-set agree; `install.sh` stays byte-identical across gateway hosts.
+gateway admits the complete signed set against the saved public pin;
+`install.sh` stays byte-identical across gateway hosts.
+
+Cached HTTP requests compare the SHA-256 of the receipt bytes and check the
+admitted file identities before and after response preparation. Each metadata
+response rechecks its held file against the recorded digest and serves the
+verified bytes retained at admission. Each artifact response checks the signed
+digest while reading into a size-limited buffer, before sending the HTTP body.
+Thus a same-size, same-mtime edit to the requested file is refused even when
+ctime also stays the same. A failed check keeps that cache entry refused until
+the receipt content or the receipt/final-head identity changes.
+
+The first request after a 60-second interval reserves one full-set content
+check. Admission and interval scans run outside the request gate and cache
+lock. A separate budget gate keeps one artifact buffer active during reads;
+metadata requests and full-set scans run outside that gate. Each request
+performs at most one full-set verification; other cached requests check
+identities and their requested bytes. An edit to an unrelated
+file that preserves all checked metadata is detected on its next request or
+the next interval scan. Requests for other files can serve their verified bytes
+before that scan detects the edit.

@@ -231,14 +231,13 @@ int main(int argc, char **argv) {
         &checked,
         &data,
         ChildStdio {
-            stdin: input.as_raw_fd(),
-            stdout: output.as_raw_fd(),
+            stdin: input,
+            stdout: output,
             to_child: writer,
             from_child: reader,
         },
     )
     .unwrap();
-    drop((input, output));
     let child = elastos_provider_fence::process_group::ForkChild::start(launched.pid).unwrap();
     let mut writer = std::fs::File::from(launched.to_child);
     writer.write_all(b"V").unwrap();
@@ -311,8 +310,8 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
             &super::super::CheckedExecutable::for_test(&binary),
             &root,
             ChildStdio {
-                stdin: input.as_raw_fd(),
-                stdout: output.as_raw_fd(),
+                stdin: input,
+                stdout: output,
                 to_child: writer,
                 from_child: reader,
             },

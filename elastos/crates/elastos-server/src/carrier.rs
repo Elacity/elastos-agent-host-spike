@@ -88,6 +88,15 @@ const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 const DID_MESSAGE_TARGET: &str = "did-message";
 #[path = "carrier_file.rs"]
 mod file_transfer;
+#[path = "carrier_peer_route.rs"]
+mod peer_route;
+use peer_route::{CarrierPeerRoute, PeerAddressBook, RememberedPeerTicket};
+#[cfg(test)]
+use peer_route::{MAX_REMEMBERED_PEER_TICKETS, REMEMBERED_PEER_TICKET_TTL};
+#[path = "carrier_peer_wire.rs"]
+mod peer_wire;
+#[path = "carrier_topic.rs"]
+mod topic_store;
 pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
 #[path = "carrier_exit.rs"]
 mod browser_exit;
@@ -291,11 +300,11 @@ static CARRIER_REPLY_BUDGET: tokio::sync::Semaphore =
 static CARRIER_CONTENT_REPLY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// One whole-object content reply per peer at a time.
 static CARRIER_CONTENT_REPLY_PEERS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<iroh::PublicKey, Arc<tokio::sync::Semaphore>>>,
+    std::sync::Mutex<HashMap<[u8; 32], Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 async fn acquire_content_reply_peer_slot(
-    peer: iroh::PublicKey,
+    peer: [u8; 32],
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
     let peer_slot = {
         let mut peers = CARRIER_CONTENT_REPLY_PEERS
@@ -311,7 +320,7 @@ async fn acquire_content_reply_peer_slot(
 }
 
 async fn acquire_content_reply_slots(
-    peer: iroh::PublicKey,
+    peer: [u8; 32],
 ) -> Result<(
     tokio::sync::OwnedSemaphorePermit,
     tokio::sync::SemaphorePermit<'static>,
@@ -928,6 +937,16 @@ impl GossipState {
             did,
             direct_only: false,
             community_hub: false,
+        }
+    }
+
+    fn topic_store(&self) -> topic_store::TopicStore<'_> {
+        topic_store::TopicStore {
+            joined_topics: &self.joined_topics,
+            buffers: &self.buffers,
+            cursors: &self.cursors,
+            peers: &self.peers,
+            topic_peers: &self.topic_peers,
         }
     }
 
@@ -1554,7 +1573,7 @@ async fn join_gossip_topic(
         Some(k) => k.to_bytes(),
         None => anyhow::bail!("no signing key"),
     };
-    let dtt_sk = ed25519_dalek3::SigningKey::from_bytes(&sk_bytes);
+    let dtt_sk = ed25519_dalek::SigningKey::from_bytes(&sk_bytes);
     let topic_id = TopicId::new(topic_name.to_string());
     let record_publisher = RecordPublisher::new(
         topic_id,
@@ -8084,303 +8103,6 @@ impl Provider for CarrierGossipProvider {
                 }
             }
 
-            "gossip_peek" => {
-                let (topic_name, consumer_id) = match parse_gossip_cursor_identity(request) {
-                    Ok(identity) => identity,
-                    Err(error) => return Ok(error),
-                };
-                let limit = match parse_gossip_peek_limit(request) {
-                    Ok(limit) => limit,
-                    Err(error) => return Ok(error),
-                };
-                if !state.joined_topics.contains(&topic_name) {
-                    return Ok(gossip_cursor_error(
-                        "not_joined",
-                        "gossip topic is not joined",
-                    ));
-                }
-
-                let buffers = state.buffers.lock().await;
-                let Some(buffer) = buffers.get(&topic_name) else {
-                    return Ok(gossip_cursor_error(
-                        "missing_topic_buffer",
-                        "joined gossip topic has no buffer",
-                    ));
-                };
-                let Some(buffer_tail) = buffer.base_index.checked_add(buffer.messages.len() as u64)
-                else {
-                    return Ok(gossip_cursor_error(
-                        "invalid_topic_buffer",
-                        "gossip topic buffer cursor overflow",
-                    ));
-                };
-
-                let mut cursors = state.cursors.lock().await;
-                let cursor_key = (topic_name, consumer_id);
-                evict_gossip_cursors_for_new_consumer(&mut cursors, &cursor_key);
-                let cursor = cursors
-                    .entry(cursor_key)
-                    .or_insert_with(|| GossipConsumerCursor::at(buffer.base_index));
-                cursor.normalize_to(buffer.base_index);
-                if cursor.position > buffer_tail {
-                    return Ok(gossip_cursor_error(
-                        "invalid_cursor_state",
-                        "consumer cursor is beyond the gossip buffer tail",
-                    ));
-                }
-
-                let start = (cursor.position - buffer.base_index) as usize;
-                let outstanding = cursor.outstanding_peek;
-                let batch_limit = match outstanding {
-                    Some(peek) if peek.limit != limit => {
-                        return Ok(gossip_cursor_error(
-                            "peek_limit_conflict",
-                            "retry limit must match the outstanding gossip peek limit",
-                        ))
-                    }
-                    Some(peek)
-                        if peek.range.cursor == cursor.position
-                            && peek.range.next_cursor >= peek.range.cursor
-                            && peek.range.next_cursor <= buffer_tail =>
-                    {
-                        (peek.range.next_cursor - peek.range.cursor) as usize
-                    }
-                    Some(_) => {
-                        return Ok(gossip_cursor_error(
-                            "invalid_cursor_state",
-                            "outstanding gossip peek range is inconsistent with the buffer",
-                        ))
-                    }
-                    None => limit,
-                };
-                let messages = match bounded_gossip_peek_prefix(
-                    buffer
-                        .messages
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .map(|(index, message)| (message, frame_home_at(buffer, index))),
-                    batch_limit,
-                ) {
-                    Ok(messages) => messages,
-                    Err(()) => {
-                        return Ok(gossip_cursor_error(
-                            "peek_frame_too_large",
-                            "first retained gossip frame exceeds the encoded batch byte limit",
-                        ))
-                    }
-                };
-                let scanned = messages.len();
-                if outstanding.is_some() && scanned != batch_limit {
-                    return Ok(gossip_cursor_error(
-                        "invalid_cursor_state",
-                        "outstanding gossip peek range is no longer fully retained",
-                    ));
-                }
-                let next_cursor = cursor.position + scanned as u64;
-                cursor.outstanding_peek = Some(OutstandingGossipPeek {
-                    range: GossipCursorRange {
-                        cursor: cursor.position,
-                        next_cursor,
-                    },
-                    limit,
-                });
-                let visible = messages
-                    .iter()
-                    .map(|(message, home)| gossip_recv_message(message, gossip_shown_sender(home)))
-                    .collect::<Vec<_>>();
-
-                Ok(gossip_peek_response(
-                    cursor.position,
-                    next_cursor,
-                    &visible,
-                    limit,
-                ))
-            }
-
-            "gossip_ack" => {
-                let (topic_name, consumer_id) = match parse_gossip_cursor_identity(request) {
-                    Ok(identity) => identity,
-                    Err(error) => return Ok(error),
-                };
-                let acknowledged = match parse_gossip_ack_range(request) {
-                    Ok(range) => range,
-                    Err(error) => return Ok(error),
-                };
-                if !state.joined_topics.contains(&topic_name) {
-                    return Ok(gossip_cursor_error(
-                        "not_joined",
-                        "gossip topic is not joined",
-                    ));
-                }
-
-                let buffers = state.buffers.lock().await;
-                let Some(buffer) = buffers.get(&topic_name) else {
-                    return Ok(gossip_cursor_error(
-                        "missing_topic_buffer",
-                        "joined gossip topic has no buffer",
-                    ));
-                };
-                let Some(buffer_tail) = buffer.base_index.checked_add(buffer.messages.len() as u64)
-                else {
-                    return Ok(gossip_cursor_error(
-                        "invalid_topic_buffer",
-                        "gossip topic buffer cursor overflow",
-                    ));
-                };
-                if acknowledged.next_cursor < acknowledged.cursor {
-                    return Ok(gossip_cursor_error(
-                        "backward_ack",
-                        "next_cursor must not precede cursor",
-                    ));
-                }
-                if acknowledged.next_cursor > buffer_tail {
-                    return Ok(gossip_cursor_error(
-                        "ack_beyond_tail",
-                        "next_cursor exceeds the current gossip buffer tail",
-                    ));
-                }
-
-                let mut cursors = state.cursors.lock().await;
-                let cursor_key = (topic_name, consumer_id);
-                let Some(cursor) = cursors.get_mut(&cursor_key) else {
-                    return Ok(gossip_cursor_error(
-                        "unknown_cursor",
-                        "gossip acknowledgement requires an existing consumer cursor",
-                    ));
-                };
-                let acknowledges_current_peek =
-                    cursor.outstanding_peek.map(|peek| peek.range) == Some(acknowledged);
-                if !acknowledges_current_peek && cursor.last_acknowledged == Some(acknowledged) {
-                    return Ok(serde_json::json!({
-                        "status":"ok",
-                        "data":{
-                            "cursor": acknowledged.cursor,
-                            "next_cursor": acknowledged.next_cursor,
-                            "advanced": false
-                        }
-                    }));
-                }
-                cursor.normalize_to(buffer.base_index);
-                if cursor.position > buffer_tail {
-                    return Ok(gossip_cursor_error(
-                        "invalid_cursor_state",
-                        "consumer cursor is beyond the gossip buffer tail",
-                    ));
-                }
-                if acknowledged.cursor != cursor.position {
-                    return Ok(gossip_cursor_error(
-                        "cursor_conflict",
-                        "acknowledgement cursor does not match the current consumer cursor",
-                    ));
-                }
-                if cursor.outstanding_peek.map(|peek| peek.range) != Some(acknowledged) {
-                    return Ok(gossip_cursor_error(
-                        "unobserved_ack_range",
-                        "acknowledgement must match the exact outstanding gossip peek range",
-                    ));
-                }
-
-                let advanced = acknowledged.next_cursor > acknowledged.cursor;
-                cursor.position = acknowledged.next_cursor;
-                cursor.outstanding_peek = None;
-                cursor.last_acknowledged = Some(acknowledged);
-
-                Ok(serde_json::json!({
-                    "status":"ok",
-                    "data":{
-                        "cursor": acknowledged.cursor,
-                        "next_cursor": acknowledged.next_cursor,
-                        "advanced": advanced
-                    }
-                }))
-            }
-
-            "gossip_recv" => {
-                let topic_name = request["topic"].as_str().unwrap_or_default();
-                let limit = request["limit"].as_u64().unwrap_or(50) as usize;
-                let consumer_id = request
-                    .get("consumer_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("default")
-                    .to_string();
-                // Skip this Home. The id is its DID, or the hex form of that key.
-                // A payload sender_id does not match. A local insert is this Home
-                // even though recv shows no sender.
-                let skip_sender_id = request
-                    .get("skip_sender_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-
-                let buffers = state.buffers.lock().await;
-                let buf = match buffers.get(topic_name) {
-                    Some(b) => b,
-                    None => {
-                        return Ok(serde_json::json!({
-                            "status":"ok",
-                            "data":{"messages":[],"scanned":0,"limit":limit,"next_cursor":null}
-                        }))
-                    }
-                };
-
-                let mut cursors = state.cursors.lock().await;
-                // Evict cursors under memory pressure. HashMap iteration order
-                // is arbitrary, so this is not LRU — it just prevents unbounded
-                // growth. Active consumers will recreate their cursor on the
-                // next gossip_recv call.
-                if cursors.len() >= MAX_CURSORS {
-                    let to_remove: Vec<_> =
-                        cursors.keys().take(MAX_CURSORS / 10).cloned().collect();
-                    for k in to_remove {
-                        cursors.remove(&k);
-                    }
-                }
-                let cursor_key = (topic_name.to_string(), consumer_id);
-                let cursor = cursors
-                    .entry(cursor_key)
-                    .or_insert_with(|| GossipConsumerCursor::at(buf.base_index));
-
-                let start = if cursor.position >= buf.base_index {
-                    (cursor.position - buf.base_index) as usize
-                } else {
-                    0
-                };
-
-                let window: Vec<_> = buf
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(limit)
-                    .map(|(index, message)| (message, frame_home_at(buf, index)))
-                    .collect();
-                let count = window.len();
-                let messages: Vec<serde_json::Value> = window
-                    .into_iter()
-                    .filter(|(_, home)| {
-                        skip_sender_id.is_empty()
-                            || !gossip_frame_matches_skip(home, &skip_sender_id)
-                    })
-                    .map(|(message, home)| gossip_recv_message(message, gossip_shown_sender(&home)))
-                    .collect();
-
-                let next_cursor = buf.base_index + start as u64 + count as u64;
-                cursor.position = next_cursor;
-                cursor.outstanding_peek = None;
-                cursor.last_acknowledged = None;
-
-                Ok(serde_json::json!({
-                    "status":"ok",
-                    "data":{
-                        "messages": messages,
-                        "scanned": count,
-                        "limit": limit,
-                        "next_cursor": next_cursor
-                    }
-                }))
-            }
-
             "get_ticket" => {
                 let mut watcher = state.endpoint.watch_addr();
                 let addr = if state.direct_only {
@@ -8481,68 +8203,6 @@ impl Provider for CarrierGossipProvider {
                 Ok(serde_json::json!({"status":"ok","data":{"node_id": id}}))
             }
 
-            "list_peers" => {
-                let peers = state.peers.lock().await.clone();
-                Ok(serde_json::json!({"status":"ok","data":{"peers": peers}}))
-            }
-
-            "list_topics" => {
-                let topics: Vec<&String> = state
-                    .joined_topics
-                    .iter()
-                    .filter(|topic| !topic.starts_with("__elastos_internal/"))
-                    .collect();
-                Ok(serde_json::json!({"status":"ok","data":{"topics": topics}}))
-            }
-
-            "list_topic_peers" => {
-                let topic_name = request["topic"].as_str().unwrap_or_default();
-                if topic_name.is_empty() {
-                    return Ok(
-                        serde_json::json!({"status":"error","code":"missing_topic","message":"topic required"}),
-                    );
-                }
-                let mut peers: Vec<String> = state
-                    .topic_peers
-                    .lock()
-                    .await
-                    .get(topic_name)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                peers.sort();
-                Ok(serde_json::json!({"status":"ok","data":{"topic": topic_name, "peers": peers}}))
-            }
-
-            // Runtime-only, like `gossip_peek`: capsule resources never name it.
-            "gossip_topic_health" => {
-                let topic_name = request["topic"].as_str().unwrap_or_default();
-                if !state.joined_topics.contains(topic_name) {
-                    return Ok(gossip_cursor_error(
-                        "not_joined",
-                        "gossip topic is not joined",
-                    ));
-                }
-                let peer_count = state
-                    .topic_peers
-                    .lock()
-                    .await
-                    .get(topic_name)
-                    .map_or(0, HashSet::len);
-                let received_frames = state
-                    .buffers
-                    .lock()
-                    .await
-                    .get(topic_name)
-                    .map_or(0, |buffer| buffer.remote_frames);
-                Ok(serde_json::json!({"status":"ok","data":{
-                    "topic": topic_name,
-                    "peer_count": peer_count,
-                    "received_frames": received_frames,
-                }}))
-            }
-
             "gossip_join_peers" => {
                 let topic_name = request["topic"].as_str().unwrap_or_default();
                 if topic_name.is_empty() {
@@ -8589,9 +8249,7 @@ impl Provider for CarrierGossipProvider {
                 }
             }
 
-            _ => Ok(
-                serde_json::json!({"status":"error","code":"unknown_op","message": format!("unknown: {}", op)}),
-            ),
+            _ => topic_store::read_topic(state.topic_store(), op, request).await,
         }
     }
 }
@@ -8802,16 +8460,8 @@ pub struct CarrierProviderInvoker {
     peer_endpoint: Option<Endpoint>,
     provider_registry: Weak<ProviderRegistry>,
     peer_clients: Mutex<BTreeMap<iroh::PublicKey, Arc<CarrierClient>>>,
-    ticket_routes: Mutex<BTreeMap<iroh::PublicKey, RememberedPeerTicket>>,
+    ticket_routes: Mutex<BTreeMap<iroh::PublicKey, RememberedPeerTicket<iroh::EndpointAddr>>>,
     ticket_lookup: Option<MemoryLookup>,
-}
-
-const MAX_REMEMBERED_PEER_TICKETS: usize = 128;
-const REMEMBERED_PEER_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(600);
-
-struct RememberedPeerTicket {
-    endpoints: Vec<iroh::EndpointAddr>,
-    remembered_at: std::time::Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -8866,107 +8516,9 @@ impl CarrierProviderInvoker {
         }
     }
 
-    async fn connected_client(
-        &self,
-        peer_endpoint: &Endpoint,
-        addr: iroh::EndpointAddr,
-        timeout_secs: u64,
-    ) -> Result<Arc<CarrierClient>> {
-        let peer = addr.id;
-        if let Some(client) = self.peer_clients.lock().await.get(&peer).cloned() {
-            return Ok(client);
-        }
-        let client = Arc::new(
-            CarrierClient::connect_known_endpoint(peer_endpoint, addr, timeout_secs).await?,
-        );
-        let mut peers = self.peer_clients.lock().await;
-        Ok(peers.entry(peer).or_insert_with(|| client.clone()).clone())
-    }
-
-    async fn forget_peer(&self, peer: iroh::PublicKey) {
-        self.peer_clients.lock().await.remove(&peer);
-    }
-
-    async fn remembered_ticket_endpoints(
-        &self,
-        peer: &iroh::PublicKey,
-    ) -> Option<Vec<iroh::EndpointAddr>> {
-        self.remembered_ticket_endpoints_at(peer, std::time::Instant::now())
-            .await
-    }
-
-    async fn remembered_ticket_endpoints_at(
-        &self,
-        peer: &iroh::PublicKey,
-        now: std::time::Instant,
-    ) -> Option<Vec<iroh::EndpointAddr>> {
-        let mut routes = self.ticket_routes.lock().await;
-        routes.retain(|key, route| {
-            let current = now.duration_since(route.remembered_at) < REMEMBERED_PEER_TICKET_TTL;
-            if !current {
-                if let Some(lookup) = &self.ticket_lookup {
-                    lookup.remove_endpoint_info(*key);
-                }
-            }
-            current
-        });
-        routes.get(peer).map(|route| route.endpoints.clone())
-    }
-
-    async fn forget_peer_ticket(&self, peer: iroh::PublicKey, attempted: &[iroh::EndpointAddr]) {
-        let mut routes = self.ticket_routes.lock().await;
-        if routes
-            .get(&peer)
-            .is_none_or(|route| route.endpoints != attempted)
-        {
-            return;
-        }
-        routes.remove(&peer);
-        if let Some(lookup) = &self.ticket_lookup {
-            lookup.remove_endpoint_info(peer);
-        }
-    }
-
     #[cfg(test)]
     async fn retained_peer_count(&self) -> usize {
         self.peer_clients.lock().await.len()
-    }
-
-    async fn invoke_loopback_provider(
-        &self,
-        peer_endpoint: &Endpoint,
-        invocation: &ProviderInvocation,
-        request: serde_json::Value,
-    ) -> std::result::Result<serde_json::Value, ProviderError> {
-        let registry = self.provider_registry.upgrade().ok_or_else(|| {
-            ProviderError::Unavailable(
-                "Carrier loopback provider registry is unavailable".to_string(),
-            )
-        })?;
-        let message: CarrierMessage = serde_json::from_value(carrier_provider_invoke_message(
-            invocation, request,
-        ))
-        .map_err(|err| {
-            ProviderError::Provider(format!(
-                "Carrier loopback invocation encoding failed: {err}"
-            ))
-        })?;
-        let response = carrier_provider_invoke_registry(
-            &registry,
-            &message.data,
-            &iroh_transport_observation(&peer_endpoint.id()).map_err(|err| {
-                ProviderError::Provider(format!("Carrier loopback identity is invalid: {err}"))
-            })?,
-            CarrierProviderCaller::Loopback,
-            None,
-        )
-        .await
-        .map_err(|err| {
-            ProviderError::Provider(format!(
-                "Carrier loopback provider invocation failed: {err}"
-            ))
-        })?;
-        carrier_provider_invoke_result(response).map_err(carrier_loopback_provider_error)
     }
 }
 
@@ -8975,128 +8527,78 @@ impl CarrierProviderInvoker {
 const CONNECT_TICKET_ROUTE_UNAVAILABLE: &str =
     "Carrier connect-ticket provider route is unavailable; the Runtime dials only the peer-DID route";
 
-impl CarrierProviderInvoker {
-    async fn invoke_ticket_endpoints(
+impl PeerAddressBook<iroh::PublicKey, iroh::EndpointAddr> for MemoryLookup {
+    fn forget_addrs(&self, key: iroh::PublicKey) {
+        self.remove_endpoint_info(key);
+    }
+
+    fn remember_addrs(&self, key: iroh::PublicKey, endpoints: &[iroh::EndpointAddr]) {
+        // A replacement ticket owns the complete current address set. Merge
+        // its endpoints before replacing the lookup entry in one operation.
+        self.set_endpoint_info(iroh::EndpointAddr::from_parts(
+            key,
+            endpoints.iter().flat_map(|addr| addr.addrs.iter().cloned()),
+        ));
+    }
+}
+
+#[async_trait::async_trait]
+impl CarrierPeerRoute for CarrierProviderInvoker {
+    type Endpoint = Endpoint;
+    type Key = iroh::PublicKey;
+    type Addr = iroh::EndpointAddr;
+    type Book = MemoryLookup;
+    type Client = CarrierClient;
+
+    fn did_key(did: &str) -> Option<iroh::PublicKey> {
+        did_to_public_key(did)
+    }
+    fn ticket_addrs(ticket: &str) -> Vec<iroh::EndpointAddr> {
+        decode_ticket_endpoints(ticket)
+    }
+    fn addr_key(addr: &iroh::EndpointAddr) -> iroh::PublicKey {
+        addr.id
+    }
+    fn endpoint_key(endpoint: &Endpoint) -> iroh::PublicKey {
+        endpoint.id()
+    }
+    fn observation(endpoint: &Endpoint) -> Result<CarrierTransportObservation> {
+        iroh_transport_observation(&endpoint.id())
+    }
+    fn endpoint(&self) -> Option<&Endpoint> {
+        self.peer_endpoint.as_ref()
+    }
+    fn book(&self) -> Option<&MemoryLookup> {
+        self.ticket_lookup.as_ref()
+    }
+    fn registry(&self) -> &Weak<ProviderRegistry> {
+        &self.provider_registry
+    }
+    fn clients(&self) -> &Mutex<BTreeMap<iroh::PublicKey, Arc<CarrierClient>>> {
+        &self.peer_clients
+    }
+    fn routes(
         &self,
-        endpoints: Vec<iroh::EndpointAddr>,
-        peer_did: Option<&str>,
+    ) -> &Mutex<BTreeMap<iroh::PublicKey, RememberedPeerTicket<iroh::EndpointAddr>>> {
+        &self.ticket_routes
+    }
+    async fn dial(
+        endpoint: &Endpoint,
+        addr: iroh::EndpointAddr,
         timeout_secs: u64,
-        reply_wait_ms: Option<u64>,
-        invocation: &ProviderInvocation,
-        request: serde_json::Value,
-    ) -> std::result::Result<serde_json::Value, ProviderError> {
-        let peer_endpoint = self.peer_endpoint.as_ref().ok_or_else(|| {
-            ProviderError::Unavailable(
-                "Carrier peer routing is not available on this Runtime".to_string(),
-            )
-        })?;
-        let mut endpoints = endpoints;
-        if endpoints.is_empty() {
-            return Err(ProviderError::Provider(
-                "Carrier provider invocation connect_ticket has no endpoints".to_string(),
-            ));
-        }
-        if let Some(peer_did) = peer_did {
-            endpoints.retain(|endpoint| carrier_endpoint_matches_peer(endpoint, peer_did));
-            if endpoints.is_empty() {
-                return Err(ProviderError::Provider(
-                    "Carrier provider invocation peer_did does not match connect_ticket"
-                        .to_string(),
-                ));
-            }
-        }
-        if endpoints
-            .iter()
-            .any(|endpoint| endpoint.id == peer_endpoint.id())
-        {
-            return self
-                .invoke_loopback_provider(peer_endpoint, invocation, request)
-                .await;
-        }
-
-        let mut errors = Vec::new();
-        // An effect-free bounded read whose every endpoint failed only
-        // in transit reports a typed I/O error, so its caller may repeat it.
-        let bounded = bounded_content_fetch(invocation, &request);
-        let mut transit_kind = Some(std::io::ErrorKind::ConnectionAborted);
-        let mut connected = false;
-        for (index, endpoint) in endpoints.into_iter().enumerate() {
-            let peer = endpoint.id;
-            match self
-                .connected_client(peer_endpoint, endpoint, timeout_secs)
-                .await
-            {
-                Ok(client) => {
-                    connected = true;
-                    // A later stream failure is different from a ticket that
-                    // never connected. Only the latter needs plain-key lookup.
-                    transit_kind = transit_kind.map(|_| std::io::ErrorKind::ConnectionReset);
-                    let invoke = client.invoke_provider(invocation, request.clone());
-                    // A bounded Content read carries no effect, so its answer
-                    // gets the same budget as the connect and a silent holder
-                    // yields to the next one. PeerDid also honors the caller's
-                    // answer wait. Other operations keep an open-ended answer
-                    // because cutting it could discard a completed receipt.
-                    let result = if let Some(wait) =
-                        carrier_ticket_answer_wait(timeout_secs, reply_wait_ms, bounded)
-                    {
-                        match tokio::time::timeout(wait, invoke).await {
-                            Ok(result) => result,
-                            Err(_)
-                                if reply_wait_ms.is_some_and(|wait_ms| {
-                                    !bounded || wait_ms <= timeout_secs.saturating_mul(1_000)
-                                }) =>
-                            {
-                                // A PeerDid answer deadline ends the call even
-                                // when the peer address came from a ticket.
-                                self.forget_peer(peer).await;
-                                return Err(ProviderError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "Carrier provider answer wait passed",
-                                )));
-                            }
-                            Err(_) => {
-                                self.forget_peer(peer).await;
-                                errors.push(format!(
-                                    "ticket[{index}] response deadline of {timeout_secs}s passed"
-                                ));
-                                transit_kind = transit_kind.map(|_| std::io::ErrorKind::TimedOut);
-                                continue;
-                            }
-                        }
-                    } else {
-                        invoke.await
-                    };
-                    match result {
-                        Ok(response) => return Ok(response),
-                        Err(err) => {
-                            self.forget_peer(peer).await;
-                            errors.push(carrier_provider_public_invoke_error(index, &err));
-                            if err.downcast_ref::<CarrierTransportFailure>().is_none() {
-                                transit_kind = None;
-                            }
-                            // A lost create reply may hide accepted work. A later
-                            // endpoint's refusal cannot settle that first attempt.
-                            if invocation.target == "model" && invocation.op == "runs_create" {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(err) => errors.push(carrier_provider_public_connect_error(index, &err)),
-            }
-        }
-
-        if !connected && !bounded {
-            return Err(ProviderError::Unavailable(
-                "no verified Carrier route to the requested peer".to_string(),
-            ));
-        }
-        let message = format!("Carrier provider invocation failed: {}", errors.join(" | "));
-        Err(match transit_kind.filter(|_| bounded) {
-            Some(kind) => ProviderError::Io(std::io::Error::new(kind, message)),
-            None => ProviderError::Provider(message),
-        })
+    ) -> Result<CarrierClient> {
+        CarrierClient::connect_known_endpoint(endpoint, addr, timeout_secs).await
+    }
+    type Send = iroh::endpoint::SendStream;
+    type Recv = iroh::endpoint::RecvStream;
+    fn client_key(client: &CarrierClient) -> [u8; 32] {
+        *client.conn.remote_id().as_bytes()
+    }
+    async fn open(client: &CarrierClient) -> Result<(Self::Send, Self::Recv)> {
+        Ok(client.conn.open_bi().await?)
+    }
+    fn finish(send: &mut Self::Send) -> Result<()> {
+        Ok(send.finish()?)
     }
 }
 
@@ -9144,57 +8646,9 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
         peer_did: &str,
         ticket: &str,
     ) -> std::result::Result<(), ProviderError> {
-        let peer = did_to_public_key(peer_did).ok_or_else(|| {
-            ProviderError::Provider("Carrier provider invocation peer_did is invalid".into())
-        })?;
-        let endpoints = decode_ticket_endpoints(ticket);
-        if endpoints.is_empty() {
-            return Err(ProviderError::Provider(
-                "Carrier provider invocation connect_ticket has no endpoints".into(),
-            ));
-        }
-        if endpoints.iter().any(|addr| addr.id != peer) {
-            return Err(ProviderError::Provider(
-                "Carrier provider invocation peer_did does not match connect_ticket".into(),
-            ));
-        }
-        let lookup = self.ticket_lookup.as_ref().ok_or_else(|| {
-            ProviderError::Unavailable(
-                "Carrier peer routing is not available on this Runtime".into(),
-            )
-        })?;
-        let mut routes = self.ticket_routes.lock().await;
-        let now = std::time::Instant::now();
-        routes.retain(|key, route| {
-            let current = now.duration_since(route.remembered_at) < REMEMBERED_PEER_TICKET_TTL;
-            if !current {
-                lookup.remove_endpoint_info(*key);
-            }
-            current
-        });
-        if !routes.contains_key(&peer) && routes.len() >= MAX_REMEMBERED_PEER_TICKETS {
-            let oldest = routes
-                .iter()
-                .min_by_key(|(_, route)| route.remembered_at)
-                .map(|(key, _)| *key)
-                .expect("a full ticket cache has an oldest entry");
-            routes.remove(&oldest);
-            lookup.remove_endpoint_info(oldest);
-        }
-        // A replacement ticket owns the complete current address set. Merge
-        // its endpoints before replacing the lookup entry in one operation.
-        lookup.set_endpoint_info(iroh::EndpointAddr::from_parts(
-            peer,
-            endpoints.iter().flat_map(|addr| addr.addrs.iter().cloned()),
-        ));
-        routes.insert(
-            peer,
-            RememberedPeerTicket {
-                endpoints,
-                remembered_at: now,
-            },
-        );
-        Ok(())
+        peer_route::Route(self)
+            .remember_ticket_route(peer_did, ticket)
+            .await
     }
     async fn invoke_carrier_provider(
         &self,
@@ -9217,140 +8671,9 @@ impl ProviderCarrierInvoker for CarrierProviderInvoker {
                 reply_wait_ms,
                 ..
             } => {
-                let public_key = did_to_public_key(peer_did).ok_or_else(|| {
-                    ProviderError::Provider(
-                        "Carrier provider invocation peer_did is invalid".to_string(),
-                    )
-                })?;
-                // Runtime owns peer resolution. Without the long-lived Carrier
-                // endpoint there is no verified route, so report the peer as
-                // unavailable before any provider effect.
-                let peer_endpoint = self.peer_endpoint.as_ref().ok_or_else(|| {
-                    ProviderError::Unavailable(
-                        "Carrier peer routing is not available on this Runtime".to_string(),
-                    )
-                })?;
-                if public_key == peer_endpoint.id() {
-                    return self
-                        .invoke_loopback_provider(peer_endpoint, invocation, request)
-                        .await;
-                }
-                let bounded = bounded_content_fetch(invocation, &request);
-                if let Some(endpoints) = self.remembered_ticket_endpoints(&public_key).await {
-                    let ticket_result = self
-                        .invoke_ticket_endpoints(
-                            endpoints.clone(),
-                            Some(peer_did),
-                            timeout_secs,
-                            *reply_wait_ms,
-                            invocation,
-                            request.clone(),
-                        )
-                        .await;
-                    let undialable = matches!(&ticket_result, Err(ProviderError::Unavailable(_)))
-                        || (bounded
-                            && matches!(&ticket_result, Err(ProviderError::Io(err)) if err.kind() == std::io::ErrorKind::ConnectionAborted));
-                    if !undialable {
-                        return ticket_result;
-                    }
-                    // A remembered address can outlive its holder. Remove it
-                    // from the address lookup before resolving the plain key.
-                    self.forget_peer_ticket(public_key, &endpoints).await;
-                }
-                let client = self
-                    .connected_client(
-                        peer_endpoint,
-                        iroh::EndpointAddr::from(public_key),
-                        timeout_secs,
-                    )
+                peer_route::Route(self)
+                    .invoke_peer_did(peer_did, reply_wait_ms, timeout_secs, invocation, request)
                     .await
-                    .map_err(|err| {
-                        // Keep the cause. A message that will not send is
-                        // hard enough to diagnose without the Runtime
-                        // throwing away the reason on its way out.
-                        tracing::debug!(
-                            peer = %peer_did,
-                            error = %err,
-                            "Carrier peer connect failed"
-                        );
-                        if bounded {
-                            ProviderError::Io(std::io::Error::new(
-                                std::io::ErrorKind::ConnectionAborted,
-                                "no verified Carrier route to the requested peer",
-                            ))
-                        } else {
-                            ProviderError::Unavailable(
-                                "no verified Carrier route to the requested peer".to_string(),
-                            )
-                        }
-                    })?;
-                // A bounded Content read carries no effect, so a silent peer
-                // gets the same budget as the connect, as on ticket routes.
-                let invoke = client.invoke_provider(invocation, request);
-                let result = if bounded {
-                    let wait = reply_wait_ms.map_or(
-                        std::time::Duration::from_secs(timeout_secs),
-                        |wait_ms| {
-                            std::time::Duration::from_secs(timeout_secs)
-                                .min(std::time::Duration::from_millis(wait_ms))
-                        },
-                    );
-                    match tokio::time::timeout(wait, invoke).await {
-                        Ok(result) => result,
-                        Err(_) => {
-                            self.forget_peer(public_key).await;
-                            return Err(ProviderError::Io(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "Carrier provider answer wait passed",
-                            )));
-                        }
-                    }
-                } else if let Some(wait_ms) = reply_wait_ms {
-                    // The caller bounded its wait: dropping the call closes the stream.
-                    match tokio::time::timeout(std::time::Duration::from_millis(*wait_ms), invoke)
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => {
-                            self.forget_peer(public_key).await;
-                            return Err(ProviderError::Io(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "Carrier provider answer wait passed",
-                            )));
-                        }
-                    }
-                } else {
-                    invoke.await
-                };
-                match result {
-                    Ok(response) => Ok(response),
-                    Err(err) => {
-                        self.forget_peer(public_key).await;
-                        tracing::debug!(
-                            peer = %peer_did,
-                            error = %err,
-                            "Carrier peer invocation failed"
-                        );
-                        // Only the peer's fixed decision token or the transit
-                        // marker travels on; never its free text.
-                        let cause = match err.downcast_ref::<CarrierProviderDecision>() {
-                            Some(decision) => decision.code,
-                            None if err.downcast_ref::<CarrierTransportFailure>().is_some() => {
-                                if bounded {
-                                    return Err(ProviderError::Io(std::io::Error::new(
-                                        std::io::ErrorKind::ConnectionReset,
-                                        "Carrier peer stream failed in transit",
-                                    )));
-                                }
-                                PEER_ROUTE_IN_TRANSIT
-                            }
-                            None => "failed",
-                        };
-                        Err(ProviderError::Provider(format!(
-                            "Carrier provider invocation peer_did route failed: {cause}"
-                        )))
-                    }
-                }
             }
         }
     }
@@ -9436,6 +8759,11 @@ pub async fn open_browser_carrier_stream_on_endpoint(
     anyhow::bail!("{SERVICE_PROVIDER_UNREACHABLE}: Runtime Exit provider is unavailable")
 }
 
+#[cfg(test)]
+fn carrier_endpoint_matches_peer(endpoint: &iroh::EndpointAddr, peer_did: &str) -> bool {
+    peer_route::Route::<CarrierProviderInvoker>::endpoint_matches_peer(endpoint, peer_did)
+}
+
 fn carrier_route_timeout_secs(route: &ProviderCarrierRoute) -> u64 {
     let timeout_ms = route.timeout_ms().unwrap_or(5_000).clamp(1, 60_000);
     timeout_ms.div_ceil(1_000)
@@ -9447,10 +8775,6 @@ fn bounded_content_fetch(invocation: &ProviderInvocation, request: &serde_json::
     invocation.target == "content"
         && invocation.op == "fetch"
         && request.get("bounded_read") == Some(&serde_json::Value::Bool(true))
-}
-
-fn carrier_endpoint_matches_peer(endpoint: &iroh::EndpointAddr, peer_did: &str) -> bool {
-    did_to_public_key(peer_did).is_some_and(|public_key| endpoint.id == public_key)
 }
 
 // Its raw fetch methods are still crate-visible; component bytes go through
@@ -9941,74 +9265,7 @@ impl CarrierClient {
         invocation: &ProviderInvocation,
         request: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let bounded = request.get("bounded_read") == Some(&serde_json::Value::Bool(true));
-        // A whole-object content reply arrives as one line, bounded by the
-        // shared whole-content limit; only two run at once and one per peer.
-        let whole_content = !bounded && invocation.target == "content" && invocation.op == "fetch";
-        // A caller that asked for less than the shared limit reads at most that.
-        let whole_reply_bound = request
-            .get("whole_max_bytes")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES, |max_bytes| {
-                whole_content_reply_bound(max_bytes).min(CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES)
-            });
-        let _content_slots = if whole_content {
-            Some(acquire_content_reply_slots(self.conn.remote_id()).await?)
-        } else {
-            None
-        };
-        let (mut send, recv) = self.conn.open_bi().await.context(CarrierTransportFailure)?;
-        let msg = carrier_provider_invoke_message(invocation, request);
-        let mut bytes = serde_json::to_vec(&msg)?;
-        bytes.push(b'\n');
-        send.write_all(&bytes)
-            .await
-            .context(CarrierTransportFailure)?;
-        send.finish().context(CarrierTransportFailure)?;
-
-        let mut reader = BufReader::new(recv);
-        let reply_bound = if invocation.target == crate::collaboration_history::HISTORY_PROVIDER
-            && invocation.op == "read"
-            && invocation.transfer == ProviderTransfer::Json
-        {
-            Some(crate::collaboration_history::MAX_HISTORY_CARRIER_REPLY_BYTES as u64)
-        } else if invocation.target == crate::collaboration_transport::SHARED_PROVIDER
-            && invocation.op == "deliver"
-            && invocation.transfer == ProviderTransfer::Json
-        {
-            Some(crate::collaboration_transport::MAX_SHARED_CARRIER_REPLY_BYTES as u64)
-        } else if bounded {
-            Some(CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES)
-        } else if whole_content {
-            Some(whole_reply_bound)
-        } else {
-            None
-        };
-        let (line, _budget) = if let Some(limit) = reply_bound {
-            let line = read_peer_line(&mut reader, limit, CARRIER_PROVIDER_REPLY_WAIT).await;
-            (line, None)
-        } else {
-            match read_budgeted_reply(
-                &mut reader,
-                CARRIER_PROVIDER_REPLY_MAX_BYTES,
-                CARRIER_PROVIDER_REPLY_WAIT,
-                &CARRIER_REPLY_BUDGET,
-            )
-            .await
-            {
-                Ok((line, permit)) => (Ok(line), permit),
-                Err(err) => (Err(err), None),
-            }
-        };
-        let line = line.map_err(carrier_answer_read_error)?;
-        if let Some(limit) = reply_bound {
-            anyhow::ensure!(
-                line.ends_with('\n'),
-                "bounded Carrier provider response exceeds {limit} bytes"
-            );
-        }
-        let response: serde_json::Value = serde_json::from_str(line.trim())?;
-        carrier_provider_invoke_result(response)
+        peer_wire::exchange::<CarrierProviderInvoker>(self, invocation, request).await
     }
 
     pub async fn open_browser_exit_stream(
@@ -10197,10 +9454,16 @@ pub(crate) mod tests {
             },
         );
 
-        let endpoints = invoker.remembered_ticket_endpoints(&peer).await.unwrap();
+        let endpoints = peer_route::Route::<CarrierProviderInvoker>(&invoker)
+            .remembered_ticket_endpoints(&peer)
+            .await
+            .unwrap();
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].id, peer);
-        assert!(invoker.remembered_ticket_endpoints(&other).await.is_none());
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
+            .remembered_ticket_endpoints(&other)
+            .await
+            .is_none());
     }
 
     #[test]
@@ -10324,11 +9587,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn whole_content_replies_run_one_per_peer() {
         let peer = iroh::SecretKey::from_bytes(&[77u8; 32]).public();
-        let first = acquire_content_reply_peer_slot(peer).await.unwrap();
+        let first = acquire_content_reply_peer_slot(*peer.as_bytes())
+            .await
+            .unwrap();
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                acquire_content_reply_peer_slot(peer)
+                acquire_content_reply_peer_slot(*peer.as_bytes())
             )
             .await
             .is_err(),
@@ -10337,7 +9602,7 @@ pub(crate) mod tests {
         drop(first);
         let again = tokio::time::timeout(
             Duration::from_secs(1),
-            acquire_content_reply_peer_slot(peer),
+            acquire_content_reply_peer_slot(*peer.as_bytes()),
         )
         .await
         .unwrap()
@@ -14506,7 +13771,7 @@ pub(crate) mod tests {
             let timeout_secs = attempt.as_secs().max(1);
             match tokio::time::timeout(
                 attempt,
-                invoker.connected_client(endpoint, addr.clone(), timeout_secs),
+                peer_route::Route(invoker).connected_client(endpoint, addr.clone(), timeout_secs),
             )
             .await
             {
@@ -15044,11 +14309,12 @@ pub(crate) mod tests {
             .unwrap()
             .remembered_at
             + REMEMBERED_PEER_TICKET_TTL;
-        assert!(fixture
-            .local_invoker
-            .remembered_ticket_endpoints_at(&peer, after_expiry)
-            .await
-            .is_none());
+        assert!(
+            peer_route::Route::<CarrierProviderInvoker>(&fixture.local_invoker)
+                .remembered_ticket_endpoints_at(&peer, after_expiry)
+                .await
+                .is_none()
+        );
 
         let response = fixture
             .local_registry
@@ -15090,11 +14356,11 @@ pub(crate) mod tests {
             .unwrap()
             .remembered_at
             + REMEMBERED_PEER_TICKET_TTL;
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints_at(&peer, deadline - Duration::from_nanos(1))
             .await
             .is_some());
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints_at(&peer, deadline)
             .await
             .is_none());
@@ -15161,9 +14427,13 @@ pub(crate) mod tests {
             .remember_peer_ticket(&did, &encode_ticket_for(fresh.clone()))
             .await
             .unwrap();
-        invoker.forget_peer_ticket(peer, &[old]).await;
+        peer_route::Route::<CarrierProviderInvoker>(&invoker)
+            .forget_peer_ticket(peer, &[old])
+            .await;
         assert_eq!(
-            invoker.remembered_ticket_endpoints(&peer).await,
+            peer_route::Route::<CarrierProviderInvoker>(&invoker)
+                .remembered_ticket_endpoints(&peer)
+                .await,
             Some(vec![fresh])
         );
     }
@@ -21565,7 +20835,7 @@ pub(crate) mod tests {
             "{response}"
         );
         assert!(
-            invoker
+            peer_route::Route::<CarrierProviderInvoker>(&invoker)
                 .remembered_ticket_endpoints(&address.id)
                 .await
                 .is_some(),
@@ -21605,7 +20875,7 @@ pub(crate) mod tests {
             .remember_peer_ticket(&holder_did, &encode_ticket_for(stale))
             .await
             .unwrap();
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints(&holder.id())
             .await
             .is_some());
@@ -21617,7 +20887,7 @@ pub(crate) mod tests {
             .unwrap()
             .remembered_at
             + REMEMBERED_PEER_TICKET_TTL;
-        assert!(invoker
+        assert!(peer_route::Route::<CarrierProviderInvoker>(&invoker)
             .remembered_ticket_endpoints_at(&holder.id(), after_expiry)
             .await
             .is_none());
