@@ -298,6 +298,7 @@ pub struct ForkChild {
     #[cfg(target_os = "linux")]
     pidfd: OwnedFd,
     status: oneshot::Receiver<i32>,
+    exit_status: tokio::sync::watch::Receiver<Option<i32>>,
     /// True once this owner has observed `status`. Drop then does not wait.
     reaped: bool,
     /// Set by the waitpid task once it has reaped this child. The confined
@@ -369,6 +370,10 @@ impl ForkChild {
     pub fn pid(&self) -> ProviderPid {
         self.pid
     }
+    /// Observe the reaped status even after the bridge takes or drops this handle.
+    pub fn exit_watch(&self) -> tokio::sync::watch::Receiver<Option<i32>> {
+        self.exit_status.clone()
+    }
     pub fn status_mut(&mut self) -> &mut oneshot::Receiver<i32> {
         &mut self.status
     }
@@ -384,6 +389,15 @@ impl ForkChild {
     }
 
     pub fn start(pid: libc::pid_t) -> Result<Self, ForkStartError> {
+        Self::start_with_guard(pid, ())
+    }
+
+    /// Hold launch resources until the background task has finished reaping.
+    /// The caller owns their type; supervision owns their release time.
+    pub fn start_with_guard<T: Send + 'static>(
+        pid: libc::pid_t,
+        guard: T,
+    ) -> Result<Self, ForkStartError> {
         // 0, 1, this process, or its group: none of them is a child to signal.
         let Some(leader) = ProviderPid::new(pid) else {
             return Err(ForkStartError(
@@ -401,6 +415,7 @@ impl ForkChild {
             Err(_) => return Err(refuse_child_without_process_handle(leader)),
         };
         let (sender, status) = oneshot::channel();
+        let (exit_sender, exit_status) = tokio::sync::watch::channel(None);
         let reap = Arc::new(std::sync::Mutex::new(ForkReap {
             reaped: false,
             status: 0,
@@ -436,6 +451,8 @@ impl ForkChild {
                 }
                 guard.status
             };
+            drop(guard);
+            let _ = exit_sender.send(Some(word));
             let _ = sender.send(word);
         });
         Ok(Self {
@@ -444,6 +461,7 @@ impl ForkChild {
             #[cfg(target_os = "linux")]
             pidfd,
             status,
+            exit_status,
             reaped: false,
             #[cfg(target_os = "macos")]
             exited,
@@ -552,6 +570,78 @@ pub mod test_hooks {
 mod tests {
     use super::test_hooks::take_sigkills;
     use super::*;
+    #[tokio::test]
+    async fn exit_watch_retains_status_and_releases_guard_after_reaping() {
+        struct Guard {
+            pid: libc::pid_t,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let mut status = 0;
+                assert_eq!(
+                    unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) },
+                    -1
+                );
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+                self.released
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        for killed in [false, true] {
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                if killed {
+                    loop {
+                        unsafe { libc::pause() };
+                    }
+                }
+                unsafe { libc::_exit(23) };
+            }
+            assert!(pid > 0, "fork");
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let child = ForkChild::start_with_guard(
+                pid,
+                Guard {
+                    pid,
+                    released: Arc::clone(&released),
+                },
+            )
+            .expect("own the child");
+            let mut watch = child.exit_watch();
+            let owner = if killed {
+                child.force_kill();
+                drop(child);
+                None
+            } else {
+                Some(child)
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while watch.borrow_and_update().is_none() {
+                    watch
+                        .changed()
+                        .await
+                        .expect("the reaper publishes its status");
+                }
+            })
+            .await
+            .expect("exit is reported");
+            let status = watch.borrow().expect("retained exit status");
+            if killed {
+                assert!(libc::WIFSIGNALED(status));
+                assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+            } else {
+                assert!(libc::WIFEXITED(status));
+                assert_eq!(libc::WEXITSTATUS(status), 23);
+            }
+            assert!(released.load(std::sync::atomic::Ordering::Acquire));
+            drop(owner);
+        }
+    }
+
     #[cfg(unix)]
     fn assert_pid_reaped(pid: libc::pid_t, role: &str) {
         let mut errno = 0;
@@ -885,6 +975,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             pidfd: open_pidfd(leader).expect("open the leader's pidfd"),
             status: fresh_status(),
+            exit_status: tokio::sync::watch::channel(None).1,
             reaped: false,
             #[cfg(target_os = "macos")]
             exited: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
