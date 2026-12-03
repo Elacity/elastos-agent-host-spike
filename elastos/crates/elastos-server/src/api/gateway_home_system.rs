@@ -1537,7 +1537,6 @@ fn frame_flights() -> &'static FlightMap {
 }
 
 struct FlightGuard {
-    key: String,
     flight: Arc<FrameFlight>,
 }
 
@@ -1545,7 +1544,8 @@ impl Drop for FlightGuard {
     fn drop(&mut self) {
         let mut flights = frame_flights().lock().expect("flights");
         let before = flights.len();
-        flights.retain(|(saved, _)| saved != &self.key);
+        // This flight only: a later flight for the same key stays.
+        flights.retain(|(_, flight)| !Arc::ptr_eq(flight, &self.flight));
         if flights.len() != before {
             self.flight.0.notify_waiters();
         }
@@ -1623,13 +1623,7 @@ fn frame_lookup(prefix: &str, key: &str, session: &str) -> FrameLookup {
     }
     let flight = Arc::new((tokio::sync::Notify::new(), Mutex::new(None)));
     flights.push((key.to_string(), Arc::clone(&flight)));
-    FrameLookup::Mint(
-        client,
-        FlightGuard {
-            key: key.to_string(),
-            flight,
-        },
-    )
+    FrameLookup::Mint(client, FlightGuard { flight })
 }
 
 async fn frame_shell(
@@ -1647,12 +1641,14 @@ async fn frame_shell(
             let notified = flight.0.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // This flight, not the key: a later flight for the same key does
+            // not keep this waiter asleep.
             let settled = flight.1.lock().expect("frame").is_some()
-                || frame_flights()
+                || !frame_flights()
                     .lock()
                     .expect("flights")
                     .iter()
-                    .all(|(saved, _)| saved != &key);
+                    .any(|(_, held)| Arc::ptr_eq(held, &flight));
             #[cfg(test)]
             FRAME_FLIGHT_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if !settled {
@@ -1797,9 +1793,20 @@ pub(super) async fn testing_frame_shell(
     secret: &str,
     principal: &str,
 ) -> Option<String> {
+    testing_frame_shell_for_session(api_url, secret, principal, "session").await
+}
+
+/// A frame shell asked for by `principal`'s window signed in as `session`.
+#[cfg(test)]
+pub(super) async fn testing_frame_shell_for_session(
+    api_url: &str,
+    secret: &str,
+    principal: &str,
+    session: &str,
+) -> Option<String> {
     let context = HomeLaunchTokenContext::for_test(
         principal,
-        "session",
+        session,
         None,
         "grant",
         crate::auth::PrincipalKind::Human,

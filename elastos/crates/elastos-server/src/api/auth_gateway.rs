@@ -1061,11 +1061,14 @@ async fn owner_recovery_complete_inner(
         &input.ceremony_id,
         &input.response,
         &kit,
-    )?;
-    // `replaced` names the Kit's principal, which is also the new grant's.
+    );
+    // `replaced` names the Kit's principal, which is also the new grant's. The
+    // drop runs on an error too: a save can fail after the auth file was
+    // written, and a needless drop only mints a shell again.
     for principal in &replaced {
         super::gateway::drop_frame_shells_for(principal).await;
     }
+    let grant = grant?;
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     record_passkey_added_from(
         &state.data_dir,
@@ -3816,6 +3819,7 @@ pub(crate) async fn recovery_kit_import_inner(
     } else {
         Vec::new()
     };
+    let importer = principal.principal_id.clone();
     // The person whose sessions a committed change already ended, even when a
     // later step in the closure fails.
     let mut committed: Option<String> = None;
@@ -3996,17 +4000,18 @@ pub(crate) async fn recovery_kit_import_inner(
     if let Some(principal) = &committed {
         super::gateway::drop_frame_shells_for(principal).await;
     }
-    let response = response?;
     // A reassignment ends the importer's former identity and every record under
     // the Kit's principal or root (`replaced` names the Kit's principal, which
     // the importer now is). Their shells go before the WalletConnect clean-up,
-    // which can fail.
-    if let Some(previous) = &response.previous_principal_id {
-        super::gateway::drop_frame_shells_for(previous).await;
+    // which can fail, and on an error too: a save can fail after the auth file
+    // was written, and a needless drop only mints a shell again.
+    if input.reassign_to_current_principal {
+        super::gateway::drop_frame_shells_for(&importer).await;
         for principal in &replaced {
             super::gateway::drop_frame_shells_for(principal).await;
         }
     }
+    let response = response?;
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     Ok(response)
 }

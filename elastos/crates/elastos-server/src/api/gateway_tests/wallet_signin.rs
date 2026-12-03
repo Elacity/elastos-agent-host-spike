@@ -2307,14 +2307,18 @@ async fn cancelling_a_committed_wallet_signin_drops_the_persons_frame_shells() {
 async fn any_commit_that_ends_a_session_drops_the_persons_frame_shells() {
     let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let f = wallet_fixture::fixture();
+    let session = fresh_passkey_session(&f);
     let seed = super::super::gateway_home_system::seed_frame_shell_served_for_test;
-    let key = seed(&f.actor.principal_id, &f.actor.session_id).await;
+    let key = seed(&f.actor.principal_id, &session).await;
     let bystander = seed(
         "person:local:frame-shell-bystander",
         "auth:frame-shell-bystander",
     )
     .await;
-    crate::auth::revoke_session_grant(f.data.path(), &f.actor.session_id, now_ts()).unwrap();
+    assert!(super::super::gateway_home_system::frame_shell_keys()
+        .await
+        .contains(&key));
+    crate::auth::revoke_session_grant(f.data.path(), &session, now_ts()).unwrap();
     let keys = super::super::gateway_home_system::frame_shell_keys().await;
     assert!(
         !keys.contains(&key),
@@ -2323,6 +2327,107 @@ async fn any_commit_that_ends_a_session_drops_the_persons_frame_shells() {
     assert!(
         keys.contains(&bystander),
         "another person's shell was dropped"
+    );
+}
+
+/// A new passkey session of `f`'s person. Its id is unique, so no other
+/// test's commit ends it.
+fn fresh_passkey_session(f: &wallet_fixture::Fixture) -> String {
+    let mut grant = f.actor.clone();
+    grant.session_id = format!("auth:{}", uuid_like_token());
+    grant.grant_id = format!("grant:{}", uuid_like_token());
+    crate::auth::store_session_grant(f.data.path(), grant.clone()).unwrap();
+    grant.session_id
+}
+
+/// Signs `f`'s wallet in through the gateway and returns the active session.
+async fn wallet_signin_session(app: &Router, f: &wallet_fixture::Fixture) -> String {
+    let (status,b)=call(app,"/api/auth/wallet/signin/begin",None,Some(json!({"connector":"wallet-metamask","address":f.address,"chain_id":20,"browser_secret":BROWSER}))).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let b: auth::BeginResult = serde_json::from_value(b).unwrap();
+    let c = wallet_fixture::completion(f, &b);
+    let (status, session) = call(
+        app,
+        "/api/auth/wallet/signin/complete",
+        None,
+        Some(json!({"ceremony_id":c.ceremony_id,"browser_secret":c.browser_secret,"signature":c.signature,"signature_type":c.signature_type})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+    assert!(crate::auth::load_active_session_grant(f.data.path(), &session_id, now_ts()).is_ok());
+    session_id
+}
+
+/// A wallet session revoked by the bare auth call commits through the wallet
+/// store, not the auth file. That commit also takes the shell handed to it.
+#[tokio::test]
+async fn a_bare_wallet_session_revoke_drops_the_frame_shell_handed_to_it() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let f = wallet_fixture::fixture();
+    let app = gateway_router(test_state(f.data.path()));
+    let home =
+        issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &f.actor).unwrap();
+    change(&app, &home, &f, "add", "", "wallet-metamask").await;
+    let session_id = wallet_signin_session(&app, &f).await;
+    let key = super::super::gateway_home_system::seed_frame_shell_served_for_test(
+        &f.actor.principal_id,
+        &session_id,
+    )
+    .await;
+    crate::auth::revoke_session_grant(f.data.path(), &session_id, now_ts()).unwrap();
+    assert!(crate::auth::load_active_session_grant(f.data.path(), &session_id, now_ts()).is_err());
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&key),
+        "a revoked wallet session's frame shell stayed cached"
+    );
+}
+
+/// The frame path itself records the sessions it hands a shell to, on a mint
+/// and on a cache hit. A bare auth commit that ends either session forgets the
+/// shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_minted_or_cached_frame_shell_goes_when_its_session_is_revoked() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let attach = Router::new().route(
+        "/api/auth/attach",
+        post(|| async { Json(json!({ "token": "shell-recorded" })) }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, attach).await.unwrap();
+    });
+    let shell = super::super::gateway_home_system::testing_frame_shell_for_session;
+    let keys = super::super::gateway_home_system::frame_shell_keys;
+    let held = |keys: &[String], principal: &str| keys.iter().any(|key| key.ends_with(principal));
+    // Minted for the session that then ends.
+    let f = wallet_fixture::fixture();
+    let person = f.actor.principal_id.clone();
+    let session = fresh_passkey_session(&f);
+    let minted = shell(&api_url, "recorded-mint", &person, &session).await;
+    assert_eq!(minted.as_deref(), Some("shell-recorded"));
+    assert!(held(&keys().await, &person));
+    crate::auth::revoke_session_grant(f.data.path(), &session, now_ts()).unwrap();
+    assert!(
+        !held(&keys().await, &person),
+        "a minted shell outlived its revoked session"
+    );
+    // Minted for another window, then a cache hit for the session that ends.
+    let session = fresh_passkey_session(&f);
+    let other_window = format!("auth:{}", uuid_like_token());
+    let first = shell(&api_url, "recorded-hit", &person, &other_window).await;
+    assert_eq!(first.as_deref(), Some("shell-recorded"));
+    let hit = shell(&api_url, "recorded-hit", &person, &session).await;
+    assert_eq!(hit.as_deref(), Some("shell-recorded"));
+    assert!(held(&keys().await, &person));
+    crate::auth::revoke_session_grant(f.data.path(), &session, now_ts()).unwrap();
+    assert!(
+        !held(&keys().await, &person),
+        "a shell handed out from the cache outlived its revoked session"
     );
 }
 
@@ -2383,20 +2488,7 @@ async fn replacing_an_unarchived_root_key_drops_the_persons_frame_shells_when_it
     let app = gateway_router(wallet_test_state(data).await);
     let home = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &f.actor).unwrap();
     change(&app, &home, &f, "add", "", "wallet-metamask").await;
-    let (status,b)=call(&app,"/api/auth/wallet/signin/begin",None,Some(json!({"connector":"wallet-metamask","address":f.address,"chain_id":20,"browser_secret":BROWSER}))).await;
-    assert_eq!(status, StatusCode::OK, "{b}");
-    let b: auth::BeginResult = serde_json::from_value(b).unwrap();
-    let c = wallet_fixture::completion(&f, &b);
-    let (status, session) = call(
-        &app,
-        "/api/auth/wallet/signin/complete",
-        None,
-        Some(json!({"ceremony_id":c.ceremony_id,"browser_secret":c.browser_secret,"signature":c.signature,"signature_type":c.signature_type})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{session}");
-    let session_id = session["session_id"].as_str().unwrap().to_string();
-    assert!(crate::auth::load_active_session_grant(data, &session_id, now_ts()).is_ok());
+    let session_id = wallet_signin_session(&app, &f).await;
     let key = super::super::gateway_home_system::seed_frame_shell_served_for_test(
         &principal.principal_id,
         &session_id,

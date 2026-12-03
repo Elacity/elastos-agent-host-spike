@@ -543,10 +543,11 @@ fn mutate<T>(
     store.passkey_add.retain(|p| p.expires_at > now);
     store.sessions.retain(|s| s.grant.expires_at > now);
     let result = f(&auth, &mut store)?;
-    drop_ended_frame_shells(&auth, &carried, Some(&store));
     if serde_json::to_vec(&store)? != before {
         write(data, &store)?;
     }
+    // After the write: an unwritten change ended no session.
+    drop_ended_frame_shells(&auth, &carried, Some(&store));
     unlock_auth_state_file(lock)?;
     Ok(result)
 }
