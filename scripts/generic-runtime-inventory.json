@@ -1088,6 +1088,16 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-server/src/setup/release_closure_tests.rs",
+      "name": "elacity-player",
+      "slice": 2
+    },
+    {
+      "file": "elastos/crates/elastos-server/src/setup/release_closure_tests.rs",
+      "name": "literal:elacity-player",
+      "slice": 2
+    },
+    {
       "file": "elastos/crates/elastos-server/src/setup/progress.rs",
       "name": "decrypt-provider",
       "slice": 3
