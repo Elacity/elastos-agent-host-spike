@@ -1,5 +1,6 @@
 //! Rootfs caching and overlay management
 
+use elastos_common::browser_vm_seed::FileIdentity;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,11 @@ impl RootfsManager {
                     "Stale VM overlay refused or anonymous disk unavailable: {e}"
                 ))
             })?;
+            let checked = FileIdentity::from_metadata(
+                &input
+                    .metadata()
+                    .map_err(|e| ElastosError::Storage(e.to_string()))?,
+            );
             let copied = (|| -> io::Result<()> {
                 copy_verified_image(&mut input, &mut target, expected_size, &expected_sha256)?;
                 let opened = input.metadata()?;
@@ -75,6 +81,8 @@ impl RootfsManager {
                 if !selected.file_type().is_file()
                     || opened.dev() != selected.dev()
                     || opened.ino() != selected.ino()
+                    || checked != FileIdentity::from_metadata(&opened)
+                    || checked != FileIdentity::from_metadata(&selected)
                 {
                     return Err(io::Error::other(
                         "VM image path replaced after verification",

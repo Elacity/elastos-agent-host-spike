@@ -882,7 +882,81 @@ function prepareLaunchRootfs({ rootfs, launchRootfs, dataDir, sessionDir, script
   };
 }
 
-function startCrosvm({ crosvm, kernel, initrd, rootfs, sessionDir, network, launch, profile, iceConfig, vcpus }) {
+// As with the capsule VM handoff, boot an unnamed checked copy through a
+// held descriptor. Runtime's admitted digest owns boot-byte authority.
+function spawnWithCheckedRootfs(crosvm, args, options, rootfs, seed, verified) {
+  if (!/^[0-9a-f]{64}$/.test(verified?.sha256 || "") || !Number.isSafeInteger(verified?.target?.len) || verified.target.len <= 0) {
+    throw new Error("Browser launch requires Runtime verified_rootfs digest and size");
+  }
+  const identity = (stat) => ({
+    dev: stat.dev, ino: stat.ino, len: stat.size, mode: stat.mode,
+    mtime: [stat.mtimeNs / 1000000000n, stat.mtimeNs % 1000000000n],
+    ctime: [stat.ctimeNs / 1000000000n, stat.ctimeNs % 1000000000n],
+  });
+  const matches = (stat, expected) => {
+    const actual = identity(stat);
+    return ["dev", "ino", "len", "mode"].every(key => actual[key] === BigInt(expected[key]))
+      && ["mtime", "ctime"].every(key => actual[key].every((value, i) => value === BigInt(expected[key][i])));
+  };
+  const checkSeed = () => {
+    if (!matches(fs.lstatSync(seed, { bigint: true }), verified.link)
+      || !matches(fs.statSync(seed, { bigint: true }), verified.target)) {
+      throw new Error("Browser rootfs seed changed after Runtime admission; retry Browser open");
+    }
+  };
+  checkSeed();
+  const space = fs.statfsSync(path.dirname(rootfs), { bigint: true });
+  if (space.bavail * space.bsize < BigInt(verified.target.len) + 2n * 1024n ** 3n) {
+    throw new Error("Browser checked rootfs requires image bytes plus 2 GiB free space");
+  }
+  const input = fs.openSync(rootfs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  let disk;
+  try {
+    const selected = fs.fstatSync(input, { bigint: true });
+    if (!selected.isFile() || selected.size !== BigInt(verified.target.len)) {
+      throw new Error("Browser launch rootfs differs from admitted size");
+    }
+    if (process.platform === "linux") {
+      // Linux O_TMPFILE (not exposed by Node) plus O_EXCL keeps it unnamed.
+      // As in RootfsManager, an unsupported filesystem fails closed.
+      disk = fs.openSync(path.dirname(rootfs), 0x410000 | fs.constants.O_RDWR | fs.constants.O_EXCL, 0o600);
+    } else {
+      const privatePath = `${rootfs}.checked`;
+      disk = fs.openSync(privatePath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+      fs.unlinkSync(privatePath);
+    }
+    const digest = crypto.createHash("sha256");
+    const buffer = Buffer.alloc(64 * 1024);
+    let copied = 0;
+    while (copied <= verified.target.len) {
+      const count = fs.readSync(input, buffer, 0, Math.min(buffer.length, verified.target.len + 1 - copied), copied);
+      if (!count) break;
+      if (copied + count > verified.target.len) throw new Error("Browser launch rootfs exceeds admitted size");
+      digest.update(buffer.subarray(0, count));
+      let written = 0;
+      while (written < count) {
+        const stored = fs.writeSync(disk, buffer, written, count - written, copied + written);
+        if (stored === 0) throw new Error("Browser checked rootfs copy stopped before completion");
+        written += stored;
+      }
+      copied += count;
+    }
+    if (copied !== verified.target.len || digest.digest("hex") !== verified.sha256
+      || !matches(fs.fstatSync(input, { bigint: true }), identity(selected))
+      || !matches(fs.lstatSync(rootfs, { bigint: true }), identity(selected))) {
+      throw new Error("Browser launch rootfs changed or differs from Runtime checked bytes");
+    }
+    checkSeed();
+    const bootArgs = [...args];
+    bootArgs[bootArgs.indexOf("--block") + 1] = `path=/proc/self/fd/${options.stdio.length},root=true`;
+    return spawnTracked(crosvm, bootArgs, { ...options, stdio: [...options.stdio, disk] });
+  } finally {
+    fs.closeSync(input);
+    if (disk !== undefined) fs.closeSync(disk);
+  }
+}
+
+function startCrosvm({ crosvm, kernel, initrd, rootfs, seed, verifiedRootfs, sessionDir, network, launch, profile, iceConfig, vcpus }) {
   const serialLog = path.join(sessionDir, "serial.log");
   const crosvmLog = path.join(sessionDir, "crosvm.log");
   const crosvmFd = fs.openSync(crosvmLog, "a");
@@ -935,9 +1009,15 @@ function startCrosvm({ crosvm, kernel, initrd, rootfs, sessionDir, network, laun
     kernel,
   ];
   fs.mkdirSync(process.env.ELASTOS_BROWSER_VM_CROSVM_PIVOT_ROOT || "/tmp/elastos/crosvm-empty", { recursive: true });
-  const child = spawnTracked(crosvm, args, {
-    stdio: ["ignore", crosvmFd, crosvmFd, profile.lockFd],
-  });
+  let child;
+  try {
+    child = spawnWithCheckedRootfs(crosvm, args, {
+      stdio: ["ignore", crosvmFd, crosvmFd, profile.lockFd],
+    }, rootfs, seed, verifiedRootfs);
+  } catch (error) {
+    fs.closeSync(crosvmFd);
+    throw error;
+  }
   child.once("exit", () => {
     try {
       fs.closeSync(crosvmFd);
@@ -1305,6 +1385,8 @@ async function main() {
     kernel,
     initrd,
     rootfs: launchRootfs,
+    seed: rootfs,
+    verifiedRootfs: request.verified_rootfs,
     sessionDir,
     network,
     launch,

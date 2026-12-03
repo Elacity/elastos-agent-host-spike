@@ -95,6 +95,7 @@ test("crosvm command consumes the prepared TAP and addresses", () => {
     fs: { openSync: () => 10, mkdirSync() {} }, hasTurnServer: () => true, iceBootConfigHex: () => "",
     profileKey: () => "profile",
     spawnTracked(command, args, options) { calls.push([command, args, options]); return child; },
+    spawnWithCheckedRootfs(command, args, options) { calls.push([command, args, options]); return child; },
   });
   const start = source.indexOf("function startCrosvm(");
   const end = source.indexOf("\nfunction tailFile(", start);
@@ -305,4 +306,89 @@ test("prepared rootfs pool boots only copies of the admitted image across update
   assert.deepEqual(fs.readdirSync(poolDir).filter((name) => !name.startsWith(`rootfs-${sha("image one")}-`)), []);
   fs.writeFileSync(path.join(root, "browser-vm/browser-vm-rootfs-manifest.json"), JSON.stringify({ sha256: sha("other"), size: 1 }));
   assert.throws(() => api.admittedRootfsSha256(rootfs, root), /does not describe/);
+});
+
+
+test("actual crosvm handoff refuses rootfs replacement after Runtime image admission", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "browser-checked-boot-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let seed = path.join(root, "seed.ext4");
+  const disk = path.join(root, "launch.ext4");
+  const bytes = "Runtime checked rootfs";
+  const fileIdentity = (file, link = false) => {
+    const stat = link ? fs.lstatSync(file, { bigint: true }) : fs.statSync(file, { bigint: true });
+    return { dev: stat.dev, ino: stat.ino, len: stat.size, mode: stat.mode,
+      mtime: [stat.mtimeNs / 1000000000n, stat.mtimeNs % 1000000000n],
+      ctime: [stat.ctimeNs / 1000000000n, stat.ctimeNs % 1000000000n] };
+  };
+  let boots = 0;
+  let swapAtSpawn = false;
+  const context = vm.createContext({ fs, path, crypto, Buffer, os, process: { platform: process.platform, env: { ELASTOS_BROWSER_VM_CROSVM_PIVOT_ROOT: root } },
+    hasTurnServer: () => true, iceBootConfigHex: () => "",
+    spawnTracked(_command, args, options) {
+      boots++;
+      if (swapAtSpawn) {
+        fs.renameSync(disk, `${disk}.old`);
+        fs.writeFileSync(disk, "replacement at spawn");
+      }
+      const block = args[args.indexOf("--block") + 1];
+      const match = /^path=\/proc\/self\/fd\/(\d+),root=true$/.exec(block);
+      // This child consumes the same inherited boot descriptor as crosvm.
+      const reader = match ? Number(match[1]) : disk;
+      const result = spawnSync(process.execPath, ["-e", `process.stdout.write(require('fs').readFileSync(${JSON.stringify(reader)}))`],
+        { stdio: ["ignore", "pipe", "pipe", ...options.stdio.slice(3)], encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, bytes, "boot consumed replacement rootfs bytes");
+      assert.ok(match, "boot reopened a named rootfs path");
+      assert.equal(fs.fstatSync(options.stdio.at(-1)).nlink, 0, "boot disk has a writable directory entry");
+      return { once() {} };
+    },
+  });
+  const start = source.indexOf("// As with the capsule VM handoff");
+  const fallback = source.indexOf("function startCrosvm(");
+  const end = source.indexOf("\nfunction tailFile(", fallback);
+  const startCrosvm = vm.runInContext(`${source.slice(start < 0 ? fallback : start, end)}\nstartCrosvm`, context);
+  const admit = () => {
+    fs.writeFileSync(seed, bytes);
+    fs.writeFileSync(disk, bytes);
+    const identity = fileIdentity(seed);
+    return { link: identity, target: { ...identity, len: bytes.length },
+      sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
+  };
+  const lockFd = fs.openSync(root, "r");
+  t.after(() => fs.closeSync(lockFd));
+  const boot = (verifiedRootfs) => startCrosvm({ crosvm: "fixture", kernel: "kernel", initrd: "initrd",
+    rootfs: disk, seed, verifiedRootfs, sessionDir: root, profile: { profileKey: "fixture", diskPath: "profile", lockFd },
+    iceConfig: {}, launch: {}, network: {}, vcpus: "1" });
+  // Each refused attempt reaches the production start function, before spawn.
+  let admitted = admit();
+  fs.renameSync(seed, `${seed}.old`);
+  fs.writeFileSync(seed, bytes); // Even an identical replacement lost admission.
+  assert.throws(() => boot(admitted), /changed after Runtime admission/);
+  assert.equal(boots, 0);
+  admitted = admit();
+  fs.renameSync(disk, `${disk}.old`);
+  fs.writeFileSync(disk, "X".repeat(bytes.length));
+  assert.throws(() => boot(admitted), /differs from Runtime checked bytes/);
+  assert.equal(boots, 0);
+  admitted = admit();
+  fs.writeFileSync(seed, "X".repeat(bytes.length));
+  assert.throws(() => boot(admitted), /changed after Runtime admission/);
+  assert.equal(boots, 0);
+  admitted = admit();
+  boot(admitted);
+  assert.equal(boots, 1);
+  const alias = path.join(root, "seed-link");
+  fs.symlinkSync(seed, alias);
+  seed = alias;
+  admitted.link = fileIdentity(seed, true);
+  // Match the Runtime wire format, including numeric identity fields.
+  admitted = JSON.parse(JSON.stringify(admitted, (_key, value) => typeof value === "bigint" ? Number(value) : value));
+  boot(admitted);
+  assert.equal(boots, 2);
+  swapAtSpawn = true;
+  boot(admitted);
+  assert.equal(boots, 3);
+  assert.equal(fs.readFileSync(disk, "utf8"), "replacement at spawn");
+  assert.equal(fs.existsSync(`${disk}.checked`), false);
 });

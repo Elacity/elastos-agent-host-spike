@@ -418,6 +418,7 @@ fn verified_seed_identity_in(
         target: admitted.identities[3].1.clone(),
         sha256: digests[2].clone(),
     });
+    identity.check(rootfs).map_err(anyhow::Error::msg)?;
     Ok(identity)
 }
 
