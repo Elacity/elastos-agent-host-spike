@@ -156,7 +156,7 @@ fn columns() -> Vec<TrustColumn> {
             call: "command",
             class: "n/a",
             trust_root: "none",
-            verified_when: "never",
+            verified_when: "macOS by-path load; host-limited (no fd-exec); no hash check at load",
             evidence: ["Command::new", "(launcher)"].concat(),
             os_path: "",
         },
@@ -169,7 +169,7 @@ fn columns() -> Vec<TrustColumn> {
             call: "spawn()",
             class: "n/a",
             trust_root: "none",
-            verified_when: "never",
+            verified_when: "macOS by-path load; host-limited (no fd-exec); no hash check at load",
             evidence: [".spa", "wn()"].concat(),
             os_path: "",
         },
@@ -221,16 +221,6 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"hostname\")"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/carrier.rs",
-            function: "start_carrier_node_with_network",
-            call: "spawn()",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: [".spa", "wn()"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -288,9 +278,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_installed_ipfs_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -328,9 +318,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_content_registry_with_local_ipfs_backend",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -338,9 +328,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_operator_ipfs_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -348,9 +338,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -420,9 +410,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_inactive_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -430,9 +420,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protect_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -440,9 +430,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protected_content_decrypt_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -732,7 +722,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["Command::new", "(shell_path)"].concat(),
+            evidence: ["Command::new", "(shell_path); caller-owned signed admission, command builder only"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -740,9 +730,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_availability_provider_plane",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
@@ -788,9 +778,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_ipfs_provider_plane_with_role",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -798,9 +788,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "setup_server_infrastructure_impl",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1021,9 +1011,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_site_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1031,9 +1021,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1131,9 +1121,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_webspace_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "components-json-in-data-dir",
+            trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1449,16 +1439,23 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
             .into_iter()
             .find(|column| (column.file, column.function) == row)
             .unwrap();
-        let all_checked = paths
-            .iter()
-            .filter(|path| (path.row_file, path.row_function) == row)
-            .all(|path| path.check.is_some());
-        assert_eq!(
-            column.trust_root == "components-json-in-data-dir",
-            all_checked,
-            "weakest caller path changed for {}::{}",
-            row.0,
-            row.1
+        assert_eq!(column.trust_root, "release-signature");
+        let needle = if row.1 == "register_chain_provider_plane" {
+            "checked_executable(data_dir)"
+        } else if matches!(
+            row.1,
+            "register_protect_provider" | "register_protected_content_decrypt_provider"
+        ) {
+            "checked_native_provider(binary_path)"
+        } else {
+            "checked_native_provider_with_data_dir(data_dir, binary_path)"
+        };
+        let text = &sources[row.0];
+        let code = source::code_only(text);
+        assert!(
+            text.match_indices(needle)
+                .any(|(at, _)| source::enclosing_fn(&code, at) == row.1),
+            "callee signed admission changed for {row:?}"
         );
     }
     for path in paths.iter().filter(|path| path.check.is_some()) {
@@ -1477,10 +1474,223 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
     }
 }
 
+// The ruling's table corrections are separate from executable policy. Keep
+// exact claims here so an old metadata value is a failing planted regression.
+type CorrectedClaim = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+fn corrected_claims() -> Vec<CorrectedClaim> {
+    let mut claims = vec![];
+    for (file, function) in [
+        ("gateway_cmd.rs", "register_installed_ipfs_provider"),
+        ("main.rs", "get_content_registry_with_local_ipfs_backend"),
+        ("main.rs", "get_operator_ipfs_bridge"),
+        ("main.rs", "get_tunnel_bridge"),
+        (
+            "protected_content_runtime.rs",
+            "register_inactive_custody_provider",
+        ),
+        ("protected_content_runtime.rs", "register_protect_provider"),
+        (
+            "protected_content_runtime.rs",
+            "register_protected_content_decrypt_provider",
+        ),
+        ("server_infra.rs", "register_availability_provider_plane"),
+        ("server_infra.rs", "register_ipfs_provider_plane_with_role"),
+        ("server_infra.rs", "setup_server_infrastructure_impl"),
+        ("site_cmd.rs", "get_site_bridge"),
+        ("site_cmd.rs", "get_tunnel_bridge"),
+        ("webspace_cmd.rs", "spawn_webspace_bridge"),
+    ] {
+        claims.push((
+            file,
+            function,
+            "ProviderBridge::spawn",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            "release-signature",
+            "at-every-start",
+        ));
+    }
+    claims.extend([
+        ("os_entry.rs", "macos_sandbox_command", "command",
+            "macOS by-path load, host-limited (no fd-exec); no hash check at load",
+            "none", "macOS by-path load; host-limited (no fd-exec); no hash check at load"),
+        ("os_entry.rs", "macos_launch", "spawn()",
+            "checked storage+Seatbelt profile; macOS by-path load, host-limited (no fd-exec); no hash check at load",
+            "none", "macOS by-path load; host-limited (no fd-exec); no hash check at load"),
+        ("home_cmd.rs", "run_home_cli_renderer", "command", "checksum", "release-signature", "at-every-start"),
+        ("serve_cmd.rs", "shell_capsule_command", "command", "none", "none", "never"),
+    ]);
+    claims
+}
+
+fn assert_corrected_claims(listed: &[super::Row], columns: &[TrustColumn]) {
+    for (file, function, call, checks, root, when) in corrected_claims() {
+        let row = listed
+            .iter()
+            .find(|row| row.file.ends_with(file) && row.function == function && row.call == call)
+            .expect("corrected loader row");
+        let column = columns
+            .iter()
+            .find(|column| {
+                column.file == row.file && column.function == function && column.call == call
+            })
+            .expect("corrected trust column");
+        assert_eq!(row.checks, checks, "checks for {file}::{function}");
+        assert_eq!(column.trust_root, root, "root for {file}::{function}");
+        assert_eq!(column.verified_when, when, "timing for {file}::{function}");
+        if call == "ProviderBridge::spawn" {
+            assert!(column.evidence.contains("CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"),
+                "checked provider scope for {file}::{function}");
+        }
+    }
+    assert!(!listed
+        .iter()
+        .any(|row| row.file == "elastos-server/src/carrier.rs"
+            && row.function == "start_carrier_node_with_network"));
+    assert!(!columns
+        .iter()
+        .any(|row| row.file == "elastos-server/src/carrier.rs"
+            && row.function == "start_carrier_node_with_network"));
+}
+
+fn assert_census_document(doc: &str) {
+    for (file, function, call, checks, root, when) in corrected_claims() {
+        let line = format!("| `{file}::{function}` | `{call}` | {checks} | {root} | {when} |");
+        assert_eq!(
+            doc.lines().filter(|candidate| *candidate == line).count(),
+            1,
+            "census document claim changed: {file}::{function}"
+        );
+        assert_eq!(
+            doc.matches(&format!("`{file}::{function}`")).count(),
+            1,
+            "duplicate document claim: {file}::{function}"
+        );
+    }
+    assert!(doc.contains("~~`carrier.rs::start_carrier_node_with_network` / `Router::spawn`~~: in-process router; removed from the executable-loader census."));
+}
+
+#[test]
+fn census_document_rejects_each_planted_old_row() {
+    let doc = include_str!("../../../../../docs/LOADER_CENSUS.md");
+    assert_census_document(doc);
+    for (file, function, call, checks, root, when) in corrected_claims() {
+        let current = format!("| `{file}::{function}` | `{call}` | {checks} | {root} | {when} |");
+        let wrong = doc.replace(
+            &current,
+            &format!("| `{file}::{function}` | `{call}` | stale claim | none | never |"),
+        );
+        assert!(
+            std::panic::catch_unwind(|| assert_census_document(&wrong)).is_err(),
+            "old document row accepted: {file}::{function}"
+        );
+    }
+    let wrong = doc.replace(
+        "in-process router; removed from the executable-loader census.",
+        "host process; checksum checked at load.",
+    );
+    assert!(std::panic::catch_unwind(|| assert_census_document(&wrong)).is_err());
+}
+
+#[test]
+fn corrected_rows_reject_each_planted_old_claim() {
+    let listed = rows();
+    let overlay = columns();
+    assert_corrected_claims(&listed, &overlay);
+    let mut plants = 0;
+    for (file, function, call, _, _, _) in corrected_claims() {
+        let index = listed
+            .iter()
+            .position(|row| {
+                row.file.ends_with(file) && row.function == function && row.call == call
+            })
+            .unwrap();
+        let ci = overlay
+            .iter()
+            .position(|row| {
+                row.file == listed[index].file && row.function == function && row.call == call
+            })
+            .unwrap();
+        let mut wrong = listed.clone();
+        wrong[index].checks = if function == "shell_capsule_command" {
+            "checksum"
+        } else if function == "run_home_cli_renderer" || function == "macos_sandbox_command" {
+            "none"
+        } else if function == "macos_launch" {
+            "checked storage+Seatbelt profile"
+        } else {
+            "checksum"
+        };
+        assert!(
+            std::panic::catch_unwind(|| assert_corrected_claims(&wrong, &overlay)).is_err(),
+            "old checks accepted: {file}::{function}"
+        );
+        plants += 1;
+        for field in ["root", "timing", "scope"] {
+            if field == "scope" && call != "ProviderBridge::spawn" {
+                continue;
+            }
+            let mut wrong = overlay.clone();
+            match field {
+                "root" => {
+                    wrong[ci].trust_root = if overlay[ci].trust_root == "none" {
+                        "release-signature"
+                    } else {
+                        "components-json-in-data-dir"
+                    }
+                }
+                "timing" => {
+                    wrong[ci].verified_when = if overlay[ci].verified_when == "at-every-start" {
+                        "never"
+                    } else {
+                        "at-every-start"
+                    }
+                }
+                _ => wrong[ci].evidence = ["ProviderBr", "idge::spawn"].concat(),
+            }
+            assert!(
+                std::panic::catch_unwind(|| assert_corrected_claims(&listed, &wrong)).is_err(),
+                "old {field} accepted: {file}::{function}"
+            );
+            plants += 1;
+        }
+    }
+    let mut wrong = listed.clone();
+    wrong.push(super::row(
+        "elastos-server/src/carrier.rs",
+        "start_carrier_node_with_network",
+        "spawn()",
+        "host process",
+        "none",
+        "P2-8",
+        1,
+    ));
+    assert!(std::panic::catch_unwind(|| assert_corrected_claims(&wrong, &overlay)).is_err());
+    let mut wrong = overlay.clone();
+    let mut carrier = overlay[0].clone();
+    carrier.file = "elastos-server/src/carrier.rs";
+    carrier.function = "start_carrier_node_with_network";
+    wrong.push(carrier);
+    assert!(std::panic::catch_unwind(|| assert_corrected_claims(&listed, &wrong)).is_err());
+    println!(
+        "corrected claims={} rejected metadata plants={}",
+        corrected_claims().len(),
+        plants + 2
+    );
+}
+
 #[test]
 fn trust_columns_cover_each_loader_and_bind_to_source() {
     let listed = rows();
     let columns = columns();
+    assert_corrected_claims(&listed, &columns);
     let mut census = BTreeSet::new();
     for row in &listed {
         assert!(
@@ -1793,66 +2003,61 @@ fn trust_column_counts_and_chokepoint_queue() {
                 && matches!(column.trust_root, "none" | "components-json-in-data-dir")
         })
         .count();
-    // Counts are the columns() list on this merged tree.
-    // The fence rows stay: spawn_allow_listed_provider and restart_once are
-    // class n/a, trust root release-signature, verified at-every-start, and
-    // register_chain_provider_plane stays on that same pair.
-    // Localhost's direct spawn left apply. The child starts through
-    // spawn_allow_listed_provider, so that column is gone and the
-    // components-json root count is one lower.
-    // S8 drops launch_internal's compute.load and compute.start. Both calls
-    // sit on cfg(test) items, and each column was class n/a, trust root none,
-    // verified never. Those two columns are not in this list.
-    // Five signed-start rows (three own-command, two managed-runtime) are
-    // release-signature and at-every-start on Unix. On Windows those five
-    // keep trust root none and their own verified-when text, so they leave
-    // never and do not join at-every-start.
-    // release-signature is only that exact root. The separate root
-    // "release-signature or source Home dev-pinned image" stays one row
-    // and is not added into this number.
+    // Measured by the offline loader_census / trust_columns / start_census
+    // run. macOS path loads are a separate host-limited timing category.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
-    // Archive extraction now uses the Rust tar reader; its host-process row is gone.
-    // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    assert_eq!(columns.len(), 106);
+    assert_eq!(columns.len(), 105);
     assert_eq!(classes.get("n/a"), Some(&57));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&37));
+    assert_eq!(classes.get("other"), Some(&36));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
     assert_eq!(
         roots.get("publisher-did-signature+home-device-approval"),
         Some(&1)
     );
-    #[cfg(not(windows))]
-    {
-        assert_eq!(roots.get("none"), Some(&48));
-        assert_eq!(roots.get("release-signature"), Some(&32));
-    }
+    // Windows refuses these starts before signed admission. Measure that
+    // subset from its own columns rather than inventing a Windows run result.
     #[cfg(windows)]
-    {
-        assert_eq!(roots.get("none"), Some(&53));
-        assert_eq!(roots.get("release-signature"), Some(&27));
-    }
+    let refused_signed_starts = columns
+        .iter()
+        .filter(|column| {
+            column.verified_when == own_command_verified_when()
+                || column.verified_when == managed_runtime_verified_when()
+        })
+        .count();
+    #[cfg(not(windows))]
+    let refused_signed_starts = 0;
+    assert_eq!(roots.get("none"), Some(&(44 + refused_signed_starts)));
+    assert_eq!(
+        roots.get("release-signature"),
+        Some(&(45 - refused_signed_starts))
+    );
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
-    #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&42));
+    assert_eq!(
+        times.get("at-every-start"),
+        Some(&(45 - refused_signed_starts))
+    );
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&37));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
+    assert_eq!(
+        times.get("macOS by-path load; host-limited (no fd-exec); no hash check at load"),
+        Some(&2)
+    );
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&48));
-    assert_eq!(to_gate, 31);
+    assert_eq!(times.get("never"), Some(&42));
+    assert_eq!(to_gate, 30);
 }
 
 #[test]

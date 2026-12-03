@@ -7,6 +7,7 @@ use std::fs;
 
 use crate::start_census_tests as source;
 
+#[derive(Clone)]
 struct Row {
     file: &'static str,
     function: &'static str,
@@ -155,7 +156,7 @@ fn rows() -> Vec<Row> {
             "macos_sandbox_command",
             "command",
             "native provider",
-            "none",
+            "macOS by-path load, host-limited (no fd-exec); no hash check at load",
             "P2-8",
             1,
         ),
@@ -169,7 +170,7 @@ fn rows() -> Vec<Row> {
             "macos_launch",
             "spawn()",
             "native provider",
-            "checked storage+Seatbelt profile",
+            "checked storage+Seatbelt profile; macOS by-path load, host-limited (no fd-exec); no hash check at load",
             "P2-8",
             1,
         ),
@@ -213,15 +214,6 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/api/gateway_server.rs",
             "detect_advertisable_ips",
             "command",
-            "host process",
-            "none",
-            "P2-8",
-            1,
-        ),
-        row(
-            "elastos-server/src/carrier.rs",
-            "start_carrier_node_with_network",
-            "spawn()",
             "host process",
             "none",
             "P2-8",
@@ -278,7 +270,7 @@ fn rows() -> Vec<Row> {
             "register_installed_ipfs_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -305,7 +297,7 @@ fn rows() -> Vec<Row> {
             "run_home_cli_renderer",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -314,7 +306,7 @@ fn rows() -> Vec<Row> {
             "get_content_registry_with_local_ipfs_backend",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -323,7 +315,7 @@ fn rows() -> Vec<Row> {
             "get_operator_ipfs_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -332,7 +324,7 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -395,7 +387,7 @@ fn rows() -> Vec<Row> {
             "register_inactive_custody_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -404,7 +396,7 @@ fn rows() -> Vec<Row> {
             "register_protect_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -413,7 +405,7 @@ fn rows() -> Vec<Row> {
             "register_protected_content_decrypt_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -683,7 +675,7 @@ fn rows() -> Vec<Row> {
             "register_availability_provider_plane",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -701,7 +693,7 @@ fn rows() -> Vec<Row> {
             "register_ipfs_provider_plane_with_role",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -710,7 +702,7 @@ fn rows() -> Vec<Row> {
             "setup_server_infrastructure_impl",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             12,
         ),
@@ -922,7 +914,7 @@ fn rows() -> Vec<Row> {
             "get_site_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -931,7 +923,7 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -1021,7 +1013,7 @@ fn rows() -> Vec<Row> {
             "spawn_webspace_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "checksum",
+            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
             "P2-8",
             1,
         ),
@@ -1037,12 +1029,34 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-/// The spawn census supplies all process starts and compute-provider calls.
-/// Add content, Home, install and release entries that can reach such starts.
+/// Router::spawn starts an in-process task. Erase only that method call;
+/// process starts in its arguments or enclosing function remain visible.
+fn without_in_process_router(text: &str) -> String {
+    let code = source::code_only(text);
+    let mut result = text.as_bytes().to_vec();
+    for (at, _) in code.match_indices("Router::builder(") {
+        if let Some(end) = code[at..].find(';') {
+            let end = at + end;
+            if code[at..end].trim_end().ends_with(".spawn()") {
+                // Keep offsets and line boundaries for enclosing_fn.
+                let spawn = code[at..end].rfind(".spawn()").unwrap() + at;
+                for byte in &mut result[spawn..end] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8(result).unwrap()
+}
+
+/// Add content, Home, install and release entries to the process/compute census.
 fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String), usize> {
     let mut found = BTreeMap::new();
     for (file, text) in sources {
-        for site in source::sites(file, text) {
+        let loader_text = without_in_process_router(text);
+        for site in source::sites(file, &loader_text) {
             if site.label == "register_capsule" {
                 continue;
             }
@@ -1114,7 +1128,9 @@ fn every_executable_loader_has_an_authority_row() {
                 | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
                 | "managed Runtime process ownership is unsupported on Windows"
                 | "admitted binary+OS gate+confined storage"
-                | "checked storage+Seatbelt profile"
+                | "macOS by-path load, host-limited (no fd-exec); no hash check at load"
+                | "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6"
+                | "checked storage+Seatbelt profile; macOS by-path load, host-limited (no fd-exec); no hash check at load"
                 | "none"
                 | "admitted rights+checked directory+bound executable"
                 | "signed bundle+exact signed install grant+bound executable"
@@ -1135,6 +1151,24 @@ fn every_executable_loader_has_an_authority_row() {
     assert!(missing.is_empty(), "unlisted loaders: {missing:#?}");
 }
 mod trust_columns;
+
+#[test]
+fn carrier_router_is_excluded_but_a_planted_os_spawn_is_counted() {
+    let file = "elastos-server/src/carrier.rs".to_string();
+    let sources = source::production_sources();
+    let key = (
+        file.clone(),
+        "start_carrier_node_with_network".to_string(),
+        "spawn()".to_string(),
+    );
+    assert!(!found(&sources).contains_key(&key));
+    let original = &sources[&file];
+    let router = "Router::builder(endpoint.clone())";
+    assert_eq!(original.matches(router).count(), 1);
+    let planted = original.replacen(router, "std::process::Command::new(\"/bin/false\")", 1);
+    let measured = found(&BTreeMap::from([(file, planted)]));
+    assert_eq!(measured.get(&key), Some(&1));
+}
 
 #[test]
 fn native_provider_spawn_routes_keep_the_checked_executable() {
