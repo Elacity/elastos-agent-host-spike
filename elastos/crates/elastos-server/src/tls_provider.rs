@@ -14,15 +14,15 @@
 //!
 //! Every TLS, QUIC, and reqwest builder in product code also receives
 //! [`process_provider`] explicitly (`Endpoint::builder(...).crypto_provider`,
-//! `ServerConfig::builder_with_provider`, and
-//! `reqwest::ClientBuilder::use_preconfigured_tls`), so product code never
-//! relies on the global default.
+//! `ServerConfig::builder_with_provider`, and `use_preconfigured_tls` on async
+//! and blocking `reqwest` client builders), so product code never relies on the
+//! global default.
 
 use std::sync::{Arc, OnceLock};
 
 use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::CryptoProvider;
-use rustls::{CipherSuite, ClientConfig, NamedGroup, RootCertStore};
+use rustls::{CipherSuite, ClientConfig, NamedGroup, RootCertStore, SignatureScheme};
 
 /// `ELASTOS_TLS_PQ=off` is classical. Every other value, and unset, is hybrid.
 pub fn hybrid_kx_enabled(value: Option<&str>) -> bool {
@@ -104,6 +104,12 @@ pub fn reqwest_client() -> reqwest::Client {
         .expect("preconfigured aws-lc-rs reqwest client")
 }
 
+/// Returns a `reqwest::blocking::ClientBuilder` preconfigured with the ElastOS
+/// aws-lc-rs provider and webpki root store.
+pub fn reqwest_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder().use_preconfigured_tls(reqwest_client_config())
+}
+
 /// The process has no default rustls provider or has one other than the
 /// ElastOS aws-lc-rs selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,9 +154,12 @@ pub fn install_process_provider() -> Result<(), ProviderInstallError> {
 
 fn install_once() -> Result<(), ProviderInstallError> {
     let wanted = process_provider();
+    if wanted.as_ref().clone().install_default().is_ok() {
+        return Ok(());
+    }
     // `CryptoProvider::install_default` returns `Err(Arc<Self>)` with our own
-    // rejected candidate, not the active default. Always read `get_default()`.
-    let _ = wanted.as_ref().clone().install_default();
+    // rejected candidate, not the active default. Read `get_default()` when a
+    // provider was already installed.
     let installed = CryptoProvider::get_default().map(Arc::as_ref);
     let result = verify_installed_default(installed, wanted.as_ref());
     if let Err(ref err) = result {
@@ -184,10 +193,13 @@ fn verify_installed_default(
     }
 }
 
+// Classical aws-lc-rs and ring share kx_groups and cipher_suites; supported
+// signature schemes (P-521 in aws-lc-rs) distinguish them without comparing
+// trait-object pointers.
 fn same_provider(installed: &CryptoProvider, wanted: &CryptoProvider) -> bool {
     kx_names(installed) == kx_names(wanted)
         && cipher_names(installed) == cipher_names(wanted)
-        && std::ptr::eq(installed.secure_random, wanted.secure_random)
+        && signature_schemes(installed) == signature_schemes(wanted)
 }
 
 fn kx_names(provider: &CryptoProvider) -> Vec<NamedGroup> {
@@ -204,6 +216,11 @@ fn cipher_names(provider: &CryptoProvider) -> Vec<CipherSuite> {
         .iter()
         .map(|suite| suite.suite())
         .collect()
+}
+
+fn signature_schemes(provider: &CryptoProvider) -> Vec<SignatureScheme> {
+    let algorithms = &provider.signature_verification_algorithms;
+    algorithms.supported_schemes()
 }
 
 #[cfg(test)]
@@ -306,6 +323,13 @@ mod tests {
         assert!(
             ring_mismatch.to_string().contains("X25519MLKEM768"),
             "{ring_mismatch}"
+        );
+
+        let ring_classical = verify_installed_default(Some(&ring), &classical)
+            .expect_err("ring default provider must be rejected when classical is selected");
+        assert!(
+            ring_classical.to_string().contains("does not match"),
+            "{ring_classical}"
         );
 
         let classical_mismatch = verify_installed_default(Some(&classical), &hybrid)
@@ -416,6 +440,129 @@ mod tests {
             "http://127.0.0.1:5001",
             super::reqwest_client_builder(),
         );
+        let _blocking = super::reqwest_blocking_client_builder()
+            .build()
+            .expect("reqwest blocking client accepts preconfigured aws-lc-rs ClientConfig");
+    }
+
+    #[derive(Clone)]
+    struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for TestLogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn spawn_isolated_tls_child(test_name: &str, mode: &str, tls_pq: Option<&str>) {
+        let exe = std::env::current_exe().expect("test binary");
+        let mut command = std::process::Command::new(exe);
+        command
+            .arg("--exact")
+            .arg(test_name)
+            .env("ELASTOS_TEST_TLS_PQ_MODE", mode);
+        if let Some(value) = tls_pq {
+            command.env("ELASTOS_TLS_PQ", value);
+        } else {
+            command.env_remove("ELASTOS_TLS_PQ");
+        }
+        let output = command.output().expect("isolated tls_provider test");
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "isolated {test_name} ({mode}) failed: {:?}\n{text}",
+            output.status
+        );
+    }
+
+    #[test]
+    fn process_provider_reads_elastos_tls_pq_env_once() {
+        const TEST_NAME: &str =
+            "tls_provider::tests::process_provider_reads_elastos_tls_pq_env_once";
+        let mode = std::env::var("ELASTOS_TEST_TLS_PQ_MODE").ok();
+        match mode.as_deref() {
+            Some("off") => {
+                assert_eq!(std::env::var("ELASTOS_TLS_PQ").as_deref(), Ok("off"));
+                assert!(CryptoProvider::get_default().is_none());
+                install_process_provider().expect("install classical provider");
+
+                let expected = vec![
+                    NamedGroup::X25519,
+                    NamedGroup::secp256r1,
+                    NamedGroup::secp384r1,
+                ];
+                let installed = CryptoProvider::get_default().expect("installed default");
+                assert_eq!(kx_names(installed), expected);
+                assert!(!kx_names(installed).contains(&NamedGroup::X25519MLKEM768));
+                assert!(kx_names(installed).iter().all(|group| !is_ml_kem(*group)));
+                assert_eq!(kx_names(&process_provider()), expected);
+
+                std::env::set_var("ELASTOS_TLS_PQ", "on");
+                assert_eq!(install_process_provider(), Ok(()));
+                assert_eq!(kx_names(&process_provider()), expected);
+                let after_set = CryptoProvider::get_default().expect("installed default");
+                assert_eq!(kx_names(after_set), expected);
+
+                std::env::remove_var("ELASTOS_TLS_PQ");
+                assert_eq!(install_process_provider(), Ok(()));
+                assert_eq!(kx_names(&process_provider()), expected);
+                assert!(!kx_names(&process_provider()).contains(&NamedGroup::X25519MLKEM768));
+            }
+            Some("unset") => {
+                assert!(std::env::var_os("ELASTOS_TLS_PQ").is_none());
+                assert!(CryptoProvider::get_default().is_none());
+                install_process_provider().expect("install hybrid provider");
+
+                let installed = CryptoProvider::get_default().expect("installed default");
+                assert_eq!(kx_names(installed)[0], NamedGroup::X25519MLKEM768);
+                assert_eq!(kx_names(installed)[1], NamedGroup::X25519);
+                assert_eq!(kx_names(&process_provider())[0], NamedGroup::X25519MLKEM768);
+
+                std::env::set_var("ELASTOS_TLS_PQ", "off");
+                assert_eq!(install_process_provider(), Ok(()));
+                assert_eq!(kx_names(&process_provider())[0], NamedGroup::X25519MLKEM768);
+                let after_set = CryptoProvider::get_default().expect("installed default");
+                assert_eq!(kx_names(after_set)[0], NamedGroup::X25519MLKEM768);
+            }
+            Some("foreign_ring") => {
+                let logs = Arc::new(Mutex::new(Vec::new()));
+                let writer = TestLogWriter(Arc::clone(&logs));
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::ERROR)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(move || writer.clone())
+                    .finish();
+                let _guard = tracing::subscriber::set_default(subscriber);
+
+                rustls::crypto::ring::default_provider()
+                    .install_default()
+                    .expect("preinstall foreign ring provider");
+                let err = install_process_provider().expect_err("foreign ring must fail");
+                assert!(err.to_string().contains("does not match"), "{err}");
+                let raw_logs = logs.lock().expect("log lock").clone();
+                let captured = String::from_utf8(raw_logs).expect("utf8 error log");
+                assert!(
+                    captured.contains("rustls default crypto provider mismatch"),
+                    "expected error log, got: {captured}"
+                );
+            }
+            Some(other) => panic!("unexpected isolated mode {other}"),
+            None => {
+                spawn_isolated_tls_child(TEST_NAME, "off", Some("off"));
+                spawn_isolated_tls_child(TEST_NAME, "unset", None);
+                spawn_isolated_tls_child(TEST_NAME, "foreign_ring", Some("off"));
+            }
+        }
     }
 
     #[test]
@@ -588,6 +735,90 @@ mod tests {
         assert_eq!(direct_group, NamedGroup::X25519);
     }
 
+    #[tokio::test]
+    async fn loopback_https_with_elastos_tls_negotiates_x25519mlkem768() {
+        const TEST_NAME: &str =
+            "tls_provider::tests::loopback_https_with_elastos_tls_negotiates_x25519mlkem768";
+        if std::env::var("ELASTOS_TEST_TLS_PQ_MODE").ok().as_deref() != Some("https") {
+            spawn_isolated_tls_child(TEST_NAME, "https", None);
+            return;
+        }
+
+        assert!(CryptoProvider::get_default().is_none());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let temp = tempfile::tempdir().expect("tls temp dir");
+            let paths = elastos_tls::TlsPaths::new(temp.path());
+            let (first_provider, _) = recording_provider(true);
+            let _created = elastos_tls::load_or_create_tls_config(temp.path(), first_provider)
+                .await
+                .expect("create initial elastos_tls config");
+            let ca_pem = std::fs::read_to_string(&paths.ca_cert).expect("read ca.pem");
+            let leaf_pem = std::fs::read_to_string(&paths.leaf_cert).expect("read tls.pem");
+
+            let (server_provider, recorded) = recording_provider(true);
+            let tls_config = elastos_tls::load_or_create_tls_config(temp.path(), server_provider)
+                .await
+                .expect("reload existing elastos_tls config");
+            assert_eq!(
+                std::fs::read_to_string(&paths.ca_cert).expect("re-read ca.pem"),
+                ca_pem
+            );
+            assert_eq!(
+                std::fs::read_to_string(&paths.leaf_cert).expect("re-read tls.pem"),
+                leaf_pem
+            );
+
+            async fn ping() -> &'static str {
+                "pong"
+            }
+            let app = axum::Router::new().route("/ping", axum::routing::get(ping));
+            let handle = axum_server::Handle::new();
+            let server_handle = handle.clone();
+            let bind_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+            let server_task = tokio::spawn(async move {
+                axum_server::bind_rustls(bind_addr, tls_config)
+                    .handle(server_handle)
+                    .serve(app.into_make_service())
+                    .await
+                    .expect("serve loopback https");
+            });
+
+            let bound_addr = handle
+                .listening()
+                .await
+                .expect("loopback https server listening address");
+            let client = reqwest_client_builder_with_ca_pem(&ca_pem)
+                .expect("reqwest builder trusting ElastOS CA")
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("build loopback https reqwest client");
+            let url = format!("https://127.0.0.1:{}/ping", bound_addr.port());
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .expect("perform loopback https request");
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body = response.text().await.expect("https response body");
+            assert_eq!(body, "pong");
+
+            handle.shutdown();
+            server_task.await.expect("https server task completed");
+
+            assert!(CryptoProvider::get_default().is_none());
+            let groups = recorded.lock().expect("recording kx lock").clone();
+            assert_eq!(
+                groups,
+                vec![NamedGroup::X25519MLKEM768],
+                "expected loopback HTTPS to negotiate X25519MLKEM768, got {groups:?}"
+            );
+        })
+        .await
+        .expect("loopback HTTPS handshake timed out");
+    }
+
     /// Find every `Endpoint::builder(` call in `code` (already stripped of
     /// comments, string literals, and `#[cfg(test)]` items) whose builder chain
     /// does not set `.crypto_provider(`.
@@ -719,6 +950,10 @@ fn bad_wrapped_with_later_provider() {
         let forbidden = [
             ["reqwest::", "Client::new"].concat(),
             ["reqwest::", "Client::builder"].concat(),
+            ["reqwest::", "get"].concat(),
+            ["reqwest::blocking::", "Client::new"].concat(),
+            ["reqwest::blocking::", "Client::builder"].concat(),
+            ["reqwest::blocking::", "get"].concat(),
             ["ServerConfig::", "builder()"].concat(),
             ["ClientConfig::", "builder()"].concat(),
             ["RustlsConfig::", "from_pem"].concat(),
@@ -781,15 +1016,58 @@ fn bad_wrapped_with_later_provider() {
             "Client::new(); }\n",
             "fn b() { let _ = reqwest::",
             "Client::builder().build(); }\n",
-            "fn c() { let _ = ServerConfig::",
+            "fn c() { let _ = reqwest::",
+            "get(url); }\n",
+            "fn d() { let _ = reqwest::blocking::",
+            "Client::new(); }\n",
+            "fn e() { let _ = reqwest::blocking::",
+            "Client::builder().build(); }\n",
+            "fn f() { let _ = reqwest::blocking::",
+            "get(url); }\n",
+            "fn g() { let _ = ServerConfig::",
             "builder(); }\n",
-            "fn d() { let _ = RustlsConfig::",
+            "fn h() { let _ = ClientConfig::",
+            "builder(); }\n",
+            "fn i() { let _ = RustlsConfig::",
             "from_pem_file(a, b); }\n",
         ]
         .concat();
         let code = crate::start_census_tests::code_only(&sample);
         let hits = raw_tls_or_reqwest_sites("sample.rs", &code);
-        assert_eq!(hits.len(), 4, "{hits:#?}");
+        assert_eq!(hits.len(), 9, "{hits:#?}");
+    }
+
+    #[test]
+    fn main_initializes_tracing_before_installing_process_provider() {
+        use crate::start_census_tests::enclosing_fn;
+
+        let sources = crate::start_census_tests::production_sources();
+        let main_src = sources
+            .get("elastos-server/src/main.rs")
+            .expect("main.rs in production sources");
+        let main_code = crate::start_census_tests::code_only(main_src);
+
+        let fmt_sites: Vec<usize> = main_code
+            .match_indices("tracing_subscriber::fmt()")
+            .map(|(at, _)| at)
+            .filter(|&at| enclosing_fn(&main_code, at) == "run")
+            .collect();
+        assert_eq!(fmt_sites.len(), 1);
+        let init_offset = main_code[fmt_sites[0]..]
+            .find(".init();")
+            .expect("tracing_subscriber::fmt() chain ends with .init();");
+        let tracing_init_end = fmt_sites[0] + init_offset + ".init();".len();
+
+        let install_sites: Vec<usize> = main_code
+            .match_indices("install_process_provider()?")
+            .map(|(at, _)| at)
+            .filter(|&at| enclosing_fn(&main_code, at) == "run")
+            .collect();
+        assert_eq!(install_sites.len(), 1);
+        assert!(
+            tracing_init_end < install_sites[0],
+            "tracing subscriber .init() must run before install_process_provider()?"
+        );
     }
 
     #[derive(Debug)]

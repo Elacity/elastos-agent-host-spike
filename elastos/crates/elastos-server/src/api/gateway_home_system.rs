@@ -7843,7 +7843,7 @@ fn services_attach_peer_runtime_blocking(
     } else {
         let coords = load_home_runtime_coords(data_dir)
             .ok_or_else(|| anyhow::anyhow!("local ElastOS service is not running"))?;
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls_provider::reqwest_blocking_client_builder()
             .timeout(Duration::from_secs(3))
             .build()?;
         let shell_token = services_attach_scope_token_blocking(&client, &coords, "shell")

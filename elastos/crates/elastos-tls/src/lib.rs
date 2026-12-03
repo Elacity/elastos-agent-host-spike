@@ -475,4 +475,30 @@ mod tests {
         assert_eq!(pem1, pem2);
         assert_eq!(key1, key2);
     }
+
+    #[tokio::test]
+    async fn test_load_or_create_tls_config_creates_then_reloads_same_cert() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = TlsPaths::new(dir.path());
+        let provider =
+            std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+
+        let _first = load_or_create_tls_config(dir.path(), std::sync::Arc::clone(&provider))
+            .await
+            .expect("create initial TLS config");
+        let ca_pem = fs::read_to_string(&paths.ca_cert).unwrap();
+        let ca_key = fs::read_to_string(&paths.ca_key).unwrap();
+        let leaf_pem = fs::read_to_string(&paths.leaf_cert).unwrap();
+        let leaf_key = fs::read_to_string(&paths.leaf_key).unwrap();
+        assert!(ca_pem.contains("BEGIN CERTIFICATE"));
+        assert_eq!(leaf_pem.matches("BEGIN CERTIFICATE").count(), 2);
+
+        let _reloaded = load_or_create_tls_config(dir.path(), provider)
+            .await
+            .expect("reload existing TLS config");
+        assert_eq!(fs::read_to_string(&paths.ca_cert).unwrap(), ca_pem);
+        assert_eq!(fs::read_to_string(&paths.ca_key).unwrap(), ca_key);
+        assert_eq!(fs::read_to_string(&paths.leaf_cert).unwrap(), leaf_pem);
+        assert_eq!(fs::read_to_string(&paths.leaf_key).unwrap(), leaf_key);
+    }
 }

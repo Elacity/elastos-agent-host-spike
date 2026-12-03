@@ -709,7 +709,7 @@ async fn managed_runtime_carrier_bootstrap_from_coords(
             api_url,
             attach_secret,
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls_provider::reqwest_blocking_client_builder()
             .timeout(Duration::from_secs(3))
             .build()
             .ok()?;
