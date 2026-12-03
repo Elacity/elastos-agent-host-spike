@@ -1,4 +1,4 @@
-//! CID-bound provider install decisions. Staging and approval leave providers inert.
+//! CID-bound provider approval and confined activation.
 #[cfg(unix)]
 use crate::auth_state_files as custody;
 use crate::bundle_admission::BundleAuthoritySurface;
@@ -145,7 +145,7 @@ pub(crate) fn validate_store(_: &Store) -> anyhow::Result<()> {
 #[rustfmt::skip]
 pub(crate) fn with_store<T>(_: &Path, _: bool, _: impl FnOnce(&mut Store) -> anyhow::Result<(T, bool)>) -> anyhow::Result<T> { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "provider install custody is unsupported").into()) }
 #[rustfmt::skip]
-pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuthoritySurface) -> anyhow::Result<InstallRequest> {
     let authority = surface.authority.as_ref().context("provider authority missing")?;
     let scheme = surface.provider_scheme()?;
     anyhow::ensure!(authority.capabilities.iter().map(|c| c.operations.len()).sum::<usize>() <= MAX_OPERATIONS,
@@ -159,6 +159,12 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
     };
     // Value serialization is the exact canonical JSON byte count used by step-up.
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
+    Ok(request)
+}
+#[rustfmt::skip]
+pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let request = install_request_from_surface(cid, publisher, surface)?;
+    let scheme = request.scheme.clone();
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
@@ -532,4 +538,890 @@ fn provider_install_non_unix_custody_fails_closed() {
         std::io::ErrorKind::Unsupported
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+use crate::{
+    provider_claims::{self, ClaimOwner},
+    runtime::Runtime,
+};
+use elastos_runtime::provider::{
+    BridgeProviderConfig as ProviderConfig, CapsuleProvider, CheckedExecutable, ProviderBridge,
+    ProviderRegistry,
+};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Weak,
+};
+use tokio::sync::Mutex;
+
+pub(crate) type RunningBundleProviders = Arc<Mutex<BTreeMap<String, RunningBundleProvider>>>;
+pub(crate) struct RunningBundleProvider {
+    cid: String,
+    launch_id: u64,
+    owner: ClaimOwner,
+    bridge: Arc<ProviderBridge>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+    /// One stop holds this gate through shutdown and withdraw. A later stop
+    /// waits. Dropping a cancelled stop releases the gate.
+    stop: Arc<BundleStop>,
+}
+
+/// The stop in progress holds this gate. Dropping it, including cancellation,
+/// lets the next caller finish stopping the provider.
+struct BundleStop {
+    gate: Mutex<()>,
+    #[cfg(test)]
+    entered: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    release: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BundleStop {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            gate: Mutex::new(()),
+            #[cfg(test)]
+            entered: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            release: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        })
+    }
+
+    #[cfg(test)]
+    fn park_until(
+        entered: Arc<std::sync::atomic::AtomicU64>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            gate: Mutex::new(()),
+            entered,
+            release,
+        })
+    }
+}
+#[rustfmt::skip]
+fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()> {
+    with_store(data, false, |store| {
+        let grant = store.grants.get(&expected.bundle_cid).context("provider_install_grant_missing")?;
+        anyhow::ensure!(grant.request == *expected, "provider_install_grant_mismatch");
+        let verify = || -> anyhow::Result<()> {
+            let event = grant.signed_approval.as_ref().context("missing approval")?;
+            let (_, did) = elastos_identity::load_existing_did(data)?;
+            anyhow::ensure!(event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA && event.signer_did.as_deref() == Some(&did)
+                && event.event_type == "provider.install.approved" && event.result == "approved"
+                && event.challenge_id.as_deref() == Some(&expected.bundle_cid) && event.reason == serde_json::to_string(expected)?, "approval binding");
+            let signature = event.signature.as_deref().context("missing signature")?;
+            let mut unsigned = event.clone(); unsigned.signature = None;
+            crate::crypto::verify_domain_separated_signature(&did, "elastos.audit.event.v1", &serde_json::to_vec(&unsigned)?, signature)
+        };
+        verify().context("provider_install_approval_invalid")?;
+        Ok(((), false))
+    })
+}
+#[rustfmt::skip]
+async fn withdraw(running: &RunningBundleProviders, registry: &ProviderRegistry, scheme: &str, launch_id: u64) {
+    let mut running = running.lock().await;
+    if let Some(entry) = running.get(scheme).filter(|entry| entry.launch_id == launch_id) {
+        // Registry also checks the owner. A stale watcher cannot remove a successor.
+        if provider_claims::unregister(registry, &entry.owner, scheme).await.is_ok() { running.remove(scheme); }
+    }
+}
+#[cfg(test)]
+static WATCHER_PARKED: AtomicU64 = AtomicU64::new(0);
+
+fn claim_scheme_before_spawn(scheme: &str) -> anyhow::Result<()> {
+    if elastos_runtime::provider::scheme_is_reserved(scheme) {
+        anyhow::bail!("provider_scheme_reserved");
+    }
+    elastos_runtime::provider::reserve_provider_scheme(scheme)
+        .map(|_| ())
+        .map_err(anyhow::Error::msg)
+}
+
+/// The watcher holds only weak pointers, so dropping the registry after
+/// shutdown drops it. The exit receiver is cloned before this task is spawned.
+async fn watch_provider_exit(
+    mut exit_watch: tokio::sync::watch::Receiver<Option<i32>>,
+    registry: Weak<ProviderRegistry>,
+    running: Weak<Mutex<BTreeMap<String, RunningBundleProvider>>>,
+    scheme: String,
+    launch_id: u64,
+) {
+    #[cfg(test)]
+    WATCHER_PARKED.fetch_add(1, Ordering::SeqCst);
+    loop {
+        if exit_watch.borrow().is_some() {
+            break;
+        }
+        if exit_watch.changed().await.is_err() {
+            return;
+        }
+    }
+    let (Some(registry), Some(running)) = (registry.upgrade(), running.upgrade()) else {
+        return;
+    };
+    withdraw(&running, &registry, &scheme, launch_id).await;
+}
+
+#[derive(Debug)]
+pub struct ProviderBundleKindMismatch;
+impl std::fmt::Display for ProviderBundleKindMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider_bundle_kind_mismatch")
+    }
+}
+impl std::error::Error for ProviderBundleKindMismatch {}
+
+/// The exit watch taken while the confined provider is still the running child.
+#[derive(Debug)]
+pub struct ApprovedProviderStart {
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
+}
+
+impl ApprovedProviderStart {
+    pub fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.exit_watch.clone()
+    }
+}
+
+/// Start only the exact signed provider the Home owner approved.
+pub async fn start_approved_provider_bundle(
+    runtime: &Runtime,
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    cid: &str,
+) -> anyhow::Result<ApprovedProviderStart> {
+    use crate::bundle_admission::{self, BundleKind, BUNDLE_WALK_BUDGET};
+    use elastos_bundle_identity::{checked_bundle_within, LabCid};
+    use sha2::{Digest, Sha256};
+    static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
+    let cid: LabCid = cid.parse()?;
+    let slot = bundle_admission::bundle_slot(data_dir, &cid);
+    let walked = checked_bundle_within(&slot, BUNDLE_WALK_BUDGET)?;
+    anyhow::ensure!(walked.cid() == cid, "provider_bundle_cid_mismatch");
+    let accepted = runtime
+        .check_bundle_signature(
+            &bundle_admission::bundle_signature_path(data_dir, &cid),
+            &cid,
+        )
+        .await?;
+    let admitted = bundle_admission::admit_bundle_manifest(&walked)?;
+    if admitted.kind != BundleKind::Provider {
+        return Err(ProviderBundleKindMismatch.into());
+    }
+    let cid = cid.to_string();
+    let expected = install_request_from_surface(&cid, &accepted.signer_did, &admitted.surface)?;
+    let scheme = expected.scheme.clone();
+    let authority = admitted
+        .surface
+        .authority
+        .as_ref()
+        .context("provider authority missing")?;
+    let entry = walked
+        .entry(&admitted.manifest.entrypoint)
+        .context("provider entrypoint missing")?;
+    let checksum = format!("sha256:{}", hex::encode(Sha256::digest(entry)));
+    let checked = CheckedExecutable::pinned(&slot.join(&admitted.manifest.entrypoint), &checksum)
+        .map_err(anyhow::Error::msg)?
+        .with_home_data_dir(data_dir);
+    // Only this approved bundle is copied when its slot is already executable.
+    // Other providers keep the resolution they had before that copy.
+    #[cfg(unix)]
+    let checked = checked.require_private_copy();
+    let mut running = runtime.running_bundle_providers.lock().await;
+    anyhow::ensure!(
+        !running.contains_key(&scheme)
+            && !running.values().any(|entry| entry.cid == cid)
+            && !registry.has_provider(&scheme).await,
+        "provider_scheme_already_running"
+    );
+    // Re-read approval under the start lock, immediately before the confined entry.
+    verify_approval(data_dir, &expected)?;
+    // Reservation and interner capacity refuse before any process or root exists.
+    claim_scheme_before_spawn(&scheme)?;
+    let launch_id = LAUNCH_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| anyhow::anyhow!("provider launch ids exhausted"))?;
+    let owner = ClaimOwner::Capsule {
+        name: cid.clone(),
+        instance: launch_id.to_string(),
+    };
+    let storage_root = data_dir.join(format!("provider-{cid}"));
+    let config = ProviderConfig {
+        base_path: storage_root.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let confined = ProviderBridge::spawn_confined(
+        "bundle-provider",
+        authority,
+        &checked,
+        &storage_root,
+        config,
+    )
+    .await?;
+    let bridge = confined.bridge().clone();
+    let exit_watch = bridge.clone_exit_watch().await;
+    if let Err(error) = provider_claims::register_capsule(
+        registry,
+        &owner,
+        Arc::new(CapsuleProvider::with_elastos_namespace(
+            bridge.clone(),
+            &scheme,
+        )),
+    )
+    .await
+    {
+        let _ = bridge.shutdown().await;
+        return Err(error.into());
+    }
+    let registry_weak = Arc::downgrade(registry);
+    let running_weak = Arc::downgrade(&runtime.running_bundle_providers);
+    let watched_scheme = scheme.clone();
+    let retained_exit = exit_watch.clone();
+    let watcher = exit_watch.map(|exit_watch| {
+        tokio::spawn(watch_provider_exit(
+            exit_watch,
+            registry_weak,
+            running_weak,
+            watched_scheme,
+            launch_id,
+        ))
+    });
+    running.insert(
+        scheme,
+        RunningBundleProvider {
+            cid,
+            launch_id,
+            owner,
+            bridge,
+            watcher,
+            stop: BundleStop::new(),
+        },
+    );
+    Ok(ApprovedProviderStart {
+        exit_watch: retained_exit,
+    })
+}
+
+pub async fn stop_approved_provider_bundle(
+    runtime: &Runtime,
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> anyhow::Result<()> {
+    let claimed = {
+        let running = runtime.running_bundle_providers.lock().await;
+        running.iter().find_map(|(scheme, entry)| {
+            (entry.cid == cid).then(|| {
+                (
+                    Arc::clone(&entry.stop),
+                    scheme.clone(),
+                    entry.launch_id,
+                    Arc::clone(&entry.bridge),
+                )
+            })
+        })
+    };
+    let Some((stop, scheme, launch_id, bridge)) = claimed else {
+        return Ok(());
+    };
+    // The guard is the whole stop. Cancelling this call drops it, and the
+    // next caller takes the gate and finishes the provider.
+    let _guard = stop.gate.lock().await;
+    let current = {
+        let running = runtime.running_bundle_providers.lock().await;
+        running
+            .get(&scheme)
+            .is_some_and(|entry| entry.launch_id == launch_id)
+    };
+    if !current {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        stop.entered.fetch_add(1, Ordering::SeqCst);
+        while !stop.release.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    }
+    let exit_watch = bridge.clone_exit_watch().await;
+    let result = bridge.shutdown().await;
+    let _status = watch_exit_status(exit_watch).await;
+    let watcher = {
+        let mut running = runtime.running_bundle_providers.lock().await;
+        match running.get_mut(&scheme) {
+            Some(entry) if entry.launch_id == launch_id => entry.watcher.take(),
+            _ => None,
+        }
+    };
+    if let Some(watcher) = watcher {
+        let _ = watcher.await;
+    }
+    withdraw(
+        &runtime.running_bundle_providers,
+        registry,
+        &scheme,
+        launch_id,
+    )
+    .await;
+    result.map_err(Into::into)
+}
+
+/// Stop every approved bundle provider this Runtime started, then let the
+/// caller drop the registry. Each provider uses the same stop claim as
+/// `stop_approved_provider_bundle`, so a concurrent stop shuts the bridge
+/// down once. Watchers finish before this returns.
+pub async fn shutdown_approved_providers(runtime: &Runtime, registry: &ProviderRegistry) {
+    let cids = {
+        let running = runtime.running_bundle_providers.lock().await;
+        running
+            .values()
+            .map(|entry| entry.cid.clone())
+            .collect::<Vec<_>>()
+    };
+    for cid in cids {
+        let _ = stop_approved_provider_bundle(runtime, registry, &cid).await;
+    }
+}
+
+/// A provider `elastos run --bundle` is holding, under the host lock.
+pub struct ProviderSession {
+    registry: Arc<ProviderRegistry>,
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
+    _lock: crate::host_lock::FileLock,
+}
+
+/// What `elastos run --bundle` started. A program or content keeps the
+/// refusal codes of one budgeted walk. A provider runs under the host lock.
+pub enum StoredBundleStart {
+    Provider(ProviderSession),
+    Finished { name: String, signer_did: String },
+}
+
+impl ProviderSession {
+    pub fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.exit_watch.clone()
+    }
+
+    pub async fn shutdown(self, runtime: &Runtime) {
+        shutdown_approved_providers(runtime, &self.registry).await;
+    }
+}
+
+/// The latest exit status the bridge published, or nothing when the watch is gone.
+async fn watch_exit_status(
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
+) -> Option<i32> {
+    let mut exit_watch = exit_watch?;
+    loop {
+        if let Some(status) = *exit_watch.borrow() {
+            return Some(status);
+        }
+        if exit_watch.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+fn exit_status_text(status: i32) -> String {
+    #[cfg(unix)]
+    {
+        if libc::WIFEXITED(status) {
+            return format!("exit {}", libc::WEXITSTATUS(status));
+        }
+        if libc::WIFSIGNALED(status) {
+            return format!("signal {}", libc::WTERMSIG(status));
+        }
+    }
+    format!("status {status}")
+}
+
+/// `elastos run --bundle` observes the provider exit and returns a named error.
+/// A missing watch is that same exit: the caller drops the host lock with the session.
+pub async fn provider_run_ended(
+    exit_watch: Option<tokio::sync::watch::Receiver<Option<i32>>>,
+) -> anyhow::Result<()> {
+    match watch_exit_status(exit_watch).await {
+        Some(status) => anyhow::bail!("provider_exited: {}", exit_status_text(status)),
+        None => anyhow::bail!("provider_exited"),
+    }
+}
+
+/// Role from `capsule.json` only. This is not a bundle walk: a missing or
+/// unreadable manifest is not a provider, so the one budgeted walk decides.
+pub fn stored_bundle_is_provider(data_dir: &Path, cid: &str) -> bool {
+    use std::io::Read;
+    let Ok(cid) = cid.parse::<elastos_bundle_identity::LabCid>() else {
+        return false;
+    };
+    let path = crate::bundle_admission::bundle_slot(data_dir, &cid)
+        .join(elastos_bundle_identity::MANIFEST_FILE);
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value.get("role").and_then(|role| role.as_str()) == Some("provider")
+}
+
+/// Start a stored bundle. Non-providers take the existing one-walk path.
+/// Providers take the host lock first, then the approved confined start.
+pub async fn begin_stored_bundle(
+    data_dir: &Path,
+    cid: &str,
+    runtime: &Runtime,
+) -> anyhow::Result<StoredBundleStart> {
+    if !stored_bundle_is_provider(data_dir, cid) {
+        let (handle, accepted) = runtime
+            .run_by_bundle(data_dir, cid, Vec::new(), None)
+            .await?;
+        return Ok(StoredBundleStart::Finished {
+            name: handle.manifest.name,
+            signer_did: accepted.signer_did,
+        });
+    }
+    let registry = Arc::new(ProviderRegistry::new());
+    let lock = crate::host_lock::acquire_host_process_lock(data_dir, "run", "bundle")?;
+    let started = start_approved_provider_bundle(runtime, &registry, data_dir, cid).await?;
+    Ok(StoredBundleStart::Provider(ProviderSession {
+        registry,
+        exit_watch: started.exit_watch(),
+        _lock: lock,
+    }))
+}
+/// Start every approved provider while this process holds the Home host lock.
+/// A subordinate runtime cannot take that lock, so it starts none.
+#[rustfmt::skip]
+pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
+    if !crate::host_lock::process_holds_host_lock(data_dir) {
+        if approved_providers_present(data_dir) {
+            tracing::warn!(
+                "Approved provider start refused: this process does not hold the host lock"
+            );
+        }
+        return;
+    }
+    match with_store(data_dir, false, |store| Ok((store.grants.keys().cloned().collect::<Vec<_>>(), false))) {
+        Ok(cids) => for cid in cids { if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await { tracing::warn!(%cid, %error, "Approved provider start refused"); } },
+        Err(error) => tracing::warn!(%error, "Approved provider store refused"),
+    }
+}
+
+#[rustfmt::skip]
+pub fn approved_providers_present(data: &Path) -> bool {
+    with_store(data, false, |store| Ok((!store.grants.is_empty(), false))).unwrap_or_else(|error| { tracing::warn!(%error, "Approved provider store refused"); false })
+}
+
+#[cfg(all(test, unix))]
+mod lifecycle_tests {
+    use super::*;
+    use elastos_runtime::provider::{Provider, ProviderError};
+    struct Probe;
+    #[async_trait::async_trait]
+    impl Provider for Probe {
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["example"]
+        }
+        fn name(&self) -> &'static str {
+            "lifecycle-probe"
+        }
+        async fn handle(
+            &self,
+            _: elastos_runtime::provider::ResourceRequest,
+        ) -> Result<elastos_runtime::provider::ResourceResponse, ProviderError> {
+            unreachable!()
+        }
+    }
+    #[tokio::test]
+    async fn stale_cleanup_keeps_successor_claim_and_map_entry() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let owner = ClaimOwner::Capsule {
+            name: "fixture".into(),
+            instance: "2".into(),
+        };
+        provider_claims::register_capsule(&registry, &owner, Arc::new(Probe))
+            .await
+            .unwrap();
+        let running: RunningBundleProviders = Default::default();
+        running.lock().await.insert(
+            "example".into(),
+            RunningBundleProvider {
+                cid: "fixture".into(),
+                launch_id: 2,
+                owner,
+                bridge: Arc::new(ProviderBridge::from_io(
+                    tokio::io::empty(),
+                    tokio::io::sink(),
+                )),
+                watcher: None,
+                stop: BundleStop::new(),
+            },
+        );
+        withdraw(&running, &registry, "example", 1).await;
+        assert!(registry.has_provider("example").await);
+        assert_eq!(running.lock().await.len(), 1);
+        withdraw(&running, &registry, "example", 2).await;
+        assert!(!registry.has_provider("example").await);
+        assert!(running.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn registry_is_dropped_after_provider_shutdown() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let running: RunningBundleProviders = Default::default();
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let weak = Arc::downgrade(&registry);
+        let before = super::WATCHER_PARKED.load(std::sync::atomic::Ordering::SeqCst);
+        let task = tokio::spawn(super::watch_provider_exit(
+            receiver,
+            Arc::downgrade(&registry),
+            Arc::downgrade(&running),
+            "example".into(),
+            1,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while super::WATCHER_PARKED.load(std::sync::atomic::Ordering::SeqCst) == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the watcher parks before it holds the registry");
+        assert_eq!(Arc::strong_count(&registry), 1);
+        drop(registry);
+        drop(running);
+        assert!(weak.upgrade().is_none());
+        sender.send(Some(0)).unwrap();
+        task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stop_gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_owner_stop_lets_the_next_caller_finish() {
+        let (runtime, _home) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(ProviderRegistry::new());
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cid = "cancel-stop".to_string();
+        runtime.running_bundle_providers.lock().await.insert(
+            "example".into(),
+            RunningBundleProvider {
+                cid: cid.clone(),
+                launch_id: 7,
+                owner: ClaimOwner::Capsule {
+                    name: cid.clone(),
+                    instance: "7".into(),
+                },
+                bridge: Arc::new(ProviderBridge::from_io(
+                    tokio::io::empty(),
+                    tokio::io::sink(),
+                )),
+                watcher: None,
+                stop: BundleStop::park_until(Arc::clone(&entered), Arc::clone(&release)),
+            },
+        );
+        let owner_runtime = Arc::clone(&runtime);
+        let owner_registry = Arc::clone(&registry);
+        let owner_cid = cid.clone();
+        let owner = tokio::spawn(async move {
+            super::stop_approved_provider_bundle(&owner_runtime, &owner_registry, &owner_cid).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while entered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the owner did not reach the stop");
+        let waiter_runtime = Arc::clone(&runtime);
+        let waiter_registry = Arc::clone(&registry);
+        let waiter = tokio::spawn(async move {
+            super::shutdown_approved_providers(&waiter_runtime, &waiter_registry).await;
+        });
+        tokio::task::yield_now().await;
+        owner.abort();
+        assert!(
+            owner.await.unwrap_err().is_cancelled(),
+            "the owner stop was not cancelled"
+        );
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("a cancelled owner left the next stop waiting")
+            .unwrap();
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(runtime.running_bundle_providers.lock().await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod startup_wiring_tests {
+    #[test]
+    fn reserved_scheme_is_refused_before_it_is_interned() {
+        let error = super::claim_scheme_before_spawn("wallet").unwrap_err();
+        assert!(
+            error.to_string().contains("provider_scheme_reserved"),
+            "{error}"
+        );
+        assert!(!elastos_runtime::provider::provider_scheme_interned(
+            "wallet"
+        ));
+    }
+
+    #[test]
+    fn scheme_claim_is_before_spawn() {
+        let text = include_str!("provider_install.rs");
+        let start = text
+            .find("fn start_approved_provider_bundle")
+            .expect("start");
+        let body = &text[start..];
+        let end = body[1..]
+            .find("\nfn ")
+            .or_else(|| body[1..].find("\npub async fn "))
+            .map(|index| index + 1)
+            .unwrap_or(body.len());
+        let body = &body[..end];
+        let claim = body.find("claim_scheme_before_spawn(").expect("claim");
+        let spawn = body.find("spawn_confined(").expect("spawn");
+        assert!(claim < spawn);
+    }
+
+    #[test]
+    fn run_bundle_does_not_add_a_second_walk() {
+        let text = include_str!("run_cmd.rs");
+        let walk = ["checked_bundle", "_within("].concat();
+        assert!(!text.contains(&walk));
+    }
+
+    #[test]
+    fn home_start_keeps_the_provider_runtime_until_shutdown() {
+        let infra = include_str!("server_infra.rs");
+        let entry = include_str!("gateway_entry.rs");
+        let gateway = include_str!("gateway_cmd.rs");
+        let serve = include_str!("serve_cmd.rs");
+        assert!(infra.contains("approved_provider_runtime"));
+        assert!(entry.contains("approved_provider_runtime"));
+        fn after_guard(text: &str, function: &str) {
+            let marker = format!("fn {function}");
+            let start = text
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing {function}"));
+            let rest = &text[start..];
+            let next = ["\nfn ", "\nasync fn ", "\npub async fn "]
+                .into_iter()
+                .filter_map(|needle| {
+                    rest[marker.len()..]
+                        .find(needle)
+                        .map(|index| marker.len() + index)
+                })
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..next];
+            let guard = body
+                .find("_host_guard")
+                .unwrap_or_else(|| panic!("{function} host guard"));
+            let shutdown = body
+                .find("shutdown_approved_providers")
+                .unwrap_or_else(|| panic!("{function} shutdown"));
+            assert!(
+                guard < shutdown,
+                "{function} shuts providers down after the host guard is taken"
+            );
+        }
+        after_guard(gateway, "run_gateway_direct_with_ready");
+        after_guard(gateway, "run_gateway_public");
+        after_guard(serve, "run_serve");
+    }
+
+    fn host_lock_covers(body: &str, label: &str) {
+        let lock_at = body
+            .find("acquire_host_process_lock(")
+            .unwrap_or_else(|| panic!("{label} starts approved providers without the host lock"));
+        let serve_at = body
+            .find("serve_web_capsule(")
+            .unwrap_or_else(|| panic!("{label} does not serve the capsule"));
+        assert!(
+            lock_at < serve_at,
+            "{label} takes the host lock after approved providers can start"
+        );
+        let mut depth = 0i32;
+        for ch in body[lock_at..serve_at].chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    assert!(
+                        depth >= 0,
+                        "{label} drops the host lock before approved providers stop"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn run_and_share_hold_the_host_lock_for_approved_providers() {
+        let run = source_fn(include_str!("run_cmd.rs"), "pub async fn run_capsule");
+        let share = source_fn(include_str!("share_cmd.rs"), "async fn open_capsule_dir");
+        host_lock_covers(run, "elastos run");
+        host_lock_covers(share, "elastos share open");
+    }
+
+    #[test]
+    fn shutdown_uses_the_same_stop_claim() {
+        let body = source_fn(
+            include_str!("provider_install.rs"),
+            "pub async fn shutdown_approved_providers",
+        );
+        assert!(
+            body.contains("stop_approved_provider_bundle("),
+            "shutdown shuts the bridge down without the stop claim"
+        );
+        assert!(
+            !body.contains(".bridge.shutdown"),
+            "shutdown calls ProviderBridge::shutdown beside the stop claim"
+        );
+        assert!(
+            !body.contains("mem::take"),
+            "shutdown removes providers before the stop claim"
+        );
+    }
+
+    #[test]
+    fn run_bundle_observes_provider_exit() {
+        let text = include_str!("run_cmd.rs");
+        let start = text.find("pub async fn run_bundle").expect("run_bundle");
+        let body = &text[start..];
+        let call = body
+            .find("provider_run_ended")
+            .expect("run_bundle observes the provider exit");
+        assert!(
+            !body.contains("std::future::pending"),
+            "run --bundle waits forever when the provider exit watch is gone"
+        );
+        let shutdown = body[call..]
+            .find("session.shutdown")
+            .expect("shutdown follows the observed exit");
+        assert!(shutdown > 0);
+    }
+
+    #[test]
+    fn approved_bundle_requires_the_private_copy() {
+        let body = source_fn(
+            include_str!("provider_install.rs"),
+            "pub async fn start_approved_provider_bundle",
+        );
+        let home = body.find("with_home_data_dir(").expect("home");
+        let copy = body
+            .find("require_private_copy()")
+            .expect("an approved bundle requires the private copy");
+        let spawn = body.find("spawn_confined(").expect("spawn");
+        assert!(home < copy && copy < spawn);
+        let native = source_fn(
+            include_str!("binaries.rs"),
+            "pub fn checked_native_provider_with_data_dir",
+        );
+        assert!(
+            !native.contains("require_private_copy"),
+            "a native provider took the bundle private copy"
+        );
+    }
+
+    #[test]
+    fn empty_scheme_is_not_a_full_interner() {
+        let error = super::claim_scheme_before_spawn("").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("empty scheme claim"), "{text}");
+        assert!(!text.contains("provider_scheme_interner_full"), "{text}");
+    }
+
+    #[test]
+    fn run_bundle_reaps_before_a_ctrl_c_error_returns() {
+        let body = source_fn(include_str!("run_cmd.rs"), "pub async fn run_bundle");
+        let ctrl = body.find("tokio::signal::ctrl_c()").expect("ctrl_c");
+        let arm = &body[ctrl..];
+        let shutdown = arm.find("session.shutdown").expect("shutdown");
+        assert!(
+            !arm[..shutdown].contains("signal?"),
+            "ctrl_c error drops the host lock before the provider is reaped"
+        );
+        assert!(
+            arm[shutdown..].contains("received?"),
+            "the ctrl_c error still returns after the provider is shut down"
+        );
+    }
+
+    fn source_fn<'a>(text: &'a str, signature: &str) -> &'a str {
+        let start = text
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
+        let rest = &text[start..];
+        let next = ["\nfn ", "\nasync fn ", "\npub async fn ", "\npub fn "]
+            .into_iter()
+            .filter_map(|needle| {
+                rest[signature.len()..]
+                    .find(needle)
+                    .map(|index| signature.len() + index)
+            })
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..next]
+    }
+
+    #[test]
+    fn microvm_and_web_capsule_shut_approved_providers_down_on_exit() {
+        let serve = source_fn(include_str!("serve_cmd.rs"), "pub async fn run_serve");
+        let micro_at = serve.find("CapsuleType::MicroVM").expect("microvm branch");
+        let micro_end = serve[micro_at..]
+            .find("CapsuleType::Wasm")
+            .expect("wasm branch");
+        let micro = &serve[micro_at..micro_at + micro_end];
+        let setup = micro
+            .find("setup_server_infrastructure")
+            .expect("microvm starts providers");
+        let shutdown = micro
+            .rfind("shutdown_approved_providers")
+            .expect("microvm shuts providers down");
+        assert!(setup < shutdown);
+        assert!(
+            !micro[setup..shutdown].contains("return "),
+            "microvm serve returns before it shuts approved providers down"
+        );
+        let web = source_fn(include_str!("main.rs"), "async fn serve_web_capsule");
+        let setup = web
+            .find("setup_server_infrastructure")
+            .expect("web capsule starts providers");
+        let shutdown = web
+            .rfind("shutdown_approved_providers")
+            .expect("web capsule shuts providers down");
+        assert!(setup < shutdown);
+        assert!(
+            !web[setup..shutdown].contains("return "),
+            "web capsule serve returns before it shuts approved providers down"
+        );
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod unsupported_tests {
+    #[test]
+    fn provider_install_store_refuses_before_effect() {
+        let error = super::with_store::<()>(std::path::Path::new("unused"), false, |_| {
+            panic!("unsupported store invoked effect")
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
 }
