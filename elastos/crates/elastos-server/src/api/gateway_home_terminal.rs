@@ -1144,7 +1144,7 @@ fn home_terminal_command() -> anyhow::Result<HomeTerminalCommand> {
 
 // The CTO admits OS-owned shells independently of packaged release signatures.
 #[cfg(unix)]
-fn checked_home_terminal_shell(program: &FsPath) -> anyhow::Result<(PathBuf, File)> {
+fn checked_home_terminal_shell(program: &FsPath) -> anyhow::Result<(PathBuf, File, libc::stat)> {
     let shells = std::fs::read_to_string("/etc/shells")?;
     checked_home_terminal_shell_from_list(program, &shells)
 }
@@ -1165,8 +1165,67 @@ fn shell_metadata_allowed(
     shell_owner_protected(uid, mode, false) && if directory { is_dir } else { is_file }
 }
 
-// Resolve each link through the same protected-parent walk, including intermediate
-// targets. A root-owned alias cannot grant trust to a path through /tmp.
+#[cfg(target_os = "linux")]
+fn shell_mode_u32(mode: libc::mode_t) -> u32 {
+    mode
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn shell_mode_u32(mode: libc::mode_t) -> u32 {
+    u32::from(mode)
+}
+
+#[cfg(unix)]
+fn opened_shell_stat_allowed(stat: &libc::stat) -> bool {
+    let file_type = stat.st_mode & libc::S_IFMT;
+    shell_metadata_allowed(
+        stat.st_uid,
+        shell_mode_u32(stat.st_mode),
+        file_type == libc::S_IFREG,
+        file_type == libc::S_IFDIR,
+        false,
+    )
+}
+
+#[cfg(unix)]
+fn home_terminal_shell_stat(file: &File) -> io::Result<libc::stat> {
+    let mut checked: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut checked) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(checked)
+}
+
+// A symlink target is joined to the link's parent. `..` and `.` in that path are
+// removed before the walk, and every component that remains is checked below.
+// A root-owned alias cannot grant trust to a path through /tmp.
+#[cfg(unix)]
+fn normalized_shell_path(path: &FsPath) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                anyhow::ensure!(
+                    normalized.pop(),
+                    "terminal shell path must use normal components"
+                );
+            }
+            Component::Normal(name) => normalized.push(name),
+            Component::Prefix(_) => {
+                anyhow::bail!("terminal shell path must use normal components");
+            }
+        }
+    }
+    anyhow::ensure!(
+        normalized.is_absolute(),
+        "terminal shell path must use normal components"
+    );
+    Ok(normalized)
+}
+
 #[cfg(unix)]
 fn resolve_home_terminal_shell(
     path: &FsPath,
@@ -1178,6 +1237,7 @@ fn resolve_home_terminal_shell(
         depth < 64,
         "terminal shell symlink resolution limit exceeded"
     );
+    let path = normalized_shell_path(path)?;
     let resolved = match path.parent() {
         Some(parent) => resolve_home_terminal_shell(parent, true, depth + 1)?.join(
             path.file_name()
@@ -1207,8 +1267,8 @@ fn resolve_home_terminal_shell(
 fn checked_home_terminal_shell_from_list(
     program: &FsPath,
     shells: &str,
-) -> anyhow::Result<(PathBuf, File)> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+) -> anyhow::Result<(PathBuf, File, libc::stat)> {
+    use std::os::unix::fs::OpenOptionsExt;
     anyhow::ensure!(
         program.is_absolute(),
         "terminal shell path must be absolute"
@@ -1225,24 +1285,18 @@ fn checked_home_terminal_shell_from_list(
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&real)?;
-    let metadata = file.metadata()?;
+    let checked = home_terminal_shell_stat(&file)?;
     anyhow::ensure!(
-        shell_metadata_allowed(
-            metadata.uid(),
-            metadata.mode(),
-            metadata.is_file(),
-            metadata.is_dir(),
-            false
-        ),
+        opened_shell_stat_allowed(&checked),
         "opened terminal shell must be root-owned and protected regular file"
     );
-    Ok((real, file))
+    Ok((real, file, checked))
 }
 
 #[cfg(unix)]
 fn attach_home_terminal_shell(program: &FsPath, command: &mut Command) -> anyhow::Result<()> {
-    let (real, file) = checked_home_terminal_shell(program)?;
-    attach_home_terminal_shell_identity(&real, file, command)
+    let (real, file, checked) = checked_home_terminal_shell(program)?;
+    attach_home_terminal_shell_identity(&real, file, checked, command)
 }
 
 #[cfg(unix)]
@@ -1253,21 +1307,22 @@ fn shell_stat_matches(observed: &libc::stat, checked: &libc::stat) -> bool {
         && observed.st_uid == checked.st_uid
         && observed.st_mode == checked.st_mode
         && observed.st_mtime == checked.st_mtime
+        && observed.st_mtime_nsec == checked.st_mtime_nsec
         && observed.st_ctime == checked.st_ctime
+        && observed.st_ctime_nsec == checked.st_ctime_nsec
 }
 
 #[cfg(unix)]
 fn attach_home_terminal_shell_identity(
     real: &FsPath,
     file: File,
+    checked: libc::stat,
     command: &mut Command,
 ) -> anyhow::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let mut checked: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(file.as_raw_fd(), &mut checked) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    // `checked` is the admission fstat. pre_exec compares the held descriptor
+    // with it and does not take a second sample in this process.
     let real = CString::new(real.as_os_str().as_bytes())?;
     let cmd = command.as_std();
     let argv: Vec<CString> = std::iter::once(cmd.get_program())
@@ -3243,6 +3298,32 @@ mod tests {
         assert!(checked_home_terminal_shell(FsPath::new("/usr/bin/true")).is_err());
     }
 
+    #[test]
+    fn terminal_shell_relative_dotdot_symlink_resolves_against_its_parent() {
+        use std::path::Component;
+        let direct = resolve_home_terminal_shell(FsPath::new("/bin/sh"), false, 0).unwrap();
+        let through_parent =
+            resolve_home_terminal_shell(FsPath::new("/bin/../bin/sh"), false, 0).unwrap();
+        assert_eq!(through_parent, direct);
+        let writable_parent = resolve_home_terminal_shell(FsPath::new("/bin/../tmp"), true, 0)
+            .expect_err("every component that remains is ownership-checked");
+        let message = writable_parent.to_string();
+        assert!(message.contains("root-owned and protected"), "{message}");
+        assert!(!message.contains("normal components"), "{message}");
+        assert!(resolve_home_terminal_shell(FsPath::new("/../bin/sh"), false, 0).is_err());
+        assert!(resolve_home_terminal_shell(FsPath::new("/bin/.."), false, 0).is_err());
+        let link = FsPath::new("/usr/bin/newaliases");
+        if std::fs::read_link(link).ok().as_deref() == Some(FsPath::new("../sbin/sendmail")) {
+            let resolved = resolve_home_terminal_shell(link, false, 0).unwrap();
+            let expected =
+                resolve_home_terminal_shell(FsPath::new("/usr/sbin/sendmail"), false, 0).unwrap();
+            assert_eq!(resolved, expected);
+            assert!(resolved
+                .components()
+                .all(|component| !matches!(component, Component::ParentDir)));
+        }
+    }
+
     #[tokio::test]
     async fn terminal_os_shell_changed_held_size_refuses_before_marker() {
         use std::io::Write;
@@ -3257,9 +3338,10 @@ mod tests {
             std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o755)).unwrap();
             let held = File::open(&selected).unwrap();
             let before = held.metadata().unwrap();
+            let checked = home_terminal_shell_stat(&held).unwrap();
             let mut command = Command::new(&selected);
             command.args(["-c", &format!("touch '{}'", marker.display())]);
-            attach_home_terminal_shell_identity(&selected, held, &mut command).unwrap();
+            attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
             let mut appended = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&selected)
@@ -3302,10 +3384,11 @@ mod tests {
         let selected = fixture.path().join("shell");
         let marker = fixture.path().join("executed");
         std::fs::copy("/bin/sh", &selected).unwrap();
-        let checked = File::open(&selected).unwrap();
+        let held = File::open(&selected).unwrap();
+        let checked = home_terminal_shell_stat(&held).unwrap();
         let mut command = Command::new(&selected);
         command.args(["-c", "exit 0"]);
-        attach_home_terminal_shell_identity(&selected, checked, &mut command).unwrap();
+        attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
         let replacement = fixture.path().join("replacement");
         std::fs::write(
             &replacement,
@@ -3329,6 +3412,74 @@ mod tests {
             Some(libc::ESTALE)
         );
         assert!(!marker.exists(), "replacement shell never ran");
+    }
+
+    async fn assert_changed_checked_shell_stat_refuses_start(mutate: impl FnOnce(&mut libc::stat)) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("shell");
+        let marker = fixture.path().join("executed");
+        std::fs::copy("/bin/sh", &selected).unwrap();
+        std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = File::open(&selected).unwrap();
+        let mut checked = home_terminal_shell_stat(&held).unwrap();
+        mutate(&mut checked);
+        let mut command = Command::new(&selected);
+        command.args(["-c", &format!("touch '{}'", marker.display())]);
+        attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
+        assert_eq!(
+            command.status().await.unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(!marker.exists(), "changed shell identity never runs");
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_uid_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_uid = stat.st_uid.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_mode_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_mode ^= libc::S_IXUSR;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_mtime_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_mtime = stat.st_mtime.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_ctime_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_ctime = stat.st_ctime.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_mtime_nsec_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_mtime_nsec = stat.st_mtime_nsec.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_ctime_nsec_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_ctime_nsec = stat.st_ctime_nsec.wrapping_add(1);
+        })
+        .await;
     }
 
     fn test_home_terminal_context(
