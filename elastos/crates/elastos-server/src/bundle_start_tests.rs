@@ -6007,7 +6007,8 @@ async fn wait_capsule_running(runtime: &Runtime, id: &str) {
 }
 
 /// A small Bus v2 resident derived from `v2-present-loop.wat` that presents one
-/// text frame (`"v2-resident!"`) and then waits on its events stream until stop.
+/// plain paragraph (`Block::text("v2-resident!")`) and then waits on its events
+/// stream until stop.
 fn v2_present_text_component() -> Vec<u8> {
     let source = include_str!("../../../tests/fixtures/components/v2-present-loop.wat")
         .replace("\r\n", "\n");
@@ -6016,9 +6017,15 @@ fn v2_present_text_component() -> Vec<u8> {
         "(with \"host\" (instance $host))",
         "(with \"elastos:bus/ui@2.0.0\" (instance $host))",
     );
+    // `present` reads one block at 192. A paragraph (case 1) points at one
+    // plain span (case 0) at 160, and that span's text is "v2-resident!" at
+    // 128. Same canonical layout as `v2-present.wat`.
     let source = source.replace(
-        "(data (i32.const 192) \"{\\\"frame\\\":[{\\\"image\\\":{\\\"grant\\\":\\\"g\\\"}}]}\")",
-        "(data (i32.const 192) \"{\\\"frame\\\":[{\\\"text\\\":\\\"v2-resident!\\\"}]}\")",
+        "(data (i32.const 128) \"g\")\n    \
+         (data (i32.const 192) \"\\06\\00\\00\\00\\80\\00\\00\\00\\01\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\")",
+        "(data (i32.const 128) \"v2-resident!\")\n    \
+         (data (i32.const 160) \"\\00\\00\\00\\00\\80\\00\\00\\00\\0c\\00\\00\\00\")\n    \
+         (data (i32.const 192) \"\\01\\00\\00\\00\\a0\\00\\00\\00\\01\\00\\00\\00\")",
     );
     let source = source.replace(
         "(global $left (mut i32) (i32.const 10))",
@@ -6735,8 +6742,8 @@ async fn asks_empty_v2_resident_presents_frame_while_resource_hostcall_is_denied
     .expect("asks: [] v2 resident must present a frame");
     assert_eq!(
         frame.nodes,
-        vec![elastos_compute::providers::bus2_ui::FrameNode::Text(
-            "v2-resident!".to_string()
+        vec![elastos_compute::providers::bus2_ui::Block::text(
+            "v2-resident!"
         )]
     );
     assert!(guests.read_v2_frame(None, presenter_id).await.is_none());
