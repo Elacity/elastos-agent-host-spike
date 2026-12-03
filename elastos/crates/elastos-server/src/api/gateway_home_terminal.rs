@@ -3482,6 +3482,354 @@ mod tests {
         .await;
     }
 
+    #[derive(Clone, Copy)]
+    enum IsolatedShellStat {
+        Size,
+        Dev,
+        Ino,
+    }
+
+    fn shell_stat_same_owner_mode_and_times(left: &libc::stat, right: &libc::stat) -> bool {
+        left.st_uid == right.st_uid
+            && left.st_mode == right.st_mode
+            && left.st_mtime == right.st_mtime
+            && left.st_mtime_nsec == right.st_mtime_nsec
+            && left.st_ctime == right.st_ctime
+            && left.st_ctime_nsec == right.st_ctime_nsec
+    }
+
+    fn assert_observed_shell_stat_unchanged(before: &libc::stat, observed: &libc::stat) {
+        assert_eq!(observed.st_dev, before.st_dev);
+        assert_eq!(observed.st_ino, before.st_ino);
+        assert_eq!(observed.st_size, before.st_size);
+        assert!(shell_stat_same_owner_mode_and_times(observed, before));
+    }
+
+    fn assert_only_checked_shell_stat_field_differs(
+        observed: &libc::stat,
+        checked: &libc::stat,
+        change: IsolatedShellStat,
+    ) {
+        assert!(shell_stat_same_owner_mode_and_times(observed, checked));
+        match change {
+            IsolatedShellStat::Size => {
+                assert_ne!(observed.st_size, checked.st_size);
+                assert_eq!(observed.st_dev, checked.st_dev);
+                assert_eq!(observed.st_ino, checked.st_ino);
+            }
+            IsolatedShellStat::Dev => {
+                assert_eq!(observed.st_size, checked.st_size);
+                assert_ne!(observed.st_dev, checked.st_dev);
+                assert_eq!(observed.st_ino, checked.st_ino);
+            }
+            IsolatedShellStat::Ino => {
+                assert_eq!(observed.st_size, checked.st_size);
+                assert_eq!(observed.st_dev, checked.st_dev);
+                assert_ne!(observed.st_ino, checked.st_ino);
+            }
+        }
+    }
+
+    fn isolate_checked_shell_stat(stat: &mut libc::stat, change: IsolatedShellStat) {
+        match change {
+            IsolatedShellStat::Size => {
+                stat.st_size = stat.st_size.wrapping_add(1);
+            }
+            IsolatedShellStat::Dev => {
+                stat.st_dev = stat.st_dev.wrapping_add(1);
+            }
+            IsolatedShellStat::Ino => {
+                stat.st_ino = stat.st_ino.wrapping_add(1);
+            }
+        }
+    }
+
+    async fn assert_isolated_shell_stat_refuses_start(change: IsolatedShellStat) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("shell");
+        let marker = fixture.path().join("executed");
+        std::fs::copy("/bin/sh", &selected).unwrap();
+        std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = File::open(&selected).unwrap();
+        let live = home_terminal_shell_stat(&held).unwrap();
+        let mut checked = live;
+        isolate_checked_shell_stat(&mut checked, change);
+        let observed = home_terminal_shell_stat(&held).unwrap();
+        assert_observed_shell_stat_unchanged(&live, &observed);
+        assert_only_checked_shell_stat_field_differs(&observed, &checked, change);
+        let mut command = Command::new(&selected);
+        command.args(["-c", &format!("touch '{}'", marker.display())]);
+        attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
+        assert_eq!(
+            command.status().await.unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(!marker.exists(), "changed shell identity never runs");
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_size_refuses_before_marker() {
+        assert_isolated_shell_stat_refuses_start(IsolatedShellStat::Size).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_dev_refuses_before_marker() {
+        assert_isolated_shell_stat_refuses_start(IsolatedShellStat::Dev).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_ino_refuses_before_marker() {
+        assert_isolated_shell_stat_refuses_start(IsolatedShellStat::Ino).await;
+    }
+
+    const ESTALE_ROUTE_TEST: &str = concat!(
+        "api::gateway::gateway_home_terminal::tests::",
+        "terminal_os_shell_estale_is_forbidden_through_the_route"
+    );
+
+    const SHELL_STAT_INTERPOSER_C: &str = r#"
+#if !defined(__APPLE__)
+#define _GNU_SOURCE
+#endif
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if !defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
+static pid_t p28_loaded_pid;
+
+static int p28_selected(unsigned long long dev, unsigned long long ino) {
+    const char *dev_text;
+    const char *ino_text;
+    const char *field;
+    char *end;
+    if (getpid() == p28_loaded_pid) {
+        return 0;
+    }
+    dev_text = getenv("P28_R5_STAT_DEV");
+    ino_text = getenv("P28_R5_STAT_INO");
+    field = getenv("P28_R5_STAT_FIELD");
+    if (dev_text == NULL || ino_text == NULL || field == NULL) {
+        return 0;
+    }
+    if (strcmp(field, "size") != 0) {
+        return 0;
+    }
+    end = NULL;
+    if (strtoull(dev_text, &end, 10) != dev || end == dev_text || *end != '\0') {
+        return 0;
+    }
+    end = NULL;
+    if (strtoull(ino_text, &end, 10) != ino || end == ino_text || *end != '\0') {
+        return 0;
+    }
+    return 1;
+}
+
+static void p28_apply(struct stat *st) {
+    unsigned long long dev;
+    unsigned long long ino;
+    if (st == NULL) {
+        return;
+    }
+    dev = (unsigned long long)st->st_dev;
+    ino = (unsigned long long)st->st_ino;
+    if (p28_selected(dev, ino)) {
+        st->st_size += 1;
+    }
+}
+
+#if defined(__APPLE__)
+__attribute__((constructor)) static void p28_init(void) {
+    p28_loaded_pid = getpid();
+    setenv("P28_R5_INTERPOSE_LOADED", "1", 1);
+}
+
+static int p28_fstat(int fd, struct stat *st) {
+    int rc = fstat(fd, st);
+    if (rc == 0) {
+        p28_apply(st);
+    }
+    return rc;
+}
+
+__attribute__((used)) static struct {
+    const void *replacement;
+    const void *replacee;
+} p28_interpose_fstat __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(unsigned long)&p28_fstat,
+    (const void *)(unsigned long)&fstat,
+};
+#else
+static int (*p28_real_fstat)(int, struct stat *);
+
+__attribute__((constructor)) static void p28_init(void) {
+    p28_loaded_pid = getpid();
+    setenv("P28_R5_INTERPOSE_LOADED", "1", 1);
+    p28_real_fstat = (int (*)(int, struct stat *))dlsym(RTLD_NEXT, "fstat");
+}
+
+int fstat(int fd, struct stat *st) {
+    int rc = p28_real_fstat(fd, st);
+    if (rc == 0) {
+        p28_apply(st);
+    }
+    return rc;
+}
+
+#if defined(__GLIBC__)
+static int (*p28_real_fstat64)(int, struct stat64 *);
+
+__attribute__((constructor)) static void p28_init64(void) {
+    p28_real_fstat64 = (int (*)(int, struct stat64 *))dlsym(RTLD_NEXT, "fstat64");
+}
+
+int fstat64(int fd, struct stat64 *st) {
+    int rc = p28_real_fstat64(fd, st);
+    unsigned long long dev;
+    unsigned long long ino;
+    if (rc != 0 || st == NULL) {
+        return rc;
+    }
+    dev = (unsigned long long)st->st_dev;
+    ino = (unsigned long long)st->st_ino;
+    if (p28_selected(dev, ino)) {
+        st->st_size += 1;
+    }
+    return rc;
+}
+#endif
+#endif
+"#;
+
+    fn compile_shell_stat_interposer(dir: &std::path::Path) -> std::path::PathBuf {
+        let source = dir.join("statmut.c");
+        std::fs::write(&source, SHELL_STAT_INTERPOSER_C).unwrap();
+        let library = dir.join(if cfg!(target_os = "macos") {
+            "libstatmut.dylib"
+        } else {
+            "libstatmut.so"
+        });
+        let mut compiler = std::process::Command::new("cc");
+        if cfg!(target_os = "macos") {
+            compiler.arg("-dynamiclib");
+        } else {
+            compiler.args(["-shared", "-fPIC"]);
+        }
+        compiler.arg("-o").arg(&library).arg(&source);
+        if !cfg!(target_os = "macos") {
+            compiler.arg("-ldl");
+        }
+        let output = compiler.output().expect("cc compiles the fstat interposer");
+        assert!(
+            output.status.success(),
+            "cc failed\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        library
+    }
+
+    fn assert_estale_route_in_interposed_child() {
+        let fixture = tempfile::tempdir().unwrap();
+        let library = compile_shell_stat_interposer(fixture.path());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(ESTALE_ROUTE_TEST)
+            .arg("--color")
+            .arg("never")
+            .env("P28_R5_INTERPOSE", "1")
+            .env("DYLD_INSERT_LIBRARIES", &library)
+            .env("LD_PRELOAD", &library)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "route child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn assert_estale_route_response() {
+        use super::super::gateway_tests::home_system::{EnvRestore, HOME_GATEWAY_TEST_ENV_LOCK};
+        use tower::ServiceExt;
+        let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+        assert_eq!(
+            std::env::var("P28_R5_INTERPOSE_LOADED").ok().as_deref(),
+            Some("1"),
+            "fstat interposer did not load"
+        );
+        let fixture = tempfile::tempdir().unwrap();
+        let marker = fixture.path().join("executed");
+        std::fs::write(
+            fixture.path().join("config.toml"),
+            "developer_mode = true\n",
+        )
+        .unwrap();
+        let shell = home_terminal_shell_stat(&File::open("/bin/sh").unwrap()).unwrap();
+        let _dev = EnvRestore::set("P28_R5_STAT_DEV", shell.st_dev.to_string());
+        let _ino = EnvRestore::set("P28_R5_STAT_INO", shell.st_ino.to_string());
+        let _field = EnvRestore::set("P28_R5_STAT_FIELD", "size".to_string());
+        let _program = EnvRestore::set(HOME_TERMINAL_PROGRAM_ENV, "/bin/sh".to_string());
+        let _args = EnvRestore::set(
+            HOME_TERMINAL_ARGS_ENV,
+            serde_json::json!(["-c", format!("touch '{}'", marker.display())]).to_string(),
+        );
+        let token = super::super::gateway_home_token::issue_home_launch_token(
+            fixture.path(),
+            HOME_CLI_CAPSULE_ID,
+        )
+        .unwrap();
+        let state = super::super::GatewayState {
+            browser_internet: std::sync::Arc::new(super::super::BrowserInternetService::default()),
+            carrier_endpoint: None,
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            collaboration_discovery_service: None,
+            identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cache_dir: fixture.path().to_path_buf(),
+            data_dir: fixture.path().to_path_buf(),
+        };
+        let response = super::super::gateway_router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home-cli/terminal/sessions")
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", token)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body,
+            "Terminal start refused: checked terminal shell changed before execution"
+        );
+        assert!(!marker.exists(), "changed shell ran");
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_estale_is_forbidden_through_the_route() {
+        if std::env::var_os("P28_R5_INTERPOSE").is_none() {
+            assert_estale_route_in_interposed_child();
+            return;
+        }
+        assert_estale_route_response().await;
+    }
+
     fn test_home_terminal_context(
         principal_id: &str,
         session_id: &str,
