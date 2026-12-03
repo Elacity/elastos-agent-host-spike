@@ -378,7 +378,7 @@ function eventFixture() {
   const context = vm.createContext({
     AbortController, URLSearchParams, EventSource: EventSourceFixture,
     AbortSignal: {}, // Older Safari supplies AbortController without the static signal helpers.
-    document: { hidden: false },
+    document: { hidden: false, getElementById: () => null },
     window: {
       EventSource: EventSourceFixture,
       addEventListener: (type, handler) => listeners.set(type, handler),

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const moduleVersion = "home-sync202-1";
+const moduleVersion = "home-sync202-2";
 const requests = [];
 const windowListeners = new Map();
 const documentListeners = new Map();

@@ -399,7 +399,7 @@ pub async fn grant_request(
         request.resource.clone(),
         request.action,
         constraints,
-        None, // No expiry for now (session-scoped)
+        None, // A shell grant has no unix expiry. It stays until revoke.
     );
 
     // Mark request as granted
@@ -2669,6 +2669,16 @@ mod tests {
         assert_eq!(store.list_requests().await.len(), MAX_PENDING_REQUESTS);
     }
 
+    /// A revoked picture stays as a named empty place. No block shows one.
+    fn shows_no_picture(nodes: &[elastos_compute::providers::bus2_ui::Block]) -> bool {
+        nodes.iter().all(|node| {
+            !matches!(
+                node,
+                elastos_compute::providers::bus2_ui::Block::Image { empty: false, .. }
+            )
+        })
+    }
+
     /// Retirement through the Supervisor microVM bridge's guests view.
     async fn push_past_retirement_via_supervisor(
         state: &CapabilityState,
@@ -2701,10 +2711,10 @@ mod tests {
         guests.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![elastos_compute::providers::bus2_ui::FrameNode::Image {
-                grant: encoded.clone(),
-                resource: "localhost://Public/note.txt".into(),
-            }],
+            vec![elastos_compute::providers::bus2_ui::Block::image(
+                encoded.clone(),
+                "localhost://Public/note.txt",
+            )],
         );
         assert!(
             guests
@@ -2736,7 +2746,7 @@ mod tests {
             guests
                 .read_v2_frame(None, handle.id.as_str())
                 .await
-                .is_none_or(|frame| frame.nodes.is_empty()),
+                .is_none_or(|frame| shows_no_picture(&frame.nodes)),
             "DELETE ends the image"
         );
         ComputeProvider::stop(guests.as_ref(), &handle)
@@ -2792,10 +2802,10 @@ mod tests {
         guests.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![elastos_compute::providers::bus2_ui::FrameNode::Image {
-                grant: encoded.clone(),
-                resource: "localhost://Public/note.txt".into(),
-            }],
+            vec![elastos_compute::providers::bus2_ui::Block::image(
+                encoded.clone(),
+                "localhost://Public/note.txt",
+            )],
         );
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
@@ -2844,7 +2854,7 @@ mod tests {
             guests
                 .read_v2_frame(None, handle.id.as_str())
                 .await
-                .is_none_or(|frame| frame.nodes.is_empty()),
+                .is_none_or(|frame| shows_no_picture(&frame.nodes)),
             "DELETE ends the image"
         );
         ComputeProvider::stop(guests.as_ref(), &handle)
@@ -2921,10 +2931,10 @@ mod tests {
         guests.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![elastos_compute::providers::bus2_ui::FrameNode::Image {
-                grant: encoded.clone(),
-                resource: "localhost://Public/note.txt".into(),
-            }],
+            vec![elastos_compute::providers::bus2_ui::Block::image(
+                encoded.clone(),
+                "localhost://Public/note.txt",
+            )],
         );
         assert!(
             guests
@@ -2960,7 +2970,7 @@ mod tests {
             guests
                 .read_v2_frame(None, handle.id.as_str())
                 .await
-                .is_none(),
+                .is_none_or(|frame| shows_no_picture(&frame.nodes)),
             "the image stayed"
         );
         ComputeProvider::stop(guests.as_ref(), &handle)

@@ -27,6 +27,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-20261202a";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -39,7 +40,7 @@ import {
   manageWalletSignin,
   signOutHome,
   startHomeCliMintWatch,
-} from "./shell-auth.js?v=home-sync202-1";
+} from "./shell-auth.js?v=home-sync202-2";
 import {
   handleHomeWalletConnectorEffect,
   connectInventoryWallet,
@@ -282,12 +283,22 @@ function currentSigninConnector(context) {
   const active=launchedAppContexts.get(context.homeToken);return active?.source===context.source&&active.expiresAt>Date.now()&&!context.source.closed;
 }
 
+let shownV2App = "";
+
+function showV2App(id) {
+  shownV2App = typeof id === "string" ? id : "";
+  if (!homeV2Frame) return;
+  if (shownV2App) homeV2Frame.dataset.app = shownV2App;
+  else delete homeV2Frame.dataset.app;
+}
+
 function retireLaunchedAppContext(homeToken) {
   const context = launchedAppContexts.get(homeToken);
   if (!context) {
     return false;
   }
   cancelBrowserAuthorityRenewalsForToken(homeToken);
+  if (context.capsuleId && context.capsuleId === shownV2App) showV2App("");
   cancelFrameRenewal(context);
   cancelLibraryPicker(context);
   homeClipboardHost.retireFrame(context.clipboardState);
@@ -305,6 +316,7 @@ function clearLaunchedAppContexts() {
   }
   launchedAppContexts.clear();
   homeExternalLinkPrompt.clear();
+  showV2App("");
 }
 
 function cancelFrameRenewal(context) {
@@ -634,6 +646,7 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
     ...(renewHomeToken ? { headers: { "x-elastos-browser-renew-token": renewHomeToken } } : {}),
     body: JSON.stringify(body),
   });
+  const capsuleId = typeof launched?.capsule_id === "string" ? launched.capsule_id : "";
   if (launched?.attach_kind === "iframe") {
     rememberLaunchedAppContext(launched, readBackgroundImage, authorityCurrent);
     if (pickerOwner) {
@@ -646,6 +659,10 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
       launchedAppContexts.get(token).pickerOwner = pickerOwner;
     }
   }
+  // A component app draws in the v2 frame. An iframe launch, a renewal, and
+  // a launch with no capsule id leave the frame that is already showing.
+  // Closing that app clears it.
+  if (launched?.attach_kind === "component" && capsuleId) showV2App(capsuleId);
   return launched;
 }
 
@@ -1059,6 +1076,7 @@ function rememberLaunchedAppContext(launched, readBackgroundImage, authorityCurr
       inFlight: false,
       requestIds: new Set(),
     },
+    capsuleId: typeof launched.capsule_id === "string" ? launched.capsule_id : "",
   });
 }
 
@@ -3167,6 +3185,19 @@ function scheduleHomeEventPoll(delayMs) {
     pollHomeEvents,
     Math.max(250, Number(delayMs) || HOME_EVENTS_RETRY_MS),
   );
+}
+
+const homeV2Frame = document.getElementById("home-v2-frame");
+if (homeV2Frame) {
+  startHomeFrame(homeV2Frame, (signal) => {
+    const app = homeV2Frame.dataset.app || "";
+    if (!app) return Promise.resolve({ nodes: [] });
+    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
+  }, 2000, {
+    setInterval: (callback, delay) => window.setInterval(callback, delay),
+    setTimeout: (callback, delay) => window.setTimeout(callback, delay),
+    clearTimeout: (timer) => window.clearTimeout(timer),
+  });
 }
 
 function broadcastHomeRuntimeEvents(events) {

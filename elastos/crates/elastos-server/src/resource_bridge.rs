@@ -8371,6 +8371,39 @@ pub(crate) mod tests {
         assert_eq!(token.action(), decoded.action());
     }
 
+    #[test]
+    fn a_token_unix_expiry_is_on_the_grant_line() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let mut dated = CapabilityToken::new(
+            "test-capsule".to_string(),
+            verifying_key.to_bytes(),
+            ResourceId::new("localhost://Users/self/Pictures/a.png"),
+            Action::Read,
+            TokenConstraints::default(),
+            SecureTimestamp::at(1),
+            Some(SecureTimestamp::at(10)),
+        );
+        dated.sign(&signing_key);
+        let encoded = encode_bridge_capability_token(&dated);
+        assert_eq!(capability_token_response(&encoded)["expires_at_ms"], 10_000);
+        let mut open = CapabilityToken::new(
+            "test-capsule".to_string(),
+            verifying_key.to_bytes(),
+            ResourceId::new("localhost://Users/self/Pictures/a.png"),
+            Action::Read,
+            TokenConstraints::default(),
+            SecureTimestamp::at(1),
+            None,
+        );
+        open.sign(&signing_key);
+        assert!(
+            capability_token_response(&encode_bridge_capability_token(&open))
+                .get("expires_at_ms")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn handle_remote_request_rejects_non_loopback_api_url() {
         let err = handle_remote_request(

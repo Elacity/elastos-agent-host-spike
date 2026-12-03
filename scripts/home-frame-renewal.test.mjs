@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { registerHooks } from "node:module";
+import vm from "node:vm";
 import { createHomeClipboardClient } from "../capsules/home/browser/home-clipboard-client.js";
 import { createHomeClipboardHost, createHomeClipboardFrameState } from "../capsules/home/browser/home-clipboard-host.js";
 import { handleWalletAppUse, retireWalletAppUse } from "../capsules/home/browser/wallet-app-use-host.mjs";
@@ -10,7 +11,14 @@ import { createHomeNavigationClient } from "../capsules/home/browser/home-naviga
 const homeOrigin = "https://home.fixture";
 test.beforeEach(t => t.mock.timers.enable({ apis: ["Date"], now: 59_000 }));
 const hostURL = new URL("../capsules/home/browser/home-shell-host.js", import.meta.url);
-const hostImports = [...readFileSync(hostURL, "utf8").matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)];
+const hostSource = readFileSync(hostURL, "utf8");
+// One host function as source, for tests that run it alone in a VM context.
+function sourceFunction(name) {
+  const start = hostSource.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, name);
+  return hostSource.slice(hostSource.slice(start - 6, start) === "async " ? start - 6 : start, hostSource.indexOf("\n}", start) + 2);
+}
+const hostImports = [...hostSource.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']([^"']+)["']/g)];
 let fixtureNumber = 0;
 async function fixture(target = "chat-room", enabled = true, { readyState = "" } = {}) {
   const listeners = new Map(), timers = new Map(), commands = [], launchQueries = [];
@@ -54,7 +62,8 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "" }
     },
   };
   globalThis.window = home;
-  globalThis.document = { body: { dataset: { homeAuthority: "signed" } }, querySelector: () => null };
+  // Home has no optional component frame here; its module looks for one at load.
+  globalThis.document = { body: { dataset: { homeAuthority: "signed" } }, querySelector: () => null, getElementById: () => null };
   globalThis.__homeRenewalDependencies = dependencies;
   const url = `${hostURL.href}?renewal-fixture=${++fixtureNumber}`;
   // Import the complete host. Substitute its UI/network dependencies and expose
@@ -485,4 +494,60 @@ test("Pending Browser requests move ownership and retain their GUI reply identit
   assert.equal(record.oldHomeToken, "old-frame");
   f.context.retireLaunchedAppContext("fresh-frame");
   assert.equal(f.context.pendingBrowserAuthorityRenewals.size, 0);
+});
+
+test("Retiring an app cancels its renewals and leaves other frames' renewals live", async () => {
+  const f = await fixture();
+  const retired = { requestId: "retired-request", frameToken: "old-frame", timeout: f.home.setTimeout(() => {}, 60_000) };
+  const other = { requestId: "other-request", frameToken: "another-frame", timeout: f.home.setTimeout(() => {}, 60_000) };
+  f.context.pendingBrowserAuthorityRenewals.set(retired.requestId, retired);
+  f.context.pendingBrowserAuthorityRenewals.set(other.requestId, other);
+  assert.equal(f.context.retireLaunchedAppContext("old-frame"), true);
+  assert.equal(f.context.pendingBrowserAuthorityRenewals.has("retired-request"), false);
+  assert.equal(f.context.pendingBrowserAuthorityRenewals.get("other-request"), other);
+  assert.equal(f.timers.has(retired.timeout), false);
+  assert.equal(f.timers.has(other.timeout), true);
+});
+
+test("A launch returns its result to the caller", async () => {
+  const launches = [];
+  const context = vm.createContext({
+    URL, URLSearchParams, console,
+    window: { location: { origin: homeOrigin } },
+    fetchJson: async (url, init) => {
+      launches.push({ url, body: JSON.parse(init.body) });
+      return { target: "browser", attach_kind: "iframe", capsule_id: "", expires_at: 120,
+        route: "/apps/browser/#home_token=launched-token" };
+    },
+    launchedAppContexts: new Map(),
+    rememberLaunchedAppContext(launched) { launches.push({ remembered: launched }); },
+    currentLibraryPicker: () => null,
+    homeLaunchTokenFromRoute: (route) => /home_token=([^&]*)/.exec(route)?.[1] || "",
+    HOME_GUI_SHELL_ID: "home-gui",
+    SYSTEM_APP_ID: "system-app",
+    createHomeBackgroundImageReader: () => null,
+    // The sync's launch binds the remembered context to the current Home authority.
+    createHomeAuthorityCheck: () => () => true,
+    showV2App: () => {},
+  });
+  vm.runInContext(sourceFunction("launchHomeTarget"), context);
+  const launched = await context.launchHomeTarget("browser", {});
+  assert.deepEqual(launched, {
+    target: "browser", attach_kind: "iframe", capsule_id: "", expires_at: 120,
+    route: "/apps/browser/#home_token=launched-token",
+  });
+  assert.equal(launches[0].url, "/api/apps/home/launch");
+  assert.deepEqual(launches[0].body, {
+    target: "browser",
+    query: { home_origin: homeOrigin },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(launches[1].remembered)), JSON.parse(JSON.stringify(launched)));
+});
+
+test("Home can clear its component selection when the optional frame is absent", () => {
+  const context = vm.createContext({ homeV2Frame: null });
+  vm.runInContext('let shownV2App = "docs";', context);
+  vm.runInContext(sourceFunction("showV2App"), context);
+  context.showV2App("");
+  assert.equal(vm.runInContext("shownV2App", context), "");
 });
