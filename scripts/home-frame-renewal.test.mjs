@@ -321,3 +321,57 @@ test("Pending Browser requests move ownership and retain their GUI reply identit
   f.context.retireLaunchedAppContext("fresh-frame");
   assert.equal(f.context.pendingBrowserAuthorityRenewals.size, 0);
 });
+
+test("Retiring an app cancels its renewals and leaves other frames' renewals live", () => {
+  const f = fixture();
+  const retired = { requestId: "retired-request", frameToken: "old-frame", timeout: f.home.setTimeout(() => {}, 60_000) };
+  const other = { requestId: "other-request", frameToken: "another-frame", timeout: f.home.setTimeout(() => {}, 60_000) };
+  f.context.pendingBrowserAuthorityRenewals.set(retired.requestId, retired);
+  f.context.pendingBrowserAuthorityRenewals.set(other.requestId, other);
+  assert.equal(f.context.retireLaunchedAppContext("old-frame"), true);
+  assert.equal(f.context.pendingBrowserAuthorityRenewals.has("retired-request"), false);
+  assert.equal(f.context.pendingBrowserAuthorityRenewals.get("other-request"), other);
+  assert.equal(f.timers.has(retired.timeout), false);
+  assert.equal(f.timers.has(other.timeout), true);
+});
+
+test("A launch returns its result to the caller", async () => {
+  const launches = [];
+  const context = vm.createContext({
+    URL, URLSearchParams, console,
+    window: { location: { origin: homeOrigin } },
+    fetchJson: async (url, init) => {
+      launches.push({ url, body: JSON.parse(init.body) });
+      return { target: "browser", attach_kind: "iframe", capsule_id: "", expires_at: 120,
+        route: "/apps/browser/#home_token=launched-token" };
+    },
+    launchedAppContexts: new Map(),
+    rememberLaunchedAppContext(launched) { launches.push({ remembered: launched }); },
+    currentLibraryPicker: () => null,
+    homeLaunchTokenFromRoute: (route) => /home_token=([^&]*)/.exec(route)?.[1] || "",
+    HOME_GUI_SHELL_ID: "home-gui",
+    SYSTEM_APP_ID: "system-app",
+    createHomeBackgroundImageReader: () => null,
+    showV2App: () => {},
+  });
+  vm.runInContext(sourceFunction("launchHomeTarget"), context);
+  const launched = await context.launchHomeTarget("browser", {});
+  assert.deepEqual(launched, {
+    target: "browser", attach_kind: "iframe", capsule_id: "", expires_at: 120,
+    route: "/apps/browser/#home_token=launched-token",
+  });
+  assert.equal(launches[0].url, "/api/apps/home/launch");
+  assert.deepEqual(launches[0].body, {
+    target: "browser",
+    query: { home_origin: homeOrigin },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(launches[1].remembered)), JSON.parse(JSON.stringify(launched)));
+});
+
+test("Home can clear its component selection when the optional frame is absent", () => {
+  const context = vm.createContext({ homeV2Frame: null });
+  vm.runInContext('let shownV2App = "docs";', context);
+  vm.runInContext(sourceFunction("showV2App"), context);
+  context.showV2App("");
+  assert.equal(vm.runInContext("shownV2App", context), "");
+});
