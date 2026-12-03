@@ -1746,6 +1746,21 @@ fn installed_node_requires_signed_executable_bytes_and_owned_alias() {
     .unwrap();
     fixture.bind_components();
     crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let foreign_node = foreign.path().join("node");
+    fs::copy(&binary, &foreign_node).unwrap();
+    assert_eq!(fs::read(&foreign_node).unwrap(), fs::read(&binary).unwrap());
+    fs::remove_file(&alias).unwrap();
+    symlink(&foreign_node, &alias).unwrap();
+    let error =
+        crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();
+    assert!(
+        error.to_string().contains("signed install path"),
+        "{error:#}"
+    );
+    fs::remove_file(&alias).unwrap();
+    symlink(&binary, &alias).unwrap();
+    crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap();
     fs::write(&binary, b"replaced node executable").unwrap();
     let error =
         crate::setup::verify_installed_component_start(&fixture.data, "node", &alias).unwrap_err();

@@ -835,10 +835,11 @@ mod tests {
         ] {
             fs::write(&program, format!("#!/bin/sh\n[ \"$1\" = --host-capabilities ] || exit 2\nprintf '%s\\n' '{output}'\n")).unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-            assert_eq!(
-                probe_native_host(&prepare(), temp.path(), Duration::from_secs(1)).is_ok(),
-                accepted
-            );
+            // macOS can take several seconds to start a newly created script,
+            // including the checked private copy. Give these contract cases
+            // time to start; the separate busy-loop case tests the deadline.
+            let result = probe_native_host(&prepare(), temp.path(), Duration::from_secs(10));
+            assert_eq!(result.is_ok(), accepted, "capability probe: {result:?}");
         }
         fs::write(&program, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
         assert!(
@@ -864,6 +865,47 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    }
+
+    fn install_signed_node(data: &Path, node: &Path) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let relative = "libexec/browser/node/fixture";
+        let binary = data.join(relative).join("bin/node");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::copy(node, &binary).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&binary, data.join("bin/node")).unwrap();
+        let digest = format!(
+            "sha256:{:x}",
+            sha2::Sha256::digest(fs::read(&binary).unwrap())
+        );
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.components/v1", "capsules":{}, "profiles":{},
+                "external":{"node":{"platforms":{(super::super::detect_platform()):{
+                    "install_path":relative, "binary_path":"bin/node",
+                    "extract_path":"node-fixture", "checksum":format!("sha256:{}", "a".repeat(64)),
+                    "executable_checksum":digest
+                }}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::installed_release::tests::sign_test_install(data);
+    }
+
+    fn configure_refuses_changed_node(data: &Path, platform: &str) {
+        let binary = data.join("libexec/browser/node/fixture/bin/node");
+        let signed_bytes = fs::read(&binary).unwrap();
+        fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        let result = configure(data, platform, true);
+        fs::write(&binary, signed_bytes).unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("signed release digest"),
+            "{error:#}"
+        );
     }
 
     /// A Browser host row's release path passes the one release path check.
@@ -1896,10 +1938,12 @@ mod tests {
 
     #[test]
     fn normal_browser_setup_initializes_only_after_host_helpers_arrive() {
-        use std::os::unix::{fs::symlink, fs::PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path();
         fs::create_dir_all(data.join("capsules/browser")).unwrap();
+        configure(data, "darwin-arm64", true).unwrap();
+        assert!(!data.join("config/browser-engine-adapter.json").exists());
         let node = fixture_node();
         for name in [
             "bin/browser-engine-adapter",
@@ -1919,11 +1963,21 @@ mod tests {
             fs::write(&file, b"isolated helper presence fixture").unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        symlink(node, data.join("bin/node")).unwrap();
-        let error = configure(data, "darwin-arm64", true).unwrap_err();
-        assert!(error.to_string().contains("No trusted source configured"));
+        install_signed_node(data, &node);
+        configure_refuses_changed_node(data, "darwin-arm64");
         assert!(!data.join("config/browser-engine-adapter.json").exists());
-        assert!(!data.join("config/browser-vz-vsock-transport.json").exists());
+        configure(data, "darwin-arm64", true).unwrap();
+        let selection = data.join("config/browser-engine-adapter.json");
+        let generated = fs::read(&selection).unwrap();
+        let adapter: Value = serde_json::from_slice(&generated).unwrap();
+        assert_eq!(adapter["adapters"][0]["kind"], "chromium_microvm");
+        assert!(data
+            .join("config/browser-vz-vsock-transport.json")
+            .is_file());
+        // A later setup also replaces this release's exact retired selection.
+        fs::write(&selection, RETIRED_SELECTION).unwrap();
+        configure(data, "darwin-arm64", true).unwrap();
+        assert_eq!(fs::read(selection).unwrap(), generated);
     }
 
     #[test]
@@ -1944,7 +1998,7 @@ mod tests {
 
     #[test]
     fn arm_setup_migrates_only_its_retired_or_default_local_selection() {
-        use std::os::unix::{fs::symlink, fs::PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let node = fixture_node();
         for selection in ["retired", "legacy", "owner-off", "remote"] {
             let temp = tempfile::tempdir().unwrap();
@@ -1969,7 +2023,7 @@ mod tests {
                 fs::write(data.join(name), b"presence fixture").unwrap();
                 fs::set_permissions(data.join(name), fs::Permissions::from_mode(0o700)).unwrap();
             }
-            symlink(&node, data.join("bin/node")).unwrap();
+            install_signed_node(data, &node);
             let bytes = match selection {
                 "retired" => RETIRED_SELECTION.to_vec(),
                 "owner-off" => br#"{"adapters":[]}"#.to_vec(),
@@ -1985,16 +2039,30 @@ mod tests {
             };
             let file = data.join("config/browser-engine-adapter.json");
             fs::write(&file, &bytes).unwrap();
-            let result = configure(data, "linux-arm64", true);
             if matches!(selection, "retired" | "legacy") {
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("No trusted source configured"));
-            } else {
-                result.unwrap();
+                configure_refuses_changed_node(data, "linux-arm64");
+                assert_eq!(fs::read(&file).unwrap(), bytes, "{selection}");
             }
-            assert_eq!(fs::read(&file).unwrap(), bytes, "{selection}");
+            configure(data, "linux-arm64", true).unwrap();
+            let migrated = fs::read(&file).unwrap();
+            if matches!(selection, "retired" | "legacy") {
+                assert_ne!(migrated, bytes, "{selection}");
+                let adapter: Value = serde_json::from_slice(&migrated).unwrap();
+                let supervisor = &adapter["adapters"][0]["supervisor"];
+                assert_eq!(adapter["adapters"][0]["kind"], "chromium_microvm");
+                assert_eq!(
+                    supervisor["env"]["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"],
+                    data.join("bin/browser-vz-engine-supervisor")
+                        .to_str()
+                        .unwrap()
+                );
+                assert!(data.join("config/exit-provider.json").is_file());
+                configure(data, "linux-arm64", true).unwrap();
+                assert_eq!(fs::read(&file).unwrap(), migrated);
+            } else {
+                assert_eq!(migrated, bytes, "{selection}");
+                assert!(!data.join("config/exit-provider.json").exists());
+            }
         }
     }
 
