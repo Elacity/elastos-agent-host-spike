@@ -338,9 +338,13 @@ POST /api/capsules` and do not load the guest:
 
 `elastos run --bundle <cid>` is the hidden start-by-CID flag. It conflicts
 with a folder, with `--cid`, with `--with`, and with `--carrier-addr`, and
-it takes no capsule arguments. For a staged Bus v2 bundle it prints
-`bundle_start_failed: elastos:bus@2.0.0 is a Home resident: start it with
-POST /api/capsules`. The slot stays. Nothing is left running.
+it takes no capsule arguments. The manifest-signed bundle built above fails
+earlier with `bundle_manifest_field_refused: signature`: start by CID checks
+the manifest against its accepted key list, which excludes `signature`. A
+staged Bus v2 bundle whose manifest has only accepted by-CID keys and passes
+the preceding admission checks prints
+`bundle_start_failed: elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules`.
+In both cases, the slot stays and the guest stays stopped.
 
 The resident starts through the Runtime API. Start the operator runtime with
 `elastos serve` when it is not already running. `--addr` defaults to
@@ -387,13 +391,14 @@ is unsigned; only a source or development Home with dev_mode = true runs
 unsigned capsules`. An installed signed release permits unsigned capsules
 only when they match its installed release receipt; this new scaffold is
 outside that exception. A signed manifest with an empty `trusted_keys` list
-fails with `Capsule signature verification has no trusted keys configured`.
+fails with HTTP 400 and `Invalid manifest: Capsule signature verification
+has no trusted keys configured`.
 
 After signature and component import checks pass, the folder's walk CID must
 match a by-CID slot whose signature this Home accepts, or this Home's install
 record for that folder. If neither matches, the response is HTTP 400 and
-`Capsule '<name>' is not installed: its folder walk CID <cid> is not a
-by-CID bundle this Home accepted and no install recorded it`.
+`Invalid manifest: Capsule '<name>' is not installed: its folder walk CID
+<cid> is not a by-CID bundle this Home accepted and no install recorded it`.
 
 `GET /api/capsules` with the same shell bearer lists the activation. Stop it
 with the `id` from the launch response. An empty body records the reason
