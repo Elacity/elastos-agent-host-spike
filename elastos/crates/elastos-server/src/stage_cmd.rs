@@ -52,8 +52,16 @@ pub async fn run_staged_folder(
     data_dir: &Path,
     folder: &Path,
     args: Vec<String>,
+    expected_cid: Option<&str>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
     let cid = bundle_cid(folder)?;
+    if let Some(expected) = expected_cid {
+        if expected != cid {
+            return Err(BundleRefusal::StartFailed(format!(
+                "fetched folder CID {cid} differs from requested {expected}"
+            )));
+        }
+    }
     runtime.run_by_bundle(data_dir, &cid, args, None).await
 }
 

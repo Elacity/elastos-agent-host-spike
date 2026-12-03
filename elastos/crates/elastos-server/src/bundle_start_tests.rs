@@ -483,7 +483,7 @@ async fn legacy_component_unsigned_folder_is_refused() {
     let publisher = key(111);
     let home = Home::trusting(&[&publisher]).await;
     let folder = home.bundle("unsigned", &manifest("unsigned"), &quiet_component());
-    let refusal = run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new())
+    let refusal = run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new(), None)
         .await
         .unwrap_err();
     assert_eq!(refusal.code(), "bundle_missing");
@@ -497,7 +497,7 @@ async fn legacy_component_substituted_hash_is_refused() {
     let folder = home.bundle("changed", &manifest("changed"), &quiet_component());
     let cid = home.stage(&folder, &publisher).await;
     home.overwrite(&cid, ENTRYPOINT, b"substituted component");
-    let refusal = run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new())
+    let refusal = run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new(), None)
         .await
         .unwrap_err();
     assert_eq!(refusal.code(), "bundle_cid_mismatch");
@@ -516,7 +516,7 @@ async fn legacy_component_wrong_publisher_did_is_refused() {
         signed(&cid, &foreign),
     )
     .unwrap();
-    let refusal = run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new())
+    let refusal = run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new(), None)
         .await
         .unwrap_err();
     assert_eq!(refusal.code(), "bundle_signature_not_accepted");
@@ -529,9 +529,10 @@ async fn legacy_component_correctly_signed_cid_starts() {
     let home = Home::trusting(&[&publisher]).await;
     let folder = home.bundle("signed", &manifest("signed"), &quiet_component());
     let cid = home.stage(&folder, &publisher).await;
-    let (handle, accepted) = run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new())
-        .await
-        .unwrap();
+    let (handle, accepted) =
+        run_staged_folder(&home.runtime, &home.data(), &folder, Vec::new(), None)
+            .await
+            .unwrap();
     assert_eq!(bundle_cid(&folder).unwrap(), cid);
     assert_eq!(handle.manifest.name, "signed");
     assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));

@@ -14,9 +14,13 @@ use sha2::Digest as _;
 async fn load_microvm_capsule<P: ComputeProvider>(
     runtime: &crate::Runtime,
     capsule_dir: &Path,
+    expected_cid: Option<&str>,
     make_provider: impl AsyncFnOnce() -> anyhow::Result<P>,
 ) -> anyhow::Result<(P, elastos_compute::CapsuleHandle)> {
-    let manifest = runtime.admit_folder(capsule_dir).await?;
+    let manifest = match expected_cid {
+        Some(cid) => runtime.admit_content_folder(capsule_dir, cid).await?,
+        None => runtime.admit_folder(capsule_dir).await?,
+    };
     let provider = make_provider().await?;
     let handle = provider.load(capsule_dir, manifest).await?;
     Ok((provider, handle))
@@ -118,14 +122,21 @@ pub async fn run_serve(
 
             #[cfg(windows)]
             if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
-                runtime.admit_folder(&capsule_dir).await?;
+                if let Some(requested) = cid.as_deref() {
+                    runtime
+                        .admit_content_folder(&capsule_dir, requested)
+                        .await?;
+                } else {
+                    runtime.admit_folder(&capsule_dir).await?;
+                }
                 return Err(elastos_server::supervisor::MicroVmUnavailable.into());
             }
 
             #[cfg(unix)]
             if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
                 let (vm_provider, handle) =
-                    load_microvm_capsule(&runtime, &capsule_dir, microvm_provider).await?;
+                    load_microvm_capsule(&runtime, &capsule_dir, cid.as_deref(), microvm_provider)
+                        .await?;
                 let manifest = handle.manifest.clone();
                 tracing::info!("Launching MicroVM capsule: {}", manifest.name);
                 let infra = crate::setup_server_infrastructure(&runtime).await?;
@@ -318,6 +329,19 @@ pub async fn run_serve(
 
             if manifest.capsule_type == elastos_common::CapsuleType::Wasm {
                 refuse_bounded_v2(&manifest)?;
+                if manifest.is_component_capsule() {
+                    return crate::run_cmd::run_staged_component(
+                        &capsule_dir,
+                        Vec::new(),
+                        cid.as_deref(),
+                    )
+                    .await;
+                }
+                if let Some(requested) = cid.as_deref() {
+                    runtime
+                        .admit_content_folder(&capsule_dir, requested)
+                        .await?;
+                }
                 let infra = crate::setup_server_infrastructure(&runtime).await?;
                 let mut collaboration_service = infra.collaboration_service;
                 let mut carrier_service = infra.carrier_service;
@@ -641,7 +665,7 @@ mod tests {
     async fn serve_microvm_unsigned_folder() {
         use crate::folder_entry_tests::{Case, Fixture};
         let f = Fixture::new("microvm", Case::Unsigned).await;
-        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+        let result = load_microvm_capsule(&f.runtime, &f.folder, None, async || {
             Ok(crate::folder_entry_tests::Compute)
         })
         .await
@@ -654,7 +678,7 @@ mod tests {
     async fn serve_microvm_wrongly_signed_folder() {
         use crate::folder_entry_tests::{Case, Fixture};
         let f = Fixture::new("microvm", Case::WrongSigner).await;
-        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+        let result = load_microvm_capsule(&f.runtime, &f.folder, None, async || {
             Ok(crate::folder_entry_tests::Compute)
         })
         .await
@@ -667,7 +691,7 @@ mod tests {
     async fn serve_microvm_dependency_broken_folder() {
         use crate::folder_entry_tests::{Case, Fixture};
         let f = Fixture::new("microvm", Case::BrokenDependency).await;
-        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+        let result = load_microvm_capsule(&f.runtime, &f.folder, None, async || {
             Ok(crate::folder_entry_tests::Compute)
         })
         .await
@@ -680,7 +704,7 @@ mod tests {
     async fn serve_microvm_good_folder() {
         use crate::folder_entry_tests::{Case, Fixture};
         let f = Fixture::new("microvm", Case::Good).await;
-        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+        let result = load_microvm_capsule(&f.runtime, &f.folder, None, async || {
             Ok(crate::folder_entry_tests::Compute)
         })
         .await
@@ -693,7 +717,7 @@ mod tests {
     async fn serve_microvm_cid_unrecorded_folder() {
         use crate::folder_entry_tests::{Case, Fixture};
         let f = Fixture::new("microvm", Case::Unrecorded).await;
-        let result = load_microvm_capsule(&f.runtime, &f.folder, async || {
+        let result = load_microvm_capsule(&f.runtime, &f.folder, None, async || {
             Ok(crate::folder_entry_tests::Compute)
         })
         .await
@@ -784,7 +808,7 @@ mod tests {
             .configure_capsule_admission(dir.path(), &[], true)
             .await
             .unwrap();
-        let error = load_microvm_capsule(&runtime, &capsule, async || Ok(LoadMustNotRun))
+        let error = load_microvm_capsule(&runtime, &capsule, None, async || Ok(LoadMustNotRun))
             .await
             .unwrap_err();
         assert!(

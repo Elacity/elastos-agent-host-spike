@@ -1462,6 +1462,7 @@ async fn an_installed_name_resolve_cannot_admit_is_refused_by_name() {
         .await
         .unwrap();
     write_platform_cache_metadata(row.info(), &dest).unwrap();
+    record_installed_capsule_folder(&home.data, &dest);
     let error = ensure_capsule_component_for_home_launch(&home.data, "stranger")
         .await
         .expect_err("a name resolve could not admit was treated as installed")
@@ -2190,6 +2191,9 @@ async fn install_row(
     if receipts {
         write_platform_cache_metadata(row.info(), &dest).unwrap();
     }
+    // Cache markers change the walk. The ledger names the folder after them,
+    // which is what an install records once the bytes are in place.
+    record_installed_capsule_folder(&home.data, &dest);
     row
 }
 

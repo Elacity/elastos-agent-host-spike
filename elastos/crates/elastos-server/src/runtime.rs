@@ -342,6 +342,18 @@ fn admit_folder_start(
         ))
     })?;
     let cid = bundle.cid();
+    // A requested name that is not this walk is refused before the Home's
+    // record is read. Every non-dev folder then matches that walk to the
+    // install ledger or a verified by-CID slot. A signature over the manifest
+    // and entrypoint does not stand in for that match.
+    if let Some(expected) = expected_cid {
+        if expected != cid.to_string() {
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}': fetched folder CID {cid} differs from requested {expected}",
+                manifest.name
+            )));
+        }
+    }
     let recorded = data_dir
         .as_deref()
         .and_then(|data| crate::setup::recorded_install_cid(data, path))
@@ -360,20 +372,7 @@ fn admit_folder_start(
         )
         .ok()
     };
-    let fetched = expected_cid.is_some_and(|expected| expected == cid.to_string());
-    if let Some(expected) = expected_cid.filter(|_| !fetched) {
-        return Err(ElastosError::InvalidManifest(format!(
-            "Capsule '{}': fetched folder CID {cid} differs from requested {}",
-            manifest.name, expected
-        )));
-    }
-    // An installed release requires the ledger or a verified slot for every
-    // folder type, and a component keeps that rule on a key-trusted Home.
-    // Any other folder on a key-trusted Home is admitted by its signature,
-    // which is checked after this walk.
-    let install_record_required = matches!(unsigned, UnsignedCapsules::InstalledRelease(_))
-        || manifest.is_component_capsule();
-    if install_record_required && !recorded && !fetched && staged().is_none() {
+    if !recorded && staged().is_none() {
         return Err(ElastosError::InvalidManifest(format!(
             "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
             manifest.name, cid
@@ -5577,6 +5576,17 @@ impl Runtime {
 
     /// Use the target Home's trust policy for a supervisor or CLI folder start.
     pub async fn admit_home_folder(data: &Path, path: &Path) -> Result<CapsuleManifest> {
+        Self::admit_home_folder_cid(data, path, None).await
+    }
+
+    /// Admit `path` on `data`'s Home. `expected_cid` is the CID a `--cid`
+    /// caller asked for; the walked folder must be that CID and a recorded
+    /// install or a verified by-CID slot.
+    pub async fn admit_home_folder_cid(
+        data: &Path,
+        path: &Path,
+        expected_cid: Option<&str>,
+    ) -> Result<CapsuleManifest> {
         let storage =
             Arc::new(elastos_storage::providers::LocalFSProvider::new(data.join("storage")).await?);
         let runtime = Self::with_providers_and_component(storage, Vec::new(), None);
@@ -5584,7 +5594,7 @@ impl Runtime {
         runtime
             .configure_capsule_admission(data, &config.trusted_keys, config.dev_mode)
             .await?;
-        runtime.admit_folder(path).await
+        runtime.admit_folder_expected(path, expected_cid).await
     }
 
     /// Admit a folder before an external VM or web loader uses its manifest.
@@ -9005,8 +9015,8 @@ pub(crate) mod tests {
     async fn a_non_component_folder_accepted_by_its_staged_slot_starts() {
         let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
         std::fs::write(dir.join("rootfs.ext4"), b"vm image bytes").unwrap();
-        // A key-trusted Home admits this signature with no install receipt.
-        // The copy below has no receipt either; the staged slot admits it.
+        // The copy has no install receipt. The verified by-CID slot is the
+        // match that admits it.
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[42; 32]);
         let cid = crate::stage_cmd::bundle_cid(&dir).unwrap();
         let signature = temp.path().join("offered.sig.json");
@@ -9140,6 +9150,9 @@ pub(crate) mod tests {
             )
             .unwrap();
             std::fs::write(dir.join(&manifest.entrypoint), entrypoint).unwrap();
+            // The install record is outside the folder, so the walk stays
+            // the bytes just written. The signer check is the refusal.
+            crate::setup::record_install_cid(dir.parent().unwrap(), dir, dir);
             runtime.run_local(dir, Vec::new()).await
         }
 
@@ -9179,25 +9192,50 @@ pub(crate) mod tests {
         };
         let dir = temp_dir.path().join("foreign-vm");
 
-        let error = launch(&runtime, &dir, &manifest, entrypoint)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("is unsigned"), "{error}");
         let foreign = elastos_runtime::signature::SigningKey::from_bytes(&[9; 32]);
-        let error = launch(&runtime, &dir, &signed_by(&foreign), entrypoint)
+        let unsigned = launch(&runtime, &dir, &manifest, entrypoint)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("verification failed"), "{error}");
-        let error = launch(&runtime, &dir, &signed_by(&trusted), b"changed image")
+        let foreign_error = launch(&runtime, &dir, &signed_by(&foreign), entrypoint)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("verification failed"), "{error}");
-        assert_eq!(loads.load(Ordering::SeqCst), 0);
-
-        launch(&runtime, &dir, &signed_by(&trusted), entrypoint)
+        let changed = launch(&runtime, &dir, &signed_by(&trusted), b"changed image")
             .await
-            .unwrap();
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
+            .unwrap_err();
+        // The ledger is a Unix file. On Windows the record cannot be written,
+        // so every folder is refused for the missing CID match and the
+        // provider still does not load.
+        #[cfg(unix)]
+        {
+            assert!(unsigned.to_string().contains("is unsigned"), "{unsigned}");
+            assert!(
+                foreign_error.to_string().contains("verification failed"),
+                "{foreign_error}"
+            );
+            assert!(
+                changed.to_string().contains("verification failed"),
+                "{changed}"
+            );
+            assert_eq!(loads.load(Ordering::SeqCst), 0);
+            launch(&runtime, &dir, &signed_by(&trusted), entrypoint)
+                .await
+                .unwrap();
+            assert_eq!(loads.load(Ordering::SeqCst), 1);
+        }
+        #[cfg(not(unix))]
+        {
+            for error in [&unsigned, &foreign_error, &changed] {
+                assert!(error.to_string().contains("is not installed"), "{error}");
+            }
+            let trusted_error = launch(&runtime, &dir, &signed_by(&trusted), entrypoint)
+                .await
+                .unwrap_err();
+            assert!(
+                trusted_error.to_string().contains("is not installed"),
+                "{trusted_error}"
+            );
+            assert_eq!(loads.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

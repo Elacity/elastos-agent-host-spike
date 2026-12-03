@@ -4484,7 +4484,7 @@
       "edits": [
         {
           "file": "../../elastos/crates/elastos-bundle-identity/src/lib.rs",
-          "old": "    data.push(3 << 3);\n    put_varint(&mut data, length);\n",
+          "old": "    data.push(3 << 3);\n    put_varint(&mut data, sizes.iter().sum());\n",
           "new": ""
         }
       ],

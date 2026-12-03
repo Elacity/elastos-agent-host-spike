@@ -16341,6 +16341,11 @@ mod tests {
         };
         let object = serde_json::to_vec(&object).unwrap();
         std::fs::write(f.folder.join(OBJECT_MANIFEST_PATH), &object).unwrap();
+        // The object file is part of the walked CID. A case that should be
+        // admitted records that CID; an unrecorded case leaves the slot empty.
+        if !matches!(case, Case::Unrecorded) {
+            f.store_folder();
+        }
         let requested = crate::stage_cmd::bundle_cid(&f.folder).unwrap();
         let (_data, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
         {
@@ -16353,11 +16358,7 @@ mod tests {
             .await
             .unwrap();
         f.check(
-            if matches!(case, Case::Unrecorded) {
-                Case::Good
-            } else {
-                case
-            },
+            case,
             f.runtime
                 .admit_content_folder(&folder, &requested)
                 .await
@@ -16399,7 +16400,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn fetched_data_on_an_installed_release_home_needs_no_install_receipt() {
+    async fn fetched_data_without_a_cid_match_is_refused_on_an_installed_release_home() {
         cid_data_admission(crate::folder_entry_tests::Case::Unrecorded, true).await;
     }
 

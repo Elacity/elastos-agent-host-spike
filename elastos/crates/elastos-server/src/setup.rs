@@ -2982,6 +2982,7 @@ pub(crate) async fn ensure_local_model_engine(
     }
     extract_from_tarball(data_dir, &bytes, &bundle, &row)?;
     write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle)?;
+    record_installed_capsule_folder(data_dir, &bundle);
     verified_local_model_engine(data_dir, &manifest)
 }
 
@@ -4120,7 +4121,9 @@ async fn prepare_selected_component_prerequisites(
             let row = admission.row(name, info)?;
             line.track(async {
                 download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Setup).await?;
-                write_cache_metadata(manifest, Some(info), platform, name, &dest)
+                write_cache_metadata(manifest, Some(info), platform, name, &dest)?;
+                record_installed_capsule_folder(data_dir, &dest);
+                Ok(())
             })
             .await?;
             line.done();
@@ -6292,12 +6295,9 @@ async fn extract_release_tarball(
         {
             atomic_write_file(&crate::release_closure::archive_path(data_dir, row)?, data)?;
         }
-        // The destination's own directory is the Home. A stage passes its
-        // private tree here, and that tree is not an installed release, so a
-        // refused update does not write the Home's install ledger.
-        if installed_release_source(data_dir)?.is_some() {
-            record_installed_capsule_folder(data_dir, dest);
-        }
+        // The caller writes cache markers after this returns, and those
+        // markers change the walk. The caller records the ledger once, after
+        // the markers, so a crash here leaves no row and repair installs again.
         return Ok(());
     }
     anyhow::ensure!(extracted.is_file(), "extract_path not found in tarball");
