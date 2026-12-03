@@ -1508,20 +1508,26 @@ pub(super) mod tests {
                     verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).unwrap();
                 identity.kernel.as_ref().unwrap().check(&kernel).unwrap();
                 identity.initrd.as_ref().unwrap().check(&initrd).unwrap();
-                fs::remove_file(&kernel).unwrap();
-                symlink(&paths[2], &kernel).unwrap();
-                assert!(identity.kernel.as_ref().unwrap().check(&kernel).is_err());
                 let other = directory.join("forged-kernel");
                 fs::write(&other, b"different target").unwrap();
                 fs::remove_file(&kernel).unwrap();
                 symlink(other, &kernel).unwrap();
+                assert!(identity.kernel.as_ref().unwrap().check(&kernel).is_err());
+                assert!(
+                    verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
+                );
+                fs::remove_file(&kernel).unwrap();
+                fs::write(&kernel, b"kernel").unwrap();
+                assert!(identity.kernel.as_ref().unwrap().check(&kernel).is_err());
                 assert!(
                     verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
                 );
                 fs::remove_file(&kernel).unwrap();
                 symlink(&paths[2], &kernel).unwrap();
+                verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).unwrap();
                 fs::remove_file(&initrd).unwrap();
                 fs::write(&initrd, b"unadmitted initrd").unwrap();
+                assert!(identity.initrd.as_ref().unwrap().check(&initrd).is_err());
                 assert!(
                     verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).is_err()
                 );
