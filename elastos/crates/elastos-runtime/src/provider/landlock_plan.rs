@@ -1201,7 +1201,7 @@ mod tests {
             LoaderArch::X86_64 => lab_section(LAB, "const LIBM_LOADER_USERS_X86_64:"),
         };
         let name = match provider {
-            Did => "DID_PROVIDER",
+            Did | BundleProvider => "DID_PROVIDER",
             Wallet => "WALLET_PROVIDER",
             Model => "MODEL_PROVIDER",
             Localhost => "LOCALHOST_PROVIDER",
@@ -1323,7 +1323,7 @@ mod tests {
         // Projections are separate and in order: paths, masks, then handled.
         for provider in [Did, Wallet, Model] {
             let name = match provider {
-                Did => "did-provider",
+                Did | BundleProvider => "did-provider",
                 Wallet => "wallet-provider",
                 Model => "model-provider",
                 Localhost => "localhost-provider",
