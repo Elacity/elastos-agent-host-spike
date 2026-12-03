@@ -82,6 +82,91 @@ use crate::sources::{
     load_trusted_sources, normalize_gateways, save_trusted_sources, TrustedSource,
 };
 
+#[path = "carrier_libp2p.rs"]
+pub mod libp2p_backend;
+
+/// Explicit in-process selection. Installed startup retains Iroh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CarrierBackend {
+    #[default]
+    Iroh,
+    Libp2p,
+}
+
+/// A caller-owned in-process backend. Installed startup keeps its existing path.
+pub enum SelectedCarrierNode {
+    Iroh(Box<CarrierNode>),
+    Libp2p(Box<libp2p_backend::Libp2pNode>),
+}
+impl SelectedCarrierNode {
+    pub async fn shutdown(self) {
+        match self {
+            Self::Iroh(node) => node.shutdown().await,
+            Self::Libp2p(node) => node.shutdown().await,
+        }
+    }
+}
+impl CarrierBackend {
+    pub async fn start_in_process(
+        self,
+        signing_key: &ed25519_dalek::SigningKey,
+        data_dir: PathBuf,
+        registry: &Arc<ProviderRegistry>,
+    ) -> Result<SelectedCarrierNode> {
+        let did = encode_did_key(&signing_key.verifying_key())?;
+        let (node, invoker, gossip): (
+            SelectedCarrierNode,
+            Arc<dyn ProviderCarrierInvoker>,
+            Arc<dyn Provider>,
+        ) = match self {
+            Self::Iroh => {
+                let node = start_carrier_node_with_network(
+                    signing_key,
+                    &did,
+                    data_dir,
+                    Some(Arc::downgrade(registry)),
+                    CarrierNodeAttach {
+                        network: CarrierNodeNetwork::Isolated,
+                        bind_addr: Some("127.0.0.1:0".parse()?),
+                        lan_discovery: false,
+                    },
+                    &[],
+                )
+                .await?;
+                let invoker = Arc::new(CarrierProviderInvoker::with_carrier_endpoint_and_registry(
+                    node.endpoint.clone(),
+                    Arc::downgrade(registry),
+                ));
+                let gossip = Arc::new(CarrierGossipProvider::new(node.gossip_state.clone()));
+                (SelectedCarrierNode::Iroh(Box::new(node)), invoker, gossip)
+            }
+            Self::Libp2p => {
+                let node = libp2p_backend::start_libp2p_carrier_node(
+                    signing_key.to_bytes(),
+                    data_dir,
+                    Arc::downgrade(registry),
+                    false,
+                )
+                .await?;
+                let invoker = Arc::new(libp2p_backend::Libp2pCarrierProviderInvoker::new(
+                    node.endpoint.clone(),
+                    Arc::downgrade(registry),
+                ));
+                let gossip = Arc::new(libp2p_backend::Libp2pCarrierGossipProvider::new(
+                    node.endpoint.clone(),
+                ));
+                (SelectedCarrierNode::Libp2p(Box::new(node)), invoker, gossip)
+            }
+        };
+        if let Err(error) = registry.register_sub_provider("peer", gossip).await {
+            node.shutdown().await;
+            return Err(error.into());
+        }
+        registry.set_carrier_invoker(invoker).await;
+        Ok(node)
+    }
+}
+
 const CARRIER_ALPN: &[u8] = b"elastos/carrier/1";
 /// Runtime target for one opaque message addressed by peer DID.
 const DID_MESSAGE_TARGET: &str = "did-message";
@@ -1125,6 +1210,12 @@ fn parse_gossip_join_exact_request(
             "code": "invalid_request",
             "message": "gossip_join_exact requires its exact operation and a non-empty topic"
         }));
+    }
+    if validate_canonical_gossip_topic(&request.topic).is_err() {
+        return Err(gossip_cursor_error(
+            "invalid_topic",
+            "topic must be canonical and within the topic bound",
+        ));
     }
     if request.peers.len() > GOSSIP_JOIN_EXACT_MAX_PEERS {
         return Err(serde_json::json!({
@@ -2556,6 +2647,7 @@ where
 
     match msg.op.as_str() {
         "release_head" => {
+            let _productive = context.hooks.productive();
             // Serve release announcement from release-head.json + publish state.
             let head_path = publisher_release_head_path(data_dir);
             let state_path = publisher_publish_state_path(data_dir);
@@ -2579,6 +2671,7 @@ where
             info!("carrier: served release_head");
         }
         "file" => {
+            let _productive = context.hooks.productive();
             let path = &msg.path;
             if path.is_empty() || path.contains("..") || path.starts_with('/') {
                 peer_receive::reply::<K, S, R, H>(
@@ -2612,6 +2705,7 @@ where
             info!("carrier: served file {} ({} bytes)", path, len);
         }
         "content_fetch" => {
+            let _productive = context.hooks.productive();
             // Only nodes that serve publisher content answer this unscoped read.
             if !is_trusted_source_runtime(data_dir) {
                 peer_receive::reply::<K, S, R, H>(
@@ -2650,9 +2744,19 @@ where
             match carrier_content_fetch_bytes(&registry, cid, path).await {
                 Ok(content) => {
                     let len = content.len() as u64;
-                    send.write_all(&len.to_be_bytes()).await?;
-                    send.write_all(&content).await?;
-                    context.hooks.finish(send, false).await?;
+                    file_transfer::send_body(
+                        &mut content.as_slice(),
+                        send,
+                        len,
+                        file_transfer::IDLE_TIMEOUT,
+                    )
+                    .await?;
+                    tokio::time::timeout(file_transfer::IDLE_TIMEOUT, async {
+                        send.flush().await?;
+                        context.hooks.finish(send, true).await
+                    })
+                    .await
+                    .context("Carrier content completion deadline")??;
                     info!(
                         "carrier: served content {}{}{} ({} bytes)",
                         cid,
@@ -2675,6 +2779,7 @@ where
             }
         }
         "provider_invoke" => {
+            let _productive = context.hooks.productive();
             let Some(registry) = provider_registry.and_then(|registry| registry.upgrade()) else {
                 peer_receive::reply::<K, S, R, H>(
                     send,
@@ -2695,6 +2800,7 @@ where
             peer_receive::reply::<K, S, R, H>(send, &response, context.hooks).await?;
         }
         "browser_engine_media" | "browser_exit_stream" => {
+            let _productive = context.hooks.productive();
             let buffered = reader.buffer().to_vec();
             return context
                 .hooks
@@ -2708,8 +2814,8 @@ where
                 )
                 .await;
         }
-        #[cfg(unix)]
         "browser_engine_egress" => {
+            let _productive = context.hooks.productive();
             let buffered = reader.buffer().to_vec();
             return context
                 .hooks
@@ -2745,6 +2851,9 @@ impl
         iroh::endpoint::RecvStream,
     > for IrohPeerRequestHooks
 {
+    fn productive(&self) -> Box<dyn Send + Sync> {
+        Box::new(())
+    }
     async fn finish(&self, send: &mut iroh::endpoint::SendStream, file_ack: bool) -> Result<()> {
         <CarrierProviderInvoker as peer_route::CarrierPeerRoute>::finish(send).await?;
         if file_ack {
@@ -2890,6 +2999,10 @@ impl
                 )
                 .await
             }
+            #[cfg(not(unix))]
+            "browser_engine_egress" => {
+                send_json(send, &serde_json::json!({"ok":false,"error":"unknown op"})).await
+            }
             _ => unreachable!("receiver selects stream operations"),
         }
     }
@@ -2951,6 +3064,17 @@ async fn carrier_content_fetch_bytes(
     base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|err| anyhow::anyhow!("ipfs-provider returned invalid base64: {err}"))
+}
+
+fn validate_canonical_gossip_topic(topic: &str) -> std::result::Result<(), &'static str> {
+    if topic.is_empty()
+        || topic != topic.trim()
+        || topic.chars().any(char::is_control)
+        || validate_carrier_gossip_topic(topic).is_err()
+    {
+        return Err("invalid_topic");
+    }
+    Ok(())
 }
 
 fn validate_carrier_gossip_topic(topic: &str) -> std::result::Result<(), String> {
@@ -3810,10 +3934,15 @@ fn validate_carrier_content_path(path: &str) -> Result<(), String> {
 }
 
 async fn send_json(send: &mut iroh::endpoint::SendStream, value: &serde_json::Value) -> Result<()> {
-    write_json_line(send, value).await?;
-    send.finish()?;
-    send.stopped().await.ok();
-    Ok(())
+    peer_receive::write_reply_chunks(send, value, peer_receive::REPLY_WRITE_IDLE).await?;
+    tokio::time::timeout(peer_receive::REPLY_WRITE_IDLE, async {
+        send.flush().await?;
+        send.finish()?;
+        send.stopped().await.ok();
+        Ok(())
+    })
+    .await
+    .context("Carrier JSON reply completion deadline")?
 }
 
 async fn write_json_line<S: tokio::io::AsyncWrite + Unpin>(
@@ -7746,10 +7875,7 @@ fn parse_gossip_cursor_identity(
         .get("topic")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| gossip_cursor_error("invalid_topic", "topic must be a string"))?;
-    if topic != topic.trim()
-        || topic.chars().any(char::is_control)
-        || validate_carrier_gossip_topic(topic).is_err()
-    {
+    if validate_canonical_gossip_topic(topic).is_err() {
         return Err(gossip_cursor_error(
             "invalid_topic",
             "topic must be non-empty, canonical, and within the topic bound",
@@ -7928,6 +8054,51 @@ fn bounded_gossip_peek_prefix<'a>(
     Ok(selected)
 }
 
+/// One local insertion and validation policy, with backend-owned dispatch.
+async fn gossip_send<F, Fut>(
+    request: &serde_json::Value,
+    did: Option<&str>,
+    buffers: &Mutex<HashMap<String, TopicBuffer>>,
+    broadcast: F,
+) -> Result<serde_json::Value, ProviderError>
+where
+    F: FnOnce(String, GossipMessage, Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = (usize, bool)>,
+{
+    let topic = request["topic"].as_str().unwrap_or_default();
+    let msg = GossipMessage {
+        sender_id: String::new(),
+        sender_nick: request["sender"].as_str().unwrap_or("unknown").into(),
+        content: request["message"].as_str().unwrap_or_default().into(),
+        ts: requested_gossip_ts(request),
+        nonce: requested_gossip_nonce(request),
+        signature: request["signature"].as_str().map(str::to_string),
+        sender_session_id: request["sender_session_id"].as_str().map(str::to_string),
+        signed_author: request["sender_id"]
+            .as_str()
+            .filter(|sender| !sender.is_empty() && did == Some(*sender))
+            .map(str::to_string),
+    };
+    let bytes = match serialize_gossip_wire_message(&msg) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Ok(gossip_cursor_error(
+                "message_too_large",
+                "complete gossip message exceeds wire limit",
+            ))
+        }
+    };
+    if let Some(buffer) = buffers.lock().await.get_mut(topic) {
+        push_gossip_buffer_frame(buffer, msg.clone(), gossip_send_home(did));
+    }
+    let (remote_peer_count, dispatched) = broadcast(topic.to_string(), msg, bytes).await;
+    Ok(if dispatched && remote_peer_count > 0 {
+        serde_json::json!({"status":"ok","data":{"remote_peer_count":remote_peer_count}})
+    } else {
+        serde_json::json!({"status":"ok","broadcast":"local_only","data":{"remote_peer_count":remote_peer_count}})
+    })
+}
+
 // ── Gossip Provider (implements Provider trait) ──────────────────
 
 /// In-process gossip provider for `elastos://peer/*`.
@@ -8027,6 +8198,12 @@ impl Provider for CarrierGossipProvider {
                         serde_json::json!({"status":"error","code":"missing_topic","message":"topic required"}),
                     );
                 }
+                if validate_canonical_gossip_topic(topic_name).is_err() {
+                    return Ok(gossip_cursor_error(
+                        "invalid_topic",
+                        "topic must be canonical and within the topic bound",
+                    ));
+                }
                 if state.joined_topics.contains(topic_name) {
                     return Ok(
                         serde_json::json!({"status":"error","code":"already_joined","message":"already joined"}),
@@ -8104,100 +8281,30 @@ impl Provider for CarrierGossipProvider {
             }
 
             "gossip_send" => {
-                let topic_name = request["topic"].as_str().unwrap_or_default();
-                let message = request["message"].as_str().unwrap_or_default();
-                let sender_nick = request["sender"].as_str().unwrap_or("unknown");
-
-                let sender = match state.senders.get(topic_name) {
-                    Some(s) => s,
-                    None => {
-                        return Ok(
-                            serde_json::json!({"status":"error","code":"not_joined","message":"not joined"}),
-                        )
-                    }
+                let topic = request["topic"].as_str().unwrap_or_default();
+                let Some(sender) = state.senders.get(topic) else {
+                    return Ok(gossip_cursor_error("not_joined", "not joined"));
                 };
-
-                // Only this Home's own DID is kept, and only as the signed
-                // author. Any other caller sender_id is ignored.
-                let signed_author = request
-                    .get("sender_id")
-                    .and_then(|value| value.as_str())
-                    .filter(|sender| !sender.is_empty() && state.did.as_deref() == Some(*sender))
-                    .map(str::to_string);
-                let home = gossip_send_home(state.did.as_deref());
-                let msg = GossipMessage {
-                    sender_id: String::new(),
-                    sender_nick: sender_nick.to_string(),
-                    content: message.to_string(),
-                    ts: requested_gossip_ts(request),
-                    nonce: requested_gossip_nonce(request),
-                    signature: request
-                        .get("signature")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    sender_session_id: request
-                        .get("sender_session_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                    signed_author,
-                };
-                let bytes = match serialize_gossip_wire_message(&msg) {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
-                        return Ok(serde_json::json!({
-                            "status":"error",
-                            "code":"message_too_large",
-                            "message":"complete gossip message exceeds wire limit"
-                        }))
-                    }
-                };
-
-                // Insert into local buffer so other local clients (native chat,
-                // WASM bridge, microVM bridge) on the same runtime see the message.
-                {
-                    let mut bufs = state.buffers.lock().await;
-                    if let Some(buf) = bufs.get_mut(topic_name) {
-                        push_gossip_buffer_frame(buf, msg.clone(), home);
-                    }
-                }
-
-                let remote_peer_count = state
+                let remote_count = state
                     .topic_peers
                     .lock()
                     .await
-                    .get(topic_name)
-                    .map(|peers| peers.len())
-                    .unwrap_or_default();
-                match tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.broadcast(bytes)).await {
-                    Ok(Ok(_)) if remote_peer_count > 0 => Ok(serde_json::json!({
-                        "status":"ok",
-                        "data": {"remote_peer_count": remote_peer_count}
-                    })),
-                    Ok(Ok(_)) => Ok(serde_json::json!({
-                        "status":"ok",
-                        "broadcast":"local_only",
-                        "data": {"remote_peer_count": remote_peer_count}
-                    })),
-                    Ok(Err(e)) => {
-                        // Broadcast may fail with 0 peers — message is still in
-                        // the local buffer for same-runtime clients, but remote
-                        // peers did NOT receive it. Report honestly.
-                        tracing::debug!("gossip broadcast to external peers failed: {}", e);
-                        Ok(serde_json::json!({
-                            "status":"ok",
-                            "broadcast":"local_only",
-                            "data": {"remote_peer_count": remote_peer_count}
-                        }))
-                    }
-                    Err(_) => {
-                        tracing::debug!("gossip broadcast to external peers timed out");
-                        Ok(serde_json::json!({
-                            "status":"ok",
-                            "broadcast":"local_only",
-                            "data": {"remote_peer_count": remote_peer_count}
-                        }))
-                    }
-                }
+                    .get(topic)
+                    .map_or(0, HashSet::len);
+                gossip_send(
+                    request,
+                    state.did.as_deref(),
+                    &state.buffers,
+                    |_, _, bytes| async move {
+                        let dispatched = matches!(
+                            tokio::time::timeout(GOSSIP_SEND_TIMEOUT, sender.broadcast(bytes))
+                                .await,
+                            Ok(Ok(_))
+                        );
+                        (remote_count, dispatched)
+                    },
+                )
+                .await
             }
 
             "get_ticket" => {
@@ -8688,6 +8795,16 @@ impl CarrierPeerRoute for CarrierProviderInvoker {
     }
     type Send = iroh::endpoint::SendStream;
     type Recv = iroh::endpoint::RecvStream;
+    fn client_usable(client: &CarrierClient) -> bool {
+        client.conn.close_reason().is_none()
+    }
+    type Guard = ();
+    async fn guard_client(_: &CarrierClient) -> Result<()> {
+        Ok(())
+    }
+    async fn transport_failed(_: &CarrierClient) -> Result<()> {
+        Ok(())
+    }
     fn client_key(client: &CarrierClient) -> [u8; 32] {
         *client.conn.remote_id().as_bytes()
     }
@@ -24637,3 +24754,7 @@ mod did_message_bounds {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "carrier_impostor_tests.rs"]
+mod impostor_tests;

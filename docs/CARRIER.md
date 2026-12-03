@@ -547,3 +547,28 @@ protocol logic belongs in the trusted core. A later adapter may move protocol
 work behind a private host contract if Runtime continues to own endpoint
 admission, routing, lifecycle, capabilities, and audit. [GitHub issues](https://github.com/elastos/elastos-runtime/issues)
 own active work; [deferred work](DEFERRED_WORK.md) and [`ROADMAP.md`](../ROADMAP.md) provide research context.
+
+### Alternate in-process Carrier backend
+
+`CarrierBackend::Libp2p` names the explicit in-process TCP/Noise/Yamux backend.
+Installed startup selects Iroh. Runtime binds the alternate backend's authenticated
+Ed25519 PeerId to its canonical DID before it dispatches a request or records a
+DID message. Provider routing and answer bounds use the shared Carrier seams.
+The alternate backend returns `unauthorized_provider_target` for Iroh adapter
+operations on `model` and `browser-engine`.
+
+The following network-site census belongs to the alternate backend:
+
+| Source and site | Network operation | Owner and admission |
+|---|---|---|
+| `carrier_libp2p.rs`, `start_libp2p_carrier_node` | TCP listen and Noise/Yamux upgrades | Swarm owner; concrete loopback fixture address, connection limits and upgrade deadline |
+| `carrier_libp2p.rs`, `Owner::dial` | Provider-authorized TCP dial | Swarm owner; immutable validated address snapshot, expected PeerId, behaviour extension disabled |
+| `carrier_libp2p.rs`, `Owner::event` | External-address advertisement | Swarm owner; at most eight concrete IP/TCP listen addresses |
+| `carrier_libp2p.rs`, `Owner::command` and `Owner::rendezvous` | Rendezvous registration and bounded discovery | Rendezvous owns discovery protocol streams; canonical peer keys and validated addresses enter the address book |
+| `carrier_libp2p_handler.rs`, `CarrierBehaviour::open` | Carrier substream negotiation | Swarm owner selects one exact eligible connection; per-peer stream permits cover requests and topics |
+| `carrier_libp2p_ping.rs`, `BoundedPing` | Liveness probes | Ping owns exchange; wrapper bounds stream setup and Swarm owner closes the exact failed connection |
+
+Yamux shutdown reports local send completion. The receiver owns exact length,
+EOF, destination flush and the caller's content validation. Application receipts
+retain their existing meaning. The stream crate remains unused because it cannot
+select an exact connection ID.

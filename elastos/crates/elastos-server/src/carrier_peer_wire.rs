@@ -19,6 +19,11 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     invocation: &ProviderInvocation,
     request: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    // Whole-content calls take their reply slot after the connection exists.
+    // The guard stops that wait from being treated as an idle connection.
+    let _guard = B::guard_client(client)
+        .await
+        .context(CarrierTransportFailure)?;
     let (whole_content, reply_bound) = provider_reply_bound(invocation, &request);
     let _content_slots = if whole_content {
         Some(acquire_content_reply_slots(B::client_key(client)).await?)

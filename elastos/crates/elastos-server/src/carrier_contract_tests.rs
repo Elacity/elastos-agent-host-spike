@@ -129,9 +129,36 @@ impl Provider for ContractPlane {
 }
 
 #[cfg(unix)]
+enum ContractNode {
+    Iroh(CarrierNode),
+    Libp2p(Box<crate::carrier::libp2p_backend::Libp2pNode>),
+}
+#[cfg(unix)]
+impl ContractNode {
+    async fn shutdown(self) {
+        match self {
+            Self::Iroh(n) => n.shutdown().await,
+            Self::Libp2p(n) => n.shutdown().await,
+        }
+    }
+    async fn inbox(&self) -> Arc<Mutex<Vec<crate::carrier::DidMessageRecord>>> {
+        match self {
+            Self::Iroh(n) => n.gossip_state.lock().await.did_messages.clone(),
+            Self::Libp2p(n) => n.endpoint.did_message_inbox().await,
+        }
+    }
+    fn private_key(&self) -> String {
+        match self {
+            Self::Iroh(n) => n.endpoint.id().to_string(),
+            Self::Libp2p(n) => n.endpoint.peer_id_string(),
+        }
+    }
+}
+
+#[cfg(unix)]
 struct CurrentCarrier {
-    sender_node: CarrierNode,
-    receiver_node: CarrierNode,
+    sender_node: ContractNode,
+    receiver_node: ContractNode,
     sender_registry: Arc<ProviderRegistry>,
     receiver_registry: Arc<ProviderRegistry>,
     sender_did: String,
@@ -251,8 +278,8 @@ impl CurrentCarrier {
             .await
             .unwrap();
         Self {
-            sender_node,
-            receiver_node,
+            sender_node: ContractNode::Iroh(sender_node),
+            receiver_node: ContractNode::Iroh(receiver_node),
             sender_registry,
             receiver_registry,
             sender_did,
@@ -260,6 +287,91 @@ impl CurrentCarrier {
             remote_requests,
             receiver_address: receiver_address.to_string(),
             receiver_port: receiver_address.port().to_string(),
+            _sender_dir: sender_dir,
+            _receiver_dir: receiver_dir,
+        }
+    }
+
+    async fn new_libp2p() -> Self {
+        use crate::carrier::libp2p_backend::{
+            start_libp2p_carrier_node, Libp2pCarrierGossipProvider, Libp2pCarrierProviderInvoker,
+        };
+        let sender_dir = tempfile::tempdir().unwrap();
+        let receiver_dir = tempfile::tempdir().unwrap();
+        let sender_registry = Arc::new(ProviderRegistry::new());
+        let receiver_registry = Arc::new(ProviderRegistry::new());
+        crate::library::publish_cid_for_test(receiver_dir.path(), &content_cid(FILE_BYTES));
+        let mut seed = [0; 32];
+        getrandom::getrandom(&mut seed).unwrap();
+        let sender_node = start_libp2p_carrier_node(
+            seed,
+            sender_dir.path().into(),
+            Arc::downgrade(&sender_registry),
+            false,
+        )
+        .await
+        .unwrap();
+        seed[31] ^= 0xff;
+        let receiver_node = start_libp2p_carrier_node(
+            seed,
+            receiver_dir.path().into(),
+            Arc::downgrade(&receiver_registry),
+            false,
+        )
+        .await
+        .unwrap();
+        sender_node.endpoint.remember(receiver_node.address.clone());
+        receiver_node.endpoint.remember(sender_node.address.clone());
+        let sender_did = sender_node.endpoint.did();
+        let receiver_did = receiver_node.endpoint.did();
+        sender_registry
+            .set_carrier_invoker(Arc::new(Libp2pCarrierProviderInvoker::new(
+                sender_node.endpoint.clone(),
+                Arc::downgrade(&sender_registry),
+            )))
+            .await;
+        let remote_requests = Arc::new(Mutex::new(Vec::new()));
+        let plane = Arc::new(ContractPlane {
+            requests: remote_requests.clone(),
+        });
+        receiver_registry
+            .register_sub_provider("collaboration-direct", plane.clone())
+            .await
+            .unwrap();
+        receiver_registry
+            .register_sub_provider("content", plane)
+            .await
+            .unwrap();
+        sender_registry
+            .register_sub_provider(
+                "peer",
+                Arc::new(Libp2pCarrierGossipProvider::new(
+                    sender_node.endpoint.clone(),
+                )),
+            )
+            .await
+            .unwrap();
+        receiver_registry
+            .register_sub_provider(
+                "peer",
+                Arc::new(Libp2pCarrierGossipProvider::new(
+                    receiver_node.endpoint.clone(),
+                )),
+            )
+            .await
+            .unwrap();
+        let receiver_address = receiver_node.address.addrs[0].to_string();
+        let receiver_port = receiver_address.rsplit('/').next().unwrap().to_string();
+        Self {
+            sender_node: ContractNode::Libp2p(Box::new(sender_node)),
+            receiver_node: ContractNode::Libp2p(Box::new(receiver_node)),
+            sender_registry,
+            receiver_registry,
+            sender_did,
+            receiver_did,
+            remote_requests,
+            receiver_address,
+            receiver_port,
             _sender_dir: sender_dir,
             _receiver_dir: receiver_dir,
         }
@@ -420,13 +532,7 @@ impl CarrierUnderTest for CurrentCarrier {
     }
 
     async fn deliver_did(&self, bytes: &[u8]) -> Result<Observation, ProviderError> {
-        let inbox = self
-            .receiver_node
-            .gossip_state
-            .lock()
-            .await
-            .did_messages
-            .clone();
+        let inbox = self.receiver_node.inbox().await;
         let before = inbox.lock().expect("DID message inbox").len();
         let answer =
             crate::carrier::send_did_message(&self.sender_registry, &self.receiver_did, bytes)
@@ -489,7 +595,7 @@ impl CarrierUnderTest for CurrentCarrier {
         let needles = [
             self.receiver_address.clone(),
             self.receiver_port.clone(),
-            self.receiver_node.endpoint.id().to_string(),
+            self.receiver_node.private_key(),
             ["connect", "_ticket"].concat(),
             ["re", "lay"].concat(),
             "127.0.0.1".into(),
@@ -897,6 +1003,49 @@ async fn run_current_row(row: ContractRow) {
     carrier.stop().await;
 }
 
+#[cfg(unix)]
+async fn run_libp2p_row(row: ContractRow) {
+    use ContractRow::*;
+    let carrier = CurrentCarrier::new_libp2p().await;
+    if matches!(row, M1 | M4) {
+        carrier.join_topic(MESSAGE_TOPIC).await;
+    }
+    if matches!(row, N1 | N4) {
+        carrier.join_topic(NOTICE_TOPIC).await;
+    }
+    run_contract(&carrier, Some(row)).await;
+    carrier.stop().await;
+}
+macro_rules! libp2p_row_test {
+    ($name:ident,$row:ident) => {
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn $name() {
+            run_libp2p_row(ContractRow::$row).await;
+        }
+    };
+}
+libp2p_row_test!(carrier_contract_libp2p_r1, R1);
+libp2p_row_test!(carrier_contract_libp2p_r2, R2);
+libp2p_row_test!(carrier_contract_libp2p_r3, R3);
+libp2p_row_test!(carrier_contract_libp2p_r4, R4);
+libp2p_row_test!(carrier_contract_libp2p_r5, R5);
+libp2p_row_test!(carrier_contract_libp2p_r6, R6);
+libp2p_row_test!(carrier_contract_libp2p_m1, M1);
+libp2p_row_test!(carrier_contract_libp2p_m2, M2);
+libp2p_row_test!(carrier_contract_libp2p_m3, M3);
+libp2p_row_test!(carrier_contract_libp2p_m4, M4);
+libp2p_row_test!(carrier_contract_libp2p_n1, N1);
+libp2p_row_test!(carrier_contract_libp2p_n2, N2);
+libp2p_row_test!(carrier_contract_libp2p_n3, N3);
+libp2p_row_test!(carrier_contract_libp2p_n4, N4);
+libp2p_row_test!(carrier_contract_libp2p_f1, F1);
+libp2p_row_test!(carrier_contract_libp2p_f2, F2);
+libp2p_row_test!(carrier_contract_libp2p_f3, F3);
+libp2p_row_test!(carrier_contract_libp2p_f4, F4);
+libp2p_row_test!(carrier_contract_libp2p_f5, F5);
+libp2p_row_test!(carrier_contract_libp2p_v1, V1);
+
 macro_rules! current_row_test {
     ($name:ident, $row:ident) => {
         #[cfg(unix)]
@@ -1148,6 +1297,54 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
         gossip.contains("_ => topic_store::read_topic(state.topic_store(), op, request).await,"),
         "the gossip provider must read topics through the shared topic store"
     );
+
+    let alternate = production_source(&crates.join("elastos-server/src/carrier_libp2p.rs"));
+    let alternate_gossip =
+        production_source(&crates.join("elastos-server/src/carrier_libp2p_topic.rs"));
+    let invoker = alternate
+        .split("impl ProviderCarrierInvoker for Libp2pCarrierProviderInvoker")
+        .nth(1)
+        .unwrap();
+    for call in [
+        "peer_route::Route(self).remember_ticket_route(",
+        "peer_route::Route(self).invoke_peer_did(",
+    ] {
+        assert!(
+            compact(invoker).contains(&compact(call)),
+            "libp2p invoker lost shared route {call}"
+        );
+    }
+    for own in [
+        "tokio::time::timeout",
+        ".lock()",
+        "connected_client",
+        "invoke_provider",
+    ] {
+        assert!(
+            !invoker.contains(own),
+            "libp2p invoker owns route policy {own}"
+        );
+    }
+    assert!(alternate.contains("impl CarrierPeerRoute for Libp2pCarrierProviderInvoker"));
+    let gossip = alternate_gossip
+        .split("impl Provider for Libp2pCarrierGossipProvider")
+        .nth(1)
+        .unwrap();
+    assert!(gossip.contains("topic_store::read_topic("));
+    for op in [
+        "gossip_recv",
+        "gossip_peek",
+        "gossip_ack",
+        "list_peers",
+        "list_topics",
+        "list_topic_peers",
+        "gossip_topic_health",
+    ] {
+        assert!(
+            !gossip.contains(&format!("\"{op}\"")),
+            "libp2p topic read bypasses shared store"
+        );
+    }
 
     let rules = [
         ("carrier_peer_route.rs", "< REMEMBERED_PEER_TICKET_TTL"),

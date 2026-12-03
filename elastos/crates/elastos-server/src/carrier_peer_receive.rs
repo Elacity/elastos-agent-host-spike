@@ -16,6 +16,7 @@ where
     S: tokio::io::AsyncWrite + Unpin + Send,
     R: tokio::io::AsyncRead + Unpin + Send,
 {
+    fn productive(&self) -> Box<dyn Send + Sync>;
     async fn finish(&self, send: &mut S, file_ack: bool) -> Result<()>;
     async fn invoke(
         &self,
@@ -49,8 +50,31 @@ where
     R: tokio::io::AsyncRead + Unpin + Send,
     H: CarrierPeerRequestHooks<K, S, R>,
 {
-    write_json_line(send, value).await?;
-    hooks.finish(send, false).await
+    write_reply_chunks(send, value, REPLY_WRITE_IDLE).await?;
+    tokio::time::timeout(REPLY_WRITE_IDLE, async {
+        send.flush().await?;
+        hooks.finish(send, false).await
+    })
+    .await
+    .context("Carrier JSON reply completion deadline")?
+}
+
+pub(super) const REPLY_CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const REPLY_WRITE_IDLE: Duration = Duration::from_secs(30);
+
+pub(super) async fn write_reply_chunks<S: tokio::io::AsyncWrite + Unpin>(
+    send: &mut S,
+    value: &serde_json::Value,
+    idle: Duration,
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    for chunk in bytes.chunks(REPLY_CHUNK_BYTES) {
+        tokio::time::timeout(idle, send.write_all(chunk))
+            .await
+            .context("Carrier JSON reply chunk write deadline")??;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -62,6 +86,9 @@ mod tests {
     struct Hooks(AtomicUsize);
     #[async_trait::async_trait]
     impl CarrierPeerRequestHooks<u8, WriteHalf<DuplexStream>, ReadHalf<DuplexStream>> for Hooks {
+        fn productive(&self) -> Box<dyn Send + Sync> {
+            Box::new(())
+        }
         async fn finish(&self, send: &mut WriteHalf<DuplexStream>, _: bool) -> Result<()> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(send.shutdown().await?)
@@ -125,5 +152,146 @@ mod tests {
         );
         assert!(error.to_string().contains("Carrier peer line exceeds"));
         assert_eq!(hooks.0.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod reply_deadline_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context as TaskContext, Poll},
+    };
+    struct SlowWriter {
+        delay: Option<Pin<Box<tokio::time::Sleep>>>,
+        wait: Duration,
+        bytes: Vec<u8>,
+        partial: bool,
+    }
+    impl tokio::io::AsyncWrite for SlowWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let wait = self.wait;
+            let timer = self
+                .delay
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(wait)));
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.delay = None;
+            let count = if self.partial { 1 } else { bytes.len() };
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Poll::Ready(Ok(count))
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let wait = self.wait;
+            let timer = self
+                .delay
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(wait)));
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.delay = None;
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn progressing_reply_uses_fresh_chunk_deadlines_beyond_total_bound() {
+        let value = serde_json::json!({"bytes":"x".repeat(REPLY_CHUNK_BYTES*3)});
+        let mut writer = SlowWriter {
+            delay: None,
+            wait: Duration::from_secs(20),
+            bytes: Vec::new(),
+            partial: false,
+        };
+        let start = tokio::time::Instant::now();
+        write_reply_chunks(&mut writer, &value, REPLY_WRITE_IDLE)
+            .await
+            .unwrap();
+        assert!(start.elapsed() > REPLY_WRITE_IDLE);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&writer.bytes).unwrap(),
+            value
+        );
+        assert_eq!(writer.bytes.last(), Some(&b'\n'));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn partial_write_progress_keeps_original_chunk_deadline() {
+        let mut writer = SlowWriter {
+            delay: None,
+            wait: Duration::from_secs(20),
+            bytes: Vec::new(),
+            partial: true,
+        };
+        let error =
+            write_reply_chunks(&mut writer, &serde_json::json!({"a":"b"}), REPLY_WRITE_IDLE)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("chunk write deadline"));
+        assert_eq!(writer.bytes.len(), 1);
+    }
+    struct CompletionHooks(Duration);
+    #[async_trait::async_trait]
+    impl CarrierPeerRequestHooks<u8, SlowWriter, tokio::io::Empty> for CompletionHooks {
+        fn productive(&self) -> Box<dyn Send + Sync> {
+            Box::new(())
+        }
+        async fn finish(&self, _: &mut SlowWriter, _: bool) -> Result<()> {
+            tokio::time::sleep(self.0).await;
+            Ok(())
+        }
+        async fn invoke(
+            &self,
+            _: Arc<ProviderRegistry>,
+            _: &Path,
+            _: u8,
+            _: &serde_json::Value,
+            _: &CarrierTransportObservation,
+        ) -> Result<serde_json::Value> {
+            anyhow::bail!("unused invocation")
+        }
+        async fn serve(
+            &self,
+            _: &CarrierPeerRequestContext<'_, Self>,
+            _: u8,
+            _: CarrierMessage,
+            _: &mut SlowWriter,
+            _: tokio::io::Empty,
+            _: Vec<u8>,
+        ) -> Result<()> {
+            anyhow::bail!("unused stream")
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn flush_and_backend_completion_share_one_separate_deadline() {
+        let mut writer = SlowWriter {
+            delay: None,
+            wait: Duration::from_secs(20),
+            bytes: Vec::new(),
+            partial: false,
+        };
+        let start = tokio::time::Instant::now();
+        let error = reply::<u8, _, tokio::io::Empty, _>(
+            &mut writer,
+            &serde_json::json!({"ok":true}),
+            &CompletionHooks(Duration::from_secs(20)),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("completion deadline"));
+        assert_eq!(start.elapsed(), Duration::from_secs(50));
     }
 }

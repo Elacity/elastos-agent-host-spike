@@ -32,7 +32,7 @@ pub(super) async fn send_file<S: AsyncWrite + Unpin>(send: &mut S, path: &Path) 
     Ok(len)
 }
 
-async fn send_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(super) async fn send_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     len: u64,
@@ -83,7 +83,7 @@ impl CarrierClient {
     }
 }
 
-async fn receive_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(super) async fn receive_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     expected_size: u64,

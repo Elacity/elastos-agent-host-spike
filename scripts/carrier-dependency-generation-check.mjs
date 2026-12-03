@@ -25,6 +25,7 @@ function loadMetadata(manifestPath) {
     "cargo",
     [
       "metadata",
+      "--offline",
       "--locked",
       "--format-version",
       "1",
@@ -106,15 +107,16 @@ function requireReachable(metadata, graphName, source, target) {
 
 function inspectGraph(manifestPath, graphName) {
   const metadata = loadMetadata(manifestPath);
+  const alternate = versions(metadata, "libp2p").length > 0;
   const expected = new Map([
     ["iroh", ["1.0.3"]],
     ["iroh-gossip", ["0.101.0"]],
     ["iroh-mdns-address-lookup", ["0.4.0"]],
     ["distributed-topic-tracker", ["0.3.6"]],
-    ["hickory-proto", ["0.26.2"]],
-    ["hickory-resolver", ["0.26.2"]],
-    ["ed25519-dalek", ["3.0.0"]],
-    ["curve25519-dalek", ["5.1.0"]],
+    ["hickory-proto", alternate ? ["0.25.2", "0.26.2"] : ["0.26.2"]],
+    ["hickory-resolver", alternate ? ["0.25.2", "0.26.2"] : ["0.26.2"]],
+    ["ed25519-dalek", alternate ? ["2.2.0", "3.0.0"] : ["3.0.0"]],
+    ["curve25519-dalek", alternate ? ["4.1.3", "5.1.0"] : ["5.1.0"]],
     ["crossbeam-epoch", ["0.9.20"]],
     ["quinn", ["0.11.9"]],
     ["quinn-proto", ["0.11.19"]],
@@ -123,6 +125,14 @@ function inspectGraph(manifestPath, graphName) {
   ]);
   for (const [name, expectedVersions] of expected) {
     requireVersions(metadata, graphName, name, expectedVersions);
+  }
+  if (alternate) {
+    for (const [name, version] of [["libp2p", "0.56.0"], ["libp2p-identity", "0.2.14"], ["tokio-util", "0.7.19"]]) {
+      requireVersions(metadata, graphName, name, [version]);
+    }
+    // Libp2p owns its older crypto generation. Runtime identity and Iroh
+    // continue to prove their existing generation below.
+    requireReachable(metadata, graphName, { name: "libp2p", version: "0.56.0" }, { name: "ed25519-dalek", version: "2.2.0" });
   }
   for (const retiredName of ["iroh-quinn", "iroh-quinn-proto", "iroh-quinn-udp"]) {
     requireVersions(metadata, graphName, retiredName, []);

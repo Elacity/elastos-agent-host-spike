@@ -45,6 +45,11 @@ pub(super) trait CarrierPeerRoute: Send + Sync {
     type Send: tokio::io::AsyncWrite + Unpin + Send;
     type Recv: tokio::io::AsyncRead + Unpin + Send;
     fn client_key(client: &Self::Client) -> [u8; 32];
+    fn client_usable(client: &Self::Client) -> bool;
+    async fn transport_failed(client: &Self::Client) -> Result<()>;
+    /// Keeps the dialed connection up while the caller waits to open a stream.
+    type Guard: Send;
+    async fn guard_client(client: &Self::Client) -> Result<Self::Guard>;
     async fn open(client: &Self::Client) -> Result<(Self::Send, Self::Recv)>;
     async fn finish(send: &mut Self::Send) -> Result<()>;
 }
@@ -71,12 +76,73 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
         timeout_secs: u64,
     ) -> Result<Arc<B::Client>> {
         let peer = B::addr_key(&addr);
-        if let Some(client) = self.clients().lock().await.get(&peer).cloned() {
-            return Ok(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                {
+                    let mut peers = self.clients().lock().await;
+                    if let Some(client) = peers.get(&peer) {
+                        if B::client_usable(client) {
+                            return Ok(client.clone());
+                        }
+                        peers.remove(&peer);
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let seconds = remaining
+                    .as_secs()
+                    .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                let client = Arc::new(B::dial(peer_endpoint, addr.clone(), seconds).await?);
+                {
+                    let mut peers = self.clients().lock().await;
+                    if let Some(current) = peers.get(&peer) {
+                        if B::client_usable(current) {
+                            return Ok(current.clone());
+                        }
+                        peers.remove(&peer);
+                    }
+                    if B::client_usable(&client) {
+                        peers.insert(peer, client.clone());
+                        return Ok(client);
+                    }
+                }
+                // A ready but invalidated single-flight result must yield so
+                // the absolute acquisition deadline can be polled.
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Carrier connection acquisition deadline")
+                .context(CarrierTransportFailure)
+        })?
+    }
+
+    async fn failed_client(&self, peer: B::Key, client: &Arc<B::Client>) -> Result<()> {
+        let acknowledged = B::transport_failed(client.as_ref()).await;
+        {
+            let mut peers = self.clients().lock().await;
+            if peers
+                .get(&peer)
+                .is_some_and(|cached| Arc::ptr_eq(cached, client))
+            {
+                peers.remove(&peer);
+            }
         }
-        let client = Arc::new(B::dial(peer_endpoint, addr, timeout_secs).await?);
-        let mut peers = self.clients().lock().await;
-        Ok(peers.entry(peer).or_insert_with(|| client.clone()).clone())
+        acknowledged
+    }
+
+    async fn acknowledge_failure(
+        &self,
+        peer: B::Key,
+        client: &Arc<B::Client>,
+    ) -> std::result::Result<(), ProviderError> {
+        self.failed_client(peer, client).await.map_err(|_| {
+            ProviderError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "Carrier transport failure acknowledgement failed",
+            ))
+        })
     }
 
     pub(super) async fn forget_peer(&self, peer: B::Key) {
@@ -230,14 +296,14 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                             {
                                 // A PeerDid answer deadline ends the call even
                                 // when the peer address came from a ticket.
-                                self.forget_peer(peer).await;
+                                self.acknowledge_failure(peer, &client).await?;
                                 return Err(ProviderError::Io(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
                                     "Carrier provider answer wait passed",
                                 )));
                             }
                             Err(_) => {
-                                self.forget_peer(peer).await;
+                                self.acknowledge_failure(peer, &client).await?;
                                 errors.push(format!(
                                     "ticket[{index}] response deadline of {timeout_secs}s passed"
                                 ));
@@ -251,7 +317,11 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                     match result {
                         Ok(response) => return Ok(response),
                         Err(err) => {
-                            self.forget_peer(peer).await;
+                            if err.downcast_ref::<CarrierTransportFailure>().is_some() {
+                                self.acknowledge_failure(peer, &client).await?;
+                            } else {
+                                self.forget_peer(peer).await;
+                            }
                             errors.push(carrier_provider_public_invoke_error(index, &err));
                             if err.downcast_ref::<CarrierTransportFailure>().is_none() {
                                 transit_kind = None;
@@ -414,7 +484,7 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             match tokio::time::timeout(wait, invoke).await {
                 Ok(result) => result,
                 Err(_) => {
-                    self.forget_peer(public_key).await;
+                    self.acknowledge_failure(public_key, &client).await?;
                     return Err(ProviderError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "Carrier provider answer wait passed",
@@ -426,7 +496,7 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             match tokio::time::timeout(std::time::Duration::from_millis(*wait_ms), invoke).await {
                 Ok(result) => result,
                 Err(_) => {
-                    self.forget_peer(public_key).await;
+                    self.acknowledge_failure(public_key, &client).await?;
                     return Err(ProviderError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "Carrier provider answer wait passed",
@@ -439,7 +509,11 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
         match result {
             Ok(response) => Ok(response),
             Err(err) => {
-                self.forget_peer(public_key).await;
+                if err.downcast_ref::<CarrierTransportFailure>().is_some() {
+                    self.acknowledge_failure(public_key, &client).await?;
+                } else {
+                    self.forget_peer(public_key).await;
+                }
                 tracing::debug!(
                     peer = %peer_did,
                     error = %err,
@@ -467,3 +541,7 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "carrier_peer_route_tests.rs"]
+mod tests;

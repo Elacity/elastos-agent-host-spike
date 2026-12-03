@@ -3,6 +3,11 @@
   "source": "upstream issue #461 candidate lists expanded by this fork on 13 Nov 2026 to the ElastOS-written files found by that sweep where a capsule-rights decision lives, plus the in-process libraries from elastos/Cargo.lock and the host programs of the signed component set; two files hold such decisions but stay unlisted because the counter refuses their include!: api/capsule_inventory/preparation.rs (authorize, line 380; include! at line 10277) and api/gateway.rs (launch-token context mismatch at line 433; include! at line 1370)",
   "count_rule": "docs/TRUSTED-CODE.md",
   "files": [
+    "elastos/crates/elastos-server/src/carrier_libp2p.rs",
+    "elastos/crates/elastos-server/src/carrier_libp2p_identity.rs",
+    "elastos/crates/elastos-server/src/carrier_libp2p_handler.rs",
+    "elastos/crates/elastos-server/src/carrier_libp2p_ping.rs",
+    "elastos/crates/elastos-server/src/carrier_libp2p_topic.rs",
     "elastos/crates/elastos-server/src/runtime.rs",
     "elastos/crates/elastos-server/src/supervisor.rs",
     "elastos/crates/elastos-server/src/run_cmd.rs",
@@ -118,6 +123,10 @@
     {"prefix": "pulley-"},
     {"name": "wasmparser"},
     {"name": "iroh", "issue_version": "1.0.3"},
+    {"name": "libp2p"},
+    {"prefix": "libp2p-"},
+    {"name": "yamux"},
+    {"name": "snow"},
     {"name": "noq-proto", "issue_version": "1.1.1"}
   ],
   "host_programs": [

@@ -112,6 +112,9 @@ iroh = "=1.0.3"
 iroh-gossip = "=0.101.0"
 iroh-mdns-address-lookup = "=0.4.0"
 distributed-topic-tracker = "=0.3.6"
+# In-process alternate Carrier backend. Installed startup retains Iroh.
+libp2p = { version = "=0.56.0", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "ed25519", "rendezvous", "ping", "macros"] }
+tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
 futures-lite = "2.6"
 getrandom = "0.2"
 data-encoding = "2.6"
