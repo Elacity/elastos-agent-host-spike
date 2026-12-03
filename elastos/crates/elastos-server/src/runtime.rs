@@ -4942,22 +4942,24 @@ impl Runtime {
             .unwrap_or_else(|err| err.into_inner())
             .as_ref()
             .map(|authority| authority.data_dir.clone());
-        let device = data_dir
-            .or(home.as_deref())
-            .map(|data_dir| {
-                #[cfg(unix)]
-                {
-                    elastos_identity::store::load_optional_existing_did(data_dir)
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = data_dir;
-                    Ok::<Option<String>, anyhow::Error>(None)
-                }
-            })
-            .transpose()
-            .map_err(|err| ElastosError::Compute(err.to_string()))
-            .map(|device| device.flatten());
+        #[cfg(unix)]
+        let device = match data_dir.or(home.as_deref()) {
+            Some(data_dir) => {
+                let data_dir = data_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    elastos_identity::store::load_optional_existing_did(&data_dir)
+                })
+                .await
+                .map_err(|err| ElastosError::Compute(err.to_string()))
+                .and_then(|result| result.map_err(|err| ElastosError::Compute(err.to_string())))
+            }
+            None => Ok(None),
+        };
+        #[cfg(not(unix))]
+        let device = {
+            let _ = (data_dir, home);
+            Ok::<Option<String>, ElastosError>(None)
+        };
         if let Some(component) = &self.component_provider {
             if let Err(err) = match device {
                 Ok(device) => component.set_launch_context(&handle.id, cid, device).await,
@@ -9935,6 +9937,15 @@ pub(crate) mod tests {
         }
         let identity = temp.path().join("identity");
         let device_key = identity.join("device.key");
+        let lock = identity.join("identity.lock");
+        let held_lock = temp.path().join("held-identity.lock");
+        std::fs::rename(&lock, &held_lock).unwrap();
+        assert!(runtime
+            .run_local_with_signer(&folders[0].0, Vec::new(), None)
+            .await
+            .is_err());
+        assert!(!lock.exists());
+        std::fs::rename(&held_lock, &lock).unwrap();
         // A permissive key and a symlinked identity directory each fail closed.
         std::fs::set_permissions(&device_key, std::fs::Permissions::from_mode(0o644)).unwrap();
         let error = runtime
