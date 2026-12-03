@@ -43,21 +43,25 @@ A Bus v1 component today declares:
 | `wit_world_sha256` | SHA-256 of the v1 WIT | SHA-256 of the v2 WIT |
 | Guest binding | `wit-bindgen` `0.57.1` | `wit-bindgen` `=0.60.0` with features `macros`, `async`, `realloc` |
 | `lifecycle.run` | `run: func() -> result<_, bus-error>` | `run: async func(events: stream<event>) -> result<_, bus-error>` |
-| Launch | `elastos run <folder>` or `elastos run --bundle <cid>` after staging | `POST /api/capsules` after staging. `elastos run --bundle <cid>` is refused |
+| Launch | `elastos run <folder>` or `elastos run --bundle <cid>` after staging | `POST /api/capsules` after manifest signing, manifest key trust, and bundle staging. `elastos run --bundle <cid>` is refused |
 
 The v1 world imports `runtime`, `identity`, `capabilities`, and `providers`.
 The v2 world imports those four and `clock`, `random`, `ui`, and
 `credentials`, and it exports `lifecycle`. v2 `capabilities.request`,
 `providers.invoke`, `clock.sleep-until-ms`, and `ui.present` are async.
-v2 `bus-error` adds `conflict`. v2 `runtime-info` adds `capsule-cid`. The
-guest handles `stop-requested` and `grant-revoked` on the event stream and
-stays resident until one of those arrives.
+v2 `bus-error` adds `conflict`. The guest handles `stop-requested` and
+`grant-revoked` on the event stream and stays resident until one arrives.
 
-Capsules address one another by DID. A capsule holds no TCP socket and no IP
-stack on either contract. It names a WebSpace resource, including a DID
-handle, and the Runtime performs the effect. Off this Home, the Runtime
-carries the bytes on the Carrier, addressed by DID. That is the scope Rong
-Chen set on 19 Nov 2026. Removal does not add a socket to the guest.
+The WIT surface is broader than the current host behavior. v2
+`providers.invoke` implements only bounded `read`, with a grant and no body
+stream. Other operations return `Unavailable("providers are not available
+in this slice")`; a read with a body returns `Invalid("a read takes no
+body")`. General provider invocation and Carrier access off this Home are
+not available yet. `random.fill` and `credentials.presented` return empty
+lists, and `runtime.info().capsule-cid` is always `None`. See
+[Current v2 host behavior](CAPSULE_AUTHORING.md#current-v2-host-behavior).
+Runtime owns networking; both guest worlds keep provider routes behind
+resource URIs and import no socket interface.
 
 ## Migrate a v1 capsule to v2
 
@@ -74,7 +78,21 @@ Chen set on 19 Nov 2026. Removal does not add a socket to the guest.
 5. Change `lifecycle.run` to the async resident. The scaffold's guest takes
    `StreamReader<Event>`, calls `ui.present`, and returns on
    `Event::StopRequested` or `Event::GrantRevoked`. Calls the WIT marks
-   `async` are `.await`ed.
+   `async` are `.await`ed. Rewrite the other calls and type paths too:
+
+   | Bus v1 WIT | Bus v2 WIT and required change |
+   | --- | --- |
+   | `capabilities.request(request: capability-request) -> result<capability-grant, bus-error>` | `capabilities.request(resource: string, actions: list<string>, reason: string) -> result<grant, bus-error>` is async. Pass three positional arguments and await the result; `types.capability-request` is removed and `types.capability-grant` becomes `types.grant`, with the same fields. |
+   | `providers.invoke(request: invoke-request) -> result<invoke-response, bus-error>` | `providers.invoke(request: invoke-request, body: option<stream<u8>>) -> result<tuple<invoke-status, stream<u8>, future<result<_, bus-error>>>, bus-error>` is async. Pass the request and optional stream separately, await the result, consume the output stream, and check its completion future. |
+   | `types.invoke-request { resource, operation, body: list<u8>, grant }` | The record becomes `{ resource: string, operation: string, grant: option<grant-id>, params: list<u8> }`. Replace the inline `body` field with `params`; the body moves to the separate optional stream argument. The current host accepts only `read`, `body = None`, and JSON `params` containing only `{"max_bytes": N}`. |
+   | `types.invoke-response { status, body, audit }` | This record is removed. `types.invoke-status { status: string, audit: option<request-id> }` is the tuple's first element; output bytes and completion are its second and third elements. |
+   | `types.runtime-info { abi, runtime-version }` | Move the type path to `runtime.runtime-info`; v2 adds `capsule-cid: option<string>` (currently `None`). |
+   | `types.identity-context { principal, capsule, session, device }` | Move the type path to `identity.identity-context`; the fields retain their types. `principal: option<string>` is a Runtime principal ID from the launch grant, or `None`, distinct from a DID. |
+   | `types.bytes`, `types.operation`, `types.action` | These aliases are removed; use `list<u8>`, `string`, and `string`. |
+
+   Regenerate the bindings from the v2 WIT. New `clock`, `random`, `ui`,
+   `credentials`, `event`, and `credential` definitions are in that file;
+   check the host limits above before depending on them.
 6. Drop every import outside the v2 list in
    [What the guest may import](CAPSULE_AUTHORING.md#what-the-guest-may-import).
    A component that still imports a `@1.0.0` Bus interface beside a `@2.0.0`
@@ -83,12 +101,21 @@ Chen set on 19 Nov 2026. Removal does not add a socket to the guest.
    The script passes `elastos:bus@2.0.0` to the componentize tool. Package
    only `capsule.json` and the `.component.wasm` entrypoint, so sources stay
    out of the CID.
-8. Sign with `elastos sign-bundle <folder>` and install with
+8. Sign `capsule.json` first with
+   `elastos sign <folder> --key <manifest-private-key-file>`. The Home must
+   load the corresponding public key from top-level `trusted_keys`.
+   `[[trusted_publishers]]` alone approves only the bundle signature.
+   Then sign the final folder with `elastos sign-bundle <folder>` and stage with
    `elastos stage-bundle <folder> --signature <file>`. The new bytes have a
    new CID. The old CID still names the old bytes.
 9. Launch with `POST /api/capsules` and the clean bundle folder as `path`.
    The commands and the JSON body are in
    [Launch the resident](CAPSULE_AUTHORING.md#launch-the-resident).
+   Outside development mode, this route verifies the manifest signature
+   against `trusted_keys` before checking the staged CID. The scaffold
+   creates an unsigned manifest; bundle signing alone leaves it unsigned.
+   See [Sign the manifest for folder launch](CAPSULE_AUTHORING.md#sign-the-manifest-for-folder-launch)
+   for the signing order and the installed release exception.
 
 A wrong or missing v2 hash fails in `manifest.validate()` with `component
 capsules must declare wit_world_sha256="<v2 digest>" for product-capsule-v2`.
@@ -106,8 +133,9 @@ still starts.
 
 ## After removal
 
-On the removal date, in the release the ABI owner names, Runtime refuses a
-component whose `bus_contract` is `elastos:bus@v1` before it loads the guest.
+The proposed removal behavior is the following; it requires a future code
+change. On the removal date, in the release the ABI owner names, Runtime
+will refuse a component whose `bus_contract` is `elastos:bus@v1` before it loads the guest.
 The refusal belongs in the same admission that today accepts that contract:
 manifest validation, component import admission, and the launch commands
 below. The staged bytes, the signature file, and the publisher key stay
@@ -129,10 +157,15 @@ today, are the commands the removal turns around:
 
 After removal, each of those commands refuses a v1 component with
 `USER-VISIBLE REFUSAL` and loads no guest. `POST /api/capsules` on a folder
-whose manifest is still `elastos:bus@v1` fails in that same admission. A
-folder whose walk CID was never staged still fails earlier with `Capsule
-'<name>' is not installed: its folder walk CID <cid> is not a by-CID bundle
-this Home accepted and no install recorded it`.
+whose manifest is still `elastos:bus@v1` fails in that same admission.
+
+Today, folder launch checks the manifest signature before the staged CID.
+An unsigned new folder fails at that first check. After signature and import
+checks pass, a folder with neither an accepted staged CID nor a matching
+install record fails with `Capsule '<name>' is not installed: its folder
+walk CID <cid> is not a by-CID bundle this Home accepted and no install
+recorded it`. The ABI owner must set the future refusal order with the
+removal implementation.
 
 ## Recovery
 
@@ -143,7 +176,8 @@ admits v1.
 
 1. Keep the v1 folder and its `sign-bundle` file. `stage-bundle` already
    stored those bytes under the old CID.
-2. Migrate the guest with the steps above. Sign and stage the v2 bundle.
+2. Migrate the guest with the steps above. Sign its manifest, configure
+   manifest key trust, then sign and stage the v2 bundle.
    Its CID is new.
 3. Launch the v2 resident with `POST /api/capsules` and the clean v2 folder
    as `path`.

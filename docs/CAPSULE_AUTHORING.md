@@ -42,13 +42,12 @@ WIT the guest embeds is
 package `elastos:bus@2.0.0`, world `product-capsule-v2`. The manifest schema
 stays `elastos.capsule/v1`. The Bus contract field is `elastos:bus@2.0.0`.
 
-Capsules address one another by DID. A capsule holds no TCP socket and no IP
-stack. It names a WebSpace resource, including a DID handle, and the Runtime
-performs the effect. When the bytes leave this Home, the Runtime carries them
-on the Carrier, addressed by DID. The guest does not choose an address, a
-port, or a socket. That is the scope Rong Chen set on 19 Nov 2026. The
-resource names are in [Namespaces](NAMESPACES.md). Carrier placement is in
-[Carrier](CARRIER.md).
+The target is DID-addressed access to WebSpace resources through Runtime.
+Runtime owns networking; the guest world imports no socket interface. Bus v2
+Carrier access off this Home is not available yet. This tree implements only
+the bounded `read` provider call described under
+[Current v2 host behavior](#current-v2-host-behavior). See
+[Namespaces](NAMESPACES.md) and [Carrier](CARRIER.md) for the wider contracts.
 
 Every command below is the CLI on this tree. `sign-bundle`, `stage-bundle`,
 and `run --bundle` are hidden from `elastos --help`. `elastos <command> --help`
@@ -85,9 +84,9 @@ The command writes `<NAME>/` in the current directory:
 
 `author` is `local-development`. Replace it before
 [release publication](#publish-with-the-right-gate). `resources.memory_mb` is
-`16` and is declarative. The budgets under
-[Keep optional declarations honest](#keep-optional-declarations-honest) are
-the ones the component runner uses.
+`16` and is declarative. The runner uses the
+[Bus v2 runtime limits](#bus-v2-runtime-limits), independently of this field.
+The generated `capsule.json` has no signature.
 
 `src/lib.rs` is:
 
@@ -169,7 +168,7 @@ wit_world_sha256="<digest>" for product-capsule-v2`.
 `node scripts/check-elastos-bus-wit.mjs` checks this WIT against the Bus v2
 proof WIT and against the checked-in fixture pin.
 
-### Put the signed bytes in a clean folder
+### Put the build output in a clean folder
 
 The CID covers every file the walk stores. Build the bundle from the manifest
 and the entrypoint only, so `src/`, `wit/`, `Cargo.toml`, and `Cargo.lock`
@@ -183,6 +182,39 @@ cp hello/capsule.json hello/hello.component.wasm hello-bundle/
 Empty directories are omitted from the CID. When a later stage sees one, its
 stderr names it and prints `Empty folders are not part of a bundle's name or
 its stored bytes`.
+
+### Sign the manifest for folder launch
+
+Outside development mode, `POST /api/capsules` checks the signature inside
+`capsule.json` before it checks the staged bundle. The scaffold leaves this
+signature absent. `sign-bundle` signs the CID separately and leaves the
+manifest unchanged. Thus bundle signing and publisher approval alone cannot
+launch this new capsule on a Home with `dev_mode = false`.
+
+Use an authorized manifest signing key: `--key` reads a file containing a
+hex-encoded 32-byte Ed25519 private key. Keep that file private. Sign the
+clean folder before computing or signing its bundle CID:
+
+```bash
+./elastos/target/release/elastos sign hello-bundle --key <manifest-private-key-file>
+```
+
+This writes the base64 signature into `hello-bundle/capsule.json`. The
+signature covers SHA-256 of the serialized manifest with `signature` cleared,
+followed by SHA-256 of the entrypoint bytes. In the Home's `config.toml`,
+put the corresponding 32-byte hex public key in the top-level `trusted_keys`
+list, before any TOML table headers:
+
+```toml
+trusted_keys = ["<manifest-signer-public-key-hex>"]
+```
+
+`[[trusted_publishers]]` approves bundle signatures only; the manifest
+verifier uses `trusted_keys`. These two signatures may use different keys.
+The next section configures bundle trust. Start or restart the operator
+Runtime after these config changes so it loads the keys. Any later manifest
+or entrypoint change requires manifest signing again, then bundle signing
+and staging again because the CID changes.
 
 ### Open the publisher key and approve it
 
@@ -220,9 +252,9 @@ fingerprint = "<fingerprint from keys publisher>"
 approved_at = 1700000000
 ```
 
-`trusted_keys` remains the other trust input: a list of 32-byte hex Ed25519
-public keys. The Bus v1 section below shows that list. A Home with neither
-input prints `bundle_trust_set_empty: this Home trusts no signing key and no
+`trusted_keys` is also a bundle trust input: a list of 32-byte hex Ed25519
+public keys. Keep the manifest signer in that list as described above.
+A Home with neither input prints `bundle_trust_set_empty: this Home trusts no signing key and no
 approved publisher`. A signature that does not verify, or a key this Home
 does not trust, prints `bundle_signature_not_accepted: the bundle's signature
 is not accepted`.
@@ -253,15 +285,16 @@ Stdout is one JSON object with `cid`, `signer_did`, `fingerprint`, and
 file itself has `schema` `elastos.capsule.bundle-signature/v1`, plus `cid`,
 `signer_did`, and `signature`. The signature is the lowercase hex Ed25519
 signature of SHA-256(domain `elastos.capsule.bundle.v1`, one zero byte, the
-CID text). `elastos sign --key <file>` is a different command: it writes a
-signature into `capsule.json`. The bundle path uses `sign-bundle`.
+CID text). `elastos sign <folder> --key <file>` is a different command: it writes a
+signature into `capsule.json`. The v2 folder launch in this guide needs
+both signatures, in that order.
 
 ### Stage the bundle
 
 Staging is the install into this Home's store of bundles named by CID.
 The store is `<Home data directory>/capsules/by-cid/<cid>/`, with
-`<cid>.sig.json` beside that folder. The folder start below accepts that
-slot.
+`<cid>.sig.json` beside that folder. The folder start below checks that
+slot after manifest signature verification.
 
 Without `--signature`, the command prints the CID and writes no slot:
 
@@ -282,7 +315,9 @@ bundle. The checked signature is still written beside it. A slot that
 already exists and recomputes to a different CID is left in place. The
 command prints `bundle_slot_differs: the store's slot for <cid> does not
 hold that bundle: <found>`. A later start of a CID this Home never staged
-prints `bundle_missing: this Home's store holds no bundle <cid>`.
+through `elastos run --bundle <cid>` prints `bundle_missing: this Home's
+store holds no bundle <cid>`. The API folder launch has the separate
+admission checks described below.
 
 The same two `stage-bundle` forms, with the Bus v1 folder names, are in
 [Run a Component](#run-a-component). Those lines are the Bus v1 path.
@@ -345,10 +380,19 @@ refused with HTTP 400 and `principal_id is not launch authority; use signed
 launch_grant`. The response object has `id`, `name`, `status`, and
 `session_id`. A component's first `status` is `starting`.
 
-Outside dev mode the folder start accepts the capsule when that walk CID is a
-by-CID slot whose signature this Home accepts, or when this Home's install
-record for the folder holds that same CID. Otherwise the response is HTTP 400
-and `Capsule '<name>' is not installed: its folder walk CID <cid> is not a
+Outside dev mode, Runtime first verifies the in-manifest signature against
+`trusted_keys`. An unsigned new capsule on a source Home with
+`dev_mode = false` receives HTTP 400 and `Invalid manifest: Capsule 'hello'
+is unsigned; only a source or development Home with dev_mode = true runs
+unsigned capsules`. An installed signed release permits unsigned capsules
+only when they match its installed release receipt; this new scaffold is
+outside that exception. A signed manifest with an empty `trusted_keys` list
+fails with `Capsule signature verification has no trusted keys configured`.
+
+After signature and component import checks pass, the folder's walk CID must
+match a by-CID slot whose signature this Home accepts, or this Home's install
+record for that folder. If neither matches, the response is HTTP 400 and
+`Capsule '<name>' is not installed: its folder walk CID <cid> is not a
 by-CID bundle this Home accepted and no install recorded it`.
 
 `GET /api/capsules` with the same shell bearer lists the activation. Stop it
@@ -371,8 +415,11 @@ returned when that principal is the principal stored on the resident. When
 those principals differ, the route returns an empty node list. An attach
 that omits `principal` can launch, and the frame route then answers HTTP 403
 with `shell has no frame principal`. Home issues `launch_grant` and that
-grant names the resident's principal. The scaffold adds the grant when Home
-has already issued it.
+grant names the resident's principal. The scaffold prints a static launch
+template and tells the caller to add
+`launch_grant` if Home issued one. The caller supplies the token.
+The path-only template launches without a principal; viewing its frame
+through this route requires a resident with a matching principal.
 
 ### What the guest may import
 
@@ -396,13 +443,35 @@ not allowed; allowed imports: ...`. A component that imports both `@1.0.0`
 and `@2.0.0` Bus interfaces fails with `component mixes Bus v1 and Bus v2
 imports`.
 
-`identity.context` returns `principal`, `capsule`, `session`, and `device`.
-`principal` is the DID. A file the guest asks for is a resource URI such as
-`localhost://WebSpaces/...`. The built-in Elastos mount includes
-`did/<did>`. The guest asks with `capabilities.request` and invokes with
-`providers.invoke`, naming the resource and the operation. The Runtime
-chooses the provider and, off this Home, the Carrier. The world imports no
-socket interface.
+### Current v2 host behavior
+
+Import admission defines the ABI surface. The current host returns:
+
+- `identity.context()` returns `principal: option<string>`, `capsule`,
+  `session`, and `device`. `principal` is the Runtime principal ID from a
+  verified `launch_grant`, distinct from a DID. The path-only launch above
+  returns `None`. Both `capsule` and `session` contain the activation's
+  capsule ID; `device` is `None`.
+- `runtime.info().capsule-cid` is always `None` in this implementation.
+- `random.fill(len)` always returns an empty list, regardless of `len`.
+  Random byte generation is not available yet.
+- `credentials.presented()` always returns an empty list. Presented
+  credentials are not available yet.
+- `providers.invoke` supports only `operation = "read"`, with a capability
+  grant and `body = None`. Other operations return
+  `Unavailable("providers are not available in this slice")`. A read with
+  any body stream returns `Invalid("a read takes no body")`. `params` is
+  JSON bytes containing only `{"max_bytes": N}`, with a positive integer
+  `N`; the host caps a read at 16 MiB. The result contains status, a byte
+  stream, and a completion future. Read the stream and check the future:
+  only a successful completion proves the read succeeded. General provider
+  invocation and Carrier access off this Home are not available yet.
+
+The implementation is in
+[`component.rs`](../elastos/crates/elastos-compute/src/providers/component.rs)
+and [`bus2_stream.rs`](../elastos/crates/elastos-compute/src/providers/bus2_stream.rs).
+A resource URI such as `localhost://WebSpaces/...` names the resource;
+Runtime owns the provider route and checks the grant.
 
 An optional `asks` list is the manifest ceiling: each entry has one
 `resource` and a non-empty `actions` list of unique actions. A second
@@ -587,14 +656,29 @@ decisive.
 `memory_mb=64`, `cpu_shares=100`, and `gpu=false`. Those values do not tune the
 current Component runner. The current `elastos init` scaffold explicitly
 declares `memory_mb=16`, but that value is also declarative.
-`ComponentProvider` currently fixes each activation at:
+For Bus v1, `ComponentProvider` fixes each activation at:
 
 - 100,000,000 fuel;
 - a Wasmtime `memory_size` limit of 128 MiB;
 - at most 16 instances, 32 tables, and 4 memories.
 
-These are runtime constants, not manifest negotiation. Do not claim that a
-Component's `resources.memory_mb` changes this budget.
+### Bus v2 runtime limits
+
+Bus v2 uses a refilling `FuelBucket` per guest with capacity
+3,800,000,000 fuel and refill of 4,000,000 fuel per second of monotonic time.
+This is separate from Bus v1's fixed fuel budget.
+
+The v2 `GuestMemory` limiter accounts for linear memory and table growth
+against a combined 128 MiB budget per guest. Accounting only increases:
+dropping memory does not return its budget. It also limits a guest to
+16 instances, 32 tables, and 4 memories. The production component provider
+allows at most 8 v2 residents at once (tests use 2).
+
+These limits are defined in
+[`fuel_bucket.rs`](../elastos/crates/elastos-compute/src/providers/fuel_bucket.rs)
+and [`component.rs`](../elastos/crates/elastos-compute/src/providers/component.rs).
+Both contracts use runtime constants, independently of manifest
+`resources.memory_mb`.
 
 `capabilities` and `permissions.storage` are requested upper bounds. They never
 grant authority by themselves. Do not put caller identity, principal, tokens,

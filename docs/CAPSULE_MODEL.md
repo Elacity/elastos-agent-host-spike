@@ -119,7 +119,7 @@ resident contract is `elastos:bus@2.0.0` in
 one. [Bus v1 removal](BUS_V1_REMOVAL.md) holds the draft date for retiring
 `elastos:bus@v1`. This tree admits both contracts.
 
-The imported surface is limited to:
+The Bus v1 imported surface is limited to:
 
 - capability requests
 - provider invocation by resource URI and operation
@@ -127,7 +127,11 @@ The imported surface is limited to:
 - identity context
 - an optional audit request ID in provider responses
 
-The capsule exports `lifecycle.run`.
+A Bus v1 capsule exports synchronous `lifecycle.run`. Bus v2 instead
+exports async `lifecycle.run` with an event stream. Its world adds `clock`,
+`random`, `ui`, and `credentials` imports; the
+[current v2 host limits](CAPSULE_AUTHORING.md#current-v2-host-behavior)
+describe which calls work and which remain stubs.
 
 Component capsules do not receive gateway routes, host files, browser-only APIs,
 IPFS/Kubo APIs, wallet or node RPC, TAP devices, or provider implementation
@@ -140,8 +144,9 @@ Component WIT interface.
 The Component fixture and authoring template test this contract. Product App
 migration requires its own [isolation evidence](https://github.com/elastos/elastos-runtime/issues/173).
 
-The current Component ABI is checked against
-[`elastos-bus-v1.wit`](../elastos/wit/elastos-bus-v1.wit). Exact ABI fields,
+The Bus v1 Component ABI is checked against
+[`elastos-bus-v1.wit`](../elastos/wit/elastos-bus-v1.wit), and Bus v2 against
+[`elastos-bus-v2.wit`](../elastos/wit-bus-v2/elastos-bus-v2.wit). Exact ABI fields,
 SDK behavior, role restrictions, and validation rules belong to
 [Capsule authoring](CAPSULE_AUTHORING.md). Home launch grants and browser-host
 authority belong to the
