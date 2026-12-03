@@ -138,21 +138,27 @@ guest that must make its test fail.
 
 ### 4.3 `ui.present` draws one frame
 
-- **The document:** the guest presents one declarative document, media type
-  `application/vnd.elastos.ui+json;v=0` (a stub format for this proof):
-  `{"frame": [{"text": "..."}, {"image": {"grant": "<grant-id>"}}]}`.
+- **The document:** the guest presents one typed document, `list<block>`. A block is a
+  heading, paragraph, code block, quote, list, rule, or image. A span is plain, strong,
+  emphasis, or code. There is no media type and no document JSON.
 - **The host checks it strictly** and records one frame:
-  - the media type must be exact;
-  - the JSON keys must be known;
-  - nodes may only be `text` and `image`;
-  - an image must name a grant this guest holds, with `read`, on an object of an image type;
-  - no URI, no bytes, no script, no `on*` keys, no HTML.
+  - the same block, span, item, and text caps as the Runtime;
+  - an image must name a grant this guest holds, with `read`, after a read of an image;
+  - a revoked grant, a dropped revoke, and a time expiry use the Runtime's present words;
+  - a read of such a grant is refused before it streams, also after the revoke took the
+    grant away;
+  - no URI, no bytes, no script, and no HTML in the type.
 - **A new `present` replaces the frame.** There is never more than one.
+- A picture goes when the grant is revoked or the app stops. A token's own
+  expiry is honoured when it has one, and today's read grants have none.
+  An old bridge answer without `expires_at_ms` is a grant with no time limit.
 - **Tests:**
   - a good document draws one frame that holds the grant id, not the bytes;
-  - each of these is refused with its reason: a script node, an `onload` key, an image by URI, an image
-    by a grant not held, a revoked grant, the wrong media type, and an unknown key.
-- **Falsifiers:** accept unknown keys; accept an image by URI; skip the held-grant check.
+  - each of these is refused with its reason: an image by a grant not held, a revoked grant,
+    an expired grant, a grant with no read yet, and text that is not an image.
+- **Falsifiers:** an image may use any grant; a revoked grant still draws; an image grant
+  may point at any object; image-ness is not marked when the read completes; an empty
+  document draws; a long string is taken; a revoked, dropped, or expired grant is streamed.
 
 ### 4.4 `credentials.presented`: the guest can refuse, never grant
 
