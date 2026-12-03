@@ -1638,7 +1638,12 @@ impl ProviderBridge {
                 None
             }
         };
-        let fork = ForkChild::start(launched.pid).map_err(|error| refused(&error.to_string()))?;
+        #[cfg(all(not(elastos_unsupported_os_check), target_os = "linux"))]
+        let prepared = Some(launched.prepared);
+        #[cfg(not(all(not(elastos_unsupported_os_check), target_os = "linux")))]
+        let prepared: Option<PreparedExecutable> = None;
+        let fork = ForkChild::start_with_guard(launched.pid, prepared)
+            .map_err(|error| refused(&error.to_string()))?;
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
             use std::io::Write as _;
@@ -1682,6 +1687,28 @@ impl ProviderBridge {
     /// the plan and the fork. The child's stdin and stdout are fresh pipes. A
     /// refusal returns `Err` and starts nothing; there is no fallback to the
     /// plain `spawn`.
+    pub async fn exited(&self) -> Option<i32> {
+        let mut status = self.clone_exit_watch().await?;
+        loop {
+            if let Some(code) = *status.borrow_and_update() {
+                return Some(code);
+            }
+            if status.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Clone the exit watch while the fork is still owned by this bridge.
+    /// Stop can take the fork later; this receiver still sees the real exit.
+    pub async fn clone_exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.fork
+            .lock()
+            .await
+            .as_ref()
+            .map(|fork| fork.exit_watch())
+    }
+
     pub async fn spawn_confined(
         component_key: &str,
         authority: &ProviderAuthority,
@@ -3228,8 +3255,12 @@ impl ProviderBridge {
 /// A provider that delegates to a capsule process via ProviderBridge.
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
-    /// Leaked once at construction — providers live for program lifetime.
+    /// Interned once per distinct scheme, with a process-wide bound.
     scheme_static: &'static str,
+    /// Set when the scheme table refuses the claim. The scheme is not stored.
+    refusal: Option<&'static str>,
+    /// Bundle namespaces are reached only through `elastos://<scheme>/...`.
+    top_level: bool,
 }
 
 impl CapsuleProvider {
@@ -3241,10 +3272,35 @@ impl CapsuleProvider {
 
     /// Create a new CapsuleProvider with a custom scheme name.
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
-        let scheme_static = Box::leak(scheme.into().into_boxed_str()) as &'static str;
+        Self::with_scheme_routing(bridge, scheme, true)
+    }
+
+    /// A bundle claim. `<scheme>://` does not route here.
+    pub fn with_elastos_namespace(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, false)
+    }
+
+    fn with_scheme_routing(
+        bridge: Arc<ProviderBridge>,
+        scheme: impl Into<String>,
+        top_level: bool,
+    ) -> Self {
+        let (scheme_static, refusal) = match super::bridge_protocol::intern_scheme(scheme.into()) {
+            Ok(scheme) => (scheme, None),
+            Err(refusal) => ("", Some(refusal)),
+        };
         Self {
             bridge,
             scheme_static,
+            refusal,
+            top_level,
+        }
+    }
+
+    fn reject_uninterned_scheme(&self) -> Result<(), ProviderError> {
+        match self.refusal {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -3404,6 +3460,7 @@ impl CapsuleProvider {
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.reject_uninterned_scheme()?;
         let action = request.action;
         let provider_req = Self::to_provider_request(&request);
 
@@ -3417,17 +3474,30 @@ impl Provider for CapsuleProvider {
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec![self.scheme_static]
+        if self.refusal.is_some() {
+            Vec::new()
+        } else {
+            vec![self.scheme_static]
+        }
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn name(&self) -> &'static str {
         "capsule-provider"
     }
 
+    fn top_level_scheme(&self) -> bool {
+        self.top_level
+    }
+
     async fn send_raw(
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
         self.bridge
             .send_raw(request)
             .await
