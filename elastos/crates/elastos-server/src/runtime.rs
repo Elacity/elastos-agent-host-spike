@@ -4241,14 +4241,15 @@ impl Runtime {
         let closed_release = if let (Some(data), Some(cid), Some(left)) =
             (folder_data_dir.as_deref(), folder_cid, folder_left)
         {
-            let pins = crate::setup::installed_release_pins(data)
+            let pins = crate::setup::installed_launch_release_pins(data)
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
             if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
                 bundle_admission::judge_release_closure(
                     &cid.to_string(),
                     &manifest.name,
                     &manifest_bytes,
-                    &crate::setup::release_trust(data)
+                    &pins
+                        .trust()
                         .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
                     left,
                     data,
@@ -5454,9 +5455,9 @@ impl Runtime {
         let Ok(binary) = std::fs::canonicalize(&source.install_path) else {
             return Vec::new();
         };
-        let Ok((release, _)) = crate::installed_release::read_signed_release(
-            &data_dir, &binary, &source, false, false,
-        ) else {
+        let Ok((release, _)) =
+            crate::installed_release::read_signed_release(&data_dir, &binary, &source, false, true)
+        else {
             return Vec::new();
         };
         let Ok(release) = serde_json::from_slice::<serde_json::Value>(&release) else {

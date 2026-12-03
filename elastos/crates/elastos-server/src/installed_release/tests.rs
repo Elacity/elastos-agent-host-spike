@@ -316,8 +316,25 @@ fn installed_component_start_admits_claimed_update_restart_only_with_signed_byte
         .contains("claimed generation"));
     assert!(!marker.exists());
 
+    let launch_closure = || {
+        futures_lite::future::block_on(crate::setup::verify_installed_launch_closure(
+            &fixture.data,
+            "home",
+        ))
+    };
+    assert!(launch_closure()
+        .unwrap_err()
+        .to_string()
+        .contains("claimed generation"));
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", "wrong-generation");
+    std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
+    assert!(launch_closure().is_err());
     std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
     std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
+    // CI's releases predate capsule records. Even that empty closure must
+    // admit the claimed host start before readiness retires the journal.
+    launch_closure().unwrap();
+    assert!(crate::setup::installed_release_pins(&fixture.data).is_err());
     start_shell(&fixture, &path, &marker).unwrap();
     assert_eq!(fs::read(&marker).unwrap(), b"ran");
     fs::remove_file(&marker).unwrap();
@@ -326,12 +343,14 @@ fn installed_component_start_admits_claimed_update_restart_only_with_signed_byte
     let mut broken: Value = serde_json::from_slice(&head).unwrap();
     broken["signature"] = json!("invalid signature");
     fs::write(&head_path, serde_json::to_vec(&broken).unwrap()).unwrap();
+    assert!(launch_closure().is_err());
     assert!(start_shell(&fixture, &path, &marker)
         .unwrap_err()
         .to_string()
         .contains("Installed release envelope verification failed"));
     fs::write(&head_path, &head).unwrap();
     fs::write(fixture.data.join("components.json"), b"changed manifest").unwrap();
+    assert!(launch_closure().is_err());
     assert!(start_shell(&fixture, &path, &marker)
         .unwrap_err()
         .to_string()

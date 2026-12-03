@@ -2011,7 +2011,7 @@ pub(crate) fn verify_installed_release_capsule(
     dir: &Path,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
-    if let Some(pins) = installed_release_pins(data_dir)? {
+    if let Some(pins) = installed_launch_release_pins(data_dir)? {
         let row = pins.resolve(name, false)?;
         let signed = data_dir.join(row.info().install_path.as_ref().unwrap());
         let signed = crate::capsule_record::canonical_install_path(&signed).map_err(|error| {
@@ -2021,7 +2021,7 @@ pub(crate) fn verify_installed_release_capsule(
             anyhow::anyhow!("capsule is outside its signed destination: {error}")
         })?;
         anyhow::ensure!(signed == asked, "capsule is outside its signed destination");
-        let trust = release_trust(data_dir)?;
+        let trust = pins.trust()?;
         futures_lite::future::block_on(judge_installed_closure(
             data_dir, name, &row, &pins, &trust,
         ))?;
@@ -2030,7 +2030,7 @@ pub(crate) fn verify_installed_release_capsule(
     let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
     let binary = fs::canonicalize(&source.install_path)?;
     let components =
-        crate::installed_release::read_signed_components(data_dir, &binary, &source, false)?;
+        crate::installed_release::read_signed_components(data_dir, &binary, &source, false, true)?;
     let manifest: ComponentsManifest = serde_json::from_slice(&components)?;
     let (Some(component), Some(entry)) = (manifest.external.get(name), manifest.capsules.get(name))
     else {
@@ -5957,12 +5957,15 @@ fn installed_bytes_differ(
 /// dependency still match. Fetch is absent, so this publishes nothing and
 /// takes no installation writer.
 #[cfg(unix)]
-async fn verify_installed_launch_closure(data_dir: &Path, name: &str) -> anyhow::Result<()> {
-    let Some(pins) = installed_release_pins(data_dir)? else {
+pub(crate) async fn verify_installed_launch_closure(
+    data_dir: &Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let Some(pins) = installed_launch_release_pins(data_dir)? else {
         return Ok(());
     };
     let row = pins.resolve(name, false)?;
-    let trust = release_trust(data_dir)?;
+    let trust = pins.trust()?;
     judge_installed_closure(data_dir, name, &row, &pins, &trust).await
 }
 
@@ -6023,6 +6026,27 @@ pub(crate) fn installed_release_pins(
         admit_installed_components(data, FirstPartyCarrierContext::Setup)?
             .and_then(|release| release.admission.pins),
     )
+}
+
+/// Launch reads the controller's claimed generation while its restart journal
+/// is pending. Acquisition and repair keep the ordinary installed reader above.
+#[cfg(unix)]
+pub(crate) fn installed_launch_release_pins(
+    data: &Path,
+) -> anyhow::Result<Option<std::sync::Arc<crate::capsule_record::ReleasePins>>> {
+    let Some(source) = installed_release_source(data)? else {
+        return Ok(None);
+    };
+    let binary = fs::canonicalize(&source.install_path)?;
+    let (release, components) =
+        crate::installed_release::read_signed_release(data, &binary, &source, false, true)?;
+    let (_, admission) = crate::capsule_record::admit_release(
+        &release,
+        &source.publisher_dids,
+        &components,
+        crate::update::detect_release_platform(),
+    )?;
+    Ok(admission.pins)
 }
 
 #[cfg(unix)]

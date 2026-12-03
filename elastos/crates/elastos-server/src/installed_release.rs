@@ -168,14 +168,16 @@ pub(crate) fn read_without_migration_for_update(
 }
 
 /// The installed signed components, before their support is admitted. Repair of a
-/// missing catalogue or a mismatched component trusts only these bytes.
+/// missing catalogue or a mismatched component trusts only these bytes. Launch
+/// selects the generation-authorized host-start reader.
 pub(crate) fn read_signed_components(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
     repair_version: bool,
+    for_host_start: bool,
 ) -> Result<Vec<u8>> {
-    read_signed_release(data, binary, source, repair_version, false)
+    read_signed_release(data, binary, source, repair_version, for_host_start)
         .map(|(_, components)| components)
 }
 
