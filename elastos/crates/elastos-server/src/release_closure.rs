@@ -237,8 +237,19 @@ pub(crate) fn unpack(
         "unsafe extract_path"
     );
     let temp = tempfile::tempdir()?;
-    tar::Archive::new(flate2::read::GzDecoder::new(bytes)).unpack(temp.path())?;
-    let folder = temp.path().join(relative);
+    let root = temp.path().join("archive");
+    std::fs::create_dir(&root)?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Like tar xzf, keep the caller's creation mask. A new directory
+        // reveals it without changing the process-wide umask while threads run.
+        // The enclosing temporary directory keeps this root private.
+        archive.set_mask(!std::fs::metadata(&root)?.permissions().mode() & 0o777);
+    }
+    archive.unpack(&root)?;
+    let folder = root.join(relative);
     Ok((temp, folder))
 }
 

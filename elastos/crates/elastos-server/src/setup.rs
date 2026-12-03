@@ -13408,6 +13408,65 @@ pub(crate) mod tests {
         )
     }
 
+    /// Archive replacement keeps the old release bytes and caller permissions.
+    #[test]
+    fn support_archive_rollback_restores_bytes_and_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_MASK: &str = "ELASTOS_TEST_SUPPORT_ARCHIVE_MASK";
+        if let Ok(mask) = std::env::var(CHILD_MASK) {
+            let mask = u32::from_str_radix(&mask, 8).unwrap();
+            let home = crate::installed_release::tests::Fixture::new();
+            // Only this isolated child changes its mask; the parent test suite
+            // and its parallel tests retain their own creation permissions.
+            unsafe { libc::umask(mask as libc::mode_t) };
+            let old = home_manifest();
+            let mut new = old.clone();
+            new["version"] = serde_json::json!("99.0.0");
+            let (old_bytes, dest, old_row) = install_tree(&home.data, &old);
+            let (new_bytes, _, new_row) = install_tree(&home.data, &new);
+            for (bytes, row, manifest) in [
+                (&old_bytes, &old_row, &old),
+                (&new_bytes, &new_row, &new),
+                (&old_bytes, &old_row, &old),
+            ] {
+                extract_from_tarball(&home.data, bytes, &dest, row).unwrap();
+                assert_eq!(
+                    fs::read(dest.join("capsule.json")).unwrap(),
+                    serde_json::to_vec(manifest).unwrap()
+                );
+                assert_eq!(
+                    fs::read(dest.join("browser/index.html")).unwrap(),
+                    b"<p>home</p>"
+                );
+                for file in ["capsule.json", "browser/index.html"] {
+                    assert_eq!(
+                        fs::metadata(dest.join(file)).unwrap().permissions().mode() & 0o777,
+                        0o644 & !mask,
+                        "{file} under mask {mask:o}"
+                    );
+                }
+            }
+            return;
+        }
+        for mask in ["077", "022", "002"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "setup::tests::support_archive_rollback_restores_bytes_and_private_modes",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_MASK, mask)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "support archive child failed for mask {mask}"
+            );
+        }
+    }
+
     /// A real Home manifest, which a start refuses, installs with a pin.
     #[test]
     fn a_real_release_tarball_with_a_pinned_dependency_installs() {
