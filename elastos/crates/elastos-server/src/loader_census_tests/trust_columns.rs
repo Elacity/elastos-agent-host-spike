@@ -538,11 +538,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
             function: "run_local_admitted_mode",
-            call: "folder start",
+            call: "admitted start",
             class: "n/a",
-            trust_root: "folder-cid+publisher-did",
+            trust_root: "publisher-did-signature",
             verified_when: "at-every-start",
-            evidence: [".run_s", "igner("].concat(),
+            evidence: "admission.into_parts()".into(),
             os_path: "",
         },
         TrustColumn {
@@ -1061,7 +1061,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "handle_request",
             call: "launch_capsule",
             class: "n/a",
-            trust_root: "folder-cid+publisher-did",
+            trust_root: "staged-cid",
             verified_when: "at-every-start",
             evidence: ["launch_", "capsule"].concat(),
             os_path: "",
@@ -1071,7 +1071,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_capsule",
             call: "vm.start",
             class: "n/a",
-            trust_root: "folder-cid+publisher-did",
+            trust_root: "staged-cid",
             verified_when: "at-every-start",
             evidence: ["vm.s", "tart"].concat(),
             os_path: "",
@@ -1824,7 +1824,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
     assert_eq!(roots.get("content-cid"), Some(&3));
-    assert_eq!(roots.get("publisher-did-signature"), Some(&2));
+    // run_local_admitted_mode consumes an admission and checks the publisher
+    // signature on that start. It does not walk a folder CID or judge closure.
+    assert_eq!(roots.get("publisher-did-signature"), Some(&3));
     assert_eq!(
         roots.get("publisher-did-signature+home-device-approval"),
         Some(&1)
@@ -1843,8 +1845,29 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
-    assert_eq!(roots.get("folder-cid+publisher-did"), Some(&6));
-    assert_eq!(roots.get("staged-cid"), Some(&10));
+    // Base eight: admitted start moves to publisher DID; four VM rows move
+    // to staged CID after Runtime folder admission. Staged CID starts at eight.
+    assert_eq!(roots.get("folder-cid+publisher-did"), Some(&3));
+    let admitted = columns
+        .iter()
+        .find(|column| column.function == "run_local_admitted_mode")
+        .expect("admitted start row");
+    assert_eq!(
+        (admitted.call, admitted.trust_root, admitted.verified_when),
+        (
+            "admitted start",
+            "publisher-did-signature",
+            "at-every-start"
+        )
+    );
+    let admitted_row = rows()
+        .into_iter()
+        .find(|row| row.function == "run_local_admitted_mode")
+        .expect("admitted start census row");
+    assert_eq!(admitted_row.call, "admitted start");
+    assert_eq!(admitted_row.kind, "admitted capsule");
+    assert_eq!(admitted_row.checks, "DID");
+    assert_eq!(roots.get("staged-cid"), Some(&12));
     #[cfg(not(windows))]
     assert_eq!(times.get("at-every-start"), Some(&50));
     #[cfg(windows)]
@@ -1896,13 +1919,11 @@ fn vm_folder_entries_use_shared_admission_at_load() {
             .find(|column| (column.file, column.function, column.call) == (file, function, call))
             .unwrap();
         assert_eq!(
-            column.trust_root,
-            if file.ends_with("serve_cmd.rs") {
-                "staged-cid"
-            } else {
-                "folder-cid+publisher-did"
-            }
+            row.kind,
+            "VM capsule; admitted folder CID, signer and closure"
         );
+        assert_eq!(row.check_id, "P2-2");
+        assert_eq!(column.trust_root, "staged-cid");
         assert_eq!(column.verified_when, "at-every-start");
     }
 }

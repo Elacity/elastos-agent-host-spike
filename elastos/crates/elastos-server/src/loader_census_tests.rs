@@ -501,9 +501,9 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/runtime.rs",
             "run_local_admitted_mode",
-            "folder start",
-            "folder capsule",
-            "CID+DID+closure",
+            "admitted start",
+            "admitted capsule",
+            "DID",
             "P2-2",
             1,
         ),
@@ -957,18 +957,18 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/supervisor.rs",
             "handle_request",
             "launch_capsule",
-            "folder capsule",
+            "VM capsule; admitted folder CID, signer and closure",
             "CID+DID+closure",
-            "P2-8",
+            "P2-2",
             1,
         ),
         row(
             "elastos-server/src/supervisor.rs",
             "launch_capsule",
             "vm.start",
-            "folder capsule",
+            "VM capsule; admitted folder CID, signer and closure",
             "CID+DID+closure",
-            "P2-8",
+            "P2-2",
             1,
         ),
         row(
@@ -1063,6 +1063,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
             ("bundle start", bundle_run.as_str()),
             ("staged folder start", staged_folder.as_str()),
             ("folder start", ".run_signer("),
+            ("admitted start", "admission.into_parts()"),
             ("Home install", "ensure_capsule_component_for_home_launch("),
             ("release capsule", "verify_installed_release_capsule("),
             ("component install", "download_component("),
@@ -1077,6 +1078,11 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
                     continue;
                 }
                 let function = source::enclosing_fn(&code, at);
+                // The admitted start calls run_signer with a context that was
+                // already walked. That call is not a folder start.
+                if function == "run_local_admitted_mode" && label == "folder start" {
+                    continue;
+                }
                 *found
                     .entry((file.clone(), function, label.to_string()))
                     .or_default() += 1;
@@ -1479,8 +1485,13 @@ fn binds() -> Vec<Bind> {
         if row.checks == "CID+DID+closure" && !matches!(row.function, "run_signer" | "stage_bundle")
         {
             if row.kind == "VM capsule; admitted folder CID, signer and closure" {
+                let admission = if row.file.ends_with("supervisor.rs") {
+                    "admit_home_folder("
+                } else {
+                    "admit_folder("
+                };
                 for needle in [
-                    "admit_folder(",
+                    admission,
                     "admit_folder_start(",
                     "verify_capsule_signature(",
                     "requirement.name",
@@ -1645,11 +1656,11 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         bind.needle == start_pin
             || bind.needle == install_pin
             || bind.needle == release_pin
-            || bind.needle == "admit_folder("
+            || matches!(bind.needle.as_str(), "admit_folder(" | "admit_home_folder(")
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 16, "a closure row was added or dropped");
+    assert_eq!(closure, 18, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1657,7 +1668,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        16,
+        18,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1715,9 +1726,11 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
+    // Base 46: admitted start drops three folder needles; four VM rows each
+    // add one admission needle (two serve rows and two supervisor rows).
     assert_eq!(
         binds.len(),
-        48,
+        47,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

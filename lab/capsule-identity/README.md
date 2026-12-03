@@ -2004,7 +2004,9 @@ older edit's text is still found exactly once.
 Task 048's entries all edit `src/lib.rs`: F-CI48a on the link-name line of
 `put_links` (F-CI1b's and F-CI1p's anchor; entries may share one), which it
 skips for an empty name, so only a file root's links change; F-CI48b and
-F-CI48c in `file_root_block`; F-CI48d on `file_root`'s Tsize line; F-CI48e on
+F-CI48c in `file_root_block`; F-CI48d on `file_parent`'s Tsize line, beside
+`file_root_block(&links, &sizes)`, so it does not also match the directory
+Tsize line; F-CI48e on
 `MAX_FILE_LINKS`. Each anchor is found exactly once. Task 048 moved the leaf
 into one `raw_leaf`, which `encode_listed_files`, `file_node` and `file_root`
 all call, so the leaf's line is now `(cid_bytes(RAW_CODEC, sha256), size)`.
