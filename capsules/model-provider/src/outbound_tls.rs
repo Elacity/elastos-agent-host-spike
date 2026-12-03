@@ -7,7 +7,7 @@
 //! and secp384r1. The trust anchors are `webpki_roots::TLS_SERVER_ROOTS`, the
 //! same store reqwest loads for the `rustls-tls` feature.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::CryptoProvider;
@@ -45,9 +45,15 @@ pub(crate) fn client_config(hybrid: bool) -> ClientConfig {
     config
 }
 
-pub(crate) fn outbound_https_config() -> ClientConfig {
-    let value = std::env::var("ELASTOS_TLS_PQ").ok();
-    client_config(hybrid_kx_enabled(value.as_deref()))
+/// Process-wide outbound HTTPS config. Reads `ELASTOS_TLS_PQ` once.
+pub fn outbound_https_config() -> ClientConfig {
+    static CONFIG: OnceLock<ClientConfig> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let value = std::env::var("ELASTOS_TLS_PQ").ok();
+            client_config(hybrid_kx_enabled(value.as_deref()))
+        })
+        .clone()
 }
 
 #[cfg(test)]
@@ -64,7 +70,7 @@ mod tests {
         ServerConnection,
     };
 
-    use super::{client_config, hybrid_kx_enabled, root_store};
+    use super::{client_config, hybrid_kx_enabled, outbound_https_config, root_store};
 
     const LOCALHOST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIBNjCB3aADAgECAgkAnA+Q6x7Mm8owCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJ
@@ -158,6 +164,76 @@ teOEd9UGzIJ51tLHUquQlty0XwWupYIO8XCOosLPhwu/LpmgCiHzI0hU
         );
         assert!(names.iter().all(|group| !is_ml_kem(*group)));
         accept(config);
+    }
+
+    #[test]
+    fn outbound_https_config_reads_kill_switch_once_per_process() {
+        const PROBE_VAR: &str = "ELASTOS_OUTBOUND_TLS_PROBE_MODE";
+        if let Ok(mode) = std::env::var(PROBE_VAR) {
+            let first = outbound_https_config();
+            let flipped = if mode == "off" { "on" } else { "off" };
+            std::env::set_var("ELASTOS_TLS_PQ", flipped);
+            let second = outbound_https_config();
+            let first_provider = first.crypto_provider();
+            let second_provider = second.crypto_provider();
+            assert!(Arc::ptr_eq(first_provider, second_provider));
+            let names = kx_names(&first);
+            if mode == "off" {
+                assert_eq!(
+                    names.as_slice(),
+                    [
+                        NamedGroup::X25519,
+                        NamedGroup::secp256r1,
+                        NamedGroup::secp384r1,
+                    ]
+                );
+                assert!(names.iter().all(|group| !is_ml_kem(*group)));
+            } else {
+                assert_eq!(
+                    names.as_slice(),
+                    [
+                        NamedGroup::X25519MLKEM768,
+                        NamedGroup::X25519,
+                        NamedGroup::secp256r1,
+                        NamedGroup::secp384r1,
+                    ]
+                );
+            }
+            assert_eq!(kx_names(&second), names);
+            accept(second);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let test_name =
+            "outbound_tls::tests::outbound_https_config_reads_kill_switch_once_per_process";
+        for (mode, env_value) in [("default", None), ("off", Some("off"))] {
+            let mut command = std::process::Command::new(&exe);
+            command
+                .arg("--exact")
+                .arg(test_name)
+                .arg("--test-threads=1")
+                .env(PROBE_VAR, mode);
+            match env_value {
+                Some(value) => {
+                    command.env("ELASTOS_TLS_PQ", value);
+                }
+                None => {
+                    command.env_remove("ELASTOS_TLS_PQ");
+                }
+            }
+            let output = command.output().expect("spawn outbound_tls probe");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "probe mode={mode} failed: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "probe mode={mode} did not run the test: stdout={stdout} stderr={stderr}"
+            );
+        }
     }
 
     #[test]

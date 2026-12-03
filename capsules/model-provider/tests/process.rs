@@ -3,9 +3,6 @@
 #[path = "../src/test_support.rs"]
 mod test_support;
 
-#[path = "../src/outbound_tls.rs"]
-mod outbound_tls;
-
 /// The shared live-grant stand-in (`lab/agent-conformance/standin-runtime/`),
 /// reached through the crate that owns it (`lab/agent-conformance/src/lib.rs`),
 /// so this binary holds no second copy of the source (one RA-1 path, P10).
@@ -1471,7 +1468,7 @@ fn relay_hosted_effect(stream: &UnixStream, body: &[u8], backend_url: &str) -> R
 
 async fn relay_turn(stream: &UnixStream, body: &[u8], backend_url: &str) -> RelayOutcome {
     let client = match reqwest::Client::builder()
-        .use_preconfigured_tls(outbound_tls::outbound_https_config())
+        .use_preconfigured_tls(model_provider::outbound_https_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(REAL_TURN_TIMEOUT)
