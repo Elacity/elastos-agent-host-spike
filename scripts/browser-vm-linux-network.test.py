@@ -20,11 +20,12 @@ spec.loader.exec_module(network)
 trusted_json = network.trusted_json
 
 
-class NetworkTest(unittest.TestCase):
+class FixedToolsTest(unittest.TestCase):
     def test_fixed_tools_ignore_path_substitutes(self):
         import os
         import subprocess
-        tools = ['ip', 'iptables', 'ip6tables', 'modprobe', 'sysctl', 'setfacl', 'getfacl', 'systemctl', 'udevadm']
+        tools = ['ip', 'iptables', 'ip6tables', 'modprobe', 'sysctl', 'setfacl', 'getfacl', 'systemctl', 'udevadm', 'hostname']
+        real_run = subprocess.run
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / 'marker'
             for tool in tools:
@@ -36,13 +37,28 @@ class NetworkTest(unittest.TestCase):
                 marker.unlink()
             with patch.dict(os.environ, PATH=directory, ELASTOS_FIXED_TOOL_MARKER=str(marker)):
                 for tool in tools:
-                    try:
-                        network.run(tool, '--version', optional=True)
-                    except RuntimeError as error:
-                        self.assertIn('Install the OS tool', str(error))
+                    with self.subTest(tool=tool):
+                        expected = next((str(candidate) for directory in
+                            ('/usr/sbin', '/usr/bin', '/sbin', '/bin')
+                            if (candidate := Path(directory) / tool).is_file()
+                            and os.access(candidate, os.X_OK)), None)
+                        # Observe the spawn, but execute it and the real resolver.
+                        with patch.object(network.subprocess, 'run', wraps=real_run) as spawned:
+                            try:
+                                network.run(tool, '--version', optional=True)
+                            except RuntimeError as error:
+                                self.assertIn('Install the OS tool', str(error))
+                                self.assertIsNone(expected)
+                                spawned.assert_not_called()
+                            else:
+                                self.assertFalse(marker.exists(), f'PATH substitute ran: {tool}')
+                                self.assertIsNotNone(expected)
+                                spawned.assert_called_once_with(
+                                    (expected, '--version'), text=True, capture_output=True)
                 self.assertFalse(marker.exists())
 
 
+class NetworkTest(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
