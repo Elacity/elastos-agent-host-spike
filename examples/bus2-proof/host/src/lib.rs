@@ -31,10 +31,7 @@ wasmtime::component::bindgen!({
 pub use elastos::bus::types::{BusError, Credential, Event, Grant};
 pub use objects::{ReadRecord, StubObject, HOST_MAX_READ_BYTES, READ_CHUNK};
 pub use run::{run_resident, run_resident_watched, Ending, Events, Limits, Outcome, Progress};
-pub use ui::{Frame, Node};
-
-/// The one media type `ui.present` takes in this proof.
-pub const UI_MEDIA_TYPE: &str = "application/vnd.elastos.ui+json;v=0";
+pub use ui::{Frame, ListItem, Node, Piece};
 
 /// The store data for one guest.
 pub struct HostState {
@@ -44,6 +41,15 @@ pub struct HostState {
     pub grants: Vec<Grant>,
     /// Grant ids the host has revoked.
     pub revoked: Vec<String>,
+    /// Ids pushed out of `revoked`. An id that was never revoked is not here.
+    pub dropped: Vec<String>,
+    /// Grant id to whether the completed read was an image.
+    pub seen_image: BTreeMap<String, bool>,
+    /// Test only: the next `ui.present` returns Invalid with this reason and
+    /// draws nothing.
+    pub refuse_next_present: Option<String>,
+    /// Test clock in milliseconds. `0` is the start of the clock.
+    pub now_ms: u64,
     /// Object URI to object, standing in for the Library.
     pub objects: BTreeMap<String, StubObject>,
     /// The host's own cap on one read.
@@ -66,12 +72,16 @@ impl Default for HostState {
             policy: Vec::new(),
             grants: Vec::new(),
             revoked: Vec::new(),
+            dropped: Vec::new(),
+            seen_image: BTreeMap::new(),
+            now_ms: 0,
             objects: BTreeMap::new(),
             max_read_bytes: HOST_MAX_READ_BYTES,
             ignore_guest_cap: false,
             reads: Vec::new(),
             credentials: Vec::new(),
             frames: Vec::new(),
+            refuse_next_present: None,
             next_id: 0,
         }
     }
