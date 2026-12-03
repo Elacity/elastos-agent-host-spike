@@ -105,4 +105,7 @@
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
 # -13: merged main (2 Dec 23:40); measured after the merge.
 # Merge resolution retains slice 4 behavior through the non-core fence; measured on the merged tree.
-13772
+# +25: copy recovery keeps its liveness lock until content removal succeeds,
+# and explicitly unlocks a recovery descriptor before the next retry.
+# Measured 3 Dec 2026.
+13797

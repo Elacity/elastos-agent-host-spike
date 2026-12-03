@@ -119,6 +119,25 @@ fn create_copy_lock(directory: &Path) -> Result<std::fs::File, String> {
     Ok(held)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn remove_copy_contents(
+    entries: impl IntoIterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> std::io::Result<()> {
+    for entry in entries {
+        let entry = entry?;
+        // A failed removal must leave the lock available for the next recovery.
+        if entry.file_name() == COPY_LOCK {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Recover only copies whose own lock is free. Commands that start providers
 /// without the Home host lock can still own copies in this directory.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -216,8 +235,18 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
                 continue;
             }
         }
-        if let Err(error) = std::fs::remove_dir_all(&path) {
+        let removed = (|| {
+            remove_copy_contents(std::fs::read_dir(&path)?)?;
+            std::fs::remove_file(&lock_path)?;
+            std::fs::remove_dir(&path)
+        })();
+        if let Err(error) = removed {
             tracing::warn!(path = %path.display(), "provider copy cannot be removed: {error}");
+        }
+        // A concurrent fork can inherit this descriptor before exec. Release
+        // its shared lock now so a failed removal can be retried immediately.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } < 0 {
+            tracing::warn!(path = %lock_path.display(), "provider copy lock cannot be released: {}", std::io::Error::last_os_error());
         }
     }
     Ok(())
@@ -492,6 +521,12 @@ impl CheckedExecutable {
 mod macos_recovery_tests {
     use super::*;
 
+    fn create_stale_copy_lock(directory: &Path) {
+        let lock = create_copy_lock(directory).unwrap();
+        // Forking sibling tests can inherit the descriptor before it closes.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn provider_exec_closes_copy_lock_descriptor() {
@@ -623,7 +658,7 @@ int main(void) {
             .unwrap();
         let stale_path = stale.path().to_path_buf();
         std::fs::set_permissions(&stale_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&stale_path).unwrap());
+        create_stale_copy_lock(&stale_path);
         let target = home.path().join("target");
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, stale_path.join("external")).unwrap();
@@ -655,7 +690,7 @@ int main(void) {
             .unwrap();
         let copy_path = copy.path().to_path_buf();
         std::fs::set_permissions(&copy_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&copy_path).unwrap());
+        create_stale_copy_lock(&copy_path);
         std::mem::forget(copy);
         // The caller warns and continues when this root is unsafe.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -675,7 +710,8 @@ int main(void) {
             .unwrap();
         let blocked_path = blocked.path().to_path_buf();
         std::fs::set_permissions(&blocked_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&blocked_path).unwrap());
+        create_stale_copy_lock(&blocked_path);
+        let original_lock = blocked_path.join(COPY_LOCK).metadata().unwrap();
         let inner = blocked_path.join("inner");
         std::fs::create_dir(&inner).unwrap();
         std::fs::write(inner.join("file"), b"held").unwrap();
@@ -687,11 +723,34 @@ int main(void) {
             .unwrap();
         let removable_path = removable.path().to_path_buf();
         std::fs::set_permissions(&removable_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&removable_path).unwrap());
+        create_stale_copy_lock(&removable_path);
         std::mem::forget(removable);
 
+        // Filesystem iteration order differs between macOS and Linux. Force
+        // the lock first: deleting it before the blocked child loses the only
+        // lock that lets a later recovery safely retry this directory.
+        let mut entries = std::fs::read_dir(&blocked_path)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        entries.sort_by_key(|entry| entry.file_name() != COPY_LOCK);
+        assert_eq!(entries.first().unwrap().file_name(), COPY_LOCK);
+        assert_eq!(
+            remove_copy_contents(entries.into_iter().map(Ok))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(blocked_path.join(COPY_LOCK).is_file());
+        assert!(inner.join("file").is_file());
         recover_verified_copies(home.path()).unwrap();
         assert!(blocked_path.exists());
+        let retained_lock = blocked_path.join(COPY_LOCK).metadata().unwrap();
+        assert_eq!(
+            (original_lock.dev(), original_lock.ino()),
+            (retained_lock.dev(), retained_lock.ino())
+        );
+        assert!(inner.join("file").is_file());
         assert!(!removable_path.exists());
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
         recover_verified_copies(home.path()).unwrap();
