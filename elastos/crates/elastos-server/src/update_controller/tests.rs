@@ -4170,7 +4170,13 @@ async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
         crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
             .await;
     owner.controller.publish_apply_result(&result).unwrap();
-    result.unwrap();
+    if let Err(error) = &result {
+        // Each fixture Home writes its own output to the controller's start log.
+        panic!(
+            "{error:#}\n--- start log ---\n{}",
+            fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
+        );
+    }
     assert!(clock.now() - started >= Duration::from_secs(45));
     assert_eq!(owner.starts, [RestartPhase::CandidateStartClaimed]);
     assert!(owner.controller.host_ready);
@@ -6725,13 +6731,18 @@ async fn linked_start_controller_fixture() {
         carrier: None,
         carrier_close: None,
         download_meter: Default::default(),
-        test_readiness: None,
+        // The fixture Home it starts waits for this clock to release readiness.
+        test_readiness: Some(ReadinessClock::new(None)),
     };
     if InstallTransaction::has_pending_recovery(&controller.receipt.binary) {
         controller.reconcile_pending().await.unwrap();
         controller.complete_reconciliation().await.unwrap();
-    } else {
-        controller.start_initial().await.unwrap();
+    } else if let Err(error) = controller.start_initial().await {
+        // Each fixture Home writes its own output to the controller's start log.
+        panic!(
+            "{error:#}\n--- start log ---\n{}",
+            fs::read_to_string(controller.directory.join(RUNTIME_LOG)).unwrap_or_default()
+        );
     }
     let initial_launch_sha256 = controller.receipt.launch.sha256().unwrap();
     let data = controller.receipt.data_dir.clone();
