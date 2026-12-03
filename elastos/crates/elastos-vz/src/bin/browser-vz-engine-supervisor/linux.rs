@@ -3,6 +3,7 @@
 //! policy, profile durability and the exact terminal settlement.
 use super::{LockFile, SpawnGated};
 use std::collections::BTreeMap;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -93,34 +94,62 @@ pub(super) fn crosvm_binary() -> PathBuf {
 /// (version 3, 16-bit refcounts, the `/proc/self/fd` form of the held seed as
 /// backing file and `raw` as its format), the form crosvm boots. The overlay
 /// starts private and empty. crosvm opens the seed read-only, now and when it
-/// boots. The overlay's directory entry is removed, and its link count is
-/// zero, before the header and L1 table are read.
+/// boots. The overlay is an unnamed inode for the whole of `create_qcow2`, so
+/// a same-UID process has no directory entry to open while crosvm writes it.
 pub(super) fn create_rootfs_overlay(
     crosvm: &Path,
     seed_fd: RawFd,
     overlay: &Path,
 ) -> Result<File, String> {
     require_regular_file_descriptor(seed_fd)?;
-    // create_qcow2 truncates the file it is given and keeps its mode.
-    let mut file = OpenOptions::new()
+    let parent = overlay
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "Browser rootfs overlay directory is unavailable".to_string())?;
+    let name = overlay
+        .file_name()
+        .ok_or_else(|| "Browser rootfs overlay name is unavailable".to_string())?;
+    let dir = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(overlay)
-        .map_err(|e| format!("create {}: {e}", overlay.display()))?;
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|e| format!("open overlay directory: {e}"))?;
+    // The name is the lease's neighbour, not the overlay. It must not exist
+    // while crosvm writes, and crosvm is not given a path it can create.
+    absent_overlay_name(&dir, name)?;
+    // create_qcow2 truncates the file it is given and keeps its mode. The
+    // file is an O_TMPFILE inode: O_EXCL refuses linkat, so it cannot gain a
+    // name. An unsupported filesystem fails closed.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC | libc::O_EXCL,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(super::private_boot_open_error(std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::fchmod(fd, 0o600 as libc::mode_t) } != 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(format!("protect Browser rootfs overlay: {error}"));
+    }
+    // SAFETY: `fd` is a new descriptor from `openat`, or we already returned.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let overlay_fd = file.as_raw_fd();
     let mut command = Command::new(crosvm);
     command
         .arg("create_qcow2")
         .arg("--backing-file")
         .arg(format!("/proc/self/fd/{seed_fd}"))
-        .arg(overlay)
+        .arg(format!("/proc/self/fd/{overlay_fd}"))
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    own_process_group(&mut command, Vec::new(), &[seed_fd]);
+    own_process_group(&mut command, Vec::new(), &[seed_fd, overlay_fd]);
     let mut child = command.spawn_gated().map_err(|e| e.to_string())?;
     let deadline = Instant::now() + ROOTFS_OVERLAY_CREATE_BUDGET;
     let status = loop {
@@ -146,20 +175,30 @@ pub(super) fn create_rootfs_overlay(
         }
         Some(_) => {}
     }
-    let selected = fs::symlink_metadata(overlay).map_err(|e| e.to_string())?;
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !selected.file_type().is_file()
-        || selected.dev() != metadata.dev()
-        || selected.ino() != metadata.ino()
-    {
-        return Err("crosvm overlay path replaced during creation".into());
-    }
-    // Drop the name before trusting the bytes. A same-UID chmod and rewrite
-    // of this path can no longer reach the inode the launch holds.
-    fs::remove_file(overlay)
-        .map_err(|error| format!("unlink checked Browser boot artifact: {error}"))?;
+    absent_overlay_name(&dir, name)?;
     confirm_unlinked_overlay(&mut file, seed_fd)?;
     Ok(file)
+}
+
+fn absent_overlay_name(dir: &File, name: &OsStr) -> Result<(), String> {
+    let name = CString::new(name.as_bytes()).map_err(|err| err.to_string())?;
+    let mut listed = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let listed_rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            listed.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if listed_rc == 0 {
+        return Err("Browser rootfs overlay must not have a name during creation".into());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOENT) {
+        return Err(format!("stat Browser rootfs overlay: {err}"));
+    }
+    Ok(())
 }
 
 fn require_regular_file_descriptor(fd: RawFd) -> Result<(), String> {

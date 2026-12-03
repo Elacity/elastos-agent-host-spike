@@ -24,8 +24,8 @@ use objc2_virtualization::{VZVirtioConsoleDeviceConfiguration, VZVirtualMachineC
 use crate::config::{VmConfig, VzConfig};
 
 use super::balloon::build_balloon_device;
-use super::block::build_block_device;
-use super::boot_loader::build_boot_loader;
+use super::block::{build_block_device, build_block_device_from_held};
+use super::boot_loader::{build_boot_loader, build_boot_loader_from_held};
 use super::console::{build_carrier_console_slot, build_kernel_console};
 use super::entitlement::has_vm_networking_entitlement;
 use super::entropy::build_entropy_device;
@@ -87,15 +87,30 @@ impl BuiltMachine {
         let platform = build_platform(&provider_config.state_dir, &vm.vm_id)
             .map_err(|e| format!("vz machine builder: {e}"))?;
 
-        let boot_loader = build_boot_loader(
-            &vm.kernel_path,
-            &vm.vz_boot_args(),
-            vm.initramfs_path.as_deref(),
-        )
-        .map_err(|e| format!("vz machine builder: {e}"))?;
+        // A Browser launch carries the descriptors it already checked. Those
+        // are the bytes VZ opens. A path is only the input for other capsules.
+        let boot_loader = match vm.held_browser_boot {
+            Some(held) => build_boot_loader_from_held(&held, &vm.vz_boot_args())
+                .map_err(|e| format!("vz machine builder: {e}"))?,
+            None => build_boot_loader(
+                &vm.kernel_path,
+                &vm.vz_boot_args(),
+                vm.initramfs_path.as_deref(),
+            )
+            .map_err(|e| format!("vz machine builder: {e}"))?,
+        };
 
-        let rootfs = build_block_device(&vm.rootfs_path, vm.rootfs_readonly)
-            .map_err(|e| format!("vz machine builder: {e}"))?;
+        let rootfs = match vm.held_browser_boot {
+            Some(held) => build_block_device_from_held(
+                held.rootfs_fd,
+                held.rootfs_len,
+                &held.rootfs_sha256,
+                vm.rootfs_readonly,
+            )
+            .map_err(|e| format!("vz machine builder: {e}"))?,
+            None => build_block_device(&vm.rootfs_path, vm.rootfs_readonly)
+                .map_err(|e| format!("vz machine builder: {e}"))?,
+        };
 
         let data_disk = match vm.data_disk_path.as_ref() {
             Some(path) => Some(
@@ -269,6 +284,7 @@ mod tests {
             interactive_stdio: false,
             carrier_socket_path: None,
             initramfs_path: None,
+            held_browser_boot: None,
         }
     }
 
@@ -557,5 +573,103 @@ mod tests {
                 .expect("NAT-only capsule must succeed regardless of entitlement state");
             assert_eq!(unsafe { built.vz_config.networkDevices() }.count(), 1);
         }
+    }
+
+    #[test]
+    fn held_browser_boot_ignores_a_swapped_path() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let kernel_path = tmp.path().join("vmlinux");
+        let initrd_path = tmp.path().join("initrd");
+        let rootfs_path = tmp.path().join("rootfs.img");
+        let kernel_bytes = b"admitted-kernel";
+        let initrd_bytes = b"admitted-initrd";
+        std::fs::write(&kernel_path, kernel_bytes).unwrap();
+        std::fs::write(&initrd_path, initrd_bytes).unwrap();
+        let mut rootfs = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&rootfs_path)
+            .unwrap();
+        rootfs.write_all(b"DISKORIG").unwrap();
+        rootfs.set_len(FAKE_DISK_SIZE).unwrap();
+        let kernel = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&kernel_path)
+            .unwrap();
+        let initrd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&initrd_path)
+            .unwrap();
+        for file in [&kernel, &initrd, &rootfs] {
+            assert_eq!(unsafe { libc::fchmod(file.as_raw_fd(), 0o400) }, 0);
+        }
+        let rootfs_bytes = std::fs::read(&rootfs_path).unwrap();
+        let held = crate::config::HeldBrowserBoot {
+            kernel_fd: kernel.as_raw_fd(),
+            kernel_len: kernel_bytes.len() as u64,
+            kernel_sha256: hex_digest(kernel_bytes),
+            initrd_fd: initrd.as_raw_fd(),
+            initrd_len: initrd_bytes.len() as u64,
+            initrd_sha256: hex_digest(initrd_bytes),
+            rootfs_fd: rootfs.as_raw_fd(),
+            rootfs_len: rootfs_bytes.len() as u64,
+            rootfs_sha256: hex_digest(&rootfs_bytes),
+        };
+        std::fs::remove_file(&kernel_path).unwrap();
+        std::fs::remove_file(&initrd_path).unwrap();
+        std::fs::remove_file(&rootfs_path).unwrap();
+        std::fs::write(&kernel_path, b"swapped-kernel").unwrap();
+        std::fs::write(&initrd_path, b"swapped-initrd").unwrap();
+        let mut swapped = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&rootfs_path)
+            .unwrap();
+        swapped.write_all(b"DISKSWAP").unwrap();
+        swapped.set_len(FAKE_DISK_SIZE).unwrap();
+        drop(swapped);
+
+        let mut vm = make_vm_config(&kernel_path, &rootfs_path);
+        vm.initramfs_path = Some(initrd_path);
+        vm.held_browser_boot = Some(held);
+        let provider = make_vz_config(tmp.path().join("vz-state"), kernel_path.clone());
+        let built = BuiltMachine::from_vm_config(&vm, &provider).expect("held descriptors boot");
+        let boot_loader =
+            unsafe { built.vz_config.bootLoader() }.expect("configuration has a boot loader");
+        let linux_bl: Retained<objc2_virtualization::VZLinuxBootLoader> = boot_loader
+            .downcast()
+            .expect("builder must produce a VZLinuxBootLoader");
+        let stored_path = unsafe { linux_bl.kernelURL() }.path().unwrap().to_string();
+        assert_eq!(stored_path, format!("/dev/fd/{}", kernel.as_raw_fd()));
+        assert_eq!(std::fs::read(&stored_path).unwrap(), kernel_bytes);
+        let ramdisk_path = unsafe { linux_bl.initialRamdiskURL() }
+            .unwrap()
+            .path()
+            .unwrap()
+            .to_string();
+        assert_eq!(ramdisk_path, format!("/dev/fd/{}", initrd.as_raw_fd()));
+        assert_eq!(std::fs::read(&ramdisk_path).unwrap(), initrd_bytes);
+        assert_eq!(
+            std::fs::read(format!("/dev/fd/{}", rootfs.as_raw_fd())).unwrap(),
+            rootfs_bytes
+        );
+        assert_eq!(std::fs::read(&kernel_path).unwrap(), b"swapped-kernel");
+    }
+
+    fn hex_digest(bytes: &[u8]) -> [u8; 64] {
+        use sha2::{Digest, Sha256};
+        let hex = format!("{:x}", Sha256::digest(bytes));
+        let mut out = [0u8; 64];
+        out.copy_from_slice(hex.as_bytes());
+        out
     }
 }

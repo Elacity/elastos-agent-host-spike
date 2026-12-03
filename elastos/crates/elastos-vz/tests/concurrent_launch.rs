@@ -117,6 +117,7 @@ fn vm_config_with_missing_kernel(
         interactive_stdio: false,
         carrier_socket_path: None,
         initramfs_path: None,
+        held_browser_boot: None,
     }
 }
 
@@ -336,6 +337,7 @@ async fn concurrent_load_with_real_kernel() {
                 interactive_stdio: false,
                 carrier_socket_path: None,
                 initramfs_path: None,
+                held_browser_boot: None,
             };
             provider
                 .load_with_vm_config(vm_config, microvm_manifest(&vm_id))
@@ -594,6 +596,7 @@ async fn single_vm_boots_to_userspace() {
         interactive_stdio: false,
         carrier_socket_path: None,
         initramfs_path: Some(initrd.clone()),
+        held_browser_boot: None,
     };
 
     let handle = match provider
@@ -724,6 +727,7 @@ async fn boot_exec_command_with(
         interactive_stdio: false,
         carrier_socket_path: None,
         initramfs_path: Some(initrd.to_path_buf()),
+        held_browser_boot: None,
     };
     let handle = match provider
         .load_with_vm_config(vm_config, microvm_manifest(&vm_id))

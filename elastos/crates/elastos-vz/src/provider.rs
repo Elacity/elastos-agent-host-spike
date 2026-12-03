@@ -820,6 +820,7 @@ mod tests {
             interactive_stdio: false,
             carrier_socket_path: None,
             initramfs_path: None,
+            held_browser_boot: None,
         }
     }
 

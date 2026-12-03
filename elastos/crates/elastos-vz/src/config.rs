@@ -328,6 +328,42 @@ fn looks_like_supported_boot_image(bytes: &[u8]) -> bool {
 /// on Vz; `console=hvc0` is the working equivalent.
 const VZ_CONSOLE_DEVICE: &str = "hvc0";
 
+/// Kernel, initrd, and rootfs descriptors the supervisor already checked.
+/// VZ receives `/dev/fd/N` for these descriptors. A directory entry is not
+/// a boot input: the same user can replace it between check and start.
+#[derive(Debug, Clone, Copy)]
+pub struct HeldBrowserBoot {
+    pub kernel_fd: i32,
+    pub kernel_len: u64,
+    /// Sixty-four lowercase hex characters, the admitted kernel digest.
+    pub kernel_sha256: [u8; 64],
+    pub initrd_fd: i32,
+    pub initrd_len: u64,
+    pub initrd_sha256: [u8; 64],
+    pub rootfs_fd: i32,
+    pub rootfs_len: u64,
+    /// Digest of the rootfs after the guest-control edit, not the seed digest.
+    pub rootfs_sha256: [u8; 64],
+}
+
+impl HeldBrowserBoot {
+    /// Keep the hex digest as bytes so the VZ handoff can compare it without
+    /// another allocation. Upper case is refused: admission writes lower case.
+    pub fn digest_bytes(hex: &str) -> Result<[u8; 64], String> {
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64
+            || !bytes
+                .iter()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err("Browser boot digest must be 64 lowercase hex characters".into());
+        }
+        let mut digest = [0u8; 64];
+        digest.copy_from_slice(bytes);
+        Ok(digest)
+    }
+}
+
 /// Configuration for a single Vz VM instance. Shape mirrors
 /// [`elastos_crosvm::VmConfig`] minus `pivot_root_dir` (Vz sandboxes
 /// the hypervisor process in-framework; there is no analogue).
@@ -403,6 +439,11 @@ pub struct VmConfig {
     /// is a Linux-untouched protected crate — so the only current
     /// path that sets it is `elastos vm-debug boot --initramfs …`.
     pub initramfs_path: Option<PathBuf>,
+
+    /// Set only for a Browser VM launch. When present, the macOS builder
+    /// opens these descriptors and ignores the kernel, initrd, and rootfs
+    /// paths. Other capsules leave it empty and boot by path.
+    pub held_browser_boot: Option<HeldBrowserBoot>,
 }
 
 impl VmConfig {
@@ -460,6 +501,7 @@ impl VmConfig {
             interactive_stdio: false,
             carrier_socket_path: None,
             initramfs_path: None,
+            held_browser_boot: None,
         }
     }
 

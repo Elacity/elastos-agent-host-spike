@@ -28,6 +28,9 @@ use objc2::AnyThread;
 use objc2_foundation::{NSString, NSURL};
 use objc2_virtualization::VZLinuxBootLoader;
 
+use super::held_fd;
+use crate::config::HeldBrowserBoot;
+
 /// Build a `VZLinuxBootLoader` for the given kernel path,
 /// command line, and optional initial ramdisk.
 ///
@@ -115,6 +118,41 @@ pub(crate) fn build_boot_loader(
         unsafe { bl.setInitialRamdiskURL(Some(&initramfs_url)) };
     }
 
+    Ok(bl)
+}
+
+/// Hand VZ the supervisor's kernel and initrd descriptors. The URLs are
+/// `/dev/fd/N` for those descriptors, checked again immediately before VZ
+/// receives them.
+pub(crate) fn build_boot_loader_from_held(
+    held: &HeldBrowserBoot,
+    command_line: &str,
+) -> Result<Retained<VZLinuxBootLoader>, String> {
+    held_fd::reverify_unlinked(held.kernel_fd, held.kernel_len, &held.kernel_sha256)?;
+    held_fd::reverify_unlinked(held.initrd_fd, held.initrd_len, &held.initrd_sha256)?;
+    debug_assert!(
+        command_line.contains("console=hvc0"),
+        "boot loader command line must use console=hvc0 on Vz (got: {command_line})",
+    );
+    let kernel_url = held_fd::fd_url(held.kernel_fd);
+    let initrd_url = held_fd::fd_url(held.initrd_fd);
+
+    // SAFETY: the URLs name this process's held descriptors. `initWithKernelURL:`
+    // and `setInitialRamdiskURL:` run on the calling thread.
+    let bl =
+        unsafe { VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &kernel_url) };
+    let cmdline_ns = NSString::from_str(command_line);
+    unsafe { bl.setCommandLine(&cmdline_ns) };
+    unsafe { bl.setInitialRamdiskURL(Some(&initrd_url)) };
+
+    let stored_kernel = unsafe { bl.kernelURL() };
+    held_fd::require_stored_fd_url(&stored_kernel, held.kernel_fd)?;
+    let stored_initrd = unsafe { bl.initialRamdiskURL() }
+        .ok_or_else(|| "VZ boot loader dropped the held initrd descriptor".to_string())?;
+    held_fd::require_stored_fd_url(&stored_initrd, held.initrd_fd)?;
+    // VZ's URL open shares the descriptor offset and seeks to the end.
+    held_fd::rewind(held.kernel_fd)?;
+    held_fd::rewind(held.initrd_fd)?;
     Ok(bl)
 }
 
@@ -212,5 +250,79 @@ mod tests {
             err.contains("initramfs file does not exist"),
             "expected initramfs-not-found error shape, got: {err}"
         );
+    }
+
+    #[test]
+    fn held_boot_loader_reads_the_unlinked_descriptor_after_a_path_swap() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let kernel_path = tmp.path().join("vmlinux");
+        let initrd_path = tmp.path().join("initrd");
+        let kernel_bytes = b"admitted-kernel";
+        let initrd_bytes = b"admitted-initrd";
+        fs::write(&kernel_path, kernel_bytes).unwrap();
+        fs::write(&initrd_path, initrd_bytes).unwrap();
+        let kernel = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&kernel_path)
+            .unwrap();
+        let initrd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&initrd_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::fchmod(kernel.as_raw_fd(), 0o400) },
+            0,
+            "fchmod kernel"
+        );
+        assert_eq!(
+            unsafe { libc::fchmod(initrd.as_raw_fd(), 0o400) },
+            0,
+            "fchmod initrd"
+        );
+        let held = crate::config::HeldBrowserBoot {
+            kernel_fd: kernel.as_raw_fd(),
+            kernel_len: kernel_bytes.len() as u64,
+            kernel_sha256: digest(kernel_bytes),
+            initrd_fd: initrd.as_raw_fd(),
+            initrd_len: initrd_bytes.len() as u64,
+            initrd_sha256: digest(initrd_bytes),
+            rootfs_fd: kernel.as_raw_fd(),
+            rootfs_len: 0,
+            rootfs_sha256: [0; 64],
+        };
+        let named = build_boot_loader_from_held(&held, "console=hvc0 reboot=k panic=1 init=/init")
+            .unwrap_err();
+        assert!(named.contains("unlinked read-only file"), "{named}");
+
+        fs::remove_file(&kernel_path).unwrap();
+        fs::remove_file(&initrd_path).unwrap();
+        fs::write(&kernel_path, b"swapped-kernel-bytes").unwrap();
+        fs::write(&initrd_path, b"swapped-initrd-bytes").unwrap();
+        let bl =
+            build_boot_loader_from_held(&held, "console=hvc0 reboot=k panic=1 init=/init").unwrap();
+        let stored = unsafe { bl.kernelURL() };
+        let stored_path = stored.path().unwrap().to_string();
+        assert_eq!(stored_path, format!("/dev/fd/{}", kernel.as_raw_fd()));
+        assert_eq!(fs::read(&stored_path).unwrap(), kernel_bytes);
+        let ramdisk = unsafe { bl.initialRamdiskURL() }.unwrap();
+        let ramdisk_path = ramdisk.path().unwrap().to_string();
+        assert_eq!(ramdisk_path, format!("/dev/fd/{}", initrd.as_raw_fd()));
+        assert_eq!(fs::read(&ramdisk_path).unwrap(), initrd_bytes);
+        assert_eq!(fs::read(&kernel_path).unwrap(), b"swapped-kernel-bytes");
+    }
+
+    fn digest(bytes: &[u8]) -> [u8; 64] {
+        use sha2::{Digest, Sha256};
+        let hex = format!("{:x}", Sha256::digest(bytes));
+        let mut out = [0u8; 64];
+        out.copy_from_slice(hex.as_bytes());
+        out
     }
 }

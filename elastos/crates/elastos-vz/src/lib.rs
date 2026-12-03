@@ -70,7 +70,7 @@ mod vm;
 
 #[cfg(not(windows))]
 pub use config::{
-    ConfigError, VmConfig, VmConfigLimits, VzConfig, DEFAULT_MAX_MEMORY_MIB,
+    ConfigError, HeldBrowserBoot, VmConfig, VmConfigLimits, VzConfig, DEFAULT_MAX_MEMORY_MIB,
     DEFAULT_MAX_VCPU_COUNT, DEFAULT_VZ_STOP_TIMEOUT,
 };
 #[cfg(not(windows))]

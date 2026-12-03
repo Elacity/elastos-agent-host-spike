@@ -55,6 +55,7 @@ pub(crate) mod dispatch;
 pub(crate) mod entitlement;
 pub(crate) mod entropy;
 pub(crate) mod error;
+pub(crate) mod held_fd;
 pub(crate) mod lifecycle;
 pub(crate) mod network;
 pub(crate) mod platform;
