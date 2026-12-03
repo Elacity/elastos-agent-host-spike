@@ -249,10 +249,14 @@ fn browser_engine_config_uses_runtime_image(
     };
     adapter["kind"] == "chromium_microvm"
         && path_matches(&supervisor["program"], "bin/browser-vm-engine-supervisor")
-        && path_matches(
+        && (path_matches(
             &env["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"],
             "bin/browser-vz-engine-supervisor",
-        )
+        ) || (platform.starts_with("linux-")
+            && path_matches(
+                &env["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"],
+                "bin/browser-vm-local-crosvm-launcher",
+            )))
         && path_matches(&env["ELASTOS_BROWSER_VM_DATA_DIR"], "")
         && ([
             ("ELASTOS_BROWSER_VM_ROOTFS", "browser-vm/rootfs.ext4"),
@@ -743,16 +747,19 @@ mod tests {
             assert!(browser_engine_config_uses_runtime_image(
                 &config, data, "local", platform
             ));
+            let mut crosvm = config.clone();
+            crosvm["adapters"][0]["supervisor"]["env"]["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"] =
+                json!("/runtime-test/bin/browser-vm-local-crosvm-launcher");
+            assert_eq!(
+                browser_engine_config_uses_runtime_image(&crosvm, data, "local", platform),
+                platform.starts_with("linux-")
+            );
             for (pointer, value) in [
                 ("/adapters/0/kind", "hosted_remote_browser"),
                 ("/adapters/0/supervisor/program", "/custom/supervisor"),
                 (
                     "/adapters/0/supervisor/env/ELASTOS_BROWSER_VM_CONTROL_LAUNCHER",
                     "/runtime-test/bin/browser-vm-remote-vz-launcher",
-                ),
-                (
-                    "/adapters/0/supervisor/env/ELASTOS_BROWSER_VM_CONTROL_LAUNCHER",
-                    "/runtime-test/bin/browser-vm-local-crosvm-launcher",
                 ),
                 (
                     "/adapters/0/supervisor/env/ELASTOS_BROWSER_VM_DATA_DIR",

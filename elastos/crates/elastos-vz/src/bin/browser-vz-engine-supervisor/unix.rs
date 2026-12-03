@@ -3446,8 +3446,12 @@ struct PreparedBootFiles {
     initrd_path: PathBuf,
     owned: [bool; 3],
 
-    /// The held checked copies: the boot reopens these descriptors, not the
-    /// session paths, so a same-UID swap after the check cannot boot.
+    /// Linux holds checked copies and boots their descriptors, so a session
+    /// path swap after the check cannot select boot bytes.
+    /// macOS drops these descriptors below, edits rootfs by debugfs path, and
+    /// passes paths to VZ file URLs after TURN startup. Same-UID replacement
+    /// during that window remains an open gap, including kernel and initrd.
+    /// macOS requires a bound VZ handoff plus checks around its guest edits.
     #[cfg(target_os = "linux")]
     rootfs_copy_file: Option<File>,
     #[cfg(target_os = "linux")]

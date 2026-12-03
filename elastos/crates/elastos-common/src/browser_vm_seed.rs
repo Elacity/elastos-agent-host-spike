@@ -5,8 +5,9 @@ use std::{fs, io, path::Path};
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileIdentity {
-    dev: u64,
-    ino: u64,
+    // Decimal strings preserve full-width identities across JSON consumers.
+    dev: String,
+    ino: String,
     len: u64,
     mode: u32,
     mtime: (i64, i64),
@@ -17,8 +18,8 @@ impl FileIdentity {
     pub fn from_metadata(metadata: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
+            dev: metadata.dev().to_string(),
+            ino: metadata.ino().to_string(),
             len: metadata.len(),
             mode: metadata.mode(),
             mtime: (metadata.mtime(), metadata.mtime_nsec()),
@@ -101,5 +102,30 @@ impl BrowserVmSeedIdentity {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileIdentity;
+
+    #[test]
+    fn wire_identity_keeps_full_width_device_inode_and_negative_time() {
+        let identity = FileIdentity {
+            dev: u64::MAX.to_string(),
+            ino: (u64::MAX - 1).to_string(),
+            len: 4096,
+            mode: 0o100600,
+            mtime: (-1, 876543211),
+            ctime: (-1, 1),
+        };
+        let wire = serde_json::to_value(&identity).unwrap();
+        assert_eq!(wire["dev"], "18446744073709551615");
+        assert_eq!(wire["ino"], "18446744073709551614");
+        assert_eq!(wire["mtime"], serde_json::json!([-1, 876543211]));
+        assert_eq!(
+            serde_json::from_value::<FileIdentity>(wire).unwrap(),
+            identity
+        );
     }
 }

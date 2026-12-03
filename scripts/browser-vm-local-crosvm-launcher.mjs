@@ -882,16 +882,28 @@ function prepareLaunchRootfs({ rootfs, launchRootfs, dataDir, sessionDir, script
   };
 }
 
+export function linuxTmpfileFlag(arch = process.arch, constants = fs.constants) {
+  if (arch !== "x64" && arch !== "arm64") {
+    throw new Error(`Browser checked rootfs does not support Linux architecture ${arch}`);
+  }
+  return constants.O_TMPFILE ?? (0x400000 | constants.O_DIRECTORY);
+}
+
 // As with the capsule VM handoff, boot an unnamed checked copy through a
 // held descriptor. Runtime's admitted digest owns boot-byte authority.
 function spawnWithCheckedRootfs(crosvm, args, options, rootfs, seed, verified) {
   if (!/^[0-9a-f]{64}$/.test(verified?.sha256 || "") || !Number.isSafeInteger(verified?.target?.len) || verified.target.len <= 0) {
     throw new Error("Browser launch requires Runtime verified_rootfs digest and size");
   }
+  // POSIX timestamps use floor seconds and a nonnegative nanosecond part.
+  const splitNanoseconds = (ns) => {
+    const nanos = ((ns % 1000000000n) + 1000000000n) % 1000000000n;
+    return [(ns - nanos) / 1000000000n, nanos];
+  };
   const identity = (stat) => ({
     dev: stat.dev, ino: stat.ino, len: stat.size, mode: stat.mode,
-    mtime: [stat.mtimeNs / 1000000000n, stat.mtimeNs % 1000000000n],
-    ctime: [stat.ctimeNs / 1000000000n, stat.ctimeNs % 1000000000n],
+    mtime: splitNanoseconds(stat.mtimeNs),
+    ctime: splitNanoseconds(stat.ctimeNs),
   });
   const matches = (stat, expected) => {
     const actual = identity(stat);
@@ -917,9 +929,9 @@ function spawnWithCheckedRootfs(crosvm, args, options, rootfs, seed, verified) {
       throw new Error("Browser launch rootfs differs from admitted size");
     }
     if (process.platform === "linux") {
-      // Linux O_TMPFILE (not exposed by Node) plus O_EXCL keeps it unnamed.
+      // Platform O_TMPFILE plus O_EXCL keeps it unnamed.
       // As in RootfsManager, an unsupported filesystem fails closed.
-      disk = fs.openSync(path.dirname(rootfs), 0x410000 | fs.constants.O_RDWR | fs.constants.O_EXCL, 0o600);
+      disk = fs.openSync(path.dirname(rootfs), linuxTmpfileFlag() | fs.constants.O_RDWR | fs.constants.O_EXCL, 0o600);
     } else {
       const privatePath = `${rootfs}.checked`;
       disk = fs.openSync(privatePath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
@@ -1386,13 +1398,15 @@ async function main() {
     initrd,
     rootfs: launchRootfs,
     seed: rootfs,
-    verifiedRootfs: request.verified_rootfs,
+    verifiedRootfs: launch.verified_rootfs,
     sessionDir,
     network,
     launch,
     profile,
     iceConfig,
   });
+  // crosvm owns the anonymous checked disk now; reclaim the prepared copy.
+  fs.unlinkSync(launchRootfs);
   let vmExited = false;
 
   try {

@@ -6,7 +6,7 @@ import os from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import vm from "node:vm";
 import test from "node:test";
-import { browserVmVcpus, prepareProfileDisk, requireLinuxNetwork } from "./browser-vm-local-crosvm-launcher.mjs";
+import { browserVmVcpus, prepareProfileDisk, requireLinuxNetwork, linuxTmpfileFlag } from "./browser-vm-local-crosvm-launcher.mjs";
 
 const source = fs.readFileSync(new URL("./browser-vm-local-crosvm-launcher.mjs", import.meta.url), "utf8");
 
@@ -323,7 +323,7 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
   };
   let boots = 0;
   let swapAtSpawn = false;
-  const context = vm.createContext({ fs, path, crypto, Buffer, os, process: { platform: process.platform, env: { ELASTOS_BROWSER_VM_CROSVM_PIVOT_ROOT: root } },
+  const context = vm.createContext({ fs, path, crypto, Buffer, os, process: { platform: process.platform, arch: process.arch, env: { ELASTOS_BROWSER_VM_CROSVM_PIVOT_ROOT: root } },
     hasTurnServer: () => true, iceBootConfigHex: () => "",
     spawnTracked(_command, args, options) {
       boots++;
@@ -344,10 +344,10 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
       return { once() {} };
     },
   });
-  const start = source.indexOf("// As with the capsule VM handoff");
+  const start = source.indexOf("export function linuxTmpfileFlag");
   const fallback = source.indexOf("function startCrosvm(");
   const end = source.indexOf("\nfunction tailFile(", fallback);
-  const startCrosvm = vm.runInContext(`${source.slice(start < 0 ? fallback : start, end)}\nstartCrosvm`, context);
+  const startCrosvm = vm.runInContext(`${source.slice(start < 0 ? fallback : start, end).replace("export function", "function")}\nstartCrosvm`, context);
   const admit = () => {
     fs.writeFileSync(seed, bytes);
     fs.writeFileSync(disk, bytes);
@@ -382,8 +382,8 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
   fs.symlinkSync(seed, alias);
   seed = alias;
   admitted.link = fileIdentity(seed, true);
-  // Match the Runtime wire format, including numeric identity fields.
-  admitted = JSON.parse(JSON.stringify(admitted, (_key, value) => typeof value === "bigint" ? Number(value) : value));
+  // Match the Runtime wire format, including exact decimal identity strings.
+  admitted = JSON.parse(JSON.stringify(admitted, (_key, value) => typeof value === "bigint" ? value.toString() : value));
   boot(admitted);
   assert.equal(boots, 2);
   swapAtSpawn = true;
@@ -391,4 +391,83 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
   assert.equal(boots, 3);
   assert.equal(fs.readFileSync(disk, "utf8"), "replacement at spawn");
   assert.equal(fs.existsSync(`${disk}.checked`), false);
+});
+
+test("Linux anonymous disk flags use each architecture's directory bit", () => {
+  assert.equal(linuxTmpfileFlag("x64", { O_DIRECTORY: 0x10000 }), 0x410000);
+  assert.equal(linuxTmpfileFlag("arm64", { O_DIRECTORY: 0x4000 }), 0x404000);
+  assert.equal(linuxTmpfileFlag("arm64", { O_TMPFILE: 0x404000 }), 0x404000);
+  assert.throws(() => linuxTmpfileFlag("unknown", { O_TMPFILE: 0x410000 }), /architecture/);
+});
+
+test("main boots a Runtime open envelope with exact identities and reclaims its prepared copy", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "browser-main-boot-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const seed = path.join(root, "rootfs.ext4");
+  const bytes = "Runtime checked bytes through main";
+  fs.writeFileSync(seed, bytes);
+  const stat = fs.statSync(seed, { bigint: true });
+  // Simulate identities beyond JavaScript's exact numeric range, and POSIX
+  // negative seconds with a positive nanosecond remainder.
+  const exact = { dev: 9007199254740993n, ino: 18446744073709551614n,
+    mtimeNs: -123456789n, ctimeNs: stat.ctimeNs };
+  const split = ns => {
+    const nanos = ((ns % 1000000000n) + 1000000000n) % 1000000000n;
+    return [String((ns - nanos) / 1000000000n), String(nanos)];
+  };
+  const identity = { dev: String(exact.dev), ino: String(exact.ino), len: bytes.length,
+    mode: Number(stat.mode), mtime: split(exact.mtimeNs), ctime: split(exact.ctimeNs) };
+  const request = JSON.parse(JSON.stringify({ schema: "elastos.browser.vm-engine.open/v1",
+    launch_request: { schema: "elastos.browser.engine.launch-request/v1", adapter: "local", stream_id: "main-test",
+      engine: "chromium_microvm", display_mode: "webrtc_remote_display", network_mode: "runtime_net_only",
+      direct_network: false, wallet_injection: false, relay_ipc: { kind: "unix_socket", path: "/fixture/relay" },
+      verified_rootfs: { link: identity, target: identity, sha256: crypto.createHash("sha256").update(bytes).digest("hex") } } }));
+  let boots = 0;
+  let prepared;
+  const context = vm.createContext({ path, crypto, Buffer, os,
+    fs: { ...fs,
+      statSync(file, options) {
+        if (file === "/fixture/relay") return { isSocket: () => true };
+        const value = fs.statSync(file, options);
+        return file === seed ? Object.assign(value, exact) : value;
+      },
+      lstatSync(file, options) {
+        const value = fs.lstatSync(file, options);
+        return file === seed ? Object.assign(value, exact) : value;
+      } },
+    process: { platform: process.platform, arch: process.arch, env: { ELASTOS_BROWSER_VM_ROOTFS: seed }, stdout: { write() {} } },
+    fileURLToPath: () => "/fixture/launcher.mjs", ROOT_ENV: "ROOT", cleanupFns: [],
+    readOpenRequest: () => request, defaultDataDir: () => root, defaultVmRoot: () => root,
+    sessionSuffix: () => "session", requireFile() {}, requireLinuxNetwork() {},
+    prepareProfileDisk: () => ({ lockFd: 0 }), acquireLinuxNetwork: async () => ({}),
+    linuxSessionTurn: () => ({ iceConfig: {}, turn: { port: 1, relay: { min: 2, max: 3 } } }),
+    logPhase() {}, startSessionTurnServer: async () => {}, startTcpToUnixBridge: async () => {}, startUnixToTcpBridge: async () => {},
+    prepareLaunchRootfs({ launchRootfs }) { prepared = launchRootfs; fs.copyFileSync(seed, prepared); return { mode: "copy" }; },
+    browserVmVcpus, hasTurnServer: () => true, iceBootConfigHex: () => "",
+    waitForGuestControl: async () => {
+      assert.equal(fs.existsSync(prepared), false, "prepared rootfs retained while VM runs");
+      throw new Error("fixture reached guest control");
+    },
+    spawnTracked(_command, args, options) {
+      boots++;
+      assert.match(args[args.indexOf("--block") + 1], /^path=\/proc\/self\/fd\/\d+,root=true$/);
+      const child = spawnSync(process.execPath, ["-e", `process.stdout.write(require('fs').readFileSync(${options.stdio.length - 1}))`],
+        { stdio: ["ignore", "pipe", "pipe", ...options.stdio.slice(3)], encoding: "utf8" });
+      assert.equal(child.status, 0, child.stderr);
+      assert.equal(child.stdout, bytes);
+      return { once() {} };
+    },
+  });
+  const validateStart = source.indexOf("function safeId(");
+  const validateEnd = source.indexOf("\nfunction defaultDataDir(", validateStart);
+  // Keep production envelope validation; stdin is the fixture's serialized wire object.
+  vm.runInContext(source.slice(validateStart, validateEnd).replace(/function readOpenRequest\(\) \{[\s\S]*?\n\}/, ""), context);
+  const start = source.indexOf("export function linuxTmpfileFlag");
+  const end = source.indexOf("\nfunction tailFile(", start);
+  vm.runInContext(source.slice(start, end).replace("export function", "function"), context);
+  const mainStart = source.indexOf("async function main()");
+  const mainEnd = source.indexOf("\nif (process.argv[1]", mainStart);
+  const main = vm.runInContext(`${source.slice(mainStart, mainEnd).replace("import.meta.url", '"file:///fixture/launcher.mjs"')}\nmain`, context);
+  await assert.rejects(main(), /fixture reached guest control/);
+  assert.equal(boots, 1);
 });
