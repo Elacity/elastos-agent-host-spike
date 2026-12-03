@@ -140,7 +140,7 @@ python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --data "$DATA" \
   --runtime "$RUNTIME" \
   --provider "$PROVIDER" \
-  "${MODEL_ARGS[@]}" \
+  ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
   --did "$DID" \
   --shell "$SHELL_BIN" \
   --wasm "$WASM" \
