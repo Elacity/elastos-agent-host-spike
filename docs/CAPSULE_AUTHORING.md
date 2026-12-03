@@ -339,9 +339,12 @@ POST /api/capsules` and do not load the guest:
 `elastos run --bundle <cid>` is the hidden start-by-CID flag. It conflicts
 with a folder, with `--cid`, with `--with`, and with `--carrier-addr`, and
 it takes no capsule arguments. The manifest-signed bundle built above fails
-earlier with `bundle_manifest_field_refused: signature`: start by CID checks
-the manifest against its accepted key list, which excludes `signature`. A
-staged Bus v2 bundle whose manifest has only accepted by-CID keys and passes
+earlier with `bundle_manifest_field_refused: authority`. `elastos sign`
+rewrites `capsule.json` through the manifest type, and that file contains
+the key `authority`. Start by CID walks the object keys in sorted order and
+refuses the first key outside its accepted list. The scaffold's role is
+`app`, so `authority` is outside that list, and it is the first such key.
+A staged Bus v2 bundle whose manifest has only accepted by-CID keys and passes
 the preceding admission checks prints
 `bundle_start_failed: elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules`.
 In both cases, the slot stays and the guest stays stopped.

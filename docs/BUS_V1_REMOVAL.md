@@ -153,7 +153,7 @@ today, are the commands the removal turns around:
 | `elastos run --dev-unsigned-component <folder>` | The same sentence. | Starts an unsigned Bus v1 component when `dev_mode = true` on a source or CI Home and `elastos serve` is running. |
 | `elastos capsule <name>` | The same sentence. | Launches the named Bus v1 component. |
 | `elastos serve` of that capsule | The same sentence, before the guest runs. | Serves the Bus v1 capsule it was given. |
-| `elastos run --bundle <cid>` | The manifest-signed bundle from the authoring guide fails earlier with `bundle_manifest_field_refused: signature`. A staged Bus v2 bundle whose manifest has only accepted by-CID keys and passes the preceding admission checks prints `bundle_start_failed: elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules`. | Starts the staged bundle. The flag is hidden from `elastos run --help`. |
+| `elastos run --bundle <cid>` | The manifest-signed bundle from the authoring guide fails earlier with `bundle_manifest_field_refused: authority`. A staged Bus v2 bundle whose manifest has only accepted by-CID keys and passes the preceding admission checks prints `bundle_start_failed: elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules`. | Starts the staged bundle. The flag is hidden from `elastos run --help`. |
 
 After removal, each of those commands refuses a v1 component with
 `USER-VISIBLE REFUSAL` and loads no guest. `POST /api/capsules` on a folder
