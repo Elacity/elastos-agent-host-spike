@@ -5444,12 +5444,15 @@ impl Runtime {
     /// The signature check alone, for a capsule that is loaded outside the
     /// Runtime's launch path (`elastos serve`'s first microVM, upstream 2.0.2).
     /// The same admission rules as a launch; the signer is not returned.
+    /// `manifest_bytes` are the capsule.json bytes the caller already read
+    /// with the bounded, no-symlink reader; the check never reads them again.
     pub async fn check_capsule_signature(
         &self,
         manifest: &CapsuleManifest,
         path: &Path,
+        manifest_bytes: &[u8],
     ) -> Result<()> {
-        self.verify_capsule_signature(manifest, path, None, None)
+        self.verify_capsule_signature(manifest, path, None, Some(manifest_bytes))
             .await
             .map(|_signer| ())
     }

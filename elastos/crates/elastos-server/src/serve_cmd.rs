@@ -133,6 +133,7 @@ pub async fn run_serve(
                         &vm_provider,
                         &capsule_dir,
                         manifest.clone(),
+                        &manifest_data,
                     )
                     .await?;
 
@@ -623,16 +624,19 @@ async fn create_initial_vm_session(
 
 /// A MicroVM capsule given to `elastos serve` passes the contained, regular
 /// entrypoint check and the Runtime's signature admission before compute loads it.
+/// `manifest_bytes` are the capsule.json bytes `manifest` was parsed from, as
+/// the bounded manifest reader returned them; admission checks those bytes.
 #[cfg(unix)]
 async fn load_serve_microvm(
     runtime: &elastos_server::runtime::Runtime,
     provider: &dyn ComputeProvider,
     capsule_dir: &Path,
     manifest: elastos_common::CapsuleManifest,
+    manifest_bytes: &[u8],
 ) -> anyhow::Result<elastos_compute::CapsuleHandle> {
     check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
     runtime
-        .check_capsule_signature(&manifest, capsule_dir)
+        .check_capsule_signature(&manifest, capsule_dir, manifest_bytes)
         .await?;
     provider
         .load(capsule_dir, manifest)
@@ -768,9 +772,16 @@ mod tests {
             }))
             .unwrap();
         manifest.validate().unwrap();
-        let error = load_serve_microvm(&runtime, provider.as_ref(), temp.path(), manifest.clone())
-            .await
-            .unwrap_err();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let error = load_serve_microvm(
+            &runtime,
+            provider.as_ref(),
+            temp.path(),
+            manifest.clone(),
+            &bytes,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("is unsigned"), "{error}");
         assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[29; 32]);
@@ -790,7 +801,10 @@ mod tests {
             &elastos_runtime::signature::hash_content(image),
         )
         .unwrap();
-        load_serve_microvm(&runtime, provider.as_ref(), temp.path(), manifest)
+        // The signed manifest's own bytes; no capsule.json is written, so
+        // admission cannot have read the manifest from disk.
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        load_serve_microvm(&runtime, provider.as_ref(), temp.path(), manifest, &bytes)
             .await
             .unwrap();
         assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -816,7 +830,8 @@ mod tests {
         let provider = Arc::new(LoadMustNotRun);
         let runtime = elastos_server::runtime::Runtime::new(storage, provider.clone());
 
-        let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest)
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest, &bytes)
             .await
             .unwrap_err();
         assert!(
@@ -850,12 +865,14 @@ mod tests {
             ("linked", "leads out of the capsule directory"),
             ("pipe", "is not a regular file"),
         ] {
-            let manifest = serde_json::from_value(serde_json::json!({
-                "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "serve-test",
-                "role": "app", "type": "microvm", "entrypoint": entrypoint
-            }))
-            .unwrap();
-            let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest)
+            let manifest: elastos_common::CapsuleManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "elastos.capsule/v1", "version": "0.1.0", "name": "serve-test",
+                    "role": "app", "type": "microvm", "entrypoint": entrypoint
+                }))
+                .unwrap();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let error = load_serve_microvm(&runtime, provider.as_ref(), &capsule, manifest, &bytes)
                 .await
                 .unwrap_err();
             assert!(
