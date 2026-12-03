@@ -18,6 +18,7 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     client: &B::Client,
     invocation: &ProviderInvocation,
     request: serde_json::Value,
+    opened: &std::sync::atomic::AtomicBool,
 ) -> Result<serde_json::Value> {
     // Whole-content calls take their reply slot after the connection exists.
     // The guard keeps that wait from looking idle. It does not take a stream
@@ -37,6 +38,9 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
         Err(err) if err.downcast_ref::<CarrierStreamBusy>().is_some() => return Err(err),
         Err(err) => Err(err.context(CarrierTransportFailure))?,
     };
+    // The caller's answer deadline may already be running. A local permit wait
+    // has not opened a stream, so that deadline must not reset the connection.
+    opened.store(true, std::sync::atomic::Ordering::Release);
     let bytes = provider_invoke_line(invocation, request)?;
     send.write_all(&bytes)
         .await

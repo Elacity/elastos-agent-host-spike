@@ -9492,7 +9492,8 @@ impl CarrierClient {
         invocation: &ProviderInvocation,
         request: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        peer_wire::exchange::<CarrierProviderInvoker>(self, invocation, request).await
+        let opened = std::sync::atomic::AtomicBool::new(false);
+        peer_wire::exchange::<CarrierProviderInvoker>(self, invocation, request, &opened).await
     }
 
     pub async fn open_browser_exit_stream(

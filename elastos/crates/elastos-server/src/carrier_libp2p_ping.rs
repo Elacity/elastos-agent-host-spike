@@ -4,9 +4,10 @@ use libp2p::{
     core::{transport::PortUse, Endpoint as Direction},
     ping,
     swarm::{
-        handler::ConnectionEvent, ConnectionDenied, ConnectionHandler, ConnectionHandlerEvent,
-        ConnectionId, FromSwarm, NetworkBehaviour, StreamUpgradeError, SubstreamProtocol, THandler,
-        THandlerInEvent, THandlerOutEvent, ToSwarm,
+        handler::{ConnectionEvent, DialUpgradeError},
+        ConnectionDenied, ConnectionHandler, ConnectionHandlerEvent, ConnectionId, FromSwarm,
+        NetworkBehaviour, StreamUpgradeError, SubstreamProtocol, THandler, THandlerInEvent,
+        THandlerOutEvent, ToSwarm,
     },
     Multiaddr, PeerId,
 };
@@ -26,7 +27,8 @@ pub(super) const PING_OPEN_WAIT: Duration =
 pub(super) struct BoundedPingHandler<H> {
     inner: H,
     setup: Option<Pin<Box<Sleep>>>,
-    terminal: bool,
+    /// After one setup failure, wait out the ping interval before the inner handler may retry.
+    resume: Option<Pin<Box<Sleep>>>,
     reported: bool,
 }
 impl<H> BoundedPingHandler<H> {
@@ -34,13 +36,16 @@ impl<H> BoundedPingHandler<H> {
         Self {
             inner,
             setup: None,
-            terminal: false,
+            resume: None,
             reported: false,
         }
     }
     fn expire(&mut self) {
         self.setup = None;
-        self.terminal = true;
+        if self.resume.is_none() {
+            self.resume = Some(Box::pin(tokio::time::sleep(PING_INTERVAL)));
+            self.reported = false;
+        }
     }
     fn expired(&self) -> bool {
         self.setup
@@ -51,6 +56,7 @@ impl<H> BoundedPingHandler<H> {
 impl<H> ConnectionHandler for BoundedPingHandler<H>
 where
     H: ConnectionHandler<ToBehaviour = std::result::Result<Duration, ping::Failure>>,
+    H::OutboundOpenInfo: Default,
 {
     type FromBehaviour = H::FromBehaviour;
     type ToBehaviour = H::ToBehaviour;
@@ -83,7 +89,21 @@ where
         {
             self.expire();
         }
-        if self.terminal {
+        let resume_ready = self
+            .resume
+            .as_mut()
+            .is_some_and(|timer| timer.as_mut().poll(cx).is_ready());
+        if resume_ready {
+            self.resume = None;
+            self.reported = false;
+            // The inner handler is stuck in OpenStream until it sees this upgrade error.
+            // Deliver it after the interval so the next attempt is not immediate.
+            self.inner
+                .on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                    info: H::OutboundOpenInfo::default(),
+                    error: StreamUpgradeError::Timeout,
+                }));
+        } else if self.resume.is_some() {
             if self.reported {
                 return Poll::Pending;
             }
@@ -120,7 +140,7 @@ where
             Self::OutboundOpenInfo,
         >,
     ) {
-        if self.terminal {
+        if self.resume.is_some() {
             return;
         }
         if self.expired()
@@ -295,6 +315,33 @@ mod tests {
             assert!(handler.poll(&mut cx).is_pending());
             assert_eq!(forwarded.load(Ordering::SeqCst), 0);
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn setup_timeout_allows_another_attempt_after_the_interval() {
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let mut handler = BoundedPingHandler::new(Inner {
+            open: true,
+            forwarded: forwarded.clone(),
+        });
+        let requested = poll_fn(|cx| handler.poll(cx)).await;
+        assert!(matches!(
+            requested,
+            ConnectionHandlerEvent::OutboundSubstreamRequest { .. }
+        ));
+        tokio::time::advance(PING_OPEN_WAIT).await;
+        assert!(matches!(
+            poll_fn(|cx| handler.poll(cx)).await,
+            ConnectionHandlerEvent::NotifyBehaviour(Err(_))
+        ));
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        assert!(handler.poll(&mut cx).is_pending());
+        assert_eq!(forwarded.load(Ordering::SeqCst), 0);
+        tokio::time::advance(PING_INTERVAL).await;
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
+        ));
+        assert_eq!(forwarded.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn establishment_relative_composed_ping_budget_precedes_inbound_idle_deadline() {

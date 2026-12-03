@@ -272,8 +272,13 @@ impl State {
         if let Some(generation) = generation {
             self.activate(peer, generation);
         }
-        self.sessions
-            .retain(|(p, _), s| *p != peer || s.conn == conn);
+        let selected = self.selected.get(&peer).copied();
+        self.sessions.retain(|(p, g), s| {
+            if *p != peer {
+                return true;
+            }
+            selected == Some(*g) && s.conn == conn
+        });
         self.selected
             .retain(|peer, g| self.sessions.contains_key(&(*peer, *g)));
     }
@@ -700,27 +705,34 @@ fn parse_libp2p_gossip_join_exact(
     Ok((request.topic, peers))
 }
 
-async fn admit_joined_topic(
-    state: &mut State,
-    topic: &str,
-) -> std::result::Result<serde_json::Value, ProviderError> {
+fn topic_join_refusal(state: &State, topic: &str) -> Option<serde_json::Value> {
     if topic.is_empty() {
-        return Ok(gossip_cursor_error("missing_topic", "topic required"));
+        return Some(gossip_cursor_error("missing_topic", "topic required"));
     }
     if validate_canonical_gossip_topic(topic).is_err() {
-        return Ok(gossip_cursor_error(
+        return Some(gossip_cursor_error(
             "invalid_topic",
             "topic must be canonical",
         ));
     }
     if state.joined.contains(topic) {
-        return Ok(gossip_cursor_error("already_joined", "already joined"));
+        return Some(gossip_cursor_error("already_joined", "already joined"));
     }
     if state.joined.len() >= MAX_TOPICS {
-        return Ok(gossip_cursor_error(
+        return Some(gossip_cursor_error(
             "too_many_topics",
             "topic limit reached",
         ));
+    }
+    None
+}
+
+async fn admit_joined_topic(
+    state: &mut State,
+    topic: &str,
+) -> std::result::Result<serde_json::Value, ProviderError> {
+    if let Some(error) = topic_join_refusal(state, topic) {
+        return Ok(error);
     }
     state.joined.insert(topic.to_string());
     state
@@ -778,9 +790,28 @@ impl Provider for Libp2pCarrierGossipProvider {
             return Ok(serde_json::json!({"status":"ok","data":{"added":added}}));
         }
         if op == "gossip_join_peers" {
+            let topic = request["topic"].as_str().unwrap_or_default();
+            if topic.is_empty() {
+                return Ok(gossip_cursor_error("missing_topic", "topic required"));
+            }
+            if validate_canonical_gossip_topic(topic).is_err() {
+                return Ok(gossip_cursor_error(
+                    "invalid_topic",
+                    "topic must be canonical",
+                ));
+            }
+            {
+                let state = self.endpoint.state.lock().await;
+                if !state.joined.contains(topic) {
+                    return Ok(gossip_cursor_error("not_joined", "not joined"));
+                }
+            }
             let Some(peers) = request["peers"].as_array() else {
                 return Ok(gossip_cursor_error("invalid_peer", "peer list required"));
             };
+            if peers.is_empty() {
+                return Ok(gossip_cursor_error("missing_peers", "peers required"));
+            }
             if peers.len() > 8 {
                 return Ok(gossip_cursor_error("too_many_peers", "peer limit reached"));
             }
@@ -819,13 +850,19 @@ impl Provider for Libp2pCarrierGossipProvider {
                     .await;
                 }
             }
-            return Ok(serde_json::json!({"status":"ok"}));
+            return Ok(serde_json::json!({"status":"ok","data":{"topic":topic}}));
         }
         if op == "gossip_join_exact" {
             let (topic, peers) = match parse_libp2p_gossip_join_exact(request) {
                 Ok(parsed) => parsed,
                 Err(error) => return Ok(error),
             };
+            {
+                let state = self.endpoint.state.lock().await;
+                if let Some(error) = topic_join_refusal(&state, &topic) {
+                    return Ok(error);
+                }
+            }
             for key in peers {
                 if self.endpoint.dial(key.into(), 2).await.is_err() {
                     return Ok(gossip_cursor_error(
@@ -846,7 +883,10 @@ impl Provider for Libp2pCarrierGossipProvider {
                 })?;
                 let ticket = identity::encode_ticket(address)
                     .map_err(|_| ProviderError::Provider("Carrier ticket invalid".into()))?;
-                Ok(serde_json::json!({"status":"ok","data":{"ticket":ticket}}))
+                Ok(serde_json::json!({
+                    "status": "ok",
+                    "data": {"ticket": ticket, "node_id": self.endpoint.did()}
+                }))
             }
             "init" => Ok(serde_json::json!({"status":"ok","data":{"node_id":self.endpoint.did()}})),
             "gossip_join" => admit_joined_topic(&mut s, topic).await,
@@ -1081,6 +1121,39 @@ mod tests {
         assert!(!state.selected.contains_key(&peer));
         assert!(state.sessions.is_empty());
         assert!(state.begin_open(peer).is_some());
+    }
+    #[test]
+    fn promotion_drops_unselected_sessions_on_the_chosen_connection() {
+        let mut seed = [37; 32];
+        let peer = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let conn = ConnectionId::new_unchecked(7);
+        let other = ConnectionId::new_unchecked(8);
+        let mut state = State::new(peer);
+        state.joined.insert("t2".into());
+        state.register_connection(peer, conn, Role::StandbyCandidate);
+        let mut open = Vec::new();
+        for generation in 1..=3 {
+            let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+            open.push(rx);
+            state.sessions.insert(
+                (peer, generation),
+                standby(conn, tx, HashSet::from(["t2".into()])),
+            );
+        }
+        let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+        open.push(rx);
+        state
+            .sessions
+            .insert((peer, 4), standby(other, tx, HashSet::from(["t2".into()])));
+        state.promote(peer, conn);
+        drop(open);
+        assert_eq!(state.sessions.len(), 1);
+        assert!(state.sessions.contains_key(&(peer, 3)));
+        assert_eq!(state.selected.get(&peer), Some(&3));
+        assert!(state.sessions.values().all(|session| session.conn == conn));
     }
     #[test]
     fn stale_topic_cleanup_preserves_the_current_outbound_open_token() {

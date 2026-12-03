@@ -555,7 +555,11 @@ Installed startup selects Iroh. Runtime binds the alternate backend's authentica
 Ed25519 PeerId to its canonical DID before it dispatches a request or records a
 DID message. Provider routing and answer bounds use the shared Carrier seams.
 The alternate backend returns `unauthorized_provider_target` for Iroh adapter
-operations on `model` and `browser-engine`.
+operations on `model` and `browser-engine`. Its `get_ticket` answer carries
+`data.node_id` (the canonical DID) and `data.ticket`. Collaboration bootstrap
+validation still parses `node_id` as an Iroh endpoint id and the ticket as an
+Iroh connect ticket, so that recovery stays on the Iroh backend.
+`gossip_join_peers` returns `data.topic`.
 
 The following network-site census belongs to the alternate backend:
 
@@ -564,9 +568,9 @@ The following network-site census belongs to the alternate backend:
 | `carrier_libp2p.rs`, `start_libp2p_carrier_node` | TCP listen and Noise/Yamux upgrades | Swarm owner; concrete loopback fixture address, connection limits and upgrade deadline |
 | `carrier_libp2p.rs`, `Owner::dial` | Provider-authorized TCP dial | Swarm owner; immutable validated address snapshot, expected PeerId, behaviour extension disabled |
 | `carrier_libp2p.rs`, `Owner::event` | External-address advertisement | Swarm owner; at most eight concrete IP/TCP listen addresses |
-| `carrier_libp2p.rs`, `Owner::command` and `Owner::rendezvous` | Rendezvous registration and bounded discovery | Rendezvous owns discovery protocol streams; canonical peer keys and validated addresses enter the address book |
+| `carrier_libp2p.rs`, `Owner::command` and `Owner::rendezvous` | Rendezvous registration and bounded discovery | Rendezvous owns discovery protocol streams. Discovered addresses stay in the bounded discovery cache. Ticket addresses enter the address book |
 | `carrier_libp2p_handler.rs`, `CarrierBehaviour::open` | Carrier substream negotiation | Swarm owner selects one exact eligible connection; per-peer stream permits cover requests and topics |
-| `carrier_libp2p_ping.rs`, `BoundedPing` | Liveness probes | Ping owns exchange; wrapper bounds stream setup and Swarm owner closes the exact failed connection |
+| `carrier_libp2p_ping.rs`, `BoundedPing` | Liveness probes | Ping owns exchange. The wrapper bounds stream setup and tries again after one interval. Swarm owner closes an idle connection on a failed ping, and a topic-only connection after a second failed ping |
 
 Yamux shutdown reports local send completion. The receiver owns exact length,
 EOF, destination flush and the caller's content validation. Application receipts

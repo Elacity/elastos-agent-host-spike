@@ -600,6 +600,7 @@ impl CarrierUnderTest for CurrentCarrier {
             ["re", "lay"].concat(),
             "127.0.0.1".into(),
             "iroh".into(),
+            "libp2p".into(),
         ];
         for needle in needles {
             assert!(
@@ -1252,7 +1253,8 @@ fn carrier_contract_iroh_path_uses_shared_seams() {
             invocation: &ProviderInvocation,
             request: serde_json::Value,
         ) -> Result<serde_json::Value> {
-            peer_wire::exchange::<CarrierProviderInvoker>(self, invocation, request).await
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            peer_wire::exchange::<CarrierProviderInvoker>(self, invocation, request, &opened).await
     "#
         ),
         "the Iroh client must delegate the complete exchange"

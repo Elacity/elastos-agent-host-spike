@@ -24,4 +24,57 @@ ignore = [
   # replaces 0.13 in these locks. That upgrade is a change of its own.
   # re-review by 2026-12-09 at the latest.
   "RUSTSEC-2026-0387",
+  # Reviewed 2026-12-04. libp2p 0.56 records optional dns and mdns crates.
+  # Those features stay off, so hickory-proto 0.25.2 is not compiled.
+  # Remove when 0.25.2 leaves the locks. Do not enable those features while this remains.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0118",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0119",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0487",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0489",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0490",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0491",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0504",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0505",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0511",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0512",
+  # Reviewed 2026-12-04. Same unused hickory-resolver 0.25.2 record. The resolver is not compiled.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0514",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0530",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0531",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0532",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0549",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0550",
+  # Reviewed 2026-12-04. Same unused hickory-proto 0.25.2 record as the entry above.
+  # re-review by 2027-03-04 at the latest.
+  "RUSTSEC-2026-0551",
 ]

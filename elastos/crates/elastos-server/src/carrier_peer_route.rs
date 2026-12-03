@@ -145,6 +145,20 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
         })
     }
 
+    /// An answer deadline closes the connection only after this exchange has a stream.
+    async fn note_answer_deadline(
+        &self,
+        peer: B::Key,
+        client: &Arc<B::Client>,
+        opened: &std::sync::atomic::AtomicBool,
+    ) -> std::result::Result<(), ProviderError> {
+        if opened.load(std::sync::atomic::Ordering::Acquire) {
+            self.acknowledge_failure(peer, client).await
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) async fn forget_peer(&self, peer: B::Key) {
         self.clients().lock().await.remove(&peer);
     }
@@ -278,7 +292,9 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                     // A later stream failure is different from a ticket that
                     // never connected. Only the latter needs plain-key lookup.
                     transit_kind = transit_kind.map(|_| std::io::ErrorKind::ConnectionReset);
-                    let invoke = peer_wire::exchange::<B>(&client, invocation, request.clone());
+                    let opened = std::sync::atomic::AtomicBool::new(false);
+                    let invoke =
+                        peer_wire::exchange::<B>(&client, invocation, request.clone(), &opened);
                     // A bounded Content read carries no effect, so its answer
                     // gets the same budget as the connect and a silent holder
                     // yields to the next one. PeerDid also honors the caller's
@@ -296,14 +312,14 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
                             {
                                 // A PeerDid answer deadline ends the call even
                                 // when the peer address came from a ticket.
-                                self.acknowledge_failure(peer, &client).await?;
+                                self.note_answer_deadline(peer, &client, &opened).await?;
                                 return Err(ProviderError::Io(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
                                     "Carrier provider answer wait passed",
                                 )));
                             }
                             Err(_) => {
-                                self.acknowledge_failure(peer, &client).await?;
+                                self.note_answer_deadline(peer, &client, &opened).await?;
                                 errors.push(format!(
                                     "ticket[{index}] response deadline of {timeout_secs}s passed"
                                 ));
@@ -474,7 +490,8 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             })?;
         // A bounded Content read carries no effect, so a silent peer
         // gets the same budget as the connect, as on ticket routes.
-        let invoke = peer_wire::exchange::<B>(&client, invocation, request);
+        let opened = std::sync::atomic::AtomicBool::new(false);
+        let invoke = peer_wire::exchange::<B>(&client, invocation, request, &opened);
         let result = if bounded {
             let wait =
                 reply_wait_ms.map_or(std::time::Duration::from_secs(timeout_secs), |wait_ms| {
@@ -484,7 +501,8 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             match tokio::time::timeout(wait, invoke).await {
                 Ok(result) => result,
                 Err(_) => {
-                    self.acknowledge_failure(public_key, &client).await?;
+                    self.note_answer_deadline(public_key, &client, &opened)
+                        .await?;
                     return Err(ProviderError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "Carrier provider answer wait passed",
@@ -496,7 +514,8 @@ impl<B: CarrierPeerRoute> Route<'_, B> {
             match tokio::time::timeout(std::time::Duration::from_millis(*wait_ms), invoke).await {
                 Ok(result) => result,
                 Err(_) => {
-                    self.acknowledge_failure(public_key, &client).await?;
+                    self.note_answer_deadline(public_key, &client, &opened)
+                        .await?;
                     return Err(ProviderError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "Carrier provider answer wait passed",

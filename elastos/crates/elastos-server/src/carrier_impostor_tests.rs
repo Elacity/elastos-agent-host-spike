@@ -233,8 +233,14 @@ async fn mapped_address_impostor_falsifier_iroh_joins_terminal_attempt_and_handl
                 let client = peer_route::Route(&invoker)
                     .connected_client(&a.endpoint, wrong, 2)
                     .await?;
-                peer_wire::exchange::<CarrierProviderInvoker>(&client, &invocation, request.clone())
-                    .await
+                let opened = std::sync::atomic::AtomicBool::new(false);
+                peer_wire::exchange::<CarrierProviderInvoker>(
+                    &client,
+                    &invocation,
+                    request.clone(),
+                    &opened,
+                )
+                .await
             }
             .await;
             b.barriers.completed(before).await?;
@@ -265,9 +271,14 @@ async fn mapped_address_impostor_falsifier_iroh_joins_terminal_attempt_and_handl
             let client = peer_route::Route(&invoker)
                 .connected_client(&a.endpoint, t.endpoint.addr(), 2)
                 .await?;
-            let restored =
-                peer_wire::exchange::<CarrierProviderInvoker>(&client, &invocation, request)
-                    .await?;
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            let restored = peer_wire::exchange::<CarrierProviderInvoker>(
+                &client,
+                &invocation,
+                request,
+                &opened,
+            )
+            .await?;
             anyhow::ensure!(restored["status"] == "ok", "restored target reply");
             client.conn.close(0u32.into(), b"fixture complete");
             let _ = client.conn.closed().await;

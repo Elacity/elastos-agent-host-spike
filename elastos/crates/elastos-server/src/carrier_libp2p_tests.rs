@@ -146,10 +146,12 @@ async fn attempt(
     let client = peer_route::Route(invoker)
         .connected_client(&invoker.endpoint, addr, 2)
         .await?;
+    let opened = std::sync::atomic::AtomicBool::new(false);
     peer_wire::exchange::<Libp2pCarrierProviderInvoker>(
         &client,
         &invocation(target),
         deliver_request(target, "cHJvb2Y="),
+        &opened,
     )
     .await
 }
@@ -160,6 +162,51 @@ async fn fixture(
     server: bool,
 ) -> Result<Libp2pNode> {
     start_libp2p_carrier_node([seed; 32], dir.into(), Arc::downgrade(registry), server).await
+}
+
+fn remembered_peer(seed: u8) -> Libp2pPeerAddr {
+    let mut bytes = [seed; 32];
+    let key = Libp2pPeerKey::from_peer_id(
+        libp2p::identity::Keypair::ed25519_from_bytes(&mut bytes)
+            .unwrap()
+            .public()
+            .to_peer_id(),
+    )
+    .unwrap();
+    Libp2pPeerAddr {
+        key,
+        addrs: vec![format!(
+            "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+            20_000 + u16::from(seed),
+            key.peer_id
+        )
+        .parse()
+        .unwrap()],
+    }
+}
+
+#[test]
+fn address_book_evicts_the_oldest_entry_past_128() {
+    let book = Libp2pAddressBook::default();
+    let peers: Vec<_> = (1u8..=129).map(remembered_peer).collect();
+    for peer in &peers {
+        book.remember_addrs(peer.key, std::slice::from_ref(peer));
+    }
+    {
+        let stored = book.0.lock().expect("Carrier address book");
+        assert_eq!(stored.by_peer.len(), ADDRESS_BOOK_CAP);
+        assert!(!stored.by_peer.contains_key(&peers[0].key));
+        assert!(stored.by_peer.contains_key(&peers[1].key));
+        assert!(stored.by_peer.contains_key(&peers[128].key));
+    }
+    book.remember_addrs(peers[1].key, std::slice::from_ref(&peers[1]));
+    let extra = remembered_peer(131);
+    book.remember_addrs(extra.key, std::slice::from_ref(&extra));
+    let stored = book.0.lock().expect("Carrier address book");
+    assert_eq!(stored.by_peer.len(), ADDRESS_BOOK_CAP);
+    assert!(stored.by_peer.contains_key(&peers[1].key));
+    assert!(!stored.by_peer.contains_key(&peers[2].key));
+    assert!(stored.by_peer.contains_key(&extra.key));
 }
 
 #[tokio::test]
@@ -556,6 +603,7 @@ fn table_connection(
         } else {
             HashSet::new()
         },
+        topic_streams: HashSet::new(),
         productive: if live {
             HashSet::from([1])
         } else {
@@ -564,6 +612,7 @@ fn table_connection(
         idle: None,
         retire_at: None,
         grace,
+        ping_failures: 0,
     }
 }
 #[tokio::test(start_paused = true)]
@@ -884,6 +933,86 @@ async fn hold_alone_does_not_block_ping_eviction() {
 }
 
 #[tokio::test]
+async fn consecutive_ping_failures_evict_a_topic_only_connection() {
+    let mut owner = owner_table_fixture();
+    let peer = peer_key(141);
+    let conn = ConnectionId::new_unchecked(6);
+    let mut connection = table_connection(peer, peer.peer_id, Role::Primary, true, Duration::ZERO);
+    connection.topic_streams.insert(1);
+    owner.connections.insert(conn, connection);
+    deliver_ping(&mut owner, peer.peer_id, conn, false).await;
+    assert_eq!(owner.connections[&conn].role, Role::Primary);
+    deliver_ping(&mut owner, peer.peer_id, conn, false).await;
+    assert_eq!(owner.connections[&conn].role, Role::Failed);
+}
+
+#[tokio::test]
+async fn ping_failures_keep_a_connection_that_has_a_request_stream() {
+    let mut owner = owner_table_fixture();
+    let peer = peer_key(142);
+    let conn = ConnectionId::new_unchecked(7);
+    owner.connections.insert(
+        conn,
+        table_connection(peer, peer.peer_id, Role::Primary, true, Duration::ZERO),
+    );
+    deliver_ping(&mut owner, peer.peer_id, conn, false).await;
+    deliver_ping(&mut owner, peer.peer_id, conn, false).await;
+    assert_eq!(owner.connections[&conn].role, Role::Primary);
+}
+
+#[tokio::test(start_paused = true)]
+async fn coalesced_dial_keeps_the_longer_deadline_and_a_distinct_address() {
+    let mut owner = owner_table_fixture();
+    let peer = peer_key(140);
+    let first: Multiaddr = format!("/ip4/127.0.0.1/tcp/4101/p2p/{}", peer.peer_id)
+        .parse()
+        .unwrap();
+    let second: Multiaddr = format!("/ip4/127.0.0.1/tcp/4102/p2p/{}", peer.peer_id)
+        .parse()
+        .unwrap();
+    let short = Instant::now() + Duration::from_secs(2);
+    let long = Instant::now() + Duration::from_secs(10);
+    let (first_reply, _) = oneshot::channel();
+    let (longer_reply, _) = oneshot::channel();
+    let (other_reply, _) = oneshot::channel();
+    owner.dial(
+        Libp2pPeerAddr {
+            key: peer,
+            addrs: vec![first.clone()],
+        },
+        short,
+        first_reply,
+    );
+    owner.dial(
+        Libp2pPeerAddr {
+            key: peer,
+            addrs: vec![first],
+        },
+        long,
+        longer_reply,
+    );
+    assert_eq!(owner.dials.len(), 1);
+    let pending = owner.dials.values().next().unwrap();
+    assert_eq!(pending.until, long);
+    assert_eq!(pending.replies.len(), 2);
+    owner.dial(
+        Libp2pPeerAddr {
+            key: peer,
+            addrs: vec![second],
+        },
+        long,
+        other_reply,
+    );
+    assert_eq!(owner.dials.len(), 2);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    owner.maintain().await;
+    assert_eq!(owner.dials.len(), 2);
+    tokio::time::advance(Duration::from_secs(8)).await;
+    owner.maintain().await;
+    assert!(owner.dials.is_empty());
+}
+
+#[tokio::test]
 async fn dial_failure_removes_expected_peer() {
     let mut owner = owner_table_fixture();
     let peer = peer_key(132);
@@ -899,6 +1028,7 @@ async fn dial_failure_removes_expected_peer() {
         conn,
         PendingDial {
             key: peer,
+            addrs: Vec::new(),
             until: Instant::now() + Duration::from_secs(1),
             replies: vec![reply],
         },
@@ -1120,6 +1250,75 @@ async fn stream_permit_wait_does_not_drop_a_live_connection() {
 }
 
 #[tokio::test]
+async fn answer_wait_shorter_than_the_permit_wait_keeps_live_calls() {
+    let left_dir = tempfile::tempdir().unwrap();
+    let right_dir = tempfile::tempdir().unwrap();
+    let left_registry = Arc::new(ProviderRegistry::new());
+    let right_registry = Arc::new(ProviderRegistry::new());
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    right_registry
+        .register_sub_provider(
+            "collaboration-direct",
+            Arc::new(GateProvider {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+    let left = fixture(164, left_dir.path(), &left_registry, false)
+        .await
+        .unwrap();
+    let right = fixture(165, right_dir.path(), &right_registry, false)
+        .await
+        .unwrap();
+    left.endpoint.remember(right.address.clone());
+    let invoker = Arc::new(Libp2pCarrierProviderInvoker::new(
+        left.endpoint.clone(),
+        Arc::downgrade(&left_registry),
+    ));
+    let did = right.endpoint.did();
+    let mut live = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let invoker = Arc::clone(&invoker);
+        let did = did.clone();
+        live.spawn(async move { invoke_deliver(&invoker, &did).await });
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while started.load(Ordering::SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("four live calls entered the provider");
+    let extra = peer_route::Route(invoker.as_ref())
+        .invoke_peer_did(
+            &did,
+            &Some(400),
+            3,
+            &invocation("collaboration-direct"),
+            deliver_request("collaboration-direct", "eA=="),
+        )
+        .await;
+    assert!(
+        extra.is_err(),
+        "the short answer wait should fail while permits are held: {extra:?}"
+    );
+    release.store(true, Ordering::SeqCst);
+    let mut completed = 0;
+    while let Some(joined) = live.join_next().await {
+        assert!(joined.unwrap().is_ok(), "a live call was dropped");
+        completed += 1;
+    }
+    assert_eq!(completed, 4);
+    let again = invoke_deliver(&invoker, &did).await.unwrap();
+    assert_eq!(again["status"], "ok");
+    left.shutdown().await;
+    right.shutdown().await;
+}
+
+#[tokio::test]
 async fn unauthenticated_hold_is_refused_and_the_connection_can_be_evicted() {
     let server_dir = tempfile::tempdir().unwrap();
     let attacker_dir = tempfile::tempdir().unwrap();
@@ -1227,14 +1426,14 @@ async fn discover_uses_the_bounded_cache_and_not_the_address_book() {
         .unwrap();
     assert!(discovered.addrs.contains(&target.address.addrs[0]));
     assert!(
-        client
+        !client
             .endpoint
             .book
             .0
             .lock()
             .expect("Carrier address book")
-            .get(&target.address.key)
-            .is_none(),
+            .by_peer
+            .contains_key(&target.address.key),
         "discover pinned the address outside the bounded cache"
     );
     client
@@ -1300,10 +1499,12 @@ async fn iroh_only_targets_and_operations_are_refused() {
         .connect(right.address.clone(), 2)
         .await
         .unwrap();
+    let opened = std::sync::atomic::AtomicBool::new(false);
     let model = peer_wire::exchange::<Libp2pCarrierProviderInvoker>(
         &client,
         &invocation("model"),
         deliver_request("model", "eA=="),
+        &opened,
     )
     .await
     .unwrap_err();
@@ -1472,5 +1673,65 @@ async fn gossip_join_exact_validates_peers_and_does_not_join_on_failure() {
         .await
         .joined
         .contains("__test/exact-empty"));
+    let again = provider
+        .send_raw(&serde_json::json!({
+            "op": "gossip_join_exact",
+            "topic": "__test/exact-empty",
+            "peers": [peer_key(199).did()]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(again["code"], "already_joined");
+    let ticket = provider
+        .send_raw(&serde_json::json!({"op": "get_ticket"}))
+        .await
+        .unwrap();
+    assert_eq!(ticket["data"]["node_id"], node.endpoint.did());
+    assert!(!ticket["data"]["ticket"].as_str().unwrap().is_empty());
+    let peers = provider
+        .send_raw(&serde_json::json!({
+            "op": "gossip_join_peers",
+            "topic": "__test/not-joined",
+            "peers": ["not-a-did"]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(peers["code"], "not_joined");
     node.shutdown().await;
+}
+
+#[tokio::test]
+async fn gossip_join_peers_returns_the_joined_topic() {
+    let left_dir = tempfile::tempdir().unwrap();
+    let right_dir = tempfile::tempdir().unwrap();
+    let left_registry = Arc::new(ProviderRegistry::new());
+    let right_registry = Arc::new(ProviderRegistry::new());
+    let left = fixture(201, left_dir.path(), &left_registry, false)
+        .await
+        .unwrap();
+    let right = fixture(202, right_dir.path(), &right_registry, false)
+        .await
+        .unwrap();
+    left.endpoint.remember(right.address.clone());
+    let provider = Libp2pCarrierGossipProvider::new(left.endpoint.clone());
+    let topic = "__test/join-peers";
+    assert_eq!(
+        provider
+            .send_raw(&serde_json::json!({"op": "gossip_join", "topic": topic}))
+            .await
+            .unwrap()["status"],
+        "ok"
+    );
+    let answer = provider
+        .send_raw(&serde_json::json!({
+            "op": "gossip_join_peers",
+            "topic": topic,
+            "peers": [right.endpoint.did()]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(answer["status"], "ok");
+    assert_eq!(answer["data"]["topic"], topic);
+    left.shutdown().await;
+    right.shutdown().await;
 }

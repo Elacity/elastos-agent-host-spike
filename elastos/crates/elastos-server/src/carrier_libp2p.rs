@@ -39,6 +39,7 @@ mod observe;
 #[path = "carrier_libp2p_tests.rs"]
 mod tests;
 
+const ADDRESS_BOOK_CAP: usize = 128;
 const HANDSHAKE_UPGRADE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const CROSS_DIAL_RETIRE_GRACE: Duration = Duration::from_millis(200);
@@ -79,22 +80,43 @@ pub struct Libp2pEndpoint {
     #[cfg(test)]
     observations: Arc<observe::Observations>,
 }
+#[derive(Default)]
+struct AddressEntries {
+    by_peer: BTreeMap<Libp2pPeerKey, Vec<Multiaddr>>,
+    oldest_first: std::collections::VecDeque<Libp2pPeerKey>,
+}
 #[derive(Clone, Default)]
-pub struct Libp2pAddressBook(Arc<StdMutex<BTreeMap<Libp2pPeerKey, Vec<Multiaddr>>>>);
+pub struct Libp2pAddressBook(Arc<StdMutex<AddressEntries>>);
 impl PeerAddressBook<Libp2pPeerKey, Libp2pPeerAddr> for Libp2pAddressBook {
     fn forget_addrs(&self, key: Libp2pPeerKey) {
-        self.0.lock().expect("Carrier address book").remove(&key);
+        let mut book = self.0.lock().expect("Carrier address book");
+        book.by_peer.remove(&key);
+        if let Some(index) = book.oldest_first.iter().position(|peer| *peer == key) {
+            book.oldest_first.remove(index);
+        }
     }
     fn remember_addrs(&self, key: Libp2pPeerKey, endpoints: &[Libp2pPeerAddr]) {
         let addrs: Vec<_> = endpoints
             .iter()
-            .flat_map(|e| e.addrs.iter().cloned())
+            .flat_map(|endpoint| endpoint.addrs.iter().cloned())
             .collect();
-        if addrs.len() <= 8 && addrs.iter().all(|a| identity::valid_addr(a, key.peer_id)) {
-            self.0
-                .lock()
-                .expect("Carrier address book")
-                .insert(key, addrs);
+        if addrs.len() > 8
+            || addrs
+                .iter()
+                .any(|addr| !identity::valid_addr(addr, key.peer_id))
+        {
+            return;
+        }
+        let mut book = self.0.lock().expect("Carrier address book");
+        if let Some(index) = book.oldest_first.iter().position(|peer| *peer == key) {
+            book.oldest_first.remove(index);
+        }
+        book.by_peer.insert(key, addrs);
+        book.oldest_first.push_back(key);
+        while book.oldest_first.len() > ADDRESS_BOOK_CAP {
+            if let Some(oldest) = book.oldest_first.pop_front() {
+                book.by_peer.remove(&oldest);
+            }
         }
     }
 }
@@ -224,13 +246,16 @@ struct Connection {
     eligible: Arc<AtomicBool>,
     activity: Arc<Activity>,
     streams: HashSet<u64>,
+    topic_streams: HashSet<u64>,
     productive: HashSet<u64>,
+    ping_failures: u8,
     idle: Option<Instant>,
     retire_at: Option<Instant>,
     grace: Duration,
 }
 struct PendingDial {
     key: Libp2pPeerKey,
+    addrs: Vec<Multiaddr>,
     until: Instant,
     replies: Vec<oneshot::Sender<Result<Libp2pClient>>>,
 }
@@ -424,6 +449,7 @@ impl Libp2pEndpoint {
                 .0
                 .lock()
                 .expect("Carrier address book")
+                .by_peer
                 .get(&addr.key)
                 .cloned()
                 .unwrap_or_default();
@@ -634,6 +660,16 @@ pub async fn start_libp2p_carrier_node(
     })
 }
 
+fn publish_namespace(
+    rendezvous: &mut libp2p::rendezvous::client::Behaviour,
+    namespace: libp2p::rendezvous::Namespace,
+    server: PeerId,
+    ttl: Option<u64>,
+) -> std::result::Result<(), libp2p::rendezvous::client::RegisterError> {
+    let publish = libp2p::rendezvous::client::Behaviour::register;
+    publish(rendezvous, namespace, server, ttl)
+}
+
 impl Owner {
     fn spawn_task(
         &mut self,
@@ -698,10 +734,14 @@ impl Owner {
         &mut self,
         conn: ConnectionId,
         permit: OwnedSemaphorePermit,
+        topic: bool,
     ) -> Option<StreamLifecycleGuard> {
         let c = self.connections.get_mut(&conn)?;
         self.next_stream += 1;
         c.streams.insert(self.next_stream);
+        if topic {
+            c.topic_streams.insert(self.next_stream);
+        }
         Some(StreamLifecycleGuard {
             conn,
             id: self.next_stream,
@@ -731,6 +771,7 @@ impl Owner {
                 let mut close_drained = false;
                 if let Some(c) = self.connections.get_mut(&conn) {
                     c.streams.remove(&id);
+                    c.topic_streams.remove(&id);
                     if c.role == Role::Retired && c.streams.is_empty() && c.retire_at.is_none() {
                         c.retire_at = Some(Instant::now() + c.grace);
                     }
@@ -924,10 +965,6 @@ impl Owner {
             let _ = reply.send(Ok(self.client(conn)));
             return;
         }
-        if let Some(pending) = self.dials.values_mut().find(|p| p.key == addr.key) {
-            pending.replies.push(reply);
-            return;
-        }
         let addr = match self.resolve_addr(addr) {
             Ok(addr) => addr,
             Err(_) => {
@@ -935,12 +972,21 @@ impl Owner {
                 return;
             }
         };
+        if let Some(pending) = self
+            .dials
+            .values_mut()
+            .find(|pending| pending.key == addr.key && pending.addrs == addr.addrs)
+        {
+            pending.until = pending.until.max(until);
+            pending.replies.push(reply);
+            return;
+        }
         // addresses() disables behaviour address extension in swarm 0.47.1.
         // This is the sole provider-authorized dial site.
         // Redial uses a new local port. Reusing the listen port hits
         // EADDRINUSE on macOS while the previous socket is still closing.
         let opts = DialOpts::peer_id(addr.key.peer_id)
-            .addresses(addr.addrs)
+            .addresses(addr.addrs.clone())
             .allocate_new_port()
             .condition(PeerCondition::Always)
             .build();
@@ -954,6 +1000,7 @@ impl Owner {
             conn,
             PendingDial {
                 key: addr.key,
+                addrs: addr.addrs,
                 until,
                 replies: vec![reply],
             },
@@ -1062,7 +1109,7 @@ impl Owner {
                     let _ = reply.send(Err(transport_error()));
                     return true;
                 }
-                if let Some(guard) = self.new_guard(client.conn, permit) {
+                if let Some(guard) = self.new_guard(client.conn, permit, topic) {
                     let id = guard.id;
                     // Outbound request negotiations are productive. Topic hello
                     // becomes productive only after a shared membership check.
@@ -1119,7 +1166,8 @@ impl Owner {
                 ttl,
                 reply,
             } => {
-                match self.swarm.behaviour_mut().rendezvous.register(
+                match publish_namespace(
+                    &mut self.swarm.behaviour_mut().rendezvous,
                     namespace.clone(),
                     server,
                     Some(ttl),
@@ -1257,7 +1305,9 @@ impl Owner {
                         eligible: Arc::new(AtomicBool::new(role == Role::Primary)),
                         activity,
                         streams: HashSet::new(),
+                        topic_streams: HashSet::new(),
                         productive: HashSet::new(),
+                        ping_failures: 0,
                         idle: Some(
                             now + if dialer == self.endpoint.key.peer_id {
                                 IDLE_CONN_TIMEOUT
@@ -1310,15 +1360,23 @@ impl Owner {
                 // A hold keeps the dial from going idle. It is not a stream, so
                 // a failed ping still evicts that connection. An open request
                 // or topic stream is the call in progress.
-                let stream_open = self
-                    .connections
-                    .get(&event.connection)
-                    .is_some_and(|c| !c.streams.is_empty());
                 if event.result.is_err() {
-                    if !stream_open {
+                    // One miss leaves a request in progress alone. A topic-only
+                    // connection has no request to protect, so the next miss closes it.
+                    let close = self
+                        .connections
+                        .get_mut(&event.connection)
+                        .is_some_and(|c| {
+                            c.ping_failures = c.ping_failures.saturating_add(1);
+                            let topic_only = !c.streams.is_empty()
+                                && c.streams.iter().all(|id| c.topic_streams.contains(id));
+                            c.streams.is_empty() || (topic_only && c.ping_failures >= 2)
+                        });
+                    if close {
                         self.fail(event.connection).await;
                     }
                 } else if let Some(c) = self.connections.get_mut(&event.connection) {
+                    c.ping_failures = 0;
                     let now = Instant::now();
                     c.last_ping = Some(now);
                     let role = c.role;
@@ -1399,7 +1457,9 @@ impl Owner {
                     permit,
                 },
             ))) => {
-                if let Some(guard) = self.new_guard(conn, permit) {
+                if let Some(guard) =
+                    self.new_guard(conn, permit, class == handler::StreamClass::Topic)
+                {
                     let tracked = TrackedStream {
                         inner: stream,
                         parsed: Arc::new(AtomicBool::new(false)),
