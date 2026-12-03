@@ -85,6 +85,13 @@
 # into the claim guard's owner-checked register, which already refuses a held scheme
 # atomically and replaces only its own owner's claim. Measured 14,048 on the join-2
 # tree 1 Dec 2026.
+# -98: host process ownership, group signals and reaping move to the non-core elastos-provider-fence crate (rounds 1-6). Measured 1 Dec 2026 after merging main.
+# +88: a macOS provider script starts only through an absolute interpreter with at
+# most one argument, taken from the bytes verified at spawn. A relative
+# interpreter, a second argument, a missing newline, non-ASCII whitespace, or
+# an overlong header is refused. Measured 2 Dec 2026.
+# -88: production spawn starts the checked executable. Shebang parsing stays in
+# the test helper that writes provider scripts. Measured 2 Dec 2026.
 # +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
 # on the runtime config and on the signature verifier, so the bundle check can
 # read the fingerprint the person approved. The accept-or-refuse decision stays
@@ -93,4 +100,6 @@
 # 14,084 on the merged tree 2 Dec 2026.
 # -13: merging main (4a1f54d5d: KT3 hardening, the Ed25519 3 move, update-controller
 # clock) into the sync; measured 14,071 on the merged tree 3 Dec 2026.
-14071
+# -110: merging main (36a947b05, #1930: process groups in elastos-provider-fence, -98)
+# with the bridge's child tracking kept as main's one design (-12); measured 13,961.
+13961

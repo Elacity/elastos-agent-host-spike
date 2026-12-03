@@ -43,7 +43,11 @@ tempfile = "3.10"
 flate2 = "1.0"
 tar = "0.4"
 
+[target.'cfg(unix)'.dev-dependencies]
+elastos-provider-fence = { path = "../elastos-provider-fence", features = ["test-hooks"] }
+
 [target.'cfg(unix)'.dependencies]
+elastos-provider-fence = { path = "../elastos-provider-fence" }
 libc = "0.2"
 
 [features]

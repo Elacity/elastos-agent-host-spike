@@ -707,6 +707,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-provider-fence"
+version = "2.0.2"
+dependencies = [
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "elastos-runtime"
 version = "2.0.2"
 dependencies = [
@@ -719,6 +727,7 @@ dependencies = [
  "elastos-compute",
  "elastos-model-contract",
  "elastos-namespace",
+ "elastos-provider-fence",
  "flate2",
  "hex",
  "libc",
