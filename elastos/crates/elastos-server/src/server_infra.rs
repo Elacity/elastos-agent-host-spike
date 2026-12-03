@@ -10846,6 +10846,8 @@ fn main() {
             let planted = paths
                 .clone()
                 .map(|path| plant_device_envelope(&path, &device_key, b"kept"));
+            // This update journal is synchronous. The worker that later writes
+            // the migration journal is joined below before checking its output.
             let state = plant_update_state(data, bin.path(), kind);
             if kind == "damaged receipt" {
                 fs::write(
@@ -10854,26 +10856,10 @@ fn main() {
                 )
                 .unwrap();
             }
-            // Observe the exact journal bytes before checking rollback discovery.
-            // Keep the paused clock fixed while observing filesystem work.
-            let journal = bin.path().join(".elastos.update-journal.json");
-            let write_deadline = Instant::now() + Duration::from_secs(30);
-            std::future::poll_fn(|cx| {
-                if fs::read(&journal).is_ok_and(|bytes| bytes == b"{}") {
-                    return std::task::Poll::Ready(());
-                }
-                assert!(
-                    Instant::now() < write_deadline,
-                    "{kind}: pending update journal write was not observable at {} within 30 seconds",
-                    journal.display()
-                );
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
-            })
-            .await;
             assert!(
                 elastos_server::update_controller::update_can_roll_back(data),
-                "{kind}"
+                "{kind}: planted journal did not establish rollback state; refusal={:?}",
+                elastos_server::local_apps::local_apps_refusal(data)
             );
             plant_device_key(data, &device_key);
             let registry = Arc::new(provider::ProviderRegistry::new());
@@ -10896,14 +10882,19 @@ fn main() {
                 Some(pending),
                 "{kind} never said the update sentence"
             );
-            assert!(registry.get("localhost").await.is_some(), "{kind}");
+            assert!(
+                registry.get("localhost").await.is_some(),
+                "{kind}: pending localhost provider absent; refusal={:?}",
+                elastos_server::local_apps::local_apps_refusal(data)
+            );
             let nothing_moved = || {
                 for (path, bytes) in paths.iter().zip(&planted) {
                     assert_eq!(&fs::read(path).unwrap(), bytes, "{kind} {}", path.display());
                 }
                 assert!(
                     !data.join("identity/localhost-file-key-v1").exists(),
-                    "{kind}"
+                    "{kind}: migration marker written while rollback is possible; rollback={}",
+                    elastos_server::update_controller::update_can_roll_back(data)
                 );
             };
             nothing_moved();
@@ -10923,15 +10914,39 @@ fn main() {
                 .unwrap();
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{kind} apps stayed off"
+                "{kind}: completion exceeded deadline; elapsed={:?}, refusal={:?}, rollback={}",
+                finished.elapsed(),
+                elastos_server::local_apps::local_apps_refusal(data),
+                elastos_server::update_controller::update_can_roll_back(data)
             );
             assert!(
                 elastos_server::local_apps::local_apps_refusal(data).is_none(),
-                "{kind}"
+                "{kind}: apps stayed off; refusal={:?}, elapsed={:?}, rollback={}",
+                elastos_server::local_apps::local_apps_refusal(data),
+                finished.elapsed(),
+                elastos_server::update_controller::update_can_roll_back(data)
             );
-            assert!(registry.get("localhost").await.is_none(), "{kind}");
-            assert!(finished.elapsed() < LOCALHOST_UPDATE_TICK * 5, "{kind}");
-            assert_eq!(finished.elapsed(), LOCALHOST_UPDATE_TICK, "{kind}");
+            assert!(
+                registry.get("localhost").await.is_none(),
+                "{kind}: refusal provider retained; refusal={:?}, elapsed={:?}, rollback={}",
+                elastos_server::local_apps::local_apps_refusal(data),
+                finished.elapsed(),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
+            assert!(
+                finished.elapsed() < LOCALHOST_UPDATE_TICK * 5,
+                "{kind}: retry exceeded five ticks; elapsed={:?}, refusal={:?}, rollback={}",
+                finished.elapsed(),
+                elastos_server::local_apps::local_apps_refusal(data),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
+            assert_eq!(
+                finished.elapsed(),
+                LOCALHOST_UPDATE_TICK,
+                "{kind}: retry did not take one tick; refusal={:?}, rollback={}",
+                elastos_server::local_apps::local_apps_refusal(data),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
             for path in &paths {
                 assert_envelope_opens_with_exactly_one_key(path, b"kept", &device_key, &file_key);
             }

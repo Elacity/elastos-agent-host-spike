@@ -3537,7 +3537,7 @@ async fn wait_for_fixture(description: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !ready() {
         assert!(std::time::Instant::now() < deadline, "{description}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -4135,6 +4135,15 @@ fn home_starts_when_record_started_replaces_its_open_journal() {
     transaction.commit_checked(|| Ok(())).unwrap();
     let record = transaction.claim_start(false).unwrap();
     let generation = record.generation.clone();
+    // Admit the StartClaimed state as a real Home does before record_started.
+    // The next read forces an unlinked descriptor and exercises the retry.
+    authorize_host_start_with_generation(
+        &fixture.data,
+        &fixture.binary,
+        Some(&generation),
+        std::process::id(),
+    )
+    .unwrap();
     let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = replaced.clone();
     JOURNAL_OPEN_HOOK.with(|slot| {
@@ -4196,6 +4205,71 @@ async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     assert_recovered(&fixture, controller, &old, 4).await;
 }
 
+// Reach the fixture's real readiness wait, then stop before releasing it.
+// This exercises SIGTERM with no listener and no controller grace-period wait.
+#[tokio::test]
+async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    let generation = "11223344556677889900aabbccddeeff";
+    let log_path = fixture.directory.join(RUNTIME_LOG);
+    let log = fs::File::create(&log_path).unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            &format!(
+                "{}::restart_home_fixture",
+                module_path!().split_once("::").unwrap().1
+            ),
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(&fixture.data)
+        .env("ELASTOS_UPDATE_GENERATION", generation)
+        .env("ELASTOS_UPDATE_RESTART", "1")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let mut child = child::OwnedChild::spawn(&mut command).unwrap();
+    wait_for_fixture("fixture did not reach its readiness wait", || {
+        assert!(
+            child.observed_exit().unwrap().is_none(),
+            "fixture exited before readiness wait: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        fixture
+            .data
+            .join(format!("readiness-step-{generation}"))
+            .exists()
+    })
+    .await;
+    assert!(!fixture
+        .data
+        .join(format!("readiness-release-{generation}"))
+        .exists());
+    assert_eq!(
+        unsafe { libc::kill(child.pid() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let exited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = child.observed_exit().unwrap() {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    child.stop().await.unwrap();
+    assert!(
+        exited
+            .expect("fixture ignored SIGTERM at readiness wait")
+            .success(),
+        "fixture did not return cleanly on SIGTERM: {}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
+}
+
 #[tokio::test]
 #[ignore = "real child Home for controller restart failure tests"]
 async fn restart_home_fixture() {
@@ -4214,32 +4288,6 @@ async fn restart_home_fixture() {
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     child::watch_parent().unwrap();
-    if restarting {
-        // spawn returns before record_started replaces the claim with the child's
-        // PID. Observe that replacement before startup admission reads the journal;
-        // otherwise its open descriptor can be unlinked by the controller.
-        let journal = data.join(".elastos.update-journal.json");
-        wait_for_fixture(
-            "controller did not record fixture Home's running PID and generation",
-            || {
-                fs::read(&journal)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some_and(|record| {
-                        let restart = &record["restart"];
-                        restart["generation"] == generation
-                            && restart["pid"] == std::process::id()
-                            && restart["phase"]
-                                == if role == "previous" {
-                                    "previous_running"
-                                } else {
-                                    "candidate_running"
-                                }
-                    })
-            },
-        )
-        .await;
-    }
     crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
         .unwrap();
     // DID admission reads release signers while the update journal still owns
