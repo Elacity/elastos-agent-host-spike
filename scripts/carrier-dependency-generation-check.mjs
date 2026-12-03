@@ -207,7 +207,7 @@ if (/ed25519-dalek3|3\.0\.0-rc\.0/.test(serverManifest)) {
   fail("the server manifest must not bring back a second Ed25519 generation");
 }
 for (const declaration of [
-  /^iroh = "=1\.0\.3"$/m,
+  /^iroh = \{ version = "=1\.0\.3", default-features = false, features = \["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"\] \}$/m,
   /^iroh-gossip = "=0\.101\.0"$/m,
   /^iroh-mdns-address-lookup = "=0\.4\.0"$/m,
   /^distributed-topic-tracker = "=0\.3\.6"$/m,

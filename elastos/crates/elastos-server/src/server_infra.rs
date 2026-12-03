@@ -3285,9 +3285,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "child half of a_fresh_home_starts_the_object_helper_and_roots_answer; the parent runs it"]
     async fn fresh_home_object_roots_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
@@ -3574,9 +3572,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "child half of a_pending_update_with_absent_roots_starts_the_library_and_holds_no_device_key; the parent runs it"]
     async fn pending_update_library_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
@@ -3786,9 +3782,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "child half of a_mismatched_marker_with_absent_roots_stays_unmade_until_the_update_finishes; the parent runs it"]
     async fn mismatched_marker_pending_update_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
@@ -3941,9 +3935,7 @@ fn main() {
     #[tokio::test]
     #[ignore = "child half of a_missing_object_or_chain_helper_leaves_home_healthy; the parent runs it"]
     async fn missing_object_and_chain_helpers_leave_home_up_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         // Every warn, on every thread. A target filter hides this binary's
         // module and the parent then sees an empty log.
         tracing_subscriber::fmt()
@@ -14949,10 +14941,8 @@ fn main() {
     #[tokio::test]
     #[ignore = "child half of linux_model_startup_starts_provider_through_the_egress_filtered_spawn; run by the parent"]
     async fn linux_model_startup_probe() {
-        // `main` installs these before startup; the test process starts there.
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        // `main` installs the crypto provider before startup; the test process starts there.
+        elastos_server::tls_provider::install_process_provider().unwrap();
         drop(
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -15357,9 +15347,7 @@ fn main() {
     #[tokio::test]
     #[ignore = "child half of refused_prepare_leaves_elastos_absent_on_startup; the parent runs it"]
     async fn refused_prepare_startup_probe() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap();
+        elastos_server::tls_provider::install_process_provider().unwrap();
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)

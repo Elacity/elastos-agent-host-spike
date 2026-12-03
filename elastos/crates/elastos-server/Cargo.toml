@@ -30,8 +30,9 @@ axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 
-# TLS (ring crypto provider)
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# TLS. aws-lc-rs with prefer-post-quantum offers X25519MLKEM768 first.
+# ELASTOS_TLS_PQ=off keeps X25519, then SECP256R1, on the process provider.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 
 # HTTP client (for IPFS operations)
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
@@ -108,7 +109,8 @@ libc = "0.2"
 
 # Built-in Carrier transport (P2P for updates, gossip messaging, DHT discovery).
 # These versions form one coordinated generation and must move together.
-iroh = "=1.0.3"
+# The default feature set, with tls-aws-lc-rs in place of tls-ring.
+iroh = { version = "=1.0.3", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 iroh-gossip = "=0.101.0"
 iroh-mdns-address-lookup = "=0.4.0"
 distributed-topic-tracker = "=0.3.6"
@@ -130,6 +132,7 @@ elastos-auth = { path = "../elastos-auth" }
 elastos-common = { path = "../elastos-common", features = ["test-fixtures"] }
 elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
 elastos-protected-content-custody = { path = "../elastos-protected-content-custody" }
+rcgen = "0.13"
 x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }
 # The rand generation iroh-gossip's membership state machine takes; the
 # Community hub test drives that state machine directly.

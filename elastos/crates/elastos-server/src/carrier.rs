@@ -2025,7 +2025,9 @@ fn short_lived_endpoint_builder(
             approved_relay,
         ),
     };
-    Ok(builder.transport_config(carrier_transport_config()))
+    Ok(builder
+        .crypto_provider(crate::tls_provider::process_provider())
+        .transport_config(carrier_transport_config()))
 }
 
 fn carrier_transport_config() -> iroh::endpoint::QuicTransportConfig {
