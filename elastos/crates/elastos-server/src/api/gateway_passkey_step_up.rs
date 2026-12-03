@@ -2599,15 +2599,21 @@ mod tests {
     #[test]
     fn legacy_home_token_step_up_bodies_are_rejected() {
         let fixture = fixture();
-        let launch_bytes = URL_SAFE_NO_PAD.decode(&fixture.app_token).unwrap();
-        let mut launch_value: serde_json::Value = serde_json::from_slice(&launch_bytes).unwrap();
-        assert!(launch_value.pointer("/payload/intent").is_none());
-        launch_value["payload"]["intent"] = serde_json::json!({
+        let mut launch_payload = decode_home_launch_token_payload_for_test(&fixture.app_token);
+        assert!(launch_payload.get("intent").is_none());
+        launch_payload["intent"] = serde_json::json!({
             "operation": "inspect.approve",
             "request_sha256": "0".repeat(64)
         });
-        let legacy_intent_token =
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&launch_value).unwrap());
+        let (key, _) = elastos_identity::load_or_create_did(fixture.data_dir.path()).unwrap();
+        let legacy_intent_token = URL_SAFE_NO_PAD.encode(
+            crate::signature_envelope::sign_envelope(
+                &key,
+                &serde_json::to_vec(&launch_payload).unwrap(),
+                HOME_LAUNCH_TOKEN_DOMAIN,
+            )
+            .unwrap(),
+        );
         assert!(require_carried_home_launch_token(
             fixture.data_dir.path(),
             &legacy_intent_token,

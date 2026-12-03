@@ -766,3 +766,27 @@ test("Library reads a shared file with this Home's token", async () => {
   assert.equal(requests[0].url, "/content/bafkreishared");
   assert.equal(requests[0].init.headers["x-elastos-home-token"], "home-token");
 });
+
+test("Library access queries read legacy and v1 launch payloads with strict version selection", async () => {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const payload = { principal_id: "person:test" };
+  const legacy = { payload };
+  const v1 = { v: 1, payload_b64: encode(payload) };
+  for (const [envelope, accepted] of [
+    [legacy, true],
+    [v1, true],
+    [{ ...legacy, v: 1 }, false],
+    [{ ...legacy, v: null }, false],
+    [{ ...v1, v: 2 }, false],
+  ]) {
+    const calls = [];
+    const actions = makeActions({
+      state: { homeToken: encode(envelope) },
+      providerApi: async (method, args) => { calls.push({ method, args }); return {}; },
+    });
+    await actions.checkMyAccess({ name: "test", uri: "localhost://test" });
+    assert.deepEqual(calls, accepted ? [{
+      method: "shared_access", args: { uri: "localhost://test", recipient: "person:test" },
+    }] : []);
+  }
+});

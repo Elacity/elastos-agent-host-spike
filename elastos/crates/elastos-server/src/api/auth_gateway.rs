@@ -6091,7 +6091,16 @@ mod tests {
                 .expect("decode test launch token"),
         )
         .expect("parse test launch token");
-        let actor = payload["payload"]["launch_context"]["executable_actor"]
+        let payload = if let Some(encoded) = payload
+            .get("payload_b64")
+            .and_then(serde_json::Value::as_str)
+        {
+            let bytes = URL_SAFE_NO_PAD.decode(encoded).expect("decode v1 payload");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("parse v1 payload")
+        } else {
+            payload["payload"].clone()
+        };
+        let actor = payload["launch_context"]["executable_actor"]
             .as_str()
             .expect("test launch token actor");
         headers.insert(

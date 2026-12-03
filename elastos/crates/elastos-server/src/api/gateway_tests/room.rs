@@ -66,22 +66,19 @@ async fn room_session_bound_fixture(frame_lifetime: u64, outcome: &str, configur
     )
     .unwrap();
     let codec = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut envelope: serde_json::Value =
-        serde_json::from_slice(&codec.decode(token).unwrap()).unwrap();
+    let mut payload = decode_home_launch_token_payload_for_test(&token);
     let now = crate::auth::now_ts();
-    let frame_expiry = envelope["payload"]["iat"].as_u64().unwrap() + frame_lifetime;
-    envelope["payload"]["exp"] = frame_expiry.into();
+    let frame_expiry = payload["iat"].as_u64().unwrap() + frame_lifetime;
+    payload["exp"] = frame_expiry.into();
     let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &key,
-        HOME_LAUNCH_TOKEN_DOMAIN,
-        serde_json::to_string(&envelope["payload"])
-            .unwrap()
-            .as_bytes(),
+    let token = codec.encode(
+        crate::signature_envelope::sign_envelope(
+            &key,
+            &serde_json::to_vec(&payload).unwrap(),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        )
+        .unwrap(),
     );
-    envelope["signature"] = signature.into();
-    envelope["signer_did"] = signer_did.into();
-    let token = codec.encode(serde_json::to_vec(&envelope).unwrap());
     let mut state = test_state(dir.path());
     if configured {
         state.collaboration_chat_product_port =
