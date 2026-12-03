@@ -3537,7 +3537,7 @@ async fn wait_for_fixture(description: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !ready() {
         assert!(std::time::Instant::now() < deadline, "{description}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -3678,7 +3678,16 @@ async fn restart_scenario(
         candidate_exit: None,
         candidate_phase: None,
     };
-    owner.controller.start_initial().await.unwrap();
+    owner
+        .controller
+        .start_initial()
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "initial fixture Home failed: {error:#}\n{}",
+                fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
+            )
+        });
     owner.controller.request = Some(request.clone());
     write_private(&fixture.directory.join(ACTIVE_REQUEST), &request).unwrap();
     let old = [
@@ -3747,7 +3756,8 @@ async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
     let error = format!("{:#}", result.unwrap_err());
     assert!(
         error.contains("previous release restored and Home restarted; user data preserved"),
-        "{error}"
+        "{error}\nfixture Home log:\n{}",
+        fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
     );
     match failure {
         "loader" => {
@@ -4125,6 +4135,15 @@ fn home_starts_when_record_started_replaces_its_open_journal() {
     transaction.commit_checked(|| Ok(())).unwrap();
     let record = transaction.claim_start(false).unwrap();
     let generation = record.generation.clone();
+    // Admit the StartClaimed state as a real Home does before record_started.
+    // The next read forces an unlinked descriptor and exercises the retry.
+    authorize_host_start_with_generation(
+        &fixture.data,
+        &fixture.binary,
+        Some(&generation),
+        std::process::id(),
+    )
+    .unwrap();
     let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = replaced.clone();
     JOURNAL_OPEN_HOOK.with(|slot| {
@@ -4184,6 +4203,71 @@ async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     fs::remove_file(fixture.data.join("previous-fail")).unwrap();
     let controller = retained_controller(&fixture);
     assert_recovered(&fixture, controller, &old, 4).await;
+}
+
+// Reach the fixture's real readiness wait, then stop before releasing it.
+// This exercises SIGTERM with no listener and no controller grace-period wait.
+#[tokio::test]
+async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    let generation = "11223344556677889900aabbccddeeff";
+    let log_path = fixture.directory.join(RUNTIME_LOG);
+    let log = fs::File::create(&log_path).unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            &format!(
+                "{}::restart_home_fixture",
+                module_path!().split_once("::").unwrap().1
+            ),
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(&fixture.data)
+        .env("ELASTOS_UPDATE_GENERATION", generation)
+        .env("ELASTOS_UPDATE_RESTART", "1")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let mut child = child::OwnedChild::spawn(&mut command).unwrap();
+    wait_for_fixture("fixture did not reach its readiness wait", || {
+        assert!(
+            child.observed_exit().unwrap().is_none(),
+            "fixture exited before readiness wait: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        fixture
+            .data
+            .join(format!("readiness-step-{generation}"))
+            .exists()
+    })
+    .await;
+    assert!(!fixture
+        .data
+        .join(format!("readiness-release-{generation}"))
+        .exists());
+    assert_eq!(
+        unsafe { libc::kill(child.pid() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let exited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = child.observed_exit().unwrap() {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    child.stop().await.unwrap();
+    assert!(
+        exited
+            .expect("fixture ignored SIGTERM at readiness wait")
+            .success(),
+        "fixture did not return cleanly on SIGTERM: {}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
 }
 
 #[tokio::test]
