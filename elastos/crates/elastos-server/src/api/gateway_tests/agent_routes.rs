@@ -920,10 +920,13 @@ mod on {
         );
         let path = elastos_common::localhost::rooted_localhost_fs_path(data, &uri).unwrap();
         // The moved reader resolves stored authority before opening bytes.
+        let owner_root =
+            crate::auth::principal_stored_localhost_root(Some(data), &owner.principal_id).unwrap();
+        assert_ne!(owner_root, agent.record.localhost_root);
         assert!(crate::object_store::read_protected_agent_document(
             data,
             &id,
-            &owner.localhost_root,
+            &owner_root,
             &uri,
             &path,
         )

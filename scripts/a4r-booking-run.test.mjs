@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { boundedBytes, checkReceipt, dryAdapter, runBooking, hash, ROWS, TASKS, FILES, OFFER, MODEL, RESOURCE, main, startRelay, stopAgent, requireInstalledPlatform, HOSTED_REFUSAL, BOOKING_CEILING } from './a4r-booking-run.mjs';
+import { boundedBytes, checkReceipt, dryAdapter, runBooking, hash, ROWS, TASKS, FILES, OFFER, MODEL, RESOURCE, main, startRelay, stopAgent, requireInstalledPlatform, HOSTED_REFUSAL, BOOKING_CEILING, modelTokensSpent } from './a4r-booking-run.mjs';
 
 function fixture() {
   const r = { schema: 'elastos.a4r.model-run/v1', mode: 'installed', rows: ROWS.map(name => ({ name, status: 'matched' })),
@@ -41,7 +41,7 @@ function fixture() {
     ['spending_limit', 'model_budget_exceeded', false, 2, 3],
   ]) r.negative[name] = { code, sentence: code, provider_dispatched: dispatched,
     relay_lines_before: count, relay_lines_after: count, provider_runs_before: runs, provider_runs_after: runs + Number(dispatched) };
-  Object.assign(r.negative.no_egress_grant, { sentence: HOSTED_REFUSAL, model_tokens_spent_before: 0, model_tokens_spent_after: 0 });
+  Object.assign(r.negative.no_egress_grant, { sentence: HOSTED_REFUSAL, model_tokens_spent_before: 0, model_tokens_spent_after: 0, model_tokens_spent_raw: null });
   r.owner_egress_probe = { status: 'failed', error: { code: 'hosted_access_pending' }, runtime_binding: { principal_id: 'person:owner' } };
   r.negative.spending_limit.sentence = 'model_budget_exceeded: run needs 50176 tokens; 50176 of 50176 held';
   return r;
@@ -65,6 +65,7 @@ for (const [name, mutate] of [
   ['missing provider failure', r => { r.owner_egress_probe.status = 'completed'; }],
   ['agent used for owner probe', r => { r.owner_egress_probe.runtime_binding.principal_id = r.agents['agent-a'].agent_id; }],
   ['hosted refusal charged tokens', r => { r.negative.no_egress_grant.model_tokens_spent_after = 50176; }],
+  ['hosted refusal raw spend', r => { r.negative.no_egress_grant.model_tokens_spent_raw = 50176; }],
   ['owner probe from another person', r => { r.owner_egress_probe.runtime_binding.principal_id = 'person:other'; }],
   ['hosted gate wrong sentence', r => { r.negative.no_egress_grant.sentence = 'allowed'; }],
   ['grant minted on approval', r => { r.egress_grants_before_success = 1; }],
@@ -154,6 +155,8 @@ test('dry controller exercises all rows with an injected HTTP transport', async 
   assert.equal(probes[0].body.offer_id, OFFER);
   assert.equal(probes[0].body.operation, 'text.generate');
   assert.equal(r.owner_egress_probe.error.code, 'hosted_access_pending');
+  assert.equal(r.negative.no_egress_grant.model_tokens_spent_raw, null);
+  assert.equal(r.negative.no_egress_grant.model_tokens_spent_after, 0);
   assert.deepEqual(requests.map(request => request.body.messages[0].content), Object.values(TASKS));
   assert.throws(() => checkReceipt(r));
 });
@@ -203,6 +206,21 @@ test('stop accepts only named terminal refusals and checks session state', async
     capsules: [{ session_id: 'owned-session', status: ++checks === 1 ? 'running' : 'stopped' }],
   }), agent);
   assert.equal(checks, 2);
+});
+
+test('a stored agent with no model_tokens_spent spent zero tokens', () => {
+  const absent = { record: { principal_id: `agent:v2:${'1'.repeat(32)}` }, active: true };
+  assert.equal(Object.hasOwn(absent, 'model_tokens_spent'), false);
+  const reading = modelTokensSpent(absent);
+  assert.equal(reading.raw, null);
+  assert.equal(reading.spent, 0);
+  const explicit = modelTokensSpent({ model_tokens_spent: 0 });
+  assert.equal(explicit.raw, 0);
+  assert.equal(explicit.spent, 0);
+  const charged = modelTokensSpent({ model_tokens_spent: 50176 });
+  assert.equal(charged.raw, 50176);
+  assert.equal(charged.spent, 50176);
+  assert.notEqual(charged.spent, 0);
 });
 
 test('installed hosted acceptance is explicitly macOS only', () => {

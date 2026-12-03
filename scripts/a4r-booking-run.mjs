@@ -148,6 +148,8 @@ export function checkReceipt(r, { allowDryRun = false } = {}) {
   assert.equal(r.owner_egress_probe.runtime_binding.principal_id, r.owner_principal_id);
   assert.equal(r.negative.no_egress_grant.model_tokens_spent_before, 0);
   assert.equal(r.negative.no_egress_grant.model_tokens_spent_after, 0);
+  const spentRaw = r.negative.no_egress_grant.model_tokens_spent_raw;
+  assert.ok(spentRaw === null || spentRaw === 0, 'raw model_tokens_spent');
   assert.ok(!Object.values(r.agents).some(a => a.agent_id === r.owner_egress_probe.runtime_binding.principal_id));
   assert.equal(r.negative.spending_limit.sentence,
     'model_budget_exceeded: run needs 50176 tokens; 50176 of 50176 held');
@@ -263,6 +265,15 @@ export async function stopAgent(call, list, agent) {
 
 export const HOSTED_REFUSAL = "An agent's hosted run needs its stored owner to be an admin with a current approval of this offer.";
 export const BOOKING_CEILING = 50176;
+
+// A zero total is omitted from the agent file. Absent means zero. A present
+// value is returned as stored, so a real spend cannot be read as zero.
+export function modelTokensSpent(agent) {
+  if (!Object.hasOwn(agent, 'model_tokens_spent')) return { raw: null, spent: 0 };
+  const raw = agent.model_tokens_spent;
+  return { raw, spent: raw };
+}
+
 export function requireInstalledPlatform(platform) {
   assert.equal(platform, 'darwin', 'A4-R installed hosted egress requires macOS; Linux acceptance is unavailable');
 }
@@ -374,8 +385,11 @@ export async function dryAdapter(modelUrl, out, { relayFactory = startRelay, req
         r.negative[name] = negative('capability_denied', 'no model grant', 0, false);
       } else if (name === 'no_egress_grant') {
         assert.equal(approved, false);
+        const reading = modelTokensSpent(agents['agent-a']);
         r.negative[name] = { ...negative('hosted_agent_run_refused', HOSTED_REFUSAL, 0, false),
-          model_tokens_spent_before: 0, model_tokens_spent_after: 0 };
+          model_tokens_spent_before: 0, model_tokens_spent_after: reading.spent,
+          model_tokens_spent_raw: reading.raw };
+        assert.equal(reading.spent, 0);
         const probe = await routes.ownerProbe();
         r.owner_egress_probe = runs.find(run => run.run_id === probe.data.run_id);
         assert.ok(r.owner_egress_probe);
@@ -557,7 +571,8 @@ async function installedAdapter(options) {
     ...(run ? { run } : {}) });
   const complete = async (label, r) => {
     const agent = agents[label];
-    const before = stored(agent.agent_id).model_tokens_spent;
+    const beforeReading = modelTokensSpent(stored(agent.agent_id));
+    const before = beforeReading.spent;
     const beforeRuns = runs().length;
     await launch(label);
     const document = (file, content) => routes.document(agent.agent_id, file, content);
@@ -589,7 +604,8 @@ async function installedAdapter(options) {
     const action = capEvent.event?.action ?? capEvent.action;
     assert.equal(resource, RESOURCE);
     assert.equal(action, 'execute');
-    const after = stored(agent.agent_id).model_tokens_spent;
+    const afterReading = modelTokensSpent(stored(agent.agent_id));
+    const after = afterReading.spent;
     const spend = helpers.auditEvents().filter(event => event.event_type === 'agent.record.spend' && event.principal_id === agent.agent_id).at(-1);
     assert.ok(spend?.signature);
     const text = run.output.text.trim();
@@ -601,7 +617,8 @@ async function installedAdapter(options) {
       egress_decision_id: grant.decision_id, egress_grant: grant,
       run: { run_id: run.run_id, status: run.status, output_text: text, output_sha256: hash(text), backend_report: run.events.at(-1).backend_report },
       budget: { ceiling: BOOKING_CEILING, held_before: before, held_after: after, model_tokens_spent_before: before,
-        model_tokens_spent_after: after, spend_audit: { ...spend,
+        model_tokens_spent_after: after, model_tokens_spent_before_raw: beforeReading.raw,
+        model_tokens_spent_after_raw: afterReading.raw, spend_audit: { ...spend,
           spent: Number(spend.reason.match(/spent=(\d+)/)?.[1]), sequence: Number(spend.reason.match(/seq=(\d+)/)?.[1]) } },
       written: { path: FILES[label], sha256: hash(written.content) } };
     await stop(agent.agent_id);
@@ -652,10 +669,11 @@ async function installedAdapter(options) {
           return text?.includes(HOSTED_REFUSAL) && HOSTED_REFUSAL;
         }, 'hosted owner approval refusal before dispatch');
         await stop(agents['agent-a'].agent_id);
-        const spent = stored(agents['agent-a'].agent_id).model_tokens_spent;
+        const reading = modelTokensSpent(stored(agents['agent-a'].agent_id));
         r.negative[name] = { ...observeNegative('hosted_agent_run_refused', sentence, before, count),
-          model_tokens_spent_before: 0, model_tokens_spent_after: spent };
-        assert.equal(spent, 0);
+          model_tokens_spent_before: 0, model_tokens_spent_after: reading.spent,
+          model_tokens_spent_raw: reading.raw };
+        assert.equal(reading.spent, 0);
         // A separate owner request stages the real broker decision. It cannot
         // pass the broker before Inbox approval and must send zero relay POSTs.
         const probe = await routes.ownerProbe();
