@@ -86,6 +86,7 @@ pub(crate) const PAGE_WALK_BUDGET: Budget = Budget {
 
 /// A release artifact or source-home fetch with no declared size keeps the
 /// original 64 MiB file walk. Folder admission uses [`BUNDLE_WALK_BUDGET`].
+#[cfg(unix)]
 pub(crate) const RELEASE_FILE_WALK_BUDGET: Budget = Budget {
     max_total_bytes: 64 * 1024 * 1024,
     ..BUNDLE_WALK_BUDGET

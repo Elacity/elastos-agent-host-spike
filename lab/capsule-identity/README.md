@@ -255,6 +255,13 @@ before any Rust code named them; that script used Python's own `base64` for
 the printed form and gave `content-sample`'s pin too. The balanced-file test pins zero-filled files of 45,613,056, 45,613,057 and
 431,013,888 bytes. These vectors come from the earlier S4 implementation at
 `129e8f424`; this suite reproduces them without a network import.
+On 4 Dec 2026 these three vectors were also recomputed offline with a
+local Kubo 0.40.1 (the ElastOS kubo capsule's own binary, a fresh test repo):
+`ipfs add -Q --offline --only-hash --wrap-with-directory --cid-version=1
+--raw-leaves --chunker=size-262144 --trickle=false --max-file-links=174`
+on each zero-filled `full.bin`. It printed the three pinned values. That
+cross-check covers these three balanced-file vectors only; every other pin
+in this lane is still computed by the lab alone.
 The directory-block test builds 1100 empty files with 200-byte names in a temp
 dir.
 
