@@ -1398,6 +1398,29 @@ fn take_recovery_import_audit_fault(data_dir: &std::path::Path) -> bool {
 }
 
 #[cfg(test)]
+static RECOVERY_KIT_CREATED_AUDIT_FAULT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The next Recovery Kit created for a root stores its protection, then fails
+/// its audit row.
+#[cfg(test)]
+pub(in crate::api) fn fail_next_recovery_kit_created_audit(data_dir: &std::path::Path) {
+    RECOVERY_KIT_CREATED_AUDIT_FAULT
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(data_dir.to_path_buf());
+}
+
+#[cfg(test)]
+fn take_recovery_kit_created_audit_fault(data_dir: &std::path::Path) -> bool {
+    RECOVERY_KIT_CREATED_AUDIT_FAULT
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(data_dir)
+}
+
+#[cfg(test)]
 #[test]
 fn the_revoke_followup_hook_can_be_armed() {
     let dir = std::env::temp_dir();
@@ -2837,6 +2860,10 @@ fn recovery_kit_get_or_create_for_principal(
     let archive = crate::auth::recovery_archive_from_kit(&state.data_dir, &kit)?;
     let protection = protection_from_recovery_kit(&kit, label, delivery, now, Some(archive))?;
     crate::auth::store_principal_root_protection(&state.data_dir, protection)?;
+    #[cfg(test)]
+    if take_recovery_kit_created_audit_fault(&state.data_dir) {
+        anyhow::bail!("injected recovery kit audit failure");
+    }
     crate::auth::append_audit_event(
         &state.data_dir,
         audit_event(AuditEventInput {

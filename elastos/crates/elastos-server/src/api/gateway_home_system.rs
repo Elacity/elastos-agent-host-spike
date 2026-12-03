@@ -1469,21 +1469,63 @@ type FlightMap = Mutex<Vec<(String, Arc<FrameFlight>)>>;
 struct FrameSlot {
     client: reqwest::Client,
     shells: Vec<(String, String)>,
+    /// Each cached shell's key with every sign-in session it was handed to.
+    served: Vec<(String, String)>,
+    /// The latest sessions an auth commit ended. A mint or a cache hit that
+    /// raced that commit finds its session here and is not cached.
+    ended: std::collections::VecDeque<String>,
     prefix: String,
+}
+
+/// Sessions one cached shell may be handed to before it is minted afresh.
+const FRAME_SHELL_SESSIONS_CAP: usize = 64;
+/// Ended sessions kept to catch a mint that raced their end.
+const FRAME_SHELL_ENDED_CAP: usize = 256;
+
+impl FrameSlot {
+    /// Records that `session` holds the cached shell under `key`. A shell
+    /// handed to a session that already ended, or to the cap of sessions,
+    /// leaves the cache instead, so no cached shell is held by a session the
+    /// commit hook cannot see.
+    fn served_to(&mut self, key: &str, session: &str) {
+        if !self.shells.iter().any(|(saved, _)| saved == key) {
+            return;
+        }
+        let held = self.served.iter().filter(|(saved, _)| saved == key);
+        if held.clone().any(|(_, served)| served == session) {
+            return;
+        }
+        if held.count() >= FRAME_SHELL_SESSIONS_CAP || self.ended.iter().any(|s| s == session) {
+            self.shells.retain(|(saved, _)| saved != key);
+            self.forget_dropped();
+            return;
+        }
+        self.served.push((key.to_string(), session.to_string()));
+    }
+
+    /// Forgets the sessions of shells no longer cached.
+    fn forget_dropped(&mut self) {
+        let shells = &self.shells;
+        self.served
+            .retain(|(key, _)| shells.iter().any(|(saved, _)| saved == key));
+    }
 }
 
 #[cfg(test)]
 static FRAME_FLIGHT_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn frame_slot() -> &'static tokio::sync::Mutex<FrameSlot> {
-    static SLOT: OnceLock<tokio::sync::Mutex<FrameSlot>> = OnceLock::new();
+/// Never held across an await, so an auth commit can drop shells synchronously.
+fn frame_slot() -> &'static Mutex<FrameSlot> {
+    static SLOT: OnceLock<Mutex<FrameSlot>> = OnceLock::new();
     SLOT.get_or_init(|| {
-        tokio::sync::Mutex::new(FrameSlot {
+        Mutex::new(FrameSlot {
             client: reqwest::Client::builder()
                 .timeout(elastos_compute::providers::V2_FRAME_ROUTE_DEADLINE)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             shells: Vec::new(),
+            served: Vec::new(),
+            ended: std::collections::VecDeque::new(),
             prefix: String::new(),
         })
     })
@@ -1547,6 +1589,49 @@ async fn home_attach_frame_shell(
         .token)
 }
 
+enum FrameLookup {
+    Cached(reqwest::Client, String),
+    InFlight(reqwest::Client, Arc<FrameFlight>),
+    Mint(reqwest::Client, FlightGuard),
+}
+
+/// The cached shell, the mint already in flight, or a new flight to mint. The
+/// frame slot lock stays inside this synchronous step.
+fn frame_lookup(prefix: &str, key: &str, session: &str) -> FrameLookup {
+    let mut slot = frame_slot().lock().expect("frame shells");
+    if slot.prefix != prefix {
+        slot.shells.clear();
+        slot.served.clear();
+        slot.prefix = prefix.to_string();
+        for (_, flight) in std::mem::take(&mut *frame_flights().lock().expect("flights")) {
+            flight.0.notify_waiters();
+        }
+    }
+    let client = slot.client.clone();
+    if let Some(token) = slot
+        .shells
+        .iter()
+        .find(|(saved, _)| saved == key)
+        .map(|(_, token)| token.clone())
+    {
+        slot.served_to(key, session);
+        return FrameLookup::Cached(client, token);
+    }
+    let mut flights = frame_flights().lock().expect("flights");
+    if let Some((_, flight)) = flights.iter().find(|(saved, _)| saved == key) {
+        return FrameLookup::InFlight(client, Arc::clone(flight));
+    }
+    let flight = Arc::new((tokio::sync::Notify::new(), Mutex::new(None)));
+    flights.push((key.to_string(), Arc::clone(&flight)));
+    FrameLookup::Mint(
+        client,
+        FlightGuard {
+            key: key.to_string(),
+            flight,
+        },
+    )
+}
+
 async fn frame_shell(
     api_url: &str,
     secret: &str,
@@ -1554,28 +1639,11 @@ async fn frame_shell(
 ) -> Option<(reqwest::Client, String)> {
     let prefix = frame_runtime_prefix(api_url, secret);
     let key = format!("{prefix}{}", context.principal_id());
-    let client;
-    let guard;
-    {
-        let mut slot = frame_slot().lock().await;
-        if slot.prefix != prefix {
-            slot.shells.clear();
-            slot.prefix = prefix.clone();
-            for (_, flight) in std::mem::take(&mut *frame_flights().lock().expect("flights")) {
-                flight.0.notify_waiters();
-            }
-        }
-        if let Some((_, token)) = slot.shells.iter().find(|(saved, _)| saved == &key) {
-            return Some((slot.client.clone(), token.clone()));
-        }
-        client = slot.client.clone();
-        let existing = frame_flights()
-            .lock()
-            .expect("flights")
-            .iter()
-            .find(|(saved, _)| saved == &key)
-            .map(|(_, flight)| Arc::clone(flight));
-        if let Some(flight) = existing {
+    let session = context.session_id();
+    let (client, guard) = match frame_lookup(&prefix, &key, session) {
+        FrameLookup::Cached(client, token) => return Some((client, token)),
+        FrameLookup::InFlight(client, flight) => {
+            // Enabled before the settled check, so a finish in between still wakes it.
             let notified = flight.0.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1587,37 +1655,35 @@ async fn frame_shell(
                     .all(|(saved, _)| saved != &key);
             #[cfg(test)]
             FRAME_FLIGHT_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            drop(slot);
             if !settled {
                 notified.await;
             }
             let found = flight.1.lock().expect("frame").clone().flatten();
+            if found.is_some() {
+                frame_slot()
+                    .lock()
+                    .expect("frame shells")
+                    .served_to(&key, session);
+            }
             return found.map(|token| (client, token));
         }
-        let flight = Arc::new((tokio::sync::Notify::new(), Mutex::new(None)));
-        frame_flights()
-            .lock()
-            .expect("flights")
-            .push((key.clone(), Arc::clone(&flight)));
-        guard = FlightGuard {
-            key: key.clone(),
-            flight,
-        };
-    }
+        FrameLookup::Mint(client, guard) => (client, guard),
+    };
     let token = home_attach_frame_shell(&client, api_url, secret, context)
         .await
         .ok();
-    let mut slot = frame_slot().lock().await;
-    if slot.prefix == prefix {
-        if let Some(token) = &token {
+    if let Some(token) = &token {
+        let mut slot = frame_slot().lock().expect("frame shells");
+        if slot.prefix == prefix {
             slot.shells.retain(|(saved, _)| saved != &key);
             let room = crate::api::handlers::attach::FRAME_SHELL_CAP - 1;
             let drop_n = slot.shells.len().saturating_sub(room);
             slot.shells.drain(0..drop_n);
             slot.shells.push((key.clone(), token.clone()));
+            slot.forget_dropped();
+            slot.served_to(&key, session);
         }
     }
-    drop(slot);
     *guard.flight.1.lock().expect("frame") = Some(token.clone());
     drop(guard);
     token.map(|token| (client, token))
@@ -1625,38 +1691,78 @@ async fn frame_shell(
 
 async fn drop_frame_shell(api_url: &str, secret: &str, principal: &str) {
     let key = frame_key(api_url, secret, principal);
-    frame_slot()
-        .lock()
-        .await
-        .shells
-        .retain(|(saved, _)| saved != &key);
+    let mut slot = frame_slot().lock().expect("frame shells");
+    slot.shells.retain(|(saved, _)| saved != &key);
+    slot.forget_dropped();
 }
 
 /// Forgets every cached frame shell of `principal`. A sign-out, a session
 /// revoke, and a passkey revoke call this, so a window whose session ended
 /// leaves no attach token behind. Another window of that person mints again.
 pub(in crate::api) async fn drop_frame_shells_for(principal: &str) {
-    let mut slot = frame_slot().lock().await;
+    let mut slot = frame_slot().lock().expect("frame shells");
     let prefix = slot.prefix.clone();
     slot.shells
         .retain(|(saved, _)| saved.strip_prefix(prefix.as_str()) != Some(principal));
+    slot.forget_dropped();
+}
+
+/// The auth commit hook. Every commit that ends sign-in sessions calls this
+/// with their ids before any later step can fail. A cached shell handed to
+/// any of them is forgotten, so a window whose session ended leaves no attach
+/// token behind, whichever route ended it.
+pub(crate) fn drop_frame_shells_served_to(ended_sessions: &[&str]) {
+    if ended_sessions.is_empty() {
+        return;
+    }
+    let mut slot = frame_slot().lock().expect("frame shells");
+    for session in ended_sessions {
+        if slot.ended.len() >= FRAME_SHELL_ENDED_CAP {
+            slot.ended.pop_front();
+        }
+        slot.ended.push_back((*session).to_string());
+    }
+    let ended: Vec<String> = slot
+        .served
+        .iter()
+        .filter(|(_, session)| ended_sessions.contains(&session.as_str()))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if ended.is_empty() {
+        return;
+    }
+    slot.shells.retain(|(saved, _)| !ended.contains(saved));
+    slot.forget_dropped();
 }
 
 /// Caches a frame shell for `principal` under the current Runtime prefix, as a
 /// served frame would, and returns its key.
 #[cfg(test)]
-pub(super) async fn seed_frame_shell_for_test(principal: &str) -> String {
-    let mut slot = frame_slot().lock().await;
+pub(crate) async fn seed_frame_shell_for_test(principal: &str) -> String {
+    let mut slot = frame_slot().lock().expect("frame shells");
     let key = format!("{}{principal}", slot.prefix);
     slot.shells.push((key.clone(), "seeded-frame-shell".into()));
     key
 }
 
+/// Caches a frame shell for `principal` as a frame served to `session` would,
+/// and returns its key.
 #[cfg(test)]
-pub(super) async fn frame_shell_keys() -> Vec<String> {
+pub(crate) async fn seed_frame_shell_served_for_test(principal: &str, session: &str) -> String {
+    let mut slot = frame_slot().lock().expect("frame shells");
+    let key = format!("{}{principal}", slot.prefix);
+    if !slot.shells.iter().any(|(saved, _)| saved == &key) {
+        slot.shells.push((key.clone(), "seeded-frame-shell".into()));
+    }
+    slot.served_to(&key, session);
+    key
+}
+
+#[cfg(test)]
+pub(crate) async fn frame_shell_keys() -> Vec<String> {
     frame_slot()
         .lock()
-        .await
+        .expect("frame shells")
         .shells
         .iter()
         .map(|(key, _)| key.clone())

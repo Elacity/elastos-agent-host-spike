@@ -2297,3 +2297,172 @@ async fn cancelling_a_committed_wallet_signin_drops_the_persons_frame_shells() {
         "the cancelled sign-in's person kept a cached frame shell"
     );
 }
+
+/// The frame-shell drop sits at the auth commit, not in each route. A session
+/// revoked by the bare auth call, with no gateway route around it, still takes
+/// the cached frame shell it was handed, and a shell handed to a live session
+/// stays. A future route that ends sessions through a commit is covered the
+/// same way.
+#[tokio::test]
+async fn any_commit_that_ends_a_session_drops_the_persons_frame_shells() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let f = wallet_fixture::fixture();
+    let seed = super::super::gateway_home_system::seed_frame_shell_served_for_test;
+    let key = seed(&f.actor.principal_id, &f.actor.session_id).await;
+    let bystander = seed(
+        "person:local:frame-shell-bystander",
+        "auth:frame-shell-bystander",
+    )
+    .await;
+    crate::auth::revoke_session_grant(f.data.path(), &f.actor.session_id, now_ts()).unwrap();
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        !keys.contains(&key),
+        "a revoked session's frame shell stayed cached"
+    );
+    assert!(
+        keys.contains(&bystander),
+        "another person's shell was dropped"
+    );
+}
+
+/// A cached shell records each session it is handed to, up to a cap. The
+/// next session takes it out of the cache, so no cached shell is ever held by
+/// a session the commit hook cannot see. Ending any recorded session drops it,
+/// and a shell handed to a session that already ended is not cached.
+#[tokio::test]
+async fn a_frame_shell_handed_to_too_many_sessions_leaves_the_cache() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let seed = super::super::gateway_home_system::seed_frame_shell_served_for_test;
+    let keys = super::super::gateway_home_system::frame_shell_keys;
+    let person = "person:local:frame-shell-many-sessions";
+    let mut key = String::new();
+    for n in 0..64 {
+        key = seed(person, &format!("auth:frame-shell-many-{n}")).await;
+    }
+    assert_eq!(
+        keys().await.iter().filter(|saved| **saved == key).count(),
+        1
+    );
+    seed(person, "auth:frame-shell-many-64").await;
+    assert!(
+        !keys().await.contains(&key),
+        "the 65th session kept the shell cached"
+    );
+    seed(person, "auth:frame-shell-many-again").await;
+    crate::api::gateway::drop_frame_shells_served_to(&["auth:frame-shell-many-again"]);
+    assert!(
+        !keys().await.contains(&key),
+        "the ended session left the shell cached"
+    );
+    // A mint that raced that end hands the shell to an ended session: it is
+    // not cached.
+    seed(person, "auth:frame-shell-many-again").await;
+    assert!(
+        !keys().await.contains(&key),
+        "a shell handed to an ended session stayed cached"
+    );
+}
+
+/// A Recovery Kit made over an unarchived root key replaces that key. The
+/// commit retires the account's wallet methods and so ends its wallet sign-in
+/// sessions. The person's cached frame shells go at that commit, even when the
+/// Kit's audit row then fails.
+#[tokio::test]
+async fn replacing_an_unarchived_root_key_drops_the_persons_frame_shells_when_its_audit_fails() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let f = wallet_fixture::fixture();
+    let data = f.data.path();
+    let principal =
+        crate::auth::load_principal_for_proof_binding(data, &f.actor.proof_binding_id).unwrap();
+    let mut stored =
+        crate::auth::store_test_principal_root_protection(data, &principal.principal_id);
+    let key_before = stored.data_key_id.clone();
+    stored.protectors[0].archive = None;
+    crate::auth::store_principal_root_protection(data, stored).unwrap();
+    let app = gateway_router(wallet_test_state(data).await);
+    let home = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &f.actor).unwrap();
+    change(&app, &home, &f, "add", "", "wallet-metamask").await;
+    let (status,b)=call(&app,"/api/auth/wallet/signin/begin",None,Some(json!({"connector":"wallet-metamask","address":f.address,"chain_id":20,"browser_secret":BROWSER}))).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let b: auth::BeginResult = serde_json::from_value(b).unwrap();
+    let c = wallet_fixture::completion(&f, &b);
+    let (status, session) = call(
+        &app,
+        "/api/auth/wallet/signin/complete",
+        None,
+        Some(json!({"ceremony_id":c.ceremony_id,"browser_secret":c.browser_secret,"signature":c.signature,"signature_type":c.signature_type})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+    assert!(crate::auth::load_active_session_grant(data, &session_id, now_ts()).is_ok());
+    let key = super::super::gateway_home_system::seed_frame_shell_served_for_test(
+        &principal.principal_id,
+        &session_id,
+    )
+    .await;
+    let system = issue_home_launch_token_for_auth_grant(data, SYSTEM_CAPSULE_ID, &f.actor).unwrap();
+    let intent = json!({
+        "principal_id": principal.principal_id,
+        "localhost_root": principal.localhost_root,
+        "label": "Kit",
+        "download_password": null,
+    });
+    let step_up = issue_passkey_step_up_token_for_test(
+        data,
+        &system,
+        SYSTEM_CAPSULE_ID,
+        "auth.full-recovery-bundle.export",
+        &intent,
+    )
+    .unwrap();
+    let mut request = intent;
+    request["schema"] = json!("elastos.full-recovery-bundle.export.request/v1");
+    request["step_up_token"] = json!(step_up);
+    crate::api::auth_gateway::fail_next_recovery_kit_created_audit(data);
+    // The System app calls full-export from its own null origin.
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri("/api/auth/recovery/full-export")
+                .header("x-elastos-home-token", &system)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        !status.is_success(),
+        "the injected audit failure answered {status}: {body}"
+    );
+    let after = crate::auth::load_principal_root_protection(
+        data,
+        &principal.principal_id,
+        &principal.localhost_root,
+    )
+    .unwrap()
+    .unwrap();
+    assert_ne!(
+        after.data_key_id, key_before,
+        "the new root key was not committed ({status}: {body})"
+    );
+    assert!(
+        crate::auth::load_active_session_grant(data, &session_id, now_ts()).is_err(),
+        "the wallet session outlived its retired method"
+    );
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&key),
+        "the person kept a cached frame shell after the root key replaced"
+    );
+}

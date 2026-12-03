@@ -536,12 +536,14 @@ fn mutate<T>(
     let auth = load_auth_state_with_identity(data)?.0;
     let mut store = read(data)?;
     let before = serde_json::to_vec(&store)?;
-    reconcile(&mut store, &auth);
     let now = now_ts();
+    let carried = carried_wallet_sessions(&store, now);
+    reconcile(&mut store, &auth);
     store.pending.retain(|p| p.retained(now));
     store.passkey_add.retain(|p| p.expires_at > now);
     store.sessions.retain(|s| s.grant.expires_at > now);
     let result = f(&auth, &mut store)?;
+    drop_ended_frame_shells(&auth, &carried, Some(&store));
     if serde_json::to_vec(&store)? != before {
         write(data, &store)?;
     }
@@ -555,14 +557,69 @@ pub(super) fn observe_auth_commit(
     auth: &AuthState,
     previous_audit_sequence: u64,
 ) -> anyhow::Result<()> {
-    if !path(data)?.exists() {
-        return Ok(());
-    }
-    let mut store = read(data)?;
+    let store = match path(data) {
+        Ok(path) if !path.exists() => Ok(None),
+        Ok(_) => read(data).map(Some),
+        Err(error) => Err(error),
+    };
+    let mut store = match store {
+        Ok(Some(store)) => store,
+        other => {
+            drop_ended_frame_shells(auth, &[], None);
+            return other.map(|_| ());
+        }
+    };
+    let carried = carried_wallet_sessions(&store, now_ts());
     // Replay missed legacy events, while the current transaction owns the
     // effects of its new events (including targeted single-session revocation).
     reconcile_through(&mut store, auth, previous_audit_sequence);
+    drop_ended_frame_shells(auth, &carried, Some(&store));
     write(data, &store)
+}
+/// Ids of the wallet sessions a method still carried at the store's last
+/// reconcile.
+fn carried_wallet_sessions(store: &Store, now: u64) -> Vec<String> {
+    store
+        .sessions
+        .iter()
+        .filter(|s| {
+            s.revoked_at.is_none()
+                && s.grant.expires_at > now
+                && store.methods.iter().any(|m| {
+                    m.proof_binding_id == s.grant.proof_binding_id
+                        && m.principal_id == s.grant.principal_id
+                })
+        })
+        .map(|s| s.grant.session_id.clone())
+        .collect()
+}
+/// The commit hook for frame shells. Every auth commit and every wallet store
+/// commit passes here before any later step can fail, so no cached frame shell
+/// outlives a sign-in session it was handed to, whichever route ended it. A
+/// load drops revoked sessions, so a revoked session in `auth` was revoked by
+/// this commit. A carried wallet session ends when it is no longer active in
+/// `after`, for example when a new root key retired its method.
+fn drop_ended_frame_shells(auth: &AuthState, carried: &[String], after: Option<&Store>) {
+    let now = now_ts();
+    let mut ended: Vec<&str> = auth
+        .sessions
+        .iter()
+        .filter(|s| s.revoked_at.is_some())
+        .map(|s| s.grant.session_id.as_str())
+        .collect();
+    ended.extend(
+        carried
+            .iter()
+            .filter(|session_id| {
+                !after.is_some_and(|store| {
+                    store.sessions.iter().any(|s| {
+                        s.grant.session_id == **session_id && session_active(store, auth, s, now)
+                    })
+                })
+            })
+            .map(String::as_str),
+    );
+    crate::api::gateway::drop_frame_shells_served_to(&ended);
 }
 fn loaded(data: &Path) -> anyhow::Result<(AuthState, Store)> {
     let auth = load_auth_state_with_identity(data)?.0;
