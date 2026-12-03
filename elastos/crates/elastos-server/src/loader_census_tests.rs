@@ -51,6 +51,30 @@ fn own_command_checks() -> &'static str {
     }
 }
 
+fn provider_checks(windows: bool) -> &'static str {
+    if windows {
+        "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
+    } else {
+        "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6"
+    }
+}
+
+fn provider_verified_when(windows: bool) -> &'static str {
+    if windows {
+        "verified native providers are unsupported on Windows; refused before file open or digest check"
+    } else {
+        "at-every-start"
+    }
+}
+
+fn signed_start_root(windows: bool) -> &'static str {
+    if windows {
+        "none"
+    } else {
+        "release-signature"
+    }
+}
+
 fn managed_runtime_checks() -> &'static str {
     #[cfg(windows)]
     {
@@ -170,7 +194,7 @@ fn rows() -> Vec<Row> {
             "macos_launch",
             "spawn()",
             "native provider",
-            "checked storage+Seatbelt profile; macOS by-path load, host-limited (no fd-exec); no hash check at load",
+            "macOS by-path load, host-limited (no fd-exec); no hash check at load",
             "P2-8",
             1,
         ),
@@ -270,7 +294,7 @@ fn rows() -> Vec<Row> {
             "register_installed_ipfs_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -297,7 +321,7 @@ fn rows() -> Vec<Row> {
             "run_home_cli_renderer",
             "command",
             "host process",
-            "checksum",
+            own_command_checks(),
             "P2-8",
             1,
         ),
@@ -306,7 +330,7 @@ fn rows() -> Vec<Row> {
             "get_content_registry_with_local_ipfs_backend",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -315,7 +339,7 @@ fn rows() -> Vec<Row> {
             "get_operator_ipfs_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -324,7 +348,7 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -387,7 +411,7 @@ fn rows() -> Vec<Row> {
             "register_inactive_custody_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -396,7 +420,7 @@ fn rows() -> Vec<Row> {
             "register_protect_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -405,7 +429,7 @@ fn rows() -> Vec<Row> {
             "register_protected_content_decrypt_provider",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -675,7 +699,7 @@ fn rows() -> Vec<Row> {
             "register_availability_provider_plane",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -693,7 +717,7 @@ fn rows() -> Vec<Row> {
             "register_ipfs_provider_plane_with_role",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -702,7 +726,7 @@ fn rows() -> Vec<Row> {
             "setup_server_infrastructure_impl",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             12,
         ),
@@ -914,7 +938,7 @@ fn rows() -> Vec<Row> {
             "get_site_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -923,7 +947,7 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -1013,7 +1037,7 @@ fn rows() -> Vec<Row> {
             "spawn_webspace_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
+            provider_checks(cfg!(windows)),
             "P2-8",
             1,
         ),
@@ -1035,16 +1059,58 @@ fn without_in_process_router(text: &str) -> String {
     let code = source::code_only(text);
     let mut result = text.as_bytes().to_vec();
     for (at, _) in code.match_indices("Router::builder(") {
-        if let Some(end) = code[at..].find(';') {
-            let end = at + end;
-            if code[at..end].trim_end().ends_with(".spawn()") {
-                // Keep offsets and line boundaries for enclosing_fn.
-                let spawn = code[at..end].rfind(".spawn()").unwrap() + at;
-                for byte in &mut result[spawn..end] {
-                    if *byte != b'\n' {
-                        *byte = b' ';
+        let mut cursor = at + "Router::builder".len();
+        let mut method = "builder";
+        loop {
+            // Consume this method's complete arguments, including blocks and
+            // nested calls. Their spawns stay visible to the census.
+            let mut depth = 0usize;
+            let mut end = None;
+            for (offset, ch) in code[cursor..].char_indices() {
+                match ch {
+                    '(' | '{' | '[' => depth += 1,
+                    ')' | '}' | ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = Some(cursor + offset + 1);
+                            break;
+                        }
                     }
+                    _ => {}
                 }
+            }
+            let Some(end) = end else { break };
+            if method == "spawn" {
+                // Only the zero-argument router method is in-process.
+                if code[cursor..end].trim() == "()" {
+                    result[cursor - ".spawn".len()..end].fill(b' ');
+                }
+                break;
+            }
+            cursor = end;
+            while code
+                .as_bytes()
+                .get(cursor)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                cursor += 1;
+            }
+            if code.as_bytes().get(cursor) != Some(&b'.') {
+                break;
+            }
+            cursor += 1;
+            let start = cursor;
+            while code
+                .as_bytes()
+                .get(cursor)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                cursor += 1;
+            }
+            method = &code[start..cursor];
+            // Stop on any expression outside the router's method chain.
+            if code.as_bytes().get(cursor) != Some(&b'(') {
+                break;
             }
         }
     }
@@ -1130,7 +1196,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "admitted binary+OS gate+confined storage"
                 | "macOS by-path load, host-limited (no fd-exec); no hash check at load"
                 | "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6"
-                | "checked storage+Seatbelt profile; macOS by-path load, host-limited (no fd-exec); no hash check at load"
+                | "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
                 | "none"
                 | "admitted rights+checked directory+bound executable"
                 | "signed bundle+exact signed install grant+bound executable"
@@ -1168,6 +1234,24 @@ fn carrier_router_is_excluded_but_a_planted_os_spawn_is_counted() {
     let planted = original.replacen(router, "std::process::Command::new(\"/bin/false\")", 1);
     let measured = found(&BTreeMap::from([(file, planted)]));
     assert_eq!(measured.get(&key), Some(&1));
+}
+
+#[test]
+fn router_argument_block_keeps_real_os_spawn_visible() {
+    let file = "elastos-server/src/carrier.rs".to_string();
+    let key = (file.clone(), "planted".to_string(), "spawn()".to_string());
+    for router in [
+        "Router::builder({ let _ = cmd.spawn(); ep });",
+        "Router::builder({ let _ = cmd.spawn(); ep }).accept(handler).spawn();",
+        "Router::builder(ep) + cmd.spawn();",
+    ] {
+        // The command comes from a different function; only its spawn is local.
+        let text = format!("fn planted() {{ let mut cmd = make_command(); let b = {router} }}");
+        assert_eq!(
+            found(&BTreeMap::from([(file.clone(), text)])).get(&key),
+            Some(&1)
+        );
+    }
 }
 
 #[test]

@@ -278,9 +278,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_installed_ipfs_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -308,8 +313,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_home_cli_renderer",
             call: "command",
             class: "release-component",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
+            trust_root: own_command_trust_root(),
+            verified_when: own_command_verified_when(),
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
             os_path: "",
         },
@@ -318,9 +323,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_content_registry_with_local_ipfs_backend",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -328,9 +338,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_operator_ipfs_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -338,9 +353,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -410,9 +430,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_inactive_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -420,9 +445,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protect_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -430,9 +460,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protected_content_decrypt_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -722,7 +757,11 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["Command::new", "(shell_path); caller-owned signed admission, command builder only"].concat(),
+            evidence: [
+                "Command::new",
+                "(shell_path); caller-owned signed admission, command builder only",
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -730,9 +769,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_availability_provider_plane",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
@@ -778,9 +822,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_ipfs_provider_plane_with_role",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -788,9 +837,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "setup_server_infrastructure_impl",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1011,9 +1065,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_site_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1021,9 +1080,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1121,9 +1185,14 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_webspace_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn; CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"].concat(),
+            trust_root: super::signed_start_root(cfg!(windows)),
+            verified_when: super::provider_verified_when(cfg!(windows)),
+            evidence: [
+                "ProviderBr",
+                "idge::spawn; ",
+                provider_evidence(cfg!(windows)),
+            ]
+            .concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1439,7 +1508,14 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
             .into_iter()
             .find(|column| (column.file, column.function) == row)
             .unwrap();
-        assert_eq!(column.trust_root, "release-signature");
+        assert_eq!(
+            column.trust_root,
+            if column.call == "ProviderBridge::spawn" {
+                super::signed_start_root(cfg!(windows))
+            } else {
+                "release-signature"
+            }
+        );
         let needle = if row.1 == "register_chain_provider_plane" {
             "checked_executable(data_dir)"
         } else if matches!(
@@ -1453,7 +1529,7 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
         let text = &sources[row.0];
         let code = source::code_only(text);
         assert!(
-            text.match_indices(needle)
+            code.match_indices(needle)
                 .any(|(at, _)| source::enclosing_fn(&code, at) == row.1),
             "callee signed admission changed for {row:?}"
         );
@@ -1485,7 +1561,19 @@ type CorrectedClaim = (
     &'static str,
 );
 
+fn provider_evidence(windows: bool) -> &'static str {
+    if windows {
+        "CheckedExecutable / verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
+    } else {
+        "CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"
+    }
+}
+
 fn corrected_claims() -> Vec<CorrectedClaim> {
+    corrected_claims_for(cfg!(windows))
+}
+
+fn corrected_claims_for(windows: bool) -> Vec<CorrectedClaim> {
     let mut claims = vec![];
     for (file, function) in [
         ("gateway_cmd.rs", "register_installed_ipfs_provider"),
@@ -1512,9 +1600,9 @@ fn corrected_claims() -> Vec<CorrectedClaim> {
             file,
             function,
             "ProviderBridge::spawn",
-            "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6",
-            "release-signature",
-            "at-every-start",
+            super::provider_checks(windows),
+            super::signed_start_root(windows),
+            super::provider_verified_when(windows),
         ));
     }
     claims.extend([
@@ -1522,9 +1610,12 @@ fn corrected_claims() -> Vec<CorrectedClaim> {
             "macOS by-path load, host-limited (no fd-exec); no hash check at load",
             "none", "macOS by-path load; host-limited (no fd-exec); no hash check at load"),
         ("os_entry.rs", "macos_launch", "spawn()",
-            "checked storage+Seatbelt profile; macOS by-path load, host-limited (no fd-exec); no hash check at load",
+            "macOS by-path load, host-limited (no fd-exec); no hash check at load",
             "none", "macOS by-path load; host-limited (no fd-exec); no hash check at load"),
-        ("home_cmd.rs", "run_home_cli_renderer", "command", "checksum", "release-signature", "at-every-start"),
+        ("home_cmd.rs", "run_home_cli_renderer", "command",
+            if windows { "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home" } else { "checksum" },
+            super::signed_start_root(windows),
+            if windows { "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home" } else { "at-every-start" }),
         ("serve_cmd.rs", "shell_capsule_command", "command", "none", "none", "never"),
     ]);
     claims
@@ -1546,8 +1637,18 @@ fn assert_corrected_claims(listed: &[super::Row], columns: &[TrustColumn]) {
         assert_eq!(column.trust_root, root, "root for {file}::{function}");
         assert_eq!(column.verified_when, when, "timing for {file}::{function}");
         if call == "ProviderBridge::spawn" {
-            assert!(column.evidence.contains("CheckedExecutable / verify_at_spawn checks signed release SHA-256; helper pins owed by P2-2 S6"),
-                "checked provider scope for {file}::{function}");
+            assert!(
+                column.evidence.contains(provider_evidence(cfg!(windows))),
+                "checked provider scope for {file}::{function}"
+            );
+        }
+        if function == "shell_capsule_command" {
+            assert!(
+                column
+                    .evidence
+                    .contains("caller-owned signed admission, command builder only"),
+                "shell builder caller-owned scope for {file}::{function}"
+            );
         }
     }
     assert!(!listed
@@ -1560,8 +1661,18 @@ fn assert_corrected_claims(listed: &[super::Row], columns: &[TrustColumn]) {
             && row.function == "start_carrier_node_with_network"));
 }
 
+fn document_claims() -> Vec<CorrectedClaim> {
+    let mut claims = corrected_claims_for(false);
+    claims.extend(
+        corrected_claims_for(true).into_iter().filter(|claim| {
+            claim.2 == "ProviderBridge::spawn" || claim.1 == "run_home_cli_renderer"
+        }),
+    );
+    claims
+}
+
 fn assert_census_document(doc: &str) {
-    for (file, function, call, checks, root, when) in corrected_claims() {
+    for (file, function, call, checks, root, when) in document_claims() {
         let line = format!("| `{file}::{function}` | `{call}` | {checks} | {root} | {when} |");
         assert_eq!(
             doc.lines().filter(|candidate| *candidate == line).count(),
@@ -1570,7 +1681,11 @@ fn assert_census_document(doc: &str) {
         );
         assert_eq!(
             doc.matches(&format!("`{file}::{function}`")).count(),
-            1,
+            if call == "ProviderBridge::spawn" || function == "run_home_cli_renderer" {
+                2
+            } else {
+                1
+            },
             "duplicate document claim: {file}::{function}"
         );
     }
@@ -1581,7 +1696,7 @@ fn assert_census_document(doc: &str) {
 fn census_document_rejects_each_planted_old_row() {
     let doc = include_str!("../../../../../docs/LOADER_CENSUS.md");
     assert_census_document(doc);
-    for (file, function, call, checks, root, when) in corrected_claims() {
+    for (file, function, call, checks, root, when) in document_claims() {
         let current = format!("| `{file}::{function}` | `{call}` | {checks} | {root} | {when} |");
         let wrong = doc.replace(
             &current,
@@ -1634,7 +1749,10 @@ fn corrected_rows_reject_each_planted_old_claim() {
         );
         plants += 1;
         for field in ["root", "timing", "scope"] {
-            if field == "scope" && call != "ProviderBridge::spawn" {
+            if field == "scope"
+                && call != "ProviderBridge::spawn"
+                && function != "shell_capsule_command"
+            {
                 continue;
             }
             let mut wrong = overlay.clone();
@@ -1653,7 +1771,13 @@ fn corrected_rows_reject_each_planted_old_claim() {
                         "at-every-start"
                     }
                 }
-                _ => wrong[ci].evidence = ["ProviderBr", "idge::spawn"].concat(),
+                _ => {
+                    wrong[ci].evidence = if function == "shell_capsule_command" {
+                        ["Command::new", "(shell_path)"].concat()
+                    } else {
+                        ["ProviderBr", "idge::spawn"].concat()
+                    }
+                }
             }
             assert!(
                 std::panic::catch_unwind(|| assert_corrected_claims(&listed, &wrong)).is_err(),
@@ -1958,6 +2082,27 @@ fn new_unchecked_production_caller_turns_caller_path_red() {
 }
 
 #[test]
+fn commented_out_callee_admission_turns_caller_path_red() {
+    let mut sources = source::production_sources();
+    assert_caller_paths(&sources);
+    let text = sources
+        .get_mut("elastos-server/src/protected_content_runtime.rs")
+        .unwrap();
+    let needle = "checked_native_provider(binary_path)";
+    let code = source::code_only(text);
+    let at = code
+        .match_indices(needle)
+        .find(|(at, _)| source::enclosing_fn(&code, *at) == "register_protect_provider")
+        .unwrap()
+        .0;
+    text.replace_range(
+        at..at + needle.len(),
+        &format!("/* {needle} */ unchecked_provider(binary_path)"),
+    );
+    assert!(std::panic::catch_unwind(|| assert_caller_paths(&sources)).is_err());
+}
+
+#[test]
 fn legacy_launchers_have_no_production_caller() {
     assert_legacy_launchers_unreachable(&source::production_sources());
 }
@@ -2027,6 +2172,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         .filter(|column| {
             column.verified_when == own_command_verified_when()
                 || column.verified_when == managed_runtime_verified_when()
+                || column.verified_when == super::provider_verified_when(true)
         })
         .count();
     #[cfg(not(windows))]
@@ -2047,8 +2193,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(windows)]
     {
-        assert_eq!(times.get(own_command_verified_when()), Some(&3));
+        assert_eq!(times.get(own_command_verified_when()), Some(&4));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
+        assert_eq!(times.get(super::provider_verified_when(true)), Some(&13));
     }
     assert_eq!(
         times.get("macOS by-path load; host-limited (no fd-exec); no hash check at load"),
@@ -2057,7 +2204,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
     assert_eq!(times.get("never"), Some(&42));
-    assert_eq!(to_gate, 30);
+    assert_eq!(to_gate, if cfg!(windows) { 31 } else { 30 });
 }
 
 #[test]
@@ -2236,7 +2383,7 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
         let text = &sources[file];
         let code = source::code_only(text);
         let at = |needle: &str| {
-            text.match_indices(needle)
+            code.match_indices(needle)
                 .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
                 .map(|(at, _)| at)
                 .unwrap_or_else(|| panic!("{file}::{function} lost {needle}"))
