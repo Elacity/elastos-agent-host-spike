@@ -7138,7 +7138,12 @@ pub(crate) mod tests {
     fn home_cli_renderer_archive_extraction_preserves_native_bytes_and_executability() {
         use std::os::unix::fs::PermissionsExt;
 
-        let native = fs::read(std::env::current_exe().unwrap()).unwrap();
+        // Native bytes from this test executable, bounded: the whole debug test
+        // binary grows with the suite, and on Linux (line tables inside the ELF)
+        // its archive passed the 200 MiB whole-content cap that every release
+        // archive must meet. The first 8 MiB keep the native header and layout.
+        let mut native = fs::read(std::env::current_exe().unwrap()).unwrap();
+        native.truncate(8 * 1024 * 1024);
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
         let mut header = tar::Header::new_gnu();
