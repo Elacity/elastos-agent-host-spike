@@ -117,10 +117,14 @@ pub(super) async fn append_inbox_requests(
             tracing::warn!(%error, "install requests could not be read");
             Vec::new()
         }) {
+            let Ok(delta) = crate::provider_install::update_card(&state.data_dir, &request) else {
+                continue;
+            };
+            let shown = delta.as_ref().unwrap_or(&request);
             notifications.entries.push(HomeNotificationEntrySummary {
                 id: format!("provider-install-request:{}", request.bundle_cid), source_app: "inbox".into(),
-                kind: "provider_install_request".into(), title: format!("Install {}", request.scheme),
-                body: format!("Scheme: {}\nOperations: {}\nAsks: {}\nRights: {}\nBundle CID: {}\nPublisher: {}", request.scheme, request.operations.iter().map(|op| op.escape_debug().to_string()).collect::<Vec<_>>().join(", "), request.asks.join(", "), request.rights.join(", "), request.bundle_cid, request.publisher_did),
+                kind: "provider_install_request".into(), title: format!("{} {}", if delta.is_some() { "Update" } else { "Install" }, request.scheme),
+                body: format!("Scheme: {}\nOperations: {}\nAsks: {}\nRights: {}\nBundle CID: {}\nPublisher: {}", shown.scheme, shown.operations.iter().map(|op| op.escape_debug().to_string()).collect::<Vec<_>>().join(", "), shown.asks.join(", "), shown.rights.iter().map(|right| right.escape_debug().to_string()).collect::<Vec<_>>().join(", "), request.bundle_cid, request.publisher_did),
                 action_ref: Some(HomeNotificationActionSummary { app: "inbox".into(), action_id: format!("provider-install-approve:{}", request.bundle_cid) }),
                 request_binding: serde_json::to_value(&request).ok(), severity: "attention".into(), read: false, created_at: 0,
             });
@@ -1519,6 +1523,9 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
                 proof_binding_id: launch.context.proof_binding_id.clone().context("admin passkey required")?,
                 granted_at: event.occurred_at, signed_approval: Some(event.clone()),
             });
+        }
+        if let Some(old) = store.replacements.get(cid).cloned() {
+            if approve { store.grants.remove(&old); } else { store.replacements.remove(cid); }
         }
         store.pending.remove(cid);
         // Check the complete candidate, including its signed receipt, before spending proof.

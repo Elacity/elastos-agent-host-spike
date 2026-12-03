@@ -28,7 +28,7 @@ pub(crate) struct InstallRequest {
     pub bundle_cid: String, pub publisher_did: String, pub scheme: String,
     pub operations: Vec<String>, pub asks: Vec<String>, pub rights: Vec<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[rustfmt::skip]
 pub(crate) struct Grant {
@@ -42,10 +42,12 @@ pub(crate) struct Grant {
 #[rustfmt::skip]
 pub(crate) struct Store {
     schema: String, pub pending: BTreeMap<String, InstallRequest>, pub grants: BTreeMap<String, Grant>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replacements: BTreeMap<String, String>,
 }
 #[cfg(unix)]
 #[rustfmt::skip]
-fn empty() -> Store { Store { schema: SCHEMA.into(), pending: BTreeMap::new(), grants: BTreeMap::new() } }
+fn empty() -> Store { Store { schema: SCHEMA.into(), pending: BTreeMap::new(), grants: BTreeMap::new(), replacements: BTreeMap::new() } }
 
 // Keep the process lock and the file lock across the caller's step-up, audit and commit.
 #[cfg(unix)]
@@ -161,13 +163,113 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     Ok(request)
 }
+fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
+    use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
+    use elastos_bundle_identity::checked_bundle_within;
+    let cid = cid.parse().ok()?;
+    let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
+    if bundle.cid() != cid {
+        return None;
+    }
+    crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
+}
+fn added_rights(new: &BundleAuthoritySurface, old: &BundleAuthoritySurface) -> Vec<String> {
+    let old = old
+        .authority
+        .as_ref()
+        .map(|a| a.rights.as_slice())
+        .unwrap_or_default();
+    new.authority
+        .iter()
+        .flat_map(|a| &a.rights)
+        .filter_map(|right| {
+            let prior = old.iter().find(|r| r.id == right.id);
+            let added: Vec<_> = right
+                .rules
+                .iter()
+                .filter(|r| !prior.is_some_and(|p| p.rules.contains(r)))
+                .cloned()
+                .collect();
+            (prior.is_none() || !added.is_empty())
+                .then(|| format!("{}: {}", right.id, added.join("; ")))
+        })
+        .collect()
+}
+
+fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
+    let mut delta = new.clone();
+    if new.scheme == old.scheme {
+        delta.scheme.clear();
+    }
+    delta.operations.retain(|v| !old.operations.contains(v));
+    delta.asks = new
+        .asks
+        .iter()
+        .filter_map(|ask| {
+            let (resource, actions) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+            let prior = old.asks.iter().find_map(|ask| {
+                let (r, a) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+                (r == resource).then_some(a)
+            });
+            let added: Vec<_> = actions
+                .split(", ")
+                .filter(|a| !prior.is_some_and(|p| p.split(", ").any(|v| v == *a)))
+                .collect();
+            (!added.is_empty()).then(|| format!("{resource} ({})", added.join(", ")))
+        })
+        .collect();
+    delta.rights.retain(|v| !old.rights.contains(v));
+    delta
+}
+pub(crate) fn update_card(
+    data: &Path,
+    request: &InstallRequest,
+) -> anyhow::Result<Option<InstallRequest>> {
+    with_store(data, false, |s| {
+        let delta = s
+            .replacements
+            .get(&request.bundle_cid)
+            .and_then(|old| s.grants.get(old))
+            .map(|old| {
+                let mut delta = added_asks(request, &old.request);
+                let new = stored_provider(data, &request.bundle_cid)
+                    .context("updated provider bundle missing")?;
+                let old = stored_provider(data, &old.request.bundle_cid)
+                    .context("previous provider bundle missing")?;
+                delta.rights = added_rights(&new.surface, &old.surface);
+                Ok::<_, anyhow::Error>(delta)
+            })
+            .transpose()?;
+        Ok((delta, false))
+    })
+}
 #[rustfmt::skip]
-pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let request = install_request_from_surface(cid, publisher, surface)?;
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
+        }
+        let prior = name.and_then(|name| store.grants.iter().find(|(_, grant)| {
+            grant.request.publisher_did == publisher && stored_provider(data, &grant.request.bundle_cid).is_some_and(|b| b.manifest.name == name)
+        }).map(|(cid, grant)| (cid.clone(), grant.clone())));
+        if let Some((old, mut grant)) = prior {
+            verify_saved_approval(data, &grant.request, &grant)?;
+            anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
+            store.replacements.insert(cid.into(), old.clone());
+            let mut delta = added_asks(&request, &grant.request);
+            let previous = stored_provider(data, &old).context("previous provider bundle missing")?;
+            delta.rights = added_rights(surface, &previous.surface);
+            if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
+                grant.request = request.clone();
+                let mut event = grant.signed_approval.take().context("missing approval")?;
+                event.challenge_id = Some(cid.into()); event.reason = serde_json::to_string(&request)?;
+                grant.signed_approval = Some(sign_decision(data, event)?);
+                store.grants.remove(&old); store.grants.insert(cid.into(), grant);
+                validate_store(store)?;
+                return Ok((persist()?, true));
+            }
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -201,7 +303,7 @@ pub(crate) fn record_staged_provider(
     publisher: &str,
     surface: &BundleAuthoritySurface,
 ) -> anyhow::Result<()> {
-    stage_provider(data, cid, publisher, surface, || Ok(()))
+    stage_provider(data, cid, publisher, surface, None, || Ok(()))
 }
 #[rustfmt::skip]
 pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
@@ -247,6 +349,26 @@ mod tests {
         }
     }
     #[test]
+    fn provider_update_only_added_actions_and_rules_need_approval() {
+        let mut old = request();
+        old.asks = vec!["elastos://photos/* (read, write)".into()];
+        let mut new = old.clone();
+        new.asks = vec!["elastos://photos/* (read)".into()];
+        assert!(added_asks(&new, &old).asks.is_empty());
+        new.asks = vec!["elastos://photos/* (delete, read)".into()];
+        assert_eq!(added_asks(&new, &old).asks, ["elastos://photos/* (delete)"]);
+        let mut old = surface();
+        old.authority.as_mut().unwrap().rights =
+            serde_json::from_value(serde_json::json!([{"id":"storage", "rules":["read"]}]))
+                .unwrap();
+        let mut new = old.clone();
+        new.authority.as_mut().unwrap().rights[0]
+            .rules
+            .push("write".into());
+        assert_eq!(added_rights(&new, &old), ["storage: write"]);
+        assert!(added_rights(&old, &new).is_empty());
+    }
+    #[test]
     fn provider_install_stage_reserves_existing_grants_and_all_pending_approvals() {
         let dir = tempfile::tempdir().unwrap();
         let mut large = request();
@@ -273,6 +395,7 @@ mod tests {
             "second",
             "did:key:publisher",
             &surface(),
+            None,
             || -> anyhow::Result<()> {
                 panic!("an unapprovable provider reached bundle persistence")
             },
@@ -604,6 +727,12 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
     with_store(data, false, |store| {
         let grant = store.grants.get(&expected.bundle_cid).context("provider_install_grant_missing")?;
         anyhow::ensure!(grant.request == *expected, "provider_install_grant_mismatch");
+        verify_saved_approval(data, expected, grant)?;
+        Ok(((), false))
+    })
+}
+#[rustfmt::skip]
+fn verify_saved_approval(data: &Path, expected: &InstallRequest, grant: &Grant) -> anyhow::Result<()> {
         let verify = || -> anyhow::Result<()> {
             let event = grant.signed_approval.as_ref().context("missing approval")?;
             let (_, did) = elastos_identity::load_existing_did(data)?;
@@ -615,8 +744,7 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
             crate::crypto::verify_domain_separated_signature(&did, "elastos.audit.event.v1", &serde_json::to_vec(&unsigned)?, signature)
         };
         verify().context("provider_install_approval_invalid")?;
-        Ok(((), false))
-    })
+    Ok(())
 }
 #[rustfmt::skip]
 async fn withdraw(running: &RunningBundleProviders, registry: &ProviderRegistry, scheme: &str, launch_id: u64) {
@@ -997,6 +1125,10 @@ pub async fn begin_stored_bundle(
 /// A subordinate runtime cannot take that lock, so it starts none.
 #[rustfmt::skip]
 pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
+    reconcile_providers(runtime, registry, data_dir, false).await;
+}
+#[rustfmt::skip]
+async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path, updates_only: bool) {
     if !crate::host_lock::process_holds_host_lock(data_dir) {
         if approved_providers_present(data_dir) {
             tracing::warn!(
@@ -1005,10 +1137,57 @@ pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<Prov
         }
         return;
     }
-    match with_store(data_dir, false, |store| Ok((store.grants.keys().cloned().collect::<Vec<_>>(), false))) {
-        Ok(cids) => for cid in cids { if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await { tracing::warn!(%cid, %error, "Approved provider start refused"); } },
+    match with_store(data_dir, false, |store| Ok((store.grants.iter().filter(|(cid, _)| !updates_only || store.replacements.contains_key(*cid)).map(|(cid, grant)| (cid.clone(), grant.request.scheme.clone())).collect::<Vec<_>>(), false))) {
+        Ok(candidates) => for (cid, scheme) in candidates {
+            let old = match with_store(data_dir, false, |s| Ok((s.replacements.get(&cid).cloned(), false))) { Ok(old) => old, Err(error) => { tracing::warn!(%error, "Provider update store refused"); continue; } };
+            let (started, same_scheme) = {
+                let running = runtime.running_bundle_providers.lock().await;
+                (running.values().any(|entry| entry.cid == cid), running.get(&scheme).is_some_and(|entry| Some(&entry.cid) == old.as_ref()))
+            };
+            // A different scheme can register its approved claims before the old
+            // process stops. A refused successor leaves the old claims serving.
+            if !started {
+                if same_scheme {
+                    if let Some(old) = &old {
+                        if let Err(error) = stop_approved_provider_bundle(runtime, registry, old).await { tracing::warn!(%error, "Provider update stop refused"); continue; }
+                    }
+                }
+                if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await { tracing::warn!(%cid, %error, "Approved provider start refused"); continue; }
+            }
+            // Retry settlement even when the successor is already running.
+            if let Some(old) = old {
+                if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await { tracing::warn!(%error, "Provider update stop refused"); continue; }
+                if let Err(error) = with_store(data_dir, false, |s| Ok(((), s.replacements.remove(&cid).is_some()))) { tracing::warn!(%error, "Provider update record could not be settled"); }
+            }
+        },
         Err(error) => tracing::warn!(%error, "Approved provider store refused"),
     }
+}
+
+pub struct ProviderUpdates(tokio::task::JoinHandle<()>);
+impl Drop for ProviderUpdates {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+/// The Home owns this worker and drops it before provider shutdown.
+pub fn watch_updates(
+    runtime: &Arc<Runtime>,
+    registry: &Arc<ProviderRegistry>,
+    data: &Path,
+) -> ProviderUpdates {
+    let runtime = Arc::downgrade(runtime);
+    let registry = Arc::downgrade(registry);
+    let data = data.to_path_buf();
+    ProviderUpdates(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
+                break;
+            };
+            reconcile_providers(&runtime, &registry, &data, true).await;
+        }
+    }))
 }
 
 #[rustfmt::skip]

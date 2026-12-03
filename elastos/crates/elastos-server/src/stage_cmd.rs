@@ -93,7 +93,7 @@ async fn stage_bundle_observed(
     let provider = if bundle.entry("capsule.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).is_some_and(|m| m["role"] == "provider") {
         let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle)?;
         if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
-        Some(admitted.surface)
+        Some((admitted.manifest.name, admitted.surface))
     } else { None };
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
@@ -129,8 +129,8 @@ async fn stage_bundle_observed(
 
     Ok(files_written)
     };
-    let files_written = if let Some(surface) = provider {
-        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, persist)
+    let files_written = if let Some((name, surface)) = provider {
+        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, Some(&name), persist)
     } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
         Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
     })?;
@@ -767,8 +767,9 @@ mod tests {
         // makes one, of the folder it wrote, for its record; the folder
         // gate makes two (the folder a start loads, and the by-CID slot it
         // accepts); and the approved provider start walks the signed bundle
-        // once before it confines the executable.
-        assert_eq!(walks, 11, "the walks the server makes");
+        // once before it confines the executable. Update comparison makes one
+        // counted walk site for the stored old and new authority surfaces.
+        assert_eq!(walks, 12, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
     }
 }

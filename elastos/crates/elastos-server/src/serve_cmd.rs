@@ -131,6 +131,11 @@ pub async fn run_serve(
                 let infra = crate::setup_server_infrastructure(&runtime).await?;
                 let shutdown_registry = infra.provider_registry.clone();
                 let runtime = Arc::new(runtime);
+                let provider_updates = elastos_server::provider_install::watch_updates(
+                    &runtime,
+                    &infra.provider_registry,
+                    &data_dir,
+                );
                 let session_runtime = Arc::clone(&runtime);
                 let result = async move {
                     let mut collaboration_service = infra.collaboration_service;
@@ -308,6 +313,7 @@ pub async fn run_serve(
                     Ok(())
                 }
                 .await;
+                drop(provider_updates);
                 elastos_server::provider_install::shutdown_approved_providers(
                     &runtime,
                     &shutdown_registry,
@@ -376,6 +382,11 @@ pub async fn run_serve(
         .await;
 
     let runtime = Arc::new(runtime);
+    let provider_updates = elastos_server::provider_install::watch_updates(
+        &runtime,
+        &infra.provider_registry,
+        &data_dir,
+    );
     let provider_runtime = Arc::clone(&runtime);
     let shutdown_registry = infra.provider_registry.clone();
     let docs_dir = std::env::current_dir().ok().and_then(|d| {
@@ -560,6 +571,7 @@ pub async fn run_serve(
         },
     )
     .await;
+    drop(provider_updates);
     elastos_server::provider_install::shutdown_approved_providers(
         &provider_runtime,
         &shutdown_registry,

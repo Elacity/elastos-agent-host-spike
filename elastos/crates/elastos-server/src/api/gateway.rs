@@ -1801,4 +1801,6 @@ mod gateway_browser_tests;
 pub(in crate::api) mod gateway_tests;
 
 #[cfg(all(test, unix))]
-pub(crate) use gateway_tests::provider_install::approve_bundle_for_start_test;
+pub(crate) use gateway_tests::provider_install::{
+    approve_bundle_for_start_test, bundle_card_for_start_test, decide_bundle_for_start_test,
+};
