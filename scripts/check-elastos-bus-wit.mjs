@@ -197,7 +197,7 @@ function checkBusWit() {
     ],
     clock: ["now-ms: func() -> u64;", "sleep-until-ms: async func(deadline: u64);"],
     random: ["fill: func(len: u32) -> list<u8>;"],
-    ui: ["present: async func(media-type: string, document: list<u8>) -> result<_, bus-error>;"],
+    ui: ["present: async func(document: list<block>) -> result<_, bus-error>;"],
     credentials: ["presented: func() -> list<credential>;"],
     lifecycle: ["run: async func(events: stream<event>) -> result<_, bus-error>;"],
   };

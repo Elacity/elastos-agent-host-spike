@@ -55,6 +55,16 @@ pub(crate) trait LibraryObjectStore: Send + Sync {
         data_dir: &Path,
         authority: &crate::object_authority::ObjectAuthorityV1,
     ) -> anyhow::Result<Option<String>>;
+    /// The most a read of this object can return, from its head and tail,
+    /// never its body. `data_key_id` is the root's protection key, if any.
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+        data_key_id: Option<&str>,
+    ) -> anyhow::Result<u64>;
 }
 
 impl LibraryContext<'_> {
@@ -103,6 +113,16 @@ impl LibraryContext<'_> {
     }
     pub(crate) fn protection_key_id(&self, data_dir: &Path) -> anyhow::Result<Option<String>> {
         self.store.protection_key_id(data_dir, &self.authority)
+    }
+    pub(crate) fn content_bound(
+        &self,
+        data_dir: &Path,
+        uri: &str,
+        path: &Path,
+        data_key_id: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        self.store
+            .content_bound(data_dir, &self.authority, uri, path, data_key_id)
     }
 }
 
@@ -204,6 +224,23 @@ impl LibraryObjectStore for ExistingLibraryStore {
         )?
         .map(|protection| protection.data_key_id))
     }
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+        data_key_id: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        auth::principal_root_object_content_bound(
+            data_dir,
+            authority.principal_id(),
+            authority.root(),
+            uri,
+            path,
+            data_key_id,
+        )
+    }
 }
 
 /// The envelope adapter reads no Auth: the envelope binds the target to its
@@ -254,22 +291,6 @@ impl EnvelopeLibraryStore {
             object_uri: uri,
             data_key_id: None,
         }
-    }
-
-    pub(crate) fn content_bound(
-        &self,
-        data_dir: &Path,
-        authority: &crate::object_authority::ObjectAuthorityV1,
-        uri: &str,
-        path: &Path,
-    ) -> anyhow::Result<u64> {
-        self.admit_content(authority)?;
-        ObjectStore {
-            data_dir,
-            path,
-            expected: Self::expected(authority, uri),
-        }
-        .content_bound()
     }
 }
 
@@ -359,6 +380,28 @@ impl LibraryObjectStore for EnvelopeLibraryStore {
         _authority: &crate::object_authority::ObjectAuthorityV1,
     ) -> anyhow::Result<Option<String>> {
         Ok(None)
+    }
+
+    /// A key-bound expectation refuses: no key is bound until slice 8a, so
+    /// it would otherwise bind nothing.
+    fn content_bound(
+        &self,
+        data_dir: &Path,
+        authority: &crate::object_authority::ObjectAuthorityV1,
+        uri: &str,
+        path: &Path,
+        data_key_id: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        self.admit_content(authority)?;
+        if data_key_id.is_some() {
+            anyhow::bail!(PROTECTED_STORE_UNAVAILABLE);
+        }
+        ObjectStore {
+            data_dir,
+            path,
+            expected: Self::expected(authority, uri),
+        }
+        .content_bound()
     }
 }
 

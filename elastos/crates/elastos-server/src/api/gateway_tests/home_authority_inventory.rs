@@ -241,6 +241,13 @@ fn rows() -> Vec<AuthorityRow> {
     };
     vec![
         row(
+            "elastos-server/src/api/gateway_home_publisher_trust.rs",
+            "approve_request",
+            "require_home_launch_grant",
+            1,
+            "runtime-admin:home_admin_context+require_hosted_step_up_launch+fresh intent-bound passkey",
+        ),
+        row(
             AUTH,
             "require_passkey_add_launch",
             "require_home_token_context",

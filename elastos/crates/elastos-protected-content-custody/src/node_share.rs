@@ -2,7 +2,7 @@ use elastos_protected_content_contracts::{
     AuthenticatedRuntimeCustodyProvisioningV1, AuthenticatedRuntimeReleaseOperationV1,
     CanonicalContract, CustodyEnvelopeManifestV1, CustodyNodeIdentityV1,
     CustodyNodeProvisioningRecordV1, KeyEnvelopeIdentityV1, NodePublicKey, NodeSetV1,
-    PqHybridSealedShareV1, RuntimeReleaseOperationError,
+    PqHybridSealedShareV1, RuntimeReleaseOperationError, RIGHTS_CLOCK_SKEW_SECS,
 };
 
 use crate::{secrets::NodeCustodySecretKeyV1, CustodyError};
@@ -179,7 +179,10 @@ fn validate_operation_active_window(
     now: u64,
 ) -> Result<(), CustodyError> {
     let statement = operation.statement();
-    if now < statement.issued_at() {
+    // Authentication accepts this signed start within the contract skew.
+    // A later node reading can step backward; use that same allowance while
+    // retaining the actual reading for expiry and replay checks.
+    if now.saturating_add(RIGHTS_CLOCK_SKEW_SECS) < statement.issued_at() {
         return Err(CustodyError::RuntimeReleaseOperation(
             RuntimeReleaseOperationError::NotYetValid,
         ));

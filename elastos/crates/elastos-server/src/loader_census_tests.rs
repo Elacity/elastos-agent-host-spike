@@ -65,6 +65,15 @@ fn rows() -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     vec![
         row(
+            "elastos-server/src/provider_install.rs",
+            "start_approved_provider_bundle",
+            &confined_spawn,
+            "confined provider",
+            "signed bundle+exact signed install grant+bound executable",
+            "P2-10 S4",
+            1,
+        ),
+        row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_command",
             "spawn()",
@@ -244,6 +253,16 @@ fn rows() -> Vec<Row> {
             "none",
             "P2-8",
             1,
+        ),
+        // Scaffold hints probe rustc and rustup from PATH without byte admission.
+        row(
+            "elastos-server/src/init.rs",
+            "init_component_capsule_in",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            2,
         ),
         row(
             "elastos-server/src/chat_cmd.rs",
@@ -453,8 +472,8 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/run_cmd.rs",
-            "run_bundle",
+            "elastos-server/src/provider_install.rs",
+            "begin_stored_bundle",
             "bundle start",
             "WASM bundle",
             "CID+DID+closure",
@@ -1090,7 +1109,10 @@ fn every_executable_loader_has_an_authority_row() {
     let found = found(&sources);
     let mut listed = BTreeSet::new();
     for row in rows() {
-        assert!(matches!(row.check_id, "P2-2" | "P2-8" | "B3 S10"));
+        assert!(matches!(
+            row.check_id,
+            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4"
+        ));
         assert!(matches!(
             row.checks,
             "CID+DID+closure"
@@ -1104,6 +1126,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "checked storage+Seatbelt profile"
                 | "none"
                 | "admitted rights+checked directory+bound executable"
+                | "signed bundle+exact signed install grant+bound executable"
         ));
         assert!(!row.kind.is_empty());
         let key = (row.file.to_string(), row.function.to_string(), row.call);

@@ -30,6 +30,17 @@ use super::shell::ShellConfig;
 #[cfg(test)]
 use super::shell::ShellManager;
 
+/// One publisher this Home approved, stored as a `[[trusted_publishers]]` row
+/// in `config.toml`. `fingerprint` is the text `keys publisher` prints for
+/// `did`. `approved_at` is unix seconds; zero is not an approval.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedPublisher {
+    pub did: String,
+    pub fingerprint: String,
+    pub approved_at: u64,
+}
+
 const RUNTIME_VERSION: &str = match option_env!("ELASTOS_RELEASE_VERSION") {
     Some(version) => version,
     None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
@@ -56,6 +67,8 @@ pub struct RuntimeConfig {
     pub shell: ShellConfig,
     /// Trusted publisher public keys (hex-encoded Ed25519) for signed capsules.
     pub trusted_keys: Vec<String>,
+    /// Publishers the person approved, each with the fingerprint they saw.
+    pub trusted_publishers: Vec<TrustedPublisher>,
     /// Allow unsigned local capsules. Source and CI Homes set this explicitly;
     /// an installed signed release ignores it.
     pub dev_mode: bool,
@@ -73,6 +86,7 @@ impl Default for RuntimeConfig {
             version: RUNTIME_VERSION.to_string(),
             shell: ShellConfig::default(),
             trusted_keys: Vec::new(),
+            trusted_publishers: Vec::new(),
             dev_mode: false,
         }
     }
@@ -97,6 +111,8 @@ pub struct ConfigFile {
     pub max_content_size_mb: Option<usize>,
     #[serde(default)]
     pub trusted_keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub trusted_publishers: Option<Vec<TrustedPublisher>>,
     #[serde(default)]
     pub dev_mode: Option<bool>,
 }
@@ -161,9 +177,28 @@ impl RuntimeConfig {
         if let Some(ref keys) = cf.trusted_keys {
             self.trusted_keys = keys.clone();
         }
+        if let Some(ref publishers) = cf.trusted_publishers {
+            self.trusted_publishers = publishers.clone();
+        }
         if let Some(v) = cf.dev_mode {
             self.dev_mode = v;
         }
+    }
+
+    /// Approved publishers in `{data_dir}/config.toml`.
+    ///
+    /// A missing file is no approval, and this read does not create one.
+    /// A file that does not parse is no approval.
+    pub fn read_trusted_publishers(data_dir: &std::path::Path) -> Vec<TrustedPublisher> {
+        let path = data_dir.join("config.toml");
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(_) => return Vec::new(),
+        };
+        let Ok(file) = toml::from_str::<ConfigFile>(&contents) else {
+            return Vec::new();
+        };
+        file.trusted_publishers.unwrap_or_default()
     }
 }
 
@@ -650,5 +685,56 @@ trusted_keys = ["abc123"]
         assert!(config.dev_mode);
         assert!(!config.enable_cache);
         assert_eq!(config.trusted_keys, vec!["abc123".to_string()]);
+        assert!(config.trusted_publishers.is_empty());
+    }
+
+    #[test]
+    fn trusted_publisher_rows_load_beside_the_bare_key_list() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(RuntimeConfig::read_trusted_publishers(dir.path()).is_empty());
+        assert!(!dir.path().join("config.toml").exists());
+
+        let toml_content = r#"
+trusted_keys = ["abc123"]
+
+[[trusted_publishers]]
+did = "did:key:z6Mkexample"
+fingerprint = "3f2a-91c4-7d10-88be"
+approved_at = 1700000000
+"#;
+        std::fs::write(dir.path().join("config.toml"), toml_content).unwrap();
+        let (config, first_run) = RuntimeConfig::load(dir.path());
+        assert!(!first_run);
+        assert_eq!(config.trusted_keys, vec!["abc123".to_string()]);
+        assert_eq!(
+            config.trusted_publishers,
+            vec![TrustedPublisher {
+                did: "did:key:z6Mkexample".into(),
+                fingerprint: "3f2a-91c4-7d10-88be".into(),
+                approved_at: 1_700_000_000,
+            }]
+        );
+        assert_eq!(
+            RuntimeConfig::read_trusted_publishers(dir.path()),
+            config.trusted_publishers
+        );
+
+        let wrong_shape = r#"
+trusted_keys = ["abc123"]
+
+[[trusted_publishers]]
+did = "did:key:z6Mkexample"
+fingerprint = "3f2a-91c4-7d10-88be"
+approved_at = 1700000000
+note = "extra"
+"#;
+        std::fs::write(dir.path().join("config.toml"), wrong_shape).unwrap();
+        assert!(RuntimeConfig::read_trusted_publishers(dir.path()).is_empty());
+        let (config, _) = RuntimeConfig::load(dir.path());
+        assert!(config.trusted_publishers.is_empty());
+        assert!(
+            config.trusted_keys.is_empty(),
+            "a publisher row of the wrong shape is not a config this Home trusts"
+        );
     }
 }

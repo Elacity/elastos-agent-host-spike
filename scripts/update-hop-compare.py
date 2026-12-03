@@ -2486,10 +2486,28 @@ def cli_census():
     return rows
 
 
+def cli_descendant_pids(rows, roots):
+    """Find the host's process tree across provider-owned process groups."""
+    children = {}
+    for row in rows:
+        children.setdefault(row["parent"], []).append(row["pid"])
+    seen = set(roots)
+    pending = list(seen)
+    descendants = set()
+    while pending:
+        for pid in children.get(pending.pop(), ()):
+            if pid not in seen:
+                seen.add(pid)
+                descendants.add(pid)
+                pending.append(pid)
+    return descendants
+
+
 class CliProcesses:
     def __init__(self, output):
         self.output, self.processes, self.streams, self.roots = output, [], [], {}
-
+        self.providers = {}
+        self.ended = []
     def spawn(self, argv, env, cwd, label, umask=-1):
         """umask applies only in the child (Popen sets it after fork); the observer keeps its own."""
         stdout, stderr = ((self.output / (label + suffix)).open("wb") for suffix in (".stdout", ".stderr"))
@@ -2497,7 +2515,41 @@ class CliProcesses:
         proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=stdout, stderr=stderr, start_new_session=True, umask=umask)
         self.processes.append(proc)
+        identity = self.process_identity(proc.pid)
+        if identity is not None:
+            self.providers[proc.pid] = identity["start"]
         return proc
+
+    def process_identity(self, pid):
+        """Ended, zombie and inaccessible processes have no usable fixture identity."""
+        try:
+            identity = cli_process_identity(pid)
+        except (ValueError, ProcessLookupError, PermissionError):
+            identity = None
+        if identity is None:
+            self.ended.append({"pid": pid, "reason": "gone, zombie or not owned"})
+        return identity
+
+    def signal_process(self, pid, sig, start=None, group=False):
+        """Recheck the kernel birth signature immediately before each signal."""
+        expected = self.providers.get(pid) if start is None else start
+        identity = self.process_identity(pid)
+        if identity is None:
+            return
+        if expected is None or identity["start"] != expected:
+            self.ended.append({"pid": pid, "reason": "process identity changed"})
+            return
+        need(pid > 1 and pid != os.getpid() and (not group or identity["group"] != os.getpgrp()),
+             "cleanup reached observer process")
+        if group and identity["group"] != pid:
+            return
+        try:
+            if group:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
 
     def command(self, argv, env, cwd, label, timeout=90, umask=-1):
         started = time.monotonic()
@@ -2507,7 +2559,7 @@ class CliProcesses:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
+            self.signal_process(proc.pid, signal.SIGKILL, group=True)
             proc.wait(timeout=5)
             code = 124
         return {"exit": code, "timed_out": timed_out, "pid": proc.pid, "elapsed_ms": round((time.monotonic() - started) * 1000),
@@ -2517,17 +2569,43 @@ class CliProcesses:
     def text(self, label, stream="stdout"):
         return (self.output / (label + "." + stream)).read_text(errors="replace")
 
+    def observe_providers(self, host_pid):
+        """Record the kernel identities of a live host's descendant processes so a later
+        cleanup still owns them after the host itself has already exited."""
+        if self.process_identity(host_pid) is None:
+            return
+        rows = cli_census()
+        descendants = cli_descendant_pids(rows, {host_pid})
+        for row in rows:
+            if row["pid"] in descendants and row["pid"] not in self.providers:
+                identity = self.process_identity(row["pid"])
+                if identity is not None:
+                    self.providers[row["pid"]] = identity["start"]
+
     def cleanup(self):
         errors, owned = [], []
+        retained = {}
+        def signature(row):
+            # Parent changes when a host exits; the admitted process stays owned.
+            return (row["pid"], row["group"], row["command"])
         def census():
             live_groups = {proc.pid for proc in self.processes if proc.poll() is None}
             historical = {proc.pid for proc in self.processes}
             rows = cli_census()
+            descendants = cli_descendant_pids(rows, live_groups)
             verified_groups = set(live_groups)
             verified_pids = set()
+            identities = {}
             for row in rows:
+                identity = self.process_identity(row["pid"])
+                expected = self.providers.get(row["pid"], retained.get(row["pid"], (None, None))[1])
+                if identity is None or (expected is not None and identity["start"] != expected):
+                    if identity is not None:
+                        self.ended.append({"pid": row["pid"], "reason": "process identity changed"})
+                    continue
+                identities[row["pid"]] = identity
                 root = next((path for path in self.roots if row["command"] == path or row["command"].startswith(path + " ")), None)
-                if root is None and row["group"] in historical:
+                if root is None and (row["pid"] in descendants or retained.get(row["pid"], (None, None))[0] == signature(row)):
                     # Native providers exec the checked descriptor through
                     # /proc/self/fd/N, so argv[0] does not name the installed file.
                     try:
@@ -2542,11 +2620,25 @@ class CliProcesses:
                     need(digest(root) in self.roots[root], "cleanup executable hash differs")
                     verified_groups.add(row["group"])
                     verified_pids.add(row["pid"])
+                elif row["pid"] in self.providers:
+                    # The host exited before cleanup started, so ancestry can no longer
+                    # verify this pid; the recorded start-time identity still separates
+                    # the registered provider from an unrelated process on a reused pid.
+                    identity = identities[row["pid"]]
+                    if identity["start"] == self.providers[row["pid"]]:
+                        verified_groups.add(row["group"])
+                        verified_pids.add(row["pid"])
+            owned_descendants = cli_descendant_pids(rows, live_groups | verified_pids)
             matches = []
             for row in rows:
-                if row["group"] in verified_groups or row["pid"] in verified_pids:
+                if row["pid"] not in identities:
+                    continue
+                if (row["group"] in verified_groups or row["pid"] in verified_pids
+                        or row["pid"] in owned_descendants
+                        or retained.get(row["pid"], (None, None))[0] == signature(row)):
                     need(row["pid"] != os.getpid() and row["group"] != os.getpgrp(), "cleanup reached observer process")
                     matches.append(row)
+                    retained[row["pid"]] = (signature(row), identities[row["pid"]]["start"])
                 elif row["group"] in historical:
                     raise ValueError("historical process group has unverifiable ownership")
             return matches
@@ -2560,24 +2652,21 @@ class CliProcesses:
                 if proc.poll() is not None:
                     continue
                 try:
-                    os.killpg(proc.pid, sig)
+                    self.signal_process(proc.pid, sig, group=True)
                 except ProcessLookupError:
                     pass
                 except OSError as error:
                     errors.append(cli_safe_error(error))
-            try:
-                for row in observed:
-                    current = next((item for item in cli_census() if item["pid"] == row["pid"]), None)
-                    if current != row:
-                        continue
-                    try:
-                        os.kill(row["pid"], sig)
-                    except ProcessLookupError:
-                        pass
-                if sig == signal.SIGTERM:
-                    time.sleep(0.2)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                errors.append(cli_safe_error(error))
+            for row in observed:
+                try:
+                    start = retained[row["pid"]][1]
+                    if row["pid"] == row["group"]:
+                        self.signal_process(row["pid"], sig, start, group=True)
+                    self.signal_process(row["pid"], sig, start)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    errors.append(cli_safe_error(error))
+            if sig == signal.SIGTERM:
+                time.sleep(0.2)
         for proc in self.processes:
             try:
                 proc.wait(timeout=5)
@@ -2593,7 +2682,7 @@ class CliProcesses:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             remaining = None
             errors.append(cli_safe_error(error))
-        return {"owned_processes": owned, "remaining_pids": None if remaining is None else [row["pid"] for row in remaining], "errors": errors}
+        return {"ended": self.ended, "owned_processes": owned, "remaining_pids": None if remaining is None else [row["pid"] for row in remaining], "errors": errors}
 
 
 def cli_clean_output(processes, label):
@@ -3264,6 +3353,7 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     need(cli_process_identity(process.pid) == controller_identity and cli_process_identity(host_identity["pid"]) == host_identity
          and cli_private_json(coords_path) == coords and process.poll() is None, "Home generation changed during readiness proof")
     processes.roots[str(controller)] = {expected}
+    processes.observe_providers(host_identity["pid"])
     return {"status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home",
             "controller": controller_identity, "host": host_identity, "generation": generation,
             "controller_receipt_sha256": digest(receipt_path), "controller_sha256": expected,
@@ -3349,7 +3439,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
 
     def stop():
         if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
+            processes.signal_process(process.pid, signal.SIGTERM, group=True)
         return process.wait(timeout=35)
 
     def released():
@@ -3506,6 +3596,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
          and installed("new") and published_host is not None
          and cli_process_executable(published_host["pid"]) == str(binary),
          "the published release's System did not restart Home on the new release")
+    processes.observe_providers(published_host["pid"])
     cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
     # alpha.6: the updated Runtime refused the installed protected-content providers
     # while System said "up to date". check-result requires `new` to be empty.
@@ -3558,6 +3649,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
     need(status["phase"] == "updated" and status["current_version"] == manifest[CLI_SYSTEM_PHASE]["version"]
          and installed(CLI_SYSTEM_PHASE) and host is not None
          and cli_process_executable(host["pid"]) == str(binary), "controller did not restart Home on the next release")
+    processes.observe_providers(host["pid"])
     stages = ("up-to-date", "new-offer", "updated", "tampered-offer", "refused", "installer-offer", "installer-required",
               "next-offer", "next-updated", "post-update-item")
     return {"stages": {name: cli_json(output / (name + ".json")) for name in stages}, "host": host,
@@ -3624,7 +3716,7 @@ def cli_ubuntu_layout(processes, manifest, home_path, evidence, steps):
         evidence["home"] = {"generation": ready["generation"], "authenticated_health": True}
     finally:
         if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
+            processes.signal_process(process.pid, signal.SIGTERM, group=True)
         evidence["home_exit"] = process.wait(timeout=35)
     need(evidence["home_exit"] == 0, "Home did not stop cleanly on the default Ubuntu account layout")
     # This Home's own state after prepare and Home close; the update must keep it. The lock
@@ -3696,7 +3788,7 @@ def cli_run(config, output, local_rehearsal=None):
         need(digest(root / "manifest.json") == config["immutable"]["sha256"], "manifest changed during run")
         if host is not None:
             need(host.poll() is None, "holder exited before phase switch")
-            os.killpg(host.pid, signal.SIGTERM)
+            processes.signal_process(host.pid, signal.SIGTERM, group=True)
             host.wait(timeout=10)
             need(lock_state(holder_data / "host-process.lock") != "held", "holder lock survives phase stop")
         publication = manifest["publications"][name]
@@ -3720,6 +3812,7 @@ def cli_run(config, output, local_rehearsal=None):
                 break
             time.sleep(0.2)
         need(host.poll() is None and health(port), "holder failed phase readiness")
+        processes.observe_providers(host.pid)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"http://127.0.0.1:{port}/.well-known/elastos/carrier-bootstrap.json?role=publisher", timeout=5) as response:
             current = json.load(response)

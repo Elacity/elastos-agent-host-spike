@@ -134,7 +134,10 @@ fn cli_mint_request(path: &str, method: &Method, headers: &HeaderMap) -> bool {
     method == Method::POST
         && matches!(
             path,
-            "/api/home/cli-mint/request" | "/api/home/cli-mint/claim"
+            "/api/home/cli-mint/request"
+                | "/api/home/cli-mint/claim"
+                | "/api/home/publisher-trust/request"
+                | "/api/home/publisher-trust/claim"
         )
         && cli_mint_request_origin_allowed(headers)
 }
