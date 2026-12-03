@@ -44,6 +44,9 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) collaboration_context: api::gateway::GatewayCollaborationContext,
     pub(crate) collaboration_service:
         Option<elastos_server::collaboration_startup::CollaborationRuntimeService>,
+    /// The Runtime Home created so approved providers can be shut down.
+    /// `elastos serve` keeps its own Runtime and leaves this empty.
+    pub(crate) approved_provider_runtime: Option<Arc<elastos_server::runtime::Runtime>>,
 }
 
 const CONTENT_REPAIR_SCHEDULER_ENV: &str = "ELASTOS_CONTENT_REPAIR_SCHEDULER";
@@ -989,16 +992,23 @@ fn startup_data_dir() -> PathBuf {
     default_data_dir()
 }
 
-pub(crate) async fn setup_server_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User).await
+pub(crate) async fn setup_server_infrastructure(
+    runtime: &elastos_server::runtime::Runtime,
+) -> anyhow::Result<ServerInfrastructure> {
+    setup_server_infrastructure_impl(
+        true,
+        elastos_server::ipfs::IpfsHostRole::User,
+        Some(runtime),
+    )
+    .await
 }
 
 pub(crate) async fn setup_control_plane_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::User).await
+    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::User, None).await
 }
 
 pub(crate) async fn setup_gateway_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::Gateway).await
+    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::Gateway, None).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1347,6 +1357,7 @@ async fn start_did_provider_for_server(
 async fn setup_server_infrastructure_impl(
     spawn_host_providers: bool,
     ipfs_role: elastos_server::ipfs::IpfsHostRole,
+    runtime: Option<&elastos_server::runtime::Runtime>,
 ) -> anyhow::Result<ServerInfrastructure> {
     let data_dir = startup_data_dir();
     let device_key = elastos_identity::load_or_create_device_key(&data_dir).map_err(|_| {
@@ -2407,6 +2418,34 @@ async fn setup_server_infrastructure_impl(
         })
     });
 
+    let approved_provider_runtime = if let Some(runtime) = runtime {
+        elastos_server::provider_install::start_all_approved_providers(
+            runtime,
+            &provider_registry,
+            &data_dir,
+        )
+        .await;
+        None
+    } else if elastos_server::provider_install::approved_providers_present(&data_dir) {
+        match crate::create_runtime(data_dir.join("storage")).await {
+            Ok(runtime) => {
+                let runtime = Arc::new(runtime);
+                elastos_server::provider_install::start_all_approved_providers(
+                    &runtime,
+                    &provider_registry,
+                    &data_dir,
+                )
+                .await;
+                Some(runtime)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Approved provider Runtime setup refused");
+                None
+            }
+        }
+    } else {
+        None
+    };
     Ok(ServerInfrastructure {
         audit_log,
         session_registry,
@@ -2423,6 +2462,7 @@ async fn setup_server_infrastructure_impl(
         carrier_service,
         collaboration_context,
         collaboration_service,
+        approved_provider_runtime,
     })
 }
 
@@ -3258,9 +3298,10 @@ mod tests {
         );
         let data_dir = crate::sources::default_data_dir();
         assert_eq!(data_dir, expected);
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let registry = infrastructure.provider_registry.clone();
         let ask = |request: serde_json::Value| {
             let registry = registry.clone();
@@ -3550,9 +3591,10 @@ mod tests {
             elastos_server::update_controller::update_can_roll_back(&data_dir),
             "startup did not see an update that can roll back"
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let registry = infrastructure.provider_registry.clone();
         let ask = |request: serde_json::Value| {
             let registry = registry.clone();
@@ -3761,9 +3803,10 @@ mod tests {
             elastos_server::update_controller::update_can_roll_back(&data_dir),
             "startup did not see an update that can roll back"
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         if let Some(carrier) = infrastructure.carrier_service.as_mut() {
             carrier.shutdown().await.unwrap();
         }
@@ -3919,9 +3962,10 @@ fn main() {
             data_dir.display(),
             expected.display()
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let object = match infrastructure
             .provider_registry
             .send_raw("object", &serde_json::json!({"op": "status"}))
@@ -8269,7 +8313,7 @@ fn main() {
         assert!(entry.contains("pub async fn run_browser_home("));
         assert_eq!(entry.matches("prepare_localhost_files").count(), 2);
         let serve = include_str!("serve_cmd.rs");
-        assert!(serve.contains("setup_server_infrastructure()"));
+        assert!(serve.contains("setup_server_infrastructure(&runtime)"));
         let infra = include_str!("server_infra.rs");
         let prep = infra
             .find("prepare_localhost_files(&data_dir)?;")
@@ -15364,9 +15408,10 @@ fn main() {
                 .is_some(),
             "object-provider was not admitted, so a missing skip would not create ElastOS"
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let started = std::time::Instant::now();
         let sentence = loop {
             match elastos_server::local_apps::local_apps_refusal(&data_dir) {
