@@ -2496,8 +2496,9 @@ fn write_cache_metadata(
                 &dest.join(binary),
                 executable_checksum,
             )
-            .map_err(anyhow::Error::msg)?
-            .with_home_data_dir(dest);
+            .map_err(anyhow::Error::msg)?;
+            #[cfg(target_os = "linux")]
+            let checked = checked.with_home_data_dir(dest);
             probe_arm64_model_engine(&checked)?;
         }
         local_model_engine_receipt::write(dest, version, platform, checksum, binary)?;
@@ -11892,6 +11893,7 @@ pub(crate) mod tests {
                 "release_path": if fault == "url-only" { None } else { Some("llama-fixture.tar.gz") },
                 "url":"http://127.0.0.1:1/refused-upstream",
                 "checksum":format!("sha256:{:x}", sha2::Sha256::digest(&bytes)),
+                "executable_checksum":format!("sha256:{:x}", sha2::Sha256::digest(&engine)),
                 "size":bytes.len(), "extract_path":"llama-fixture", "binary_path":"llama-server",
                 "install_path":relative
             }}
@@ -13849,6 +13851,10 @@ mod checked_bytes_swap_tests {
 
     #[test]
     fn swapped_program_refuses_before_spawn() {
+        crate::test_support::assert_prepared_spawn(
+            include_str!("setup.rs"),
+            "probe_arm64_model_engine",
+        );
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("program");
         let marker = temp.path().join("started");

@@ -2100,6 +2100,10 @@ mod checked_bytes_swap_tests {
 
     #[test]
     fn swapped_program_refuses_before_spawn() {
+        crate::test_support::assert_prepared_spawn(
+            include_str!("browser_config.rs"),
+            "generate_with_migration",
+        );
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("program");
         let marker = temp.path().join("started");

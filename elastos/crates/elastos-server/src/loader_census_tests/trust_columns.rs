@@ -833,7 +833,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["verify_at_", "spawn()"].concat(),
+            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -843,7 +843,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["verify_at_", "spawn()"].concat(),
+            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -893,7 +893,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["verify_at_", "spawn()"].concat(),
+            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -903,7 +903,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["verify_at_", "spawn()"].concat(),
+            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -943,7 +943,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["verify_at_", "spawn()"].concat(),
+            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -953,7 +953,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["verify_at_", "spawn()"].concat(),
+            evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1545,6 +1545,19 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             column.file,
             column.function
         );
+        if matches!(
+            column.function,
+            "spawn_browser_local_exit" | "probe_arm64_model_engine" | "generate_with_migration"
+        ) {
+            let expression = "prepared.configure_command(&mut command)";
+            assert!(
+                text.match_indices(expression)
+                    .any(|(at, _)| { source::enclosing_fn(&code, at) == column.function }),
+                "Linux descriptor setup missing in {}::{}",
+                column.file,
+                column.function
+            );
+        }
         if column.class == "os-tool" {
             assert!(
                 column.os_path.starts_with('/'),

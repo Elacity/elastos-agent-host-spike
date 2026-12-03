@@ -2116,6 +2116,13 @@ class UpstreamCapsuleAdmissionTest(unittest.TestCase):
         manifest = json.loads((root / "components.json").read_bytes())
         self.assertEqual(inputs.integrity.audit_provider_capsule_metadata(manifest, ["darwin-arm64"], selected_components={"kubo"}, source_root=self.root / "source"), [])
 
+    def test_upstream_missing_binary_path_is_refused(self):
+        root, recipe, receipt = self.upstream_fixture(executable=True)
+        recipe["binary_path"] = "missing"
+        archive = root / "artifacts" / receipt["release_path"]
+        with self.assertRaisesRegex(ValueError, "executable is missing"):
+            inputs.check_upstream_archive(archive, recipe, receipt, 'aarch64-darwin')
+
     def test_upstream_executable_digest_is_checked_against_archive_bytes(self):
         root, recipe, receipt = self.upstream_fixture(executable=True)
         entry = next(record for record in receipt['object_manifest']['files']

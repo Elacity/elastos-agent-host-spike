@@ -6,7 +6,7 @@ use std::fs;
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::process::Command;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
@@ -15471,6 +15471,10 @@ mod checked_bytes_swap_tests {
 
     #[test]
     fn swapped_program_refuses_before_spawn() {
+        crate::test_support::assert_prepared_spawn(
+            include_str!("server_infra.rs"),
+            "spawn_browser_local_exit",
+        );
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("program");
         let marker = temp.path().join("started");

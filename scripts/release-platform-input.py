@@ -500,6 +500,8 @@ def check_upstream_archive(path, recipe, receipt, platform):
                 records[short] = {"path": short, "sha256": value.hexdigest(), "size": member.size}
     if not metadata_names <= set(metadata) or not set(notices) <= set(records):
         raise ValueError("upstream capsule metadata, licence or notice is missing")
+    if "binary_path" in recipe and recipe["binary_path"] not in records:
+        raise ValueError("upstream capsule executable is missing")
     if "payload_members" in recipe and set(records) != (
             set(recipe["payload_members"]) | set(notices) | (metadata_names - {"_elastos_object.json"})):
         raise ValueError("Node runtime capsule differs from its selected executable and notices")
