@@ -130,7 +130,9 @@ pub fn verify_envelope(
             &digest,
             &ed25519_dalek::Signature::from_slice(&signature_bytes)?,
         )?;
-        if policy.required.is_empty()
+        // Both lists empty admits any supported algorithm. An optional list
+        // admits only the algorithms it names, even when required is empty.
+        if (policy.required.is_empty() && policy.optional.is_empty())
             || policy.required.contains(&"ed25519")
             || policy.optional.contains(&"ed25519")
         {
@@ -259,5 +261,34 @@ mod tests {
             })
             .collect();
         assert!(verify_envelope(&serde_json::to_vec(&five).unwrap(), DOMAIN, &POLICY).is_err());
+    }
+
+    #[test]
+    fn optional_clause_accepts_when_allowed_and_refuses_when_excluded_or_empty() {
+        let (bytes, _) = fixture();
+        let allowed = SignaturePolicy {
+            required: &[],
+            optional: &["ed25519"],
+        };
+        assert!(verify_envelope(&bytes, DOMAIN, &allowed).is_ok());
+        let excluded = SignaturePolicy {
+            required: &[],
+            optional: &["ml-dsa-65"],
+        };
+        assert!(verify_envelope(&bytes, DOMAIN, &excluded).is_err());
+        assert!(verify_envelope(
+            &bytes,
+            DOMAIN,
+            &SignaturePolicy {
+                required: &[],
+                optional: &["future"],
+            },
+        )
+        .is_err());
+        let empty = SignaturePolicy {
+            required: &["ml-dsa-65"],
+            optional: &[],
+        };
+        assert!(verify_envelope(&bytes, DOMAIN, &empty).is_err());
     }
 }
