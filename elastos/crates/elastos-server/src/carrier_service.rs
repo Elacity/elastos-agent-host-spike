@@ -41,6 +41,7 @@ impl CarrierServiceBridge {
         ProviderError::Provider(format!("carrier service executable refused: {error:#}"))
     }
 
+    #[cfg(unix)]
     fn new(
         binary_path: PathBuf,
         data_dir: PathBuf,
@@ -229,6 +230,7 @@ pub struct CarrierServiceProvider {
 }
 
 impl CarrierServiceProvider {
+    #[cfg(unix)]
     pub(crate) fn new(
         scheme: impl Into<String>,
         binary_path: PathBuf,
