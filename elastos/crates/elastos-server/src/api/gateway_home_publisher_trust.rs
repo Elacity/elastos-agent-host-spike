@@ -115,12 +115,14 @@ fn reply(result: anyhow::Result<serde_json::Value>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
-            if error
+            if error.is::<ConfigFailure>() {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
             {
                 StatusCode::CONFLICT
-            } else if error.is::<ConfigFailure>() || error.is::<std::io::Error>() {
+            } else if error.is::<std::io::Error>() {
                 StatusCode::INTERNAL_SERVER_ERROR
             } else {
                 StatusCode::FORBIDDEN
@@ -400,6 +402,17 @@ mod tests {
         assert_eq!(
             reply(Err(anyhow::anyhow!("owner refused"))).status(),
             StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn publisher_trust_config_failure_takes_precedence_over_lock_contention() {
+        let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            .context(ConfigFailure)
+            .context("config writer");
+        assert_eq!(
+            reply(Err(error)).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
         );
     }
 

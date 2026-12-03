@@ -574,8 +574,9 @@ fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
 }
 
 type ProviderLifecycle = (
-    tokio::sync::OwnedMutexGuard<Vec<ProviderHost>>,
+    // Tuple fields drop in order: release the file before waking a mutex waiter.
     Option<crate::host_lock::FileLock>,
+    tokio::sync::OwnedMutexGuard<Vec<ProviderHost>>,
 );
 pub(crate) async fn lock_lifecycle(data: &Path) -> anyhow::Result<ProviderLifecycle> {
     let hosts = lifecycle(data).lock_owned().await;
@@ -593,7 +594,7 @@ pub(crate) async fn lock_lifecycle(data: &Path) -> anyhow::Result<ProviderLifecy
     };
     #[cfg(not(unix))]
     let file = None;
-    Ok((hosts, file))
+    Ok((file, hosts))
 }
 
 async fn stop_hosts(hosts: &[ProviderHost], cids: &[String]) -> anyhow::Result<()> {
@@ -614,13 +615,14 @@ async fn stop_hosts(hosts: &[ProviderHost], cids: &[String]) -> anyhow::Result<(
 pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result<()> {
     let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
     let cid = parsed.to_string();
-    let (hosts, _file) = lock_lifecycle(data).await?;
+    let held = lock_lifecycle(data).await?;
+    let hosts = &held.1;
     with_store(data, false, |store| {
         let grant = store.grants.remove(&cid).is_some();
         let pending = store.pending.remove(&cid).is_some();
         Ok(((), grant || pending))
     })?;
-    stop_hosts(&hosts, std::slice::from_ref(&cid)).await?;
+    stop_hosts(hosts, std::slice::from_ref(&cid)).await?;
     remove_bundle_slot(data, &parsed)
 }
 
@@ -646,7 +648,8 @@ pub(crate) async fn revoke_publisher(
     did: &str,
     persist: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let (hosts, _file) = lock_lifecycle(data).await?;
+    let held = lock_lifecycle(data).await?;
+    let hosts = &held.1;
     let mut cids = with_store(data, false, |store| {
         let cids = store
             .grants
@@ -689,7 +692,7 @@ pub(crate) async fn revoke_publisher(
         }
     }
     let saved = persist();
-    let stopped = stop_hosts(&hosts, &cids).await;
+    let stopped = stop_hosts(hosts, &cids).await;
     let mut removed = Ok(());
     if stopped.is_ok() {
         for cid in &cids {
@@ -846,7 +849,8 @@ pub async fn start_approved_provider_bundle(
     use elastos_bundle_identity::{checked_bundle_within, LabCid};
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
-    let (mut hosts, _file) = lock_lifecycle(data_dir).await?;
+    let mut held = lock_lifecycle(data_dir).await?;
+    let hosts = &mut held.1;
     let config: elastos_runtime::bootstrap::ConfigFile =
         toml::Value::Table(crate::config_file::read(data_dir)?).try_into()?;
     runtime
@@ -1230,6 +1234,52 @@ mod lifecycle_tests {
         assert!(lock_lifecycle(dir.path()).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn lifecycle_releases_file_before_waking_mutex_waiter() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        struct ProbeWake {
+            path: std::path::PathBuf,
+            woke: AtomicBool,
+            file_was_free: AtomicBool,
+        }
+        impl Wake for ProbeWake {
+            fn wake(self: Arc<Self>) {
+                // Runs synchronously inside the mutex guard's drop, before the
+                // enclosing tuple can drop its next field. No scheduling race.
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.path)
+                    .unwrap();
+                self.file_was_free
+                    .store(file.try_lock().is_ok(), Ordering::SeqCst);
+                self.woke.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_lifecycle(dir.path()).await.unwrap();
+        let probe = Arc::new(ProbeWake {
+            path: dir.path().join(".provider-bundle.lock"),
+            woke: AtomicBool::new(false),
+            file_was_free: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut context = Context::from_waker(&waker);
+        let mut next = Box::pin(lock_lifecycle(dir.path()));
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        drop(held);
+        assert!(probe.woke.load(Ordering::SeqCst));
+        assert!(
+            probe.file_was_free.load(Ordering::SeqCst),
+            "mutex waiter woke while the lifecycle file was still locked"
+        );
+        assert!(next.await.is_ok());
+    }
+
     struct Probe;
     #[async_trait::async_trait]
     impl Provider for Probe {
@@ -1325,7 +1375,8 @@ mod stop_gate_tests {
         let before_creation = lifecycle(&spelling);
         let running: RunningBundleProviders = Arc::default();
         let registry = Arc::new(ProviderRegistry::new());
-        let (mut hosts, _file) = lock_lifecycle(&data).await.unwrap();
+        let mut held = lock_lifecycle(&data).await.unwrap();
+        let hosts = &mut held.1;
         hosts.push((Arc::downgrade(&running), Arc::downgrade(&registry)));
         assert!(Arc::ptr_eq(&before_creation, &lifecycle(&data)));
         assert!(Arc::ptr_eq(&before_creation, &lifecycle(&spelling)));
@@ -1335,9 +1386,9 @@ mod stop_gate_tests {
         )
         .await
         .is_err());
-        drop(hosts);
-        drop(_file);
-        let (hosts, _file) = lock_lifecycle(&spelling).await.unwrap();
+        drop(held);
+        let held = lock_lifecycle(&spelling).await.unwrap();
+        let hosts = &held.1;
         assert_eq!(hosts.len(), 1);
         assert!(Arc::ptr_eq(&hosts[0].0.upgrade().unwrap(), &running));
     }

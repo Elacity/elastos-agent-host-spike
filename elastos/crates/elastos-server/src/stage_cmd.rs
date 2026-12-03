@@ -323,6 +323,42 @@ mod tests {
             .await
             .is_err());
         assert!(!data.exists());
+
+        let stranger = key(7);
+        let signature = home.write("untrusted.sig.json", &signed(CID_A, &stranger));
+        let data = home.dir.path().join("untrusted-home");
+        let refusal = stage_bundle(&home.runtime, &data, &fixture("web-app"), &signature)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, BundleRefusal::SignatureNotAccepted);
+        assert!(
+            !data.exists(),
+            "signature refusal created a Home or lifecycle lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_provider_manifest_leaves_home_and_lifecycle_lock_uncreated() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("refused-provider");
+        copy_of(&fixture("provider"), &source);
+        // This legacy provider walks successfully, but its capabilities field
+        // is outside the bundle-admission manifest surface.
+        let cid = bundle_cid(&source).unwrap();
+        let signature = home.write("refused-provider.sig.json", &signed(&cid, &publisher));
+        let data = home.dir.path().join("refused-provider-home");
+        let refusal = stage_bundle(&home.runtime, &data, &source, &signature)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            BundleRefusal::ManifestFieldRefused("capabilities".into())
+        );
+        assert!(
+            !data.exists(),
+            "manifest refusal created a Home or lifecycle lock"
+        );
     }
 
     #[tokio::test]

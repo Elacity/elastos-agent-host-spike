@@ -6304,6 +6304,7 @@ int main(void) {
             .contains_key("trusted_publishers"));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_find_hosts_through_an_alternate_home_path() {
         for revoke in [false, true] {
@@ -6334,6 +6335,7 @@ int main(void) {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_remove_slots_after_hung_or_nonzero_shutdown() {
         for shutdown in ["hang", "nonzero"] {
@@ -6365,16 +6367,19 @@ int main(void) {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_withdraws_claim_deletes_grant_and_stops_process() {
         uninstall_case(false).await;
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_recovers_a_damaged_installed_manifest() {
         uninstall_case(true).await;
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn uninstall_case(damage: bool) {
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
@@ -6467,6 +6472,7 @@ int main(void) {
         refused(&home, &registry, &cid, "bundle_signature_not_accepted").await;
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn revocation_stops_every_matching_provider_and_preserves_another_publisher() {
         let (home, cid) = fixture(true).await;
