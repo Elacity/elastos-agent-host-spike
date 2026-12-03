@@ -3452,10 +3452,36 @@ impl crate::update::RestartOwner for RealRestartOwner {
                     (pid, process_start(pid).or(recorded.process_start))
                 });
             }
-            result
+            result.with_context(|| fixture_home_diagnostics(&self.controller))
         })
     }
 }
+
+// Capture before RestartOwner::stop removes the child and its exit status.
+// Controller sends both stderr and stdout to this private log.
+fn fixture_home_diagnostics(controller: &Controller) -> String {
+    let status = match &controller.child {
+        Some(child) => {
+            let exit = match child.observed_exit() {
+                Ok(Some(status)) => status.to_string(),
+                Ok(None) => "still running".into(),
+                Err(error) => format!("cannot observe exit: {error:#}"),
+            };
+            format!("pid={}, exit={exit}", child.pid())
+        }
+        None => "child was not spawned".into(),
+    };
+    let log = fs::read_to_string(controller.directory.join(RUNTIME_LOG))
+        .unwrap_or_else(|error| format!("cannot read fixture log: {error}"));
+    let lines: Vec<_> = log.lines().rev().take(30).collect();
+    let tail = lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+    format!(
+        "fixture Home generation={}: {status}\nlast stderr/stdout lines:\n{tail}",
+        controller.generation
+    )
+}
+
+const FIXTURE_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[tokio::test]
 async fn real_controller_loader_failure_restores_previous_home_once() {
@@ -3502,7 +3528,7 @@ impl ReadinessClock {
 
     pub(super) fn poll(&self, data: &Path, generation: &str, real_started: std::time::Instant) {
         assert!(
-            real_started.elapsed() < Duration::from_secs(30),
+            real_started.elapsed() < FIXTURE_READY_TIMEOUT,
             "fixture readiness made no progress within the real-time guard: {generation}"
         );
         let step = data.join(format!("readiness-step-{generation}"));
@@ -3534,10 +3560,16 @@ fn fixture_clock_advances_once_for_the_matching_generation() {
 
 /// Wait for an OS/file condition without making elapsed real time the assertion.
 async fn wait_for_fixture(description: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + FIXTURE_READY_TIMEOUT;
     while !ready() {
-        assert!(std::time::Instant::now() < deadline, "{description}");
-        tokio::task::yield_now().await;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{description} within {} seconds",
+            FIXTURE_READY_TIMEOUT.as_secs()
+        );
+        // These conditions are written by another OS process. Let that process
+        // and the controller run even when the suite saturates the machine.
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -3685,7 +3717,7 @@ async fn restart_scenario(
         .unwrap_or_else(|error| {
             panic!(
                 "initial fixture Home failed: {error:#}\n{}",
-                fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
+                fixture_home_diagnostics(&owner.controller)
             )
         });
     owner.controller.request = Some(request.clone());
@@ -3756,8 +3788,7 @@ async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
     let error = format!("{:#}", result.unwrap_err());
     assert!(
         error.contains("previous release restored and Home restarted; user data preserved"),
-        "{error}\nfixture Home log:\n{}",
-        fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
+        "{error}"
     );
     match failure {
         "loader" => {
@@ -4340,10 +4371,13 @@ async fn restart_home_fixture() {
         &if restarting { delay } else { 0 },
     )
     .unwrap();
+    let release = data.join(format!("readiness-release-{generation}"));
+    let description = format!(
+        "controller did not release fixture Home: {}",
+        release.display()
+    );
     tokio::select! {
-        _ = wait_for_fixture("controller did not release fixture Home", || {
-            data.join(format!("readiness-release-{generation}")).exists()
-        }) => {},
+        _ = wait_for_fixture(&description, || release.exists()) => {},
         _ = term.recv() => return,
     }
     // A private ephemeral port, away from the operator's Home, reported to the controller.
