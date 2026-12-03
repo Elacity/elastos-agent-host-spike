@@ -1246,6 +1246,17 @@ fn attach_home_terminal_shell(program: &FsPath, command: &mut Command) -> anyhow
 }
 
 #[cfg(unix)]
+fn shell_stat_matches(observed: &libc::stat, checked: &libc::stat) -> bool {
+    observed.st_dev == checked.st_dev
+        && observed.st_ino == checked.st_ino
+        && observed.st_size == checked.st_size
+        && observed.st_uid == checked.st_uid
+        && observed.st_mode == checked.st_mode
+        && observed.st_mtime == checked.st_mtime
+        && observed.st_ctime == checked.st_ctime
+}
+
+#[cfg(unix)]
 fn attach_home_terminal_shell_identity(
     real: &FsPath,
     file: File,
@@ -1290,20 +1301,14 @@ fn attach_home_terminal_shell_identity(
         command.pre_exec(move || {
             let fd = file.as_raw_fd();
             let mut held: libc::stat = std::mem::zeroed();
-            if libc::fstat(fd, &mut held) != 0
-                || held.st_dev != checked.st_dev
-                || held.st_ino != checked.st_ino
-                || held.st_size != checked.st_size
-            {
+            if libc::fstat(fd, &mut held) != 0 || !shell_stat_matches(&held, &checked) {
                 return Err(io::Error::from_raw_os_error(libc::ESTALE));
             }
             #[cfg(not(target_os = "linux"))]
             {
                 let mut named: libc::stat = std::mem::zeroed();
                 if libc::lstat(real.as_ptr(), &mut named) != 0
-                    || named.st_dev != held.st_dev
-                    || named.st_ino != held.st_ino
-                    || named.st_size != held.st_size
+                    || !shell_stat_matches(&named, &checked)
                 {
                     return Err(io::Error::from_raw_os_error(libc::ESTALE));
                 }
@@ -3241,29 +3246,54 @@ mod tests {
     #[tokio::test]
     async fn terminal_os_shell_changed_held_size_refuses_before_marker() {
         use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
         let fixture = tempfile::tempdir().unwrap();
         let selected = fixture.path().join("shell");
         let marker = fixture.path().join("executed");
-        std::fs::copy("/bin/sh", &selected).unwrap();
-        let mut command = Command::new(&selected);
-        command.args(["-c", &format!("touch '{}'", marker.display())]);
-        attach_home_terminal_shell_identity(
-            &selected,
-            File::open(&selected).unwrap(),
-            &mut command,
-        )
-        .unwrap();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&selected)
-            .unwrap()
-            .write_all(b"changed")
-            .unwrap();
+        let mut prepared = None;
+        for _ in 0..5 {
+            std::fs::copy("/bin/sh", &selected).unwrap();
+            std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let held = File::open(&selected).unwrap();
+            let before = held.metadata().unwrap();
+            let mut command = Command::new(&selected);
+            command.args(["-c", &format!("touch '{}'", marker.display())]);
+            attach_home_terminal_shell_identity(&selected, held, &mut command).unwrap();
+            let mut appended = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&selected)
+                .unwrap();
+            appended.write_all(b"changed").unwrap();
+            appended
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_accessed(before.accessed().unwrap())
+                        .set_modified(before.modified().unwrap()),
+                )
+                .unwrap();
+            let after = appended.metadata().unwrap();
+            let size_changed_only = after.len() > before.len()
+                && after.mtime() == before.mtime()
+                && after.ctime() == before.ctime()
+                && after.uid() == before.uid()
+                && after.mode() == before.mode();
+            if size_changed_only {
+                prepared = Some((command, before.len(), after.len()));
+                break;
+            }
+            drop(command);
+            drop(appended);
+            std::fs::remove_file(&selected).unwrap();
+        }
+        let (mut command, before_len, after_len) =
+            prepared.expect("held size changed inside the checked timestamp second");
+        assert!(after_len > before_len, "held shell size changed");
         assert_eq!(
             command.status().await.unwrap_err().raw_os_error(),
             Some(libc::ESTALE)
         );
-        assert!(!marker.exists());
+        assert!(!marker.exists(), "changed shell never runs");
     }
 
     #[tokio::test]
@@ -3292,7 +3322,12 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(result.unwrap().success(), "held original shell runs");
         #[cfg(not(target_os = "linux"))]
-        assert!(result.is_err(), "identity swap refused at exec");
+        assert_eq!(
+            result
+                .expect_err("identity swap refused at exec")
+                .raw_os_error(),
+            Some(libc::ESTALE)
+        );
         assert!(!marker.exists(), "replacement shell never ran");
     }
 
