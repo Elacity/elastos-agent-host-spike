@@ -2,17 +2,17 @@ use super::*;
 use elastos_runtime::signature::{generate_keypair, SigningKey};
 
 const HOME_CLI_CAPSULE_ID_FOR_TEST: &str = "home-cli";
-pub(super) static HOME_GATEWAY_TEST_ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
+pub(in crate::api) static HOME_GATEWAY_TEST_ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 /// Frame shells are one process slot. These tests take it for the whole test.
 pub(super) static FRAME_SHELL_TEST_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 
-struct EnvRestore {
+pub(in crate::api) struct EnvRestore {
     key: &'static str,
     previous: Option<String>,
 }
 
 impl EnvRestore {
-    fn set(key: &'static str, value: String) -> Self {
+    pub(in crate::api) fn set(key: &'static str, value: String) -> Self {
         let previous = std::env::var(key).ok();
         std::env::set_var(key, value);
         Self { key, previous }

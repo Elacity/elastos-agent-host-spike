@@ -101,6 +101,24 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::fexecve",
+            "host process",
+            "protected resolved path+held descriptor",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::execve",
+            "host process",
+            "protected resolved path+held descriptor",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/setup/verified_executable.rs",
             "attach_std",
             "libc::fexecve",
@@ -196,7 +214,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "command",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -205,7 +223,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "spawn()",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -1116,6 +1134,8 @@ fn every_executable_loader_has_an_authority_row() {
                 | "admitted binary+OS gate+confined storage"
                 | "checked storage+Seatbelt profile"
                 | "none"
+                | "admitted Runtime or OS-owned shell"
+                | "protected resolved path+held descriptor"
                 | "admitted rights+checked directory+bound executable"
                 | "signed bundle+exact signed install grant+bound executable"
         ));

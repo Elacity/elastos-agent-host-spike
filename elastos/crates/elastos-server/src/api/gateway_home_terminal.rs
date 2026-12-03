@@ -239,9 +239,12 @@ struct HomeTerminalCommand {
     program: String,
     args: Vec<String>,
     label: String,
+    os_shell: bool,
 }
 
 struct HomeTerminalSession {
+    #[cfg(unix)]
+    _runtime_executable: Option<crate::setup::verified_executable::VerifiedExecutable>,
     session_id: String,
     stream_ticket: String,
     input_ticket: String,
@@ -310,6 +313,8 @@ enum HomeTerminalStartError {
     PolicyRefused,
     GuestRefused,
     Capacity(HomeTerminalCapacityError),
+    #[cfg(unix)]
+    ExecutableRefused(anyhow::Error),
     Runtime(anyhow::Error),
 }
 
@@ -538,6 +543,15 @@ pub(super) async fn home_cli_terminal_start(
         Err(HomeTerminalStartError::PolicyRefused) => home_terminal_policy_refusal(),
         Err(HomeTerminalStartError::GuestRefused) => home_terminal_guest_refusal(),
         Err(HomeTerminalStartError::Capacity(err)) => home_terminal_capacity_response(err),
+        #[cfg(unix)]
+        Err(HomeTerminalStartError::ExecutableRefused(error)) => {
+            tracing::warn!(%error, "Home terminal executable refused");
+            (
+                StatusCode::FORBIDDEN,
+                format!("Terminal start refused: {error}"),
+            )
+                .into_response()
+        }
         Err(HomeTerminalStartError::Runtime(err)) => home_error_response(err),
     }
 }
@@ -814,7 +828,20 @@ async fn start_home_terminal_session(
 
     let command_spec = home_terminal_command()?;
     let pty = open_home_terminal_pty(size)?;
-    let mut command = Command::new(&command_spec.program);
+    let runtime = if command_spec.os_shell {
+        None
+    } else {
+        Some(
+            crate::binaries::checked_running_runtime(data_dir, FsPath::new(&command_spec.program))
+                .and_then(|runtime| runtime.prepare())
+                .map_err(HomeTerminalStartError::ExecutableRefused)?,
+        )
+    };
+    let program = runtime
+        .as_ref()
+        .map(|runtime| runtime.exec_path())
+        .unwrap_or_else(|| FsPath::new(&command_spec.program));
+    let mut command = Command::new(program);
     command
         .args(&command_spec.args)
         .stdin(Stdio::from(pty.slave_stdin))
@@ -847,6 +874,13 @@ async fn start_home_terminal_session(
         });
     }
 
+    if let Some(runtime) = &runtime {
+        runtime.attach_tokio(&mut command, false)?;
+    } else {
+        attach_home_terminal_shell(program, &mut command)
+            .map_err(HomeTerminalStartError::ExecutableRefused)?;
+    }
+
     // Session planning and cleanup can yield. Check again at the process gate,
     // with no asynchronous operation between this check and spawn.
     if !home_terminal_policy_allows(data_dir) {
@@ -855,12 +889,22 @@ async fn start_home_terminal_session(
     if !acts_for_host(data_dir, context.proof_binding_id()) {
         return Err(HomeTerminalStartError::GuestRefused);
     }
-    let child = command
-        .spawn()
-        .with_context(|| format!("failed to start terminal process {}", command_spec.label))?;
+    let child = command.spawn().map_err(|error| {
+        if command_spec.os_shell && error.raw_os_error() == Some(libc::ESTALE) {
+            HomeTerminalStartError::ExecutableRefused(anyhow::anyhow!(
+                "checked terminal shell changed before execution"
+            ))
+        } else {
+            HomeTerminalStartError::Runtime(anyhow::Error::new(error).context(format!(
+                "failed to start terminal process {}",
+                command_spec.label
+            )))
+        }
+    })?;
     let child_pid = child.id();
     let (events, _receiver) = broadcast::channel(256);
     let session = Arc::new(HomeTerminalSession {
+        _runtime_executable: runtime,
         session_id: format!("term-{}", random_hex_token()),
         stream_ticket: format!("ticket-{}", random_hex_token()),
         input_ticket: format!("input-{}", random_hex_token()),
@@ -1075,7 +1119,8 @@ fn home_terminal_command() -> anyhow::Result<HomeTerminalCommand> {
             _ => Vec::new(),
         };
         return Ok(HomeTerminalCommand {
-            label: "configured terminal command".to_string(),
+            os_shell: true,
+            label: "OS-owned terminal shell".to_string(),
             program,
             args,
         });
@@ -1088,7 +1133,254 @@ fn home_terminal_command() -> anyhow::Result<HomeTerminalCommand> {
         program,
         args: vec!["home".to_string()],
         label: "elastos home".to_string(),
+        os_shell: false,
     })
+}
+
+// The CTO admits OS-owned shells independently of packaged release signatures.
+#[cfg(unix)]
+fn checked_home_terminal_shell(program: &FsPath) -> anyhow::Result<(PathBuf, File, libc::stat)> {
+    let shells = std::fs::read_to_string("/etc/shells")?;
+    checked_home_terminal_shell_from_list(program, &shells)
+}
+
+#[cfg(unix)]
+fn shell_owner_protected(uid: u32, mode: u32, symlink: bool) -> bool {
+    uid == 0 && (symlink || mode & 0o022 == 0)
+}
+
+#[cfg(unix)]
+fn shell_metadata_allowed(
+    uid: u32,
+    mode: u32,
+    is_file: bool,
+    is_dir: bool,
+    directory: bool,
+) -> bool {
+    shell_owner_protected(uid, mode, false) && if directory { is_dir } else { is_file }
+}
+
+#[cfg(target_os = "linux")]
+fn shell_mode_u32(mode: libc::mode_t) -> u32 {
+    mode
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn shell_mode_u32(mode: libc::mode_t) -> u32 {
+    u32::from(mode)
+}
+
+#[cfg(unix)]
+fn opened_shell_stat_allowed(stat: &libc::stat) -> bool {
+    let file_type = stat.st_mode & libc::S_IFMT;
+    shell_metadata_allowed(
+        stat.st_uid,
+        shell_mode_u32(stat.st_mode),
+        file_type == libc::S_IFREG,
+        file_type == libc::S_IFDIR,
+        false,
+    )
+}
+
+#[cfg(unix)]
+fn home_terminal_shell_stat(file: &File) -> io::Result<libc::stat> {
+    let mut checked: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut checked) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(checked)
+}
+
+// A symlink target is joined to the link's parent. `..` and `.` in that path are
+// removed before the walk, and every component that remains is checked below.
+// A root-owned alias cannot grant trust to a path through /tmp.
+#[cfg(unix)]
+fn normalized_shell_path(path: &FsPath) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                anyhow::ensure!(
+                    normalized.pop(),
+                    "terminal shell path must use normal components"
+                );
+            }
+            Component::Normal(name) => normalized.push(name),
+            Component::Prefix(_) => {
+                anyhow::bail!("terminal shell path must use normal components");
+            }
+        }
+    }
+    anyhow::ensure!(
+        normalized.is_absolute(),
+        "terminal shell path must use normal components"
+    );
+    Ok(normalized)
+}
+
+#[cfg(unix)]
+fn resolve_home_terminal_shell(
+    path: &FsPath,
+    directory: bool,
+    depth: usize,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        depth < 64,
+        "terminal shell symlink resolution limit exceeded"
+    );
+    let path = normalized_shell_path(path)?;
+    let resolved = match path.parent() {
+        Some(parent) => resolve_home_terminal_shell(parent, true, depth + 1)?.join(
+            path.file_name()
+                .context("terminal shell path must use normal components")?,
+        ),
+        None => path.to_path_buf(),
+    };
+    let metadata = std::fs::symlink_metadata(&resolved)?;
+    if metadata.file_type().is_symlink() {
+        anyhow::ensure!(
+            shell_owner_protected(metadata.uid(), metadata.mode(), true),
+            "terminal shell link must be root-owned"
+        );
+        let target = std::fs::read_link(&resolved)?;
+        return resolve_home_terminal_shell(
+            &resolved.parent().context("shell link parent")?.join(target),
+            directory,
+            depth + 1,
+        );
+    }
+    anyhow::ensure!(shell_metadata_allowed(metadata.uid(), metadata.mode(), metadata.is_file(),
+        metadata.is_dir(), directory), "terminal shell and parents must be root-owned and protected with regular file and directory types");
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn checked_home_terminal_shell_from_list(
+    program: &FsPath,
+    shells: &str,
+) -> anyhow::Result<(PathBuf, File, libc::stat)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    anyhow::ensure!(
+        program.is_absolute(),
+        "terminal shell path must be absolute"
+    );
+    let real = resolve_home_terminal_shell(program, false, 0)?;
+    anyhow::ensure!(
+        shells.lines().any(|line| {
+            let entry = line.trim();
+            entry == program.as_os_str() || entry == real.as_os_str()
+        }),
+        "selected or resolved terminal shell must be listed in /etc/shells"
+    );
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&real)?;
+    let checked = home_terminal_shell_stat(&file)?;
+    anyhow::ensure!(
+        opened_shell_stat_allowed(&checked),
+        "opened terminal shell must be root-owned and protected regular file"
+    );
+    Ok((real, file, checked))
+}
+
+#[cfg(unix)]
+fn attach_home_terminal_shell(program: &FsPath, command: &mut Command) -> anyhow::Result<()> {
+    let (real, file, checked) = checked_home_terminal_shell(program)?;
+    attach_home_terminal_shell_identity(&real, file, checked, command)
+}
+
+#[cfg(unix)]
+fn shell_stat_matches(observed: &libc::stat, checked: &libc::stat) -> bool {
+    observed.st_dev == checked.st_dev
+        && observed.st_ino == checked.st_ino
+        && observed.st_size == checked.st_size
+        && observed.st_uid == checked.st_uid
+        && observed.st_mode == checked.st_mode
+        && observed.st_mtime == checked.st_mtime
+        && observed.st_mtime_nsec == checked.st_mtime_nsec
+        && observed.st_ctime == checked.st_ctime
+        && observed.st_ctime_nsec == checked.st_ctime_nsec
+}
+
+#[cfg(unix)]
+fn attach_home_terminal_shell_identity(
+    real: &FsPath,
+    file: File,
+    checked: libc::stat,
+    command: &mut Command,
+) -> anyhow::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    // `checked` is the admission fstat. pre_exec compares the held descriptor
+    // with it and does not take a second sample in this process.
+    let real = CString::new(real.as_os_str().as_bytes())?;
+    let cmd = command.as_std();
+    let argv: Vec<CString> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|arg| CString::new(arg.as_bytes()))
+        .collect::<Result<_, _>>()?;
+    let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            env.insert(key.to_os_string(), value.to_os_string());
+        } else {
+            env.remove(key);
+        }
+    }
+    let env: Vec<CString> = env
+        .into_iter()
+        .map(|(key, value)| {
+            let mut bytes = key.as_bytes().to_vec();
+            bytes.push(b'=');
+            bytes.extend_from_slice(value.as_bytes());
+            CString::new(bytes)
+        })
+        .collect::<Result<_, _>>()?;
+    let argv_ptrs: Vec<usize> = argv
+        .iter()
+        .map(|s| s.as_ptr() as usize)
+        .chain([0])
+        .collect();
+    let env_ptrs: Vec<usize> = env.iter().map(|s| s.as_ptr() as usize).chain([0]).collect();
+    unsafe {
+        command.pre_exec(move || {
+            let fd = file.as_raw_fd();
+            let mut held: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut held) != 0 || !shell_stat_matches(&held, &checked) {
+                return Err(io::Error::from_raw_os_error(libc::ESTALE));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut named: libc::stat = std::mem::zeroed();
+                if libc::lstat(real.as_ptr(), &mut named) != 0
+                    || !shell_stat_matches(&named, &checked)
+                {
+                    return Err(io::Error::from_raw_os_error(libc::ESTALE));
+                }
+                libc::execve(
+                    real.as_ptr(),
+                    argv_ptrs.as_ptr().cast(),
+                    env_ptrs.as_ptr().cast(),
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // A script interpreter reopens this held descriptor after exec.
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::fexecve(fd, argv_ptrs.as_ptr().cast(), env_ptrs.as_ptr().cast());
+            }
+            let _keep_alive = (&file, &argv, &env, &real);
+            Err(io::Error::last_os_error())
+        });
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2883,6 +3175,673 @@ mod tests {
         test_cleanup_terminal_artifacts(&session_id).await;
     }
 
+    #[test]
+    fn terminal_os_shell_predicates_are_independent() {
+        assert!(shell_owner_protected(0, 0o777, true));
+        assert!(!shell_owner_protected(1000, 0o777, true));
+        assert!(shell_metadata_allowed(0, 0o755, true, false, false));
+        assert!(shell_metadata_allowed(0, 0o755, false, true, true));
+        for mode in [0o775, 0o757] {
+            assert!(!shell_metadata_allowed(0, mode, true, false, false));
+            assert!(!shell_metadata_allowed(0, mode, false, true, true));
+        }
+        assert!(!shell_metadata_allowed(1000, 0o755, true, false, false));
+        assert!(!shell_metadata_allowed(0, 0o755, false, true, false));
+        assert!(!shell_metadata_allowed(0, 0o755, true, false, true));
+        assert!(resolve_home_terminal_shell(FsPath::new("/bin/sh"), false, 64).is_err());
+        // /tmp is root-owned: this refusal isolates parent write permissions
+        // from the fixture user's ownership on both macOS and Linux.
+        assert!(resolve_home_terminal_shell(FsPath::new("/tmp"), true, 0).is_err());
+        let real = std::fs::canonicalize("/bin/sh").unwrap();
+        for listed in ["/bin/sh".to_string(), real.display().to_string()] {
+            checked_home_terminal_shell_from_list(FsPath::new("/bin/sh"), &listed).unwrap();
+        }
+        assert!(checked_home_terminal_shell_from_list(FsPath::new("/bin/sh"), "").is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_product_start_refuses_substituted_runtime_and_shell() {
+        use super::super::gateway_tests::home_system::{EnvRestore, HOME_GATEWAY_TEST_ENV_LOCK};
+        let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+        let fixture = tempfile::tempdir().unwrap();
+        let marker = fixture.path().join("executed");
+        let substitute = fixture.path().join("shell");
+        std::fs::write(
+            &substitute,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&substitute, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            fixture.path().join("config.toml"),
+            "developer_mode = true\n",
+        )
+        .unwrap();
+        let _args = EnvRestore::set(HOME_TERMINAL_ARGS_ENV, "[]".to_string());
+        for shell in [false, true] {
+            let _program =
+                EnvRestore::set(HOME_TERMINAL_PROGRAM_ENV, substitute.display().to_string());
+            if !shell {
+                std::env::remove_var(HOME_TERMINAL_PROGRAM_ENV);
+            }
+            let spec = home_terminal_command().unwrap();
+            assert_eq!(spec.os_shell, shell);
+            let result = start_home_terminal_session(
+                test_home_terminal_context("terminal-substitute", "substitute-session", "grant"),
+                HomeTerminalSize {
+                    cols: 100,
+                    rows: 32,
+                },
+                None,
+                fixture.path(),
+            )
+            .await;
+            if let Ok(session) = &result {
+                close_home_terminal_session(&session.session_id, "test cleanup").await;
+            }
+            assert!(matches!(
+                result,
+                Err(HomeTerminalStartError::ExecutableRefused(_))
+            ));
+            assert!(!marker.exists(), "substitute shell never runs");
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_admits_system_sh() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        attach_home_terminal_shell(FsPath::new("/bin/sh"), &mut command)
+            .expect("OS-owned system shell admitted");
+        assert!(command.status().await.expect("system shell runs").success());
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_refuses_substitutes_before_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let marker = fixture.path().join("executed");
+        let substitute = fixture.path().join("shell");
+        std::fs::write(
+            &substitute,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        for mode in [0o700, 0o777] {
+            std::fs::set_permissions(&substitute, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut command = Command::new(&substitute);
+            let admitted = attach_home_terminal_shell(&substitute, &mut command);
+            if admitted.is_ok() {
+                command.status().await.expect("substitute would run");
+            }
+            assert!(
+                admitted.is_err(),
+                "user-owned or writable substitute refused"
+            );
+            let listed = format!(
+                "{}\n{}",
+                substitute.display(),
+                std::fs::canonicalize(&substitute).unwrap().display()
+            );
+            let refusal = checked_home_terminal_shell_from_list(&substitute, &listed)
+                .expect_err("listing alone cannot admit a user-owned or writable shell");
+            assert!(refusal.to_string().contains("root-owned and protected"));
+            assert!(!marker.exists(), "refusal precedes shell effect");
+        }
+        assert!(checked_home_terminal_shell(FsPath::new("sh")).is_err());
+        assert!(checked_home_terminal_shell(FsPath::new("/usr/bin/true")).is_err());
+    }
+
+    #[test]
+    fn terminal_shell_relative_dotdot_symlink_resolves_against_its_parent() {
+        use std::path::Component;
+        let direct = resolve_home_terminal_shell(FsPath::new("/bin/sh"), false, 0).unwrap();
+        let through_parent =
+            resolve_home_terminal_shell(FsPath::new("/bin/../bin/sh"), false, 0).unwrap();
+        assert_eq!(through_parent, direct);
+        let writable_parent = resolve_home_terminal_shell(FsPath::new("/bin/../tmp"), true, 0)
+            .expect_err("every component that remains is ownership-checked");
+        let message = writable_parent.to_string();
+        assert!(message.contains("root-owned and protected"), "{message}");
+        assert!(!message.contains("normal components"), "{message}");
+        assert!(resolve_home_terminal_shell(FsPath::new("/../bin/sh"), false, 0).is_err());
+        assert!(resolve_home_terminal_shell(FsPath::new("/bin/.."), false, 0).is_err());
+        let link = FsPath::new("/usr/bin/newaliases");
+        if std::fs::read_link(link).ok().as_deref() == Some(FsPath::new("../sbin/sendmail")) {
+            let resolved = resolve_home_terminal_shell(link, false, 0).unwrap();
+            let expected =
+                resolve_home_terminal_shell(FsPath::new("/usr/sbin/sendmail"), false, 0).unwrap();
+            assert_eq!(resolved, expected);
+            assert!(resolved
+                .components()
+                .all(|component| !matches!(component, Component::ParentDir)));
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_held_size_refuses_before_marker() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("shell");
+        let marker = fixture.path().join("executed");
+        let mut prepared = None;
+        for _ in 0..5 {
+            std::fs::copy("/bin/sh", &selected).unwrap();
+            std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let held = File::open(&selected).unwrap();
+            let before = held.metadata().unwrap();
+            let checked = home_terminal_shell_stat(&held).unwrap();
+            let mut command = Command::new(&selected);
+            command.args(["-c", &format!("touch '{}'", marker.display())]);
+            attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
+            let mut appended = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&selected)
+                .unwrap();
+            appended.write_all(b"changed").unwrap();
+            appended
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_accessed(before.accessed().unwrap())
+                        .set_modified(before.modified().unwrap()),
+                )
+                .unwrap();
+            let after = appended.metadata().unwrap();
+            let size_changed_only = after.len() > before.len()
+                && after.mtime() == before.mtime()
+                && after.ctime() == before.ctime()
+                && after.uid() == before.uid()
+                && after.mode() == before.mode();
+            if size_changed_only {
+                prepared = Some((command, before.len(), after.len()));
+                break;
+            }
+            drop(command);
+            drop(appended);
+            std::fs::remove_file(&selected).unwrap();
+        }
+        let (mut command, before_len, after_len) =
+            prepared.expect("held size changed inside the checked timestamp second");
+        assert!(after_len > before_len, "held shell size changed");
+        assert_eq!(
+            command.status().await.unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(!marker.exists(), "changed shell never runs");
+    }
+
+    async fn wait_for_ctime_tick(dir: &FsPath, baseline: &libc::stat) {
+        let scratch = dir.join("ctime-tick");
+        let baseline_ctime = (baseline.st_ctime, baseline.st_ctime_nsec);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            std::fs::write(&scratch, b"tick").unwrap();
+            let observed = home_terminal_shell_stat(&File::open(&scratch).unwrap()).unwrap();
+            std::fs::remove_file(&scratch).unwrap();
+            if (observed.st_ctime, observed.st_ctime_nsec) > baseline_ctime {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "filesystem ctime clock did not advance within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_identity_swap_refuses_before_marker() {
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("shell");
+        let marker = fixture.path().join("executed");
+        std::fs::copy("/bin/sh", &selected).unwrap();
+        let held = File::open(&selected).unwrap();
+        let checked = home_terminal_shell_stat(&held).unwrap();
+        let mut command = Command::new(&selected);
+        command.args(["-c", "exit 0"]);
+        attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
+        let replacement = fixture.path().join("replacement");
+        std::fs::write(
+            &replacement,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &replacement,
+            std::fs::metadata(&selected).unwrap().permissions(),
+        )
+        .unwrap();
+        wait_for_ctime_tick(fixture.path(), &checked).await;
+        std::fs::rename(replacement, &selected).unwrap();
+        let result = command.status().await;
+        assert_eq!(
+            result
+                .expect_err("identity swap refused at exec")
+                .raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(!marker.exists(), "replacement shell never ran");
+    }
+
+    async fn assert_changed_checked_shell_stat_refuses_start(mutate: impl FnOnce(&mut libc::stat)) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("shell");
+        let marker = fixture.path().join("executed");
+        std::fs::copy("/bin/sh", &selected).unwrap();
+        std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = File::open(&selected).unwrap();
+        let mut checked = home_terminal_shell_stat(&held).unwrap();
+        mutate(&mut checked);
+        let mut command = Command::new(&selected);
+        command.args(["-c", &format!("touch '{}'", marker.display())]);
+        attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
+        assert_eq!(
+            command.status().await.unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(!marker.exists(), "changed shell identity never runs");
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_uid_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_uid = stat.st_uid.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_mode_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_mode ^= libc::S_IXUSR;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_mtime_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_mtime = stat.st_mtime.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_ctime_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_ctime = stat.st_ctime.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_mtime_nsec_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_mtime_nsec = stat.st_mtime_nsec.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_ctime_nsec_refuses_before_marker() {
+        assert_changed_checked_shell_stat_refuses_start(|stat| {
+            stat.st_ctime_nsec = stat.st_ctime_nsec.wrapping_add(1);
+        })
+        .await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum IsolatedShellStat {
+        Size,
+        Dev,
+        Ino,
+    }
+
+    fn shell_stat_same_owner_mode_and_times(left: &libc::stat, right: &libc::stat) -> bool {
+        left.st_uid == right.st_uid
+            && left.st_mode == right.st_mode
+            && left.st_mtime == right.st_mtime
+            && left.st_mtime_nsec == right.st_mtime_nsec
+            && left.st_ctime == right.st_ctime
+            && left.st_ctime_nsec == right.st_ctime_nsec
+    }
+
+    fn assert_observed_shell_stat_unchanged(before: &libc::stat, observed: &libc::stat) {
+        assert_eq!(observed.st_dev, before.st_dev);
+        assert_eq!(observed.st_ino, before.st_ino);
+        assert_eq!(observed.st_size, before.st_size);
+        assert!(shell_stat_same_owner_mode_and_times(observed, before));
+    }
+
+    fn assert_only_checked_shell_stat_field_differs(
+        observed: &libc::stat,
+        checked: &libc::stat,
+        change: IsolatedShellStat,
+    ) {
+        assert!(shell_stat_same_owner_mode_and_times(observed, checked));
+        match change {
+            IsolatedShellStat::Size => {
+                assert_ne!(observed.st_size, checked.st_size);
+                assert_eq!(observed.st_dev, checked.st_dev);
+                assert_eq!(observed.st_ino, checked.st_ino);
+            }
+            IsolatedShellStat::Dev => {
+                assert_eq!(observed.st_size, checked.st_size);
+                assert_ne!(observed.st_dev, checked.st_dev);
+                assert_eq!(observed.st_ino, checked.st_ino);
+            }
+            IsolatedShellStat::Ino => {
+                assert_eq!(observed.st_size, checked.st_size);
+                assert_eq!(observed.st_dev, checked.st_dev);
+                assert_ne!(observed.st_ino, checked.st_ino);
+            }
+        }
+    }
+
+    fn isolate_checked_shell_stat(stat: &mut libc::stat, change: IsolatedShellStat) {
+        match change {
+            IsolatedShellStat::Size => {
+                stat.st_size = stat.st_size.wrapping_add(1);
+            }
+            IsolatedShellStat::Dev => {
+                stat.st_dev = stat.st_dev.wrapping_add(1);
+            }
+            IsolatedShellStat::Ino => {
+                stat.st_ino = stat.st_ino.wrapping_add(1);
+            }
+        }
+    }
+
+    async fn assert_isolated_shell_stat_refuses_start(change: IsolatedShellStat) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("shell");
+        let marker = fixture.path().join("executed");
+        std::fs::copy("/bin/sh", &selected).unwrap();
+        std::fs::set_permissions(&selected, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = File::open(&selected).unwrap();
+        let live = home_terminal_shell_stat(&held).unwrap();
+        let mut checked = live;
+        isolate_checked_shell_stat(&mut checked, change);
+        let observed = home_terminal_shell_stat(&held).unwrap();
+        assert_observed_shell_stat_unchanged(&live, &observed);
+        assert_only_checked_shell_stat_field_differs(&observed, &checked, change);
+        let mut command = Command::new(&selected);
+        command.args(["-c", &format!("touch '{}'", marker.display())]);
+        attach_home_terminal_shell_identity(&selected, held, checked, &mut command).unwrap();
+        assert_eq!(
+            command.status().await.unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(!marker.exists(), "changed shell identity never runs");
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_size_refuses_before_marker() {
+        assert_isolated_shell_stat_refuses_start(IsolatedShellStat::Size).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_dev_refuses_before_marker() {
+        assert_isolated_shell_stat_refuses_start(IsolatedShellStat::Dev).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_changed_ino_refuses_before_marker() {
+        assert_isolated_shell_stat_refuses_start(IsolatedShellStat::Ino).await;
+    }
+
+    const ESTALE_ROUTE_TEST: &str = concat!(
+        "api::gateway::gateway_home_terminal::tests::",
+        "terminal_os_shell_estale_is_forbidden_through_the_route"
+    );
+
+    const SHELL_STAT_INTERPOSER_C: &str = r#"
+#if !defined(__APPLE__)
+#define _GNU_SOURCE
+#endif
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if !defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
+static pid_t p28_loaded_pid;
+
+static int p28_selected(unsigned long long dev, unsigned long long ino) {
+    const char *dev_text;
+    const char *ino_text;
+    const char *field;
+    char *end;
+    if (getpid() == p28_loaded_pid) {
+        return 0;
+    }
+    dev_text = getenv("P28_R5_STAT_DEV");
+    ino_text = getenv("P28_R5_STAT_INO");
+    field = getenv("P28_R5_STAT_FIELD");
+    if (dev_text == NULL || ino_text == NULL || field == NULL) {
+        return 0;
+    }
+    if (strcmp(field, "size") != 0) {
+        return 0;
+    }
+    end = NULL;
+    if (strtoull(dev_text, &end, 10) != dev || end == dev_text || *end != '\0') {
+        return 0;
+    }
+    end = NULL;
+    if (strtoull(ino_text, &end, 10) != ino || end == ino_text || *end != '\0') {
+        return 0;
+    }
+    return 1;
+}
+
+static void p28_apply(struct stat *st) {
+    unsigned long long dev;
+    unsigned long long ino;
+    if (st == NULL) {
+        return;
+    }
+    dev = (unsigned long long)st->st_dev;
+    ino = (unsigned long long)st->st_ino;
+    if (p28_selected(dev, ino)) {
+        st->st_size += 1;
+    }
+}
+
+#if defined(__APPLE__)
+__attribute__((constructor)) static void p28_init(void) {
+    p28_loaded_pid = getpid();
+    setenv("P28_R5_INTERPOSE_LOADED", "1", 1);
+}
+
+static int p28_fstat(int fd, struct stat *st) {
+    int rc = fstat(fd, st);
+    if (rc == 0) {
+        p28_apply(st);
+    }
+    return rc;
+}
+
+__attribute__((used)) static struct {
+    const void *replacement;
+    const void *replacee;
+} p28_interpose_fstat __attribute__((section("__DATA,__interpose"))) = {
+    (const void *)(unsigned long)&p28_fstat,
+    (const void *)(unsigned long)&fstat,
+};
+#else
+static int (*p28_real_fstat)(int, struct stat *);
+
+__attribute__((constructor)) static void p28_init(void) {
+    p28_loaded_pid = getpid();
+    setenv("P28_R5_INTERPOSE_LOADED", "1", 1);
+    p28_real_fstat = (int (*)(int, struct stat *))dlsym(RTLD_NEXT, "fstat");
+}
+
+int fstat(int fd, struct stat *st) {
+    int rc = p28_real_fstat(fd, st);
+    if (rc == 0) {
+        p28_apply(st);
+    }
+    return rc;
+}
+
+#if defined(__GLIBC__)
+static int (*p28_real_fstat64)(int, struct stat64 *);
+
+__attribute__((constructor)) static void p28_init64(void) {
+    p28_real_fstat64 = (int (*)(int, struct stat64 *))dlsym(RTLD_NEXT, "fstat64");
+}
+
+int fstat64(int fd, struct stat64 *st) {
+    int rc = p28_real_fstat64(fd, st);
+    unsigned long long dev;
+    unsigned long long ino;
+    if (rc != 0 || st == NULL) {
+        return rc;
+    }
+    dev = (unsigned long long)st->st_dev;
+    ino = (unsigned long long)st->st_ino;
+    if (p28_selected(dev, ino)) {
+        st->st_size += 1;
+    }
+    return rc;
+}
+#endif
+#endif
+"#;
+
+    fn compile_shell_stat_interposer(dir: &std::path::Path) -> std::path::PathBuf {
+        let source = dir.join("statmut.c");
+        std::fs::write(&source, SHELL_STAT_INTERPOSER_C).unwrap();
+        let library = dir.join(if cfg!(target_os = "macos") {
+            "libstatmut.dylib"
+        } else {
+            "libstatmut.so"
+        });
+        let mut compiler = std::process::Command::new("cc");
+        if cfg!(target_os = "macos") {
+            compiler.arg("-dynamiclib");
+        } else {
+            compiler.args(["-shared", "-fPIC"]);
+        }
+        compiler.arg("-o").arg(&library).arg(&source);
+        if !cfg!(target_os = "macos") {
+            compiler.arg("-ldl");
+        }
+        let output = compiler.output().expect("cc compiles the fstat interposer");
+        assert!(
+            output.status.success(),
+            "cc failed\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        library
+    }
+
+    fn assert_estale_route_in_interposed_child() {
+        let fixture = tempfile::tempdir().unwrap();
+        let library = compile_shell_stat_interposer(fixture.path());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(ESTALE_ROUTE_TEST)
+            .arg("--color")
+            .arg("never")
+            .env("P28_R5_INTERPOSE", "1")
+            .env("DYLD_INSERT_LIBRARIES", &library)
+            .env("LD_PRELOAD", &library)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "route child failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn assert_estale_route_response() {
+        use super::super::gateway_tests::home_system::{EnvRestore, HOME_GATEWAY_TEST_ENV_LOCK};
+        use tower::ServiceExt;
+        let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+        assert_eq!(
+            std::env::var("P28_R5_INTERPOSE_LOADED").ok().as_deref(),
+            Some("1"),
+            "fstat interposer did not load"
+        );
+        let fixture = tempfile::tempdir().unwrap();
+        let marker = fixture.path().join("executed");
+        std::fs::write(
+            fixture.path().join("config.toml"),
+            "developer_mode = true\n",
+        )
+        .unwrap();
+        let shell = home_terminal_shell_stat(&File::open("/bin/sh").unwrap()).unwrap();
+        let _dev = EnvRestore::set("P28_R5_STAT_DEV", shell.st_dev.to_string());
+        let _ino = EnvRestore::set("P28_R5_STAT_INO", shell.st_ino.to_string());
+        let _field = EnvRestore::set("P28_R5_STAT_FIELD", "size".to_string());
+        let _program = EnvRestore::set(HOME_TERMINAL_PROGRAM_ENV, "/bin/sh".to_string());
+        let _args = EnvRestore::set(
+            HOME_TERMINAL_ARGS_ENV,
+            serde_json::json!(["-c", format!("touch '{}'", marker.display())]).to_string(),
+        );
+        let token = super::super::gateway_home_token::issue_home_launch_token(
+            fixture.path(),
+            HOME_CLI_CAPSULE_ID,
+        )
+        .unwrap();
+        let state = super::super::GatewayState {
+            browser_internet: std::sync::Arc::new(super::super::BrowserInternetService::default()),
+            carrier_endpoint: None,
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            collaboration_discovery_service: None,
+            identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cache_dir: fixture.path().to_path_buf(),
+            data_dir: fixture.path().to_path_buf(),
+        };
+        let response = super::super::gateway_router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home-cli/terminal/sessions")
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", token)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body,
+            "Terminal start refused: checked terminal shell changed before execution"
+        );
+        assert!(!marker.exists(), "changed shell ran");
+    }
+
+    #[tokio::test]
+    async fn terminal_os_shell_estale_is_forbidden_through_the_route() {
+        if std::env::var_os("P28_R5_INTERPOSE").is_none() {
+            assert_estale_route_in_interposed_child();
+            return;
+        }
+        assert_estale_route_response().await;
+    }
+
     fn test_home_terminal_context(
         principal_id: &str,
         session_id: &str,
@@ -2961,6 +3920,7 @@ mod tests {
         let child_pid = child.id();
         let (events, _receiver) = broadcast::channel(32);
         Arc::new(HomeTerminalSession {
+            _runtime_executable: None,
             session_id: format!("term-test-{}", random_hex_token()),
             stream_ticket: format!("ticket-test-{}", random_hex_token()),
             input_ticket: format!("input-test-{}", random_hex_token()),

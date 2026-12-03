@@ -1239,7 +1239,7 @@ mod gba;
 mod home_agent;
 mod home_authority_inventory;
 mod home_held_authority;
-mod home_system;
+pub(in crate::api) mod home_system;
 mod inbox_audit_rows;
 mod inspect;
 mod launch_open;
