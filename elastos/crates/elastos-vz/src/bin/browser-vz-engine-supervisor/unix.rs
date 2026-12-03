@@ -3376,28 +3376,23 @@ const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
 
 #[cfg(any(not(target_os = "linux"), test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
-    if let Ok(explicit) = std::env::var("ELASTOS_DEBUGFS_BIN") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "ELASTOS_DEBUGFS_BIN is not a file: {}",
-            path.display()
-        ));
+    let explicit = std::env::var("ELASTOS_DEBUGFS_BIN").map_err(|_| {
+        "Set ELASTOS_DEBUGFS_BIN to one absolute debugfs executable path".to_string()
+    })?;
+    debugfs_bin_at(Path::new(&explicit))
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn debugfs_bin_at(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("ELASTOS_DEBUGFS_BIN requires one absolute debugfs executable path".into());
     }
-    for candidate in [
-        "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
-        "/usr/local/opt/e2fsprogs/sbin/debugfs",
-        "/usr/sbin/debugfs",
-        "/sbin/debugfs",
-    ] {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return Ok(path);
-        }
+    let metadata =
+        fs::metadata(path).map_err(|err| format!("ELASTOS_DEBUGFS_BIN is unavailable: {err}"))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err("ELASTOS_DEBUGFS_BIN requires an executable regular file".into());
     }
-    Err("debugfs is required to overlay the guest Browser control service".to_string())
+    Ok(path.to_path_buf())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -5389,7 +5384,7 @@ fn shutdown_signal_sender_comm(sender_pid: u32) -> String {
     if sender_pid == 0 {
         return "unknown".to_string();
     }
-    let output = process::Command::new("ps")
+    let output = process::Command::new("/bin/ps")
         .args(["-p", &sender_pid.to_string(), "-o", "comm="])
         .stdin(process::Stdio::null())
         .stdout(process::Stdio::piped())
@@ -8006,6 +8001,36 @@ mod tests {
     }
 
     #[test]
+    fn debugfs_requires_one_absolute_executable_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        std::env::remove_var("ELASTOS_DEBUGFS_BIN");
+        assert!(find_debugfs_bin()
+            .unwrap_err()
+            .contains("Set ELASTOS_DEBUGFS_BIN"));
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", "debugfs");
+        assert!(find_debugfs_bin().unwrap_err().contains("absolute"));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(debugfs_bin_at(Path::new("debugfs"))
+            .unwrap_err()
+            .contains("absolute"));
+        assert!(debugfs_bin_at(&tmp.path().join("absent"))
+            .unwrap_err()
+            .contains("unavailable"));
+        assert!(debugfs_bin_at(tmp.path())
+            .unwrap_err()
+            .contains("regular file"));
+        let path = tmp.path().join("debugfs");
+        fs::write(&path, b"fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(debugfs_bin_at(&path).unwrap_err().contains("executable"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(debugfs_bin_at(&path).unwrap(), path);
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", &path);
+        assert_eq!(find_debugfs_bin().unwrap(), path);
+    }
+
+    #[test]
     fn overlay_guest_control_fails_closed_without_debugfs() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
@@ -8023,7 +8048,7 @@ mod tests {
         std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
         let error = overlay_guest_selkies_control_service(&rootfs).unwrap_err();
         assert!(
-            error.contains("ELASTOS_DEBUGFS_BIN is not a file"),
+            error.contains("ELASTOS_DEBUGFS_BIN is unavailable"),
             "{error}"
         );
     }
