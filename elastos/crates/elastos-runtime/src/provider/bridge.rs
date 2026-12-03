@@ -3671,44 +3671,6 @@ mod tests {
             .unwrap_or(false)
     }
 
-    #[cfg(unix)]
-    async fn wait_for_file(path: &std::path::Path) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if path.is_file() {
-                return;
-            }
-            // Let the launch task progress beyond its first poll. Keep a task
-            // runnable: a Tokio sleep would let a paused clock auto-advance
-            // through the provider's Init timeout before its marker appears.
-            tokio::task::yield_now().await;
-            std::thread::sleep(
-                std::time::Duration::from_millis(20)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            );
-        }
-        panic!("expected test provider marker {} to exist", path.display());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn marker_wait_polls_writer_without_advancing_paused_time() {
-        let temp = TempDir::new().unwrap();
-        let marker = temp.path().join("delayed.marker");
-        let writer_marker = marker.clone();
-        let writer = tokio::spawn(async move {
-            // The marker needs multiple polls, as an async launch could.
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-            std::fs::write(writer_marker, b"ready").unwrap();
-        });
-        let paused = tokio::time::Instant::now();
-        tokio::task::yield_now().await;
-        wait_for_file(&marker).await;
-        writer.await.unwrap();
-        assert_eq!(tokio::time::Instant::now(), paused);
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn from_io_does_not_admit_this_process() {
@@ -4358,26 +4320,54 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
+    fn try_read_pid(path: &Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let pid_text = text.trim();
+        let digits = !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
+        if !digits {
+            return None;
+        }
+        let pid = pid_text.parse::<libc::pid_t>().ok()?;
+        (pid > 0).then_some(pid)
+    }
+
     /// A child can create the file before the pid bytes land. The macOS
     /// launcher also sweeps descriptors before exec, so the wait covers that.
     #[cfg(unix)]
     fn read_pid_when_written(path: &Path) -> libc::pid_t {
         for _ in 0..500 {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let pid_text = text.trim();
-                let digits =
-                    !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
-                if digits {
-                    if let Ok(pid) = pid_text.parse::<libc::pid_t>() {
-                        if pid > 0 {
-                            return pid;
-                        }
-                    }
-                }
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("pid file {} was not written", path.display());
+    }
+
+    /// Same as `read_pid_when_written`, yielding to the runtime on each poll so
+    /// a `current_thread` `start_paused` test always drives the spawning task
+    /// while waiting for the child's pid file, without advancing mock time.
+    #[cfg(unix)]
+    async fn read_pid_when_written_yielding(path: &Path) -> libc::pid_t {
+        for _ in 0..500 {
+            tokio::task::yield_now().await;
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("pid file {} was not written", path.display());
+    }
+
+    /// Advance the paused clock past `INIT_TIMEOUT`, yield so the waiting
+    /// `init_provider` task observes the timeout and enters `shutdown`, then
+    /// resume real time so shutdown settle stages race real OS child events.
+    #[cfg(unix)]
+    async fn trigger_init_timeout_and_resume() {
+        tokio::time::advance(INIT_TIMEOUT + std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
     }
 
     #[cfg(unix)]
@@ -4499,15 +4489,13 @@ mod tests {
                 result
             }
         });
-        tokio::task::yield_now().await;
-        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        let grandchild = read_pid_when_written_yielding(&grandchild_pid_path).await;
         let leader = owned_parent_of(grandchild);
         let reap = ReapProviderTree::new(leader, grandchild);
         let provider = leader
             .expect("the hanging provider is this test's child")
             .get();
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -4649,15 +4637,11 @@ mod tests {
             )
             .await
         });
-        tokio::task::yield_now().await;
-        wait_for_file(&provider_pid_path).await;
-        wait_for_file(&grandchild_pid_path).await;
-        let provider_pid = read_pid_when_written(&provider_pid_path);
-        let grandchild_pid = read_pid_when_written(&grandchild_pid_path);
+        let provider_pid = read_pid_when_written_yielding(&provider_pid_path).await;
+        let grandchild_pid = read_pid_when_written_yielding(&grandchild_pid_path).await;
         assert_ne!(provider_pid, grandchild_pid);
         let reap = ReapProviderTree::new(ProviderPid::new(provider_pid), grandchild_pid);
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -4867,8 +4851,11 @@ mod tests {
                     if attempts >= 40 {
                         return Err(BridgeError::Spawn(error));
                     }
-                    // Use real time for ETXTBSY retries. A Tokio sleep can
-                    // auto-advance a paused test clock through Init's deadline.
+                    // Blocking sleep on purpose: the spawn syscall fails
+                    // synchronously on the first poll, so the whole retry
+                    // loop resolves within a single poll and stays correct
+                    // under start_paused tests, where an async sleep could
+                    // never fire while the test body polls for the pid file.
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 result => return result,
@@ -5898,13 +5885,8 @@ int main(void) {
             )
             .await
         });
-        tokio::task::yield_now().await;
-        wait_for_file(&pid_path).await;
-        // Fire the init timeout deterministically, then resume real time so
-        // the settle stages race real child events (SIGKILL + reap) instead
-        // of the auto-advancing paused clock.
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        let pid = read_pid_when_written_yielding(&pid_path).await;
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -5914,8 +5896,7 @@ int main(void) {
             error,
             BridgeError::InitFailed(ref detail) if detail.starts_with("provider init timed out")
         ));
-        let pid = std::fs::read_to_string(&pid_path).unwrap();
-        assert_process_absent(pid.trim());
+        assert_process_absent(&pid.to_string());
     }
 
     #[cfg(unix)]
@@ -6473,6 +6454,10 @@ int main(void) {
         mode: &str,
         stderr_report: &str,
     ) -> PathBuf {
+        assert!(
+            matches!(mode, "ok" | "reject_init" | "hang"),
+            "unsupported confined probe mode: {mode}"
+        );
         let source = root.join("confined-provider-probe.rs");
         let binary = root.join("confined-provider-probe");
         let pid = pid_file.to_str().unwrap();
