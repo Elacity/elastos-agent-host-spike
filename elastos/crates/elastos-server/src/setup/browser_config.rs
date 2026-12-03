@@ -69,6 +69,7 @@ pub(super) async fn ensure_host_components(
     platform: &str,
     context: super::FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
+    refuse_unsafe_host_paths(manifest)?;
     ensure_viewer_ingress(data)?;
     if matches!(context, super::FirstPartyCarrierContext::Runtime)
         && platform == "linux-arm64"
@@ -175,13 +176,8 @@ fn host_rows<'a>(
         let relative = super::resolve_install_path(component, Some(info)).ok_or_else(|| {
             anyhow::anyhow!("Browser host component '{name}' has no install path")
         })?;
-        crate::install_transaction::validate_support_path(Path::new(relative))?;
-        anyhow::ensure!(
-            info.release_path
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty()),
-            "Browser host component '{name}' must come from the signed release"
-        );
+        super::refuse_unsafe_install_path(name, relative)?;
+        super::required_release_path(name, info)?;
         rows.push(HostRow {
             name,
             component,
@@ -190,6 +186,25 @@ fn host_rows<'a>(
         });
     }
     Ok(Some(rows))
+}
+
+/// Every install path of every platform of the release's Browser host
+/// helpers, refused before setup, open or retirement writes a config file.
+fn refuse_unsafe_host_paths(manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
+    let Some(profile) = manifest.profiles.get("browser-host") else {
+        return Ok(());
+    };
+    for name in &profile.components {
+        let Some(component) = manifest.external.get(name) else {
+            continue; // host_rows names an absent helper.
+        };
+        for info in component.platforms.values() {
+            if let Some(relative) = super::resolve_install_path(component, Some(info)) {
+                super::refuse_unsafe_install_path(name, relative)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn local_vm_selected(data: &Path, platform: &str) -> anyhow::Result<bool> {
@@ -525,6 +540,7 @@ pub(super) fn pending_download_bytes(
 /// under `Users/` belong to their owner and stay.
 #[cfg(unix)]
 fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
+    refuse_unsafe_host_paths(manifest)?;
     let browser_installed = data.join("capsules/browser").is_dir();
     let selection = data.join("config/browser-engine-adapter.json");
     if browser_installed || selection.symlink_metadata().is_ok() {
@@ -552,7 +568,6 @@ fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Res
             // Every platform's path: an earlier release may have used another.
             for info in component.platforms.values() {
                 if let Some(relative) = super::resolve_install_path(component, Some(info)) {
-                    crate::install_transaction::validate_support_path(Path::new(relative))?;
                     paths.push(PathBuf::from(relative));
                 }
                 if info.binary_path.is_some() {
@@ -887,6 +902,29 @@ mod tests {
         PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
     }
 
+    /// A Browser host row's release path passes the one release path check.
+    #[test]
+    fn host_rows_refuse_a_release_path_of_parts_that_are_not_plain() {
+        for path in ["a/./b", "a/", "A/b", "a\\b"] {
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "elastos.components/v1", "capsules": {},
+                    "profiles": {"browser-host": {"components": ["helper"]}},
+                    "external": {"helper": {"platforms": {"darwin-arm64": {
+                        "checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": path, "install_path": "bin/helper"}}}}
+                }))
+                .unwrap();
+            let Err(error) = host_rows(&manifest, "darwin-arm64") else {
+                panic!("host_rows admitted release path {path:?}");
+            };
+            assert!(
+                format!("{error:#}").contains("component 'helper' release_path"),
+                "{error:#}"
+            );
+        }
+    }
+
     #[test]
     fn host_helpers_require_the_managed_installation() {
         for name in ["node", "turnserver"] {
@@ -1161,6 +1199,214 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("signed release"));
         assert!(!temp.path().join("bin").exists());
+    }
+
+    /// A release names a whole support folder or the model catalogue as a
+    /// Browser host helper's install path. The host rows, open/setup and
+    /// retirement refuse it by the helper's name before any write: the data
+    /// folder and its config files are unchanged.
+    #[tokio::test]
+    async fn browser_host_refuses_a_support_folder_or_the_catalogue() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        for (path, bytes) in [
+            ("model-catalog.json", "catalog"),
+            ("capsules/browser/capsule.json", "{}"),
+            ("bin/kept", "kept"),
+            (
+                "config/browser-engine-adapter.json",
+                r#"{"adapters":[{"kind":"chromium_microvm"}]}"#,
+            ),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "elastos.components/v1", "capsules": {},
+                    "profiles": {"browser-host": {"components": ["helper"]}},
+                    "external": {"helper": {"install_path": install_path, "platforms": {
+                        "darwin-arm64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                            "release_path": "helper-darwin-arm64", "install_path": install_path}
+                    }}}
+                }))
+                .unwrap();
+            let refused = format!("helper install path {install_path} is refused");
+            let before = crate::setup::tests::tree_snapshot(data);
+            let Err(error) = host_rows(&manifest, "darwin-arm64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "darwin-arm64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup took a whole support folder or the catalogue");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = retire_host(data, &manifest)
+                .expect_err("retirement took a whole support folder or the catalogue");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            prepare_home(data, &manifest, "linux-amd64", true).await;
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
+    }
+
+    /// A release names a store the Runtime owns under `capsules/` or `bin/`:
+    /// a helper installed at the bundle store, the install-CID ledger or the
+    /// archive cache, or a helper named after the install lock or the update
+    /// journal (retirement unlinks `bin/<name>`). Retirement, read from the
+    /// release bytes as the Home reads them, refuses by name, and the host
+    /// rows and open/setup refuse the install path: nothing is written or
+    /// deleted.
+    #[tokio::test]
+    async fn browser_host_refuses_a_name_the_runtime_owns() {
+        let temp = tempfile::tempdir().unwrap();
+        // Retirement keeps a path under a linked folder, so the data folder is
+        // the canonical one: a removal would happen.
+        let data = &temp.path().canonicalize().unwrap();
+        for (path, bytes) in [
+            ("capsules/browser/capsule.json", "{}"),
+            ("capsules/by-cid/bundle.sig.json", "signed"),
+            ("capsules/install-cids.json", "{}"),
+            ("capsules/.archives/release", "archive"),
+            ("bin/.elastos.install.lock", ""),
+            ("bin/.elastos.update-journal.json", "{}"),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        let release = |name: &str, install_path: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1", "capsules": {},
+                "profiles": {"browser-host": {"components": [name]}},
+                "external": {name: {"install_path": install_path, "platforms": {
+                    "linux-amd64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": "helper-linux-amd64", "install_path": install_path,
+                        "binary_path": "h"}
+                }}}
+            }))
+            .unwrap()
+        };
+        let retire = |bytes: &[u8]| {
+            serde_json::from_slice::<super::super::ComponentsManifest>(bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|manifest| retire_host(data, &manifest))
+        };
+        let before = crate::setup::tests::tree_snapshot(data);
+        for name in [".elastos.install.lock", ".elastos.update-journal.json"] {
+            let error = retire(&release(name, "libexec/h/1"))
+                .expect_err("retirement unlinked a file the Runtime owns");
+            let refused = format!("release name {name:?} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(crate::setup::tests::tree_snapshot(data), before, "{name}");
+        }
+        for install_path in [
+            "capsules/by-cid",
+            "capsules/install-cids.json",
+            "capsules/.archives",
+        ] {
+            let bytes = release("helper", install_path);
+            let refused = format!("helper install path {install_path} is refused");
+            let error = retire(&bytes).expect_err("retirement removed a Runtime store");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_slice(&bytes).unwrap();
+            let Err(error) = host_rows(&manifest, "linux-amd64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "linux-amd64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup took a Runtime store");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
+    }
+
+    /// The Runtime binary lives at `bin/elastos` on a source or live Home. A
+    /// release names a Browser host helper `elastos` (retirement unlinks
+    /// `bin/<name>`), or installs one at `bin/elastos` in any case.
+    /// Retirement refuses by name, the host rows and open/setup refuse the
+    /// install path, and the Runtime binary is neither replaced nor unlinked.
+    #[tokio::test]
+    async fn browser_host_never_touches_the_runtime_binary() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = &temp.path().canonicalize().unwrap();
+        for (path, bytes) in [
+            ("capsules/browser/capsule.json", "{}"),
+            ("bin/elastos", "runtime"),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        let release = |name: &str, install_path: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1", "capsules": {},
+                "profiles": {"browser-host": {"components": [name]}},
+                "external": {name: {"install_path": install_path, "platforms": {
+                    "linux-amd64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": "helper-linux-amd64", "install_path": install_path,
+                        "binary_path": "h"}
+                }}}
+            }))
+            .unwrap()
+        };
+        let retire = |bytes: &[u8]| {
+            serde_json::from_slice::<super::super::ComponentsManifest>(bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|manifest| retire_host(data, &manifest))
+        };
+        let before = crate::setup::tests::tree_snapshot(data);
+        let error = retire(&release("elastos", "libexec/h/1"))
+            .expect_err("retirement unlinked the Runtime binary");
+        assert!(
+            format!("{error:#}").contains(r#"release name "elastos" is refused"#),
+            "{error:#}"
+        );
+        assert_eq!(crate::setup::tests::tree_snapshot(data), before);
+        for install_path in ["bin/elastos", "bin/Elastos"] {
+            let bytes = release("helper", install_path);
+            let refused = format!("helper install path {install_path} is refused");
+            let error = retire(&bytes).expect_err("retirement removed the Runtime binary");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_slice(&bytes).unwrap();
+            let Err(error) = host_rows(&manifest, "linux-amd64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "linux-amd64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup replaced the Runtime binary");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
     }
 
     #[tokio::test]

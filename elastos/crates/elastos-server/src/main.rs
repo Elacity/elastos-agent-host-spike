@@ -1313,23 +1313,28 @@ impl std::io::Write for ConditionalStderrWriter {
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-static NOFILE_RAISE: std::sync::OnceLock<Result<(u64, u64), String>> = std::sync::OnceLock::new();
+static NOFILE_RAISE: std::sync::OnceLock<Result<(libc::rlim_t, libc::rlim_t), String>> =
+    std::sync::OnceLock::new();
 
 /// macOS refuses a soft RLIMIT_NOFILE above OPEN_MAX (10240) even when the
 /// hard limit reads as unlimited; Linux gets the same sane ceiling.
 #[cfg(unix)]
-const NOFILE_SOFT_CAP: u64 = 10240;
+const NOFILE_SOFT_CAP: libc::rlim_t = 10240;
 
 /// New soft limit, or None when the current one is already high enough.
 #[cfg(unix)]
-fn nofile_soft_target(soft: u64, hard: u64, cap: u64) -> Option<u64> {
+fn nofile_soft_target(
+    soft: libc::rlim_t,
+    hard: libc::rlim_t,
+    cap: libc::rlim_t,
+) -> Option<libc::rlim_t> {
     let target = hard.min(cap);
     (target > soft).then_some(target)
 }
 
 /// Returns (before, after) soft limits.
 #[cfg(unix)]
-fn raise_nofile_soft_limit() -> Result<(u64, u64), String> {
+fn raise_nofile_soft_limit() -> Result<(libc::rlim_t, libc::rlim_t), String> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -2664,10 +2669,13 @@ mod tests {
     #[test]
     fn nofile_soft_target_raises_to_capped_hard_limit() {
         use super::nofile_soft_target;
-        assert_eq!(nofile_soft_target(256, u64::MAX, 10240), Some(10240));
+        assert_eq!(
+            nofile_soft_target(256, libc::RLIM_INFINITY, 10240),
+            Some(10240)
+        );
         assert_eq!(nofile_soft_target(256, 4096, 10240), Some(4096));
         assert_eq!(nofile_soft_target(1024, 524288, 10240), Some(10240));
-        assert_eq!(nofile_soft_target(10240, u64::MAX, 10240), None);
+        assert_eq!(nofile_soft_target(10240, libc::RLIM_INFINITY, 10240), None);
         assert_eq!(nofile_soft_target(65536, 65536, 10240), None);
     }
     use clap::Parser;

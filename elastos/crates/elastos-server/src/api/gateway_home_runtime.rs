@@ -128,6 +128,19 @@ pub(super) async fn home_launch(
             Json(serde_json::json!({ "error": "Home target not found" })),
         ));
     };
+    // Check a signed viewer before minting the launch token for it.
+    if let Some(viewer) = target_summary.viewer.clone() {
+        let required =
+            crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
+        ensure_home_target_package(&state.data_dir, &viewer, required)
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": err })),
+                )
+            })?;
+    }
 
     // Launch is the authenticated mutation boundary for state that used to
     // be changed by the target's first summary GET. Existing-only Profile

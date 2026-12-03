@@ -897,16 +897,6 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/setup.rs",
-            function: "extract_from_tarball",
-            call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::", "new(\"tar\")"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/setup.rs",
             function: "prepare_selected_component_prerequisites",
             call: "component install",
             class: "n/a",
@@ -1847,12 +1837,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The v2.0.2 sync: + launch_public_provider (n/a, components-json,
     // at-every-start); the local Exit command (now std_command) and spawn()
     // moved from none/never to release-signature/at-every-start.
+    // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    // Merging main's approved-bundle start row (n/a) into the sync: base 106 + 1 + 1.
-    assert_eq!(columns.len(), 108);
+    // Merging main into the sync: base 107, + 1 (sync) - 1 (main's tar row) = 107.
+    assert_eq!(columns.len(), 107);
     assert_eq!(classes.get("n/a"), Some(&58));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&37));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -1864,12 +1855,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&47));
+        assert_eq!(roots.get("none"), Some(&46));
         assert_eq!(roots.get("release-signature"), Some(&34));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&52));
+        assert_eq!(roots.get("none"), Some(&51));
         assert_eq!(roots.get("release-signature"), Some(&29));
     }
     assert_eq!(
@@ -1887,8 +1878,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&47));
-    assert_eq!(to_gate, 30);
+    assert_eq!(times.get("never"), Some(&46));
+    assert_eq!(to_gate, 29);
 }
 
 #[test]

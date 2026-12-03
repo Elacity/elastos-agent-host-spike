@@ -57,6 +57,37 @@ def cleanup_test_identity(pid):
             "start": f"fixture:{pid}"}
 
 
+class RunExitTests(unittest.TestCase):
+    def test_success_keeps_stderr_empty(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(observer.run_exit({}, True), 0)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_failure_prints_the_need_message_on_one_line(self):
+        for field in ("failure", "prerequisite_failure"):
+            stderr = io.StringIO()
+            try:
+                observer.need(False, "installed closure failed\nclaimed generation required")
+            except ValueError as error:
+                result = {field: observer.cli_safe_error(error)}
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(observer.run_exit(result, False), 1)
+            self.assertEqual(stderr.getvalue(),
+                             "update hop failed: installed closure failed claimed generation required\n")
+
+    def test_cleanup_and_path_failures_have_a_reason(self):
+        for result, reason in (
+            ({"cleanup": {"errors": ["holder remains active after cleanup"]}}, "holder remains active after cleanup"),
+            ({"paths": {"cli": {"status": "unavailable", "reason": "target peer admission failed"}}},
+             "cli: target peer admission failed"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(observer.run_exit(result, False), 1)
+            self.assertEqual(stderr.getvalue(), "update hop failed: " + reason + "\n")
+
+
 class CiCapacityTests(unittest.TestCase):
     # Physical bundles in the pinned macos-15 arm64 image; aliases are separate.
     xcode_apps = ("Xcode_26.3.app", "Xcode_26.2.app", "Xcode_26.1.1.app", "Xcode_26.0.1.app",
@@ -3740,6 +3771,22 @@ class CliFixtureTests(unittest.TestCase):
         components = observer.cli_json(data / "components.json")
         checksum = components["external"]["ipfs-provider"]["platforms"][observer.cli_component_platform(self.manifest["platform"])]["checksum"]
         self.assertEqual(checksum, "sha256:" + hashlib.sha256(provider.read_bytes()).hexdigest())
+
+    def test_runner_reports_failed_need_before_nonzero_exit(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        message = "holder has no signed release for the Runtime and components it serves"
+        def refuse_copy(*args):
+            observer.need(False, message)
+        with patch.object(observer, "cli_admit", return_value=self.manifest), \
+             patch.object(observer, "cli_copy", side_effect=refuse_copy), \
+             patch.object(observer, "cli_failure_diagnostics", return_value={}), \
+             patch.object(observer.CliProcesses, "cleanup", return_value={"errors": []}), \
+             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = observer.cli_run(self.config, self.root / "results")
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.getvalue(), "update hop failed: " + message + "\n")
+        self.assertEqual(stdout.getvalue(), str(self.root / "results/result.json") + "\n")
+        self.assertEqual(observer.read(self.root / "results/result.json")["failure"], message)
 
 
 class PreviousReleaseInstallTests(unittest.TestCase):
