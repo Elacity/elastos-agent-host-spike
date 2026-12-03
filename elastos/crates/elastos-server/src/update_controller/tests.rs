@@ -4205,6 +4205,37 @@ async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     assert_recovered(&fixture, controller, &old, 4).await;
 }
 
+/// Image `restart_home_fixture` admits. The shell wrapper exports `$0` after the
+/// controller execs the checked bytes. The SIGTERM parent spawns the harness
+/// directly, so it passes that path itself. macOS admits the private exec copy.
+/// Other platforms admit the installed runtime.
+struct RestartFixtureImage {
+    path: PathBuf,
+    #[cfg(target_os = "macos")]
+    _checked: crate::setup::verified_executable::VerifiedExecutable,
+}
+
+fn restart_fixture_image(binary: &Path) -> RestartFixtureImage {
+    #[cfg(target_os = "macos")]
+    {
+        let checksum = format!("sha256:{}", digest(&fs::read(binary).unwrap()));
+        let checked =
+            crate::setup::verified_executable::VerifiedExecutable::prepare(binary, &checksum)
+                .unwrap();
+        let path = checked.exec_path().to_path_buf();
+        RestartFixtureImage {
+            path,
+            _checked: checked,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        RestartFixtureImage {
+            path: binary.to_path_buf(),
+        }
+    }
+}
+
 // Reach the fixture's real readiness wait, then stop before releasing it.
 // This exercises SIGTERM with no listener and no controller grace-period wait.
 #[tokio::test]
@@ -4214,6 +4245,9 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
     let generation = "11223344556677889900aabbccddeeff";
     let log_path = fixture.directory.join(RUNTIME_LOG);
     let log = fs::File::create(&log_path).unwrap();
+    // Hold the checked image until the child has admitted it. Dropping the
+    // macOS private copy removes the directory the fixture stats.
+    let image = restart_fixture_image(&fixture.binary);
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -4228,6 +4262,7 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
         .current_dir(&fixture.data)
         .env("ELASTOS_UPDATE_GENERATION", generation)
         .env("ELASTOS_UPDATE_RESTART", "1")
+        .env("RESTART_FIXTURE_EXECUTABLE", &image.path)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let mut child = child::OwnedChild::spawn(&mut command).unwrap();
