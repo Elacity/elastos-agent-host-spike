@@ -516,6 +516,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     let capsule_mgmt_routes = capsule_mgmt_routes
         .route("/api/capsules/:id", delete(routes::stop_capsule))
         .route("/api/launch/open", post(routes::open_launch))
+        .route("/api/launch/resident", post(routes::resident_launch))
         .route(
             "/api/launch/:id/output/:name",
             get(routes::kept_launch_output),

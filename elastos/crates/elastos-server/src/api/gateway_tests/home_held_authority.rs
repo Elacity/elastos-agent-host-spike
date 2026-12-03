@@ -110,6 +110,13 @@ const OBJECT_ROOT_OPEN_REASON: &str = concat!(
 fn rows() -> Vec<HeldRow> {
     vec![
     row(
+        "elastos-server/src/api/viewer_gateway.rs",
+        "home_launch_resident",
+        "bearer_auth",
+        1,
+        mark("delegated", "child shell session", "Home owner", "The gateway sends the owner's CID grant through the attached shell session"),
+    ),
+    row(
         "elastos-runtime/src/capability/manager.rs",
         "rotate_signing_key",
         "SigningKey::generate",
@@ -583,10 +590,10 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
-        "issue_home_agent_launch_token_with_context",
+        "issue_short_home_projection_launch_token_with_context",
         "issue_home_launch_token_at",
         1,
-        mark("delegated", "short agent grant", "owner", "The agent issuer signs a grant of at most 60 seconds"),
+        mark("delegated", "short launch grant", "owner", "Agent and resident starts share a grant-bound signer capped at 60 seconds"),
     ),
     row(
         "elastos-server/src/api/gateway_home_token.rs",
