@@ -865,6 +865,7 @@ impl Supervisor {
         let tar_gz = flate2::read::GzDecoder::new(&bytes[..]);
         let mut archive = tar::Archive::new(tar_gz);
         archive.unpack(staged.path())?;
+        crate::setup::verify_acquired_capsule_closure(&self.data_dir, staged.path())?;
         std::fs::write(staged.path().join(CACHED_CID_FILE), format!("{}\n", cid))?;
         write_artifact_sha256_receipt(staged.path(), sha256)?;
         crate::setup::record_install_cid(&self.data_dir, staged.path(), dest);
@@ -1428,6 +1429,7 @@ impl Supervisor {
                     .as_deref()
                     .or(component.install_path.as_deref())
                     .with_context(|| format!("no install_path for '{name}'"))?;
+                crate::setup::refuse_unsafe_install_path(name, install_path)?;
                 Ok((platform_info.clone(), self.data_dir.join(install_path)))
             };
 
@@ -3087,25 +3089,178 @@ mod tests {
         assert_eq!(serving.await.unwrap(), 0);
     }
 
+    /// A registry names an external tool's install path outside the support
+    /// folders. The download refuses it by name; a file already there is not
+    /// taken as the installed tool, and nothing is written.
+    #[tokio::test]
+    async fn download_external_refuses_an_install_path_outside_the_support_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let absolute = base.join("absolute-escape");
+        for install_path in ["../escape", absolute.to_str().unwrap()] {
+            let target = data.join(install_path);
+            std::fs::write(&target, b"outside").unwrap();
+            let registry: ComponentsManifest = serde_json::from_value(serde_json::json!({
+                "external": {"tool": {"platforms": {"*": {
+                    "release_path": "tool", "install_path": install_path,
+                    "checksum": format!("sha256:{}", "a".repeat(64))
+                }}}},
+                "capsules": {}, "profiles": {}
+            }))
+            .unwrap();
+            let supervisor = Supervisor::new(data.clone(), registry);
+            let error = supervisor
+                .download_external("tool", "linux-amd64")
+                .await
+                .expect_err("the supervisor took a tool outside the support folders");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"outside");
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        }
+    }
+
+    /// A registry names a whole support folder or the model catalogue as an
+    /// external tool's install path. The download refuses it by name: the
+    /// catalogue is not taken as the installed tool, and the catalogue, the
+    /// capsules folder and the binaries are kept.
+    #[tokio::test]
+    async fn download_external_refuses_a_support_folder_or_the_catalogue_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir_all(data.join("capsules")).unwrap();
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::write(data.join("model-catalog.json"), b"catalog").unwrap();
+        std::fs::write(data.join("capsules/install-cids.json"), b"{}").unwrap();
+        std::fs::write(data.join("bin/kept"), b"kept").unwrap();
+        let kept = || {
+            (
+                std::fs::read(data.join("model-catalog.json")).unwrap(),
+                std::fs::read(data.join("capsules/install-cids.json")).unwrap(),
+                std::fs::read(data.join("bin/kept")).unwrap(),
+                std::fs::read_dir(&data).unwrap().count(),
+            )
+        };
+        let before = kept();
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let registry: ComponentsManifest = serde_json::from_value(serde_json::json!({
+                "external": {"tool": {"platforms": {"*": {
+                    "release_path": "tool", "install_path": install_path,
+                    "checksum": format!("sha256:{}", "a".repeat(64))
+                }}}},
+                "capsules": {}, "profiles": {}
+            }))
+            .unwrap();
+            let supervisor = Supervisor::new(data.clone(), registry);
+            let error = supervisor
+                .download_external("tool", "linux-amd64")
+                .await
+                .expect_err("the supervisor took a whole support folder or the catalogue");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert_eq!(kept(), before, "{install_path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_registry_install_refuses_an_explicit_cid_with_no_store_slot() {
+        use sha2::Digest;
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": "fixture-app",
+            "version": "0.1.0",
+            "role": "content",
+            "type": "data",
+            "projections": ["content"],
+            "entrypoint": "payload.bin",
+            "requires": [{
+                "name": "missing",
+                "kind": "capsule",
+                "cid": crate::bundle_admission::tests::CID_A
+            }]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, bytes) in [
+            ("capsule.json", manifest_bytes.as_slice()),
+            ("payload.bin", &b"app"[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
+        let archive = builder.into_inner().unwrap().finish().unwrap();
+        let entry: CapsuleEntry = serde_json::from_value(serde_json::json!({
+            "cid": TEST_SUPERVISOR_CID,
+            "size": archive.len(),
+            "sha256": hex::encode(sha2::Sha256::digest(&archive)),
+        }))
+        .unwrap();
+        let data = tempfile::tempdir().unwrap().keep();
+        let registry = ComponentsManifest {
+            extra: Default::default(),
+            model_catalog: None,
+            collaboration_network: None,
+            external: std::collections::HashMap::new(),
+            capsules: std::collections::HashMap::from([("fixture-app".to_string(), entry)]),
+            profiles: std::collections::HashMap::new(),
+        };
+        let cache = data.join("capsules/fixture-app");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("capsule.json"), b"previous").unwrap();
+        let provider = registry_with_content_provider(serde_json::json!({
+            "status": "ok",
+            "data": {"data": base64::engine::general_purpose::STANDARD.encode(&archive)}
+        }))
+        .await;
+        let mut supervisor = Supervisor::new(data, registry);
+        supervisor.set_provider_registry(provider);
+        let error = supervisor.ensure_capsule("fixture-app").await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("store holds no bundle"), "{text}");
+        assert_eq!(
+            std::fs::read(cache.join("capsule.json")).unwrap(),
+            b"previous"
+        );
+    }
+
     #[tokio::test]
     async fn capsule_refresh_keeps_the_old_cache_until_new_bytes_verify() {
         use sha2::Digest;
+        let manifest = br#"{"schema":"elastos.capsule/v1","name":"fixture-app","version":"0.1.0","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"}"#;
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut builder = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(2);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "capsule.json", &b"{}"[..])
-            .unwrap();
+        for (name, bytes) in [
+            ("capsule.json", &manifest[..]),
+            ("payload.bin", &b"payload"[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
         let archive = builder.into_inner().unwrap().finish().unwrap();
         let entry: CapsuleEntry = serde_json::from_value(serde_json::json!({
             "cid": TEST_SUPERVISOR_CID, "size": archive.len(),
             "sha256": hex::encode(sha2::Sha256::digest(&archive)),
         }))
         .unwrap();
-        let data = tempfile::tempdir().unwrap().keep();
+        let kept = tempfile::tempdir().unwrap();
+        let data = kept.path();
         let registry = ComponentsManifest {
             extra: Default::default(),
             model_catalog: None,
@@ -3124,7 +3279,7 @@ mod tests {
                 "data": {"data": base64::engine::general_purpose::STANDARD.encode(&served)}
             }))
             .await;
-            let mut supervisor = Supervisor::new(data.clone(), registry.clone());
+            let mut supervisor = Supervisor::new(data.to_path_buf(), registry.clone());
             supervisor.set_provider_registry(provider);
             let result = supervisor.ensure_capsule("fixture-app").await;
             assert_eq!(result.is_ok(), accepted, "{result:?}");
@@ -3132,7 +3287,7 @@ mod tests {
             assert_eq!(
                 installed,
                 if accepted {
-                    &b"{}"[..]
+                    &manifest[..]
                 } else {
                     &b"previous"[..]
                 }

@@ -5246,6 +5246,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         "updated",
         "app fetch",
         "app verify",
+        "app manifest",
         "support path",
         "support path fetch",
         "moved",
@@ -5281,17 +5282,32 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             b"old app",
             0o644,
         );
+        // The cached app is staged through the capsule closure check, so the
+        // next app is a capsule. "app manifest" ships bytes that are not one.
+        let new_app = if outcome == "app manifest" {
+            b"new app".to_vec()
+        } else {
+            serde_json::to_vec(&json!({
+                "schema":"elastos.capsule/v1", "name":"fixture-app", "version":"0.7.1",
+                "role":"content", "type":"data", "projections":["content"],
+                "entrypoint":"payload.bin"
+            }))
+            .unwrap()
+        };
         let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
         ));
-        let mut header = tar::Header::new_gnu();
-        header.set_size(7);
-        header.set_mode(0o644);
-        header.set_cksum();
-        archive
-            .append_data(&mut header, "capsule.json", b"new app".as_slice())
-            .unwrap();
+        for (name, bytes) in [
+            ("capsule.json", new_app.as_slice()),
+            ("payload.bin", b"app".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, name, bytes).unwrap();
+        }
         let app = archive.into_inner().unwrap().finish().unwrap();
         let mut old_value: Value = serde_json::from_slice(&manifest(b"old support")).unwrap();
         old_value["capsules"]["fixture-app"] = json!({
@@ -5566,7 +5582,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             result.unwrap();
             assert_eq!(
                 fs::read(fixture.data.join("capsules/fixture-app/capsule.json")).unwrap(),
-                b"new app"
+                new_app
             );
             assert_eq!((owner.stops, owner.starts), (1, 1));
             assert_eq!(status.phase, "updated");
@@ -5618,6 +5634,11 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         } else {
             assert!(result.is_err(), "{outcome}");
             assert_eq!((owner.stops, owner.starts), (0, 0), "{outcome}");
+            if outcome == "app manifest" {
+                // The capsule closure check refuses the app before Home stops.
+                let error = format!("{:#}", result.as_ref().unwrap_err());
+                assert!(error.contains("bundle_walk_manifest_unparsed"), "{error}");
+            }
             assert_eq!(owner.controller.child.as_ref().unwrap().pid(), pid);
             assert_eq!(status.phase, "failed");
             assert!(status.message.contains("unchanged"));
