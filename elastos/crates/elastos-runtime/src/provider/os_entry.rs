@@ -58,7 +58,10 @@ pub(super) struct Launched {
     pub omitted_libraries: Vec<String>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
-    #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux")
+    ))]
     pub prepared: super::checked_executable::PreparedExecutable,
 }
 
@@ -217,6 +220,7 @@ fn start_path_allow_os(
             to_child: stdio.to_child,
             from_child: stdio.from_child,
             omitted_libraries,
+            prepared: verified,
         })
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -366,7 +370,7 @@ fn dispatch(
     // then forks. Allocation finishes before the fork. This function adds
     // nothing between fork and exec.
     let args: &[&std::ffi::CStr] = &[];
-    let pid = failure_record::start(
+    let (pid, prepared) = failure_record::start(
         provider,
         admitted,
         checked,
@@ -386,6 +390,7 @@ fn dispatch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+        prepared,
     })
 }
 
@@ -1394,6 +1399,40 @@ mod tests {
         assert!(
             !module.contains("failure_record"),
             "the launcher stays a child of the OS entry"
+        );
+    }
+
+    #[test]
+    fn linux_reap_match_arms_follow_launch_and_start() {
+        let body = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/failure_record.rs"),
+        )
+        .unwrap();
+        fn test_body<'a>(body: &'a str, name: &str) -> &'a str {
+            let signature = format!("fn {name}(");
+            let start = body
+                .find(&signature)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let rest = &body[start..];
+            let next = rest[signature.len()..]
+                .find("\n    #[")
+                .map(|index| signature.len() + index)
+                .unwrap_or(rest.len());
+            &rest[..next]
+        }
+        let installer = test_body(&body, "installer_failure_crosses_pipe_and_child_is_reaped");
+        assert!(
+            installer.contains("Ok(pid) =>"),
+            "launch returns a pid, so the reap arm must bind that pid"
+        );
+        assert!(
+            !installer.contains("Ok((pid"),
+            "launch's success arm bound a prepared tuple"
+        );
+        let exec_refusal = test_body(&body, "exec_refusal_crosses_pipe_and_child_is_reaped");
+        assert!(
+            exec_refusal.contains("Ok((pid, _verified)) =>"),
+            "start returns the pid and the prepared executable"
         );
     }
 

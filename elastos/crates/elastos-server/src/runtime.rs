@@ -476,6 +476,7 @@ pub struct Runtime {
     /// Inputs for reloading `[[trusted_publishers]]` on each admission check.
     /// Lock order: never held while acquiring `signature_verifier`.
     trust_reload: StdRwLock<Option<TrustReload>>,
+    pub(crate) running_bundle_providers: crate::provider_install::RunningBundleProviders,
     /// Unsigned capsule admission; signed capsules always use the verifier.
     unsigned_capsules: RwLock<UnsignedCapsules>,
     /// Provider registry (optional, set when server mode is active)
@@ -2364,6 +2365,7 @@ impl Runtime {
             compute_providers: vec![compute],
             signature_verifier: RwLock::new(SignatureVerifier::new()),
             trust_reload: StdRwLock::new(None),
+            running_bundle_providers: Default::default(),
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
@@ -2400,6 +2402,7 @@ impl Runtime {
             compute_providers,
             signature_verifier: RwLock::new(SignatureVerifier::new()),
             trust_reload: StdRwLock::new(None),
+            running_bundle_providers: Default::default(),
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),

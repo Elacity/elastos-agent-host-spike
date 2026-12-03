@@ -1800,3 +1800,6 @@ mod gateway_browser_tests;
 // fixtures only they use are unused in the Windows test build.
 #[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 pub(in crate::api) mod gateway_tests;
+
+#[cfg(all(test, unix))]
+pub(crate) use gateway_tests::provider_install::approve_bundle_for_start_test;
