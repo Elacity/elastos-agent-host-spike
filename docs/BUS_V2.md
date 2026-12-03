@@ -26,9 +26,10 @@ are outside the agreed capsule scope.
 
 `elastos/crates/elastos-server/tests/bus_closed_list.rs` reads this table and
 compares exact operation sets in both directions. `mapped` rows name the resource
-scheme and required capability action; they include mapped-only operations that
-the resource builder currently refuses. `wit` rows name each imported interface
-and function; `types` supplies data types only, and lifecycle is a guest export.
+scheme and required capability action; they include operations that are mapped
+but not dispatchable, which the resource builder currently refuses. `wit` rows
+name each imported interface and function; `types` supplies data types only,
+and lifecycle is a guest export.
 The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
 continues to test source and import admission. A list entry does not prove dispatch
 or installed behavior. Existing count and dispatch-gap checks remain useful limits.
