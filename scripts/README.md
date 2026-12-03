@@ -192,6 +192,23 @@ scripts/prepare-release-platform.sh --version VERSION --output /path/to/new-plat
 python3 scripts/release-platform-input.py verify /path/to/new-platform-input
 ```
 
+Before CID attachment, build the folder identity helper with locked offline
+inputs under the local heavy-build lease:
+
+```sh
+(cd elastos && cargo build --offline --locked -p elastos-bundle-identity --bin bundle-cid)
+```
+
+The coordinator uses `ELASTOS_BUNDLE_CID_BIN` to select its reviewed helper
+when installed outside the source tree. The custodian policy pins its own helper
+as `bundle_cid: {path, sha256}`, outside candidate inputs. Each signed
+capsule record uses schema `elastos.capsule.record/v2` and binds both the archive
+CID and the installed folder CID. Folder naming includes the CID and SHA-256
+receipts that setup writes. The custodian derives these folder CIDs again from
+the approved archive bytes before signing. Releases carry a nonempty record
+list; installation and launch require those records. Operators first cut and
+install a release with these records, then ship the Runtime that requires them.
+
 The worker builds native Runtime/provider files with locked dependencies, copies
 tracked app sources and rebuilt entrypoints, and writes unsigned local inputs.
 Home CLI is a platform-specific capsule archive that includes its native renderer

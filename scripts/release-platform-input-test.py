@@ -75,6 +75,19 @@ class PlatformInputTest(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
+        # The source-only suite uses a deterministic test helper. Rust tests
+        # compare the real walk and encoder with independent Kubo vectors.
+        self.helper = self.root / "folder-helper"
+        self.helper.write_text("#!" + sys.executable + "\n" +
+            "import base64, hashlib, json, sys\nfrom pathlib import Path\n" +
+            "root = Path(sys.argv[1])\n" +
+            "files = [(str(p.relative_to(root)), p.read_bytes().hex()) for p in sorted(root.rglob('*')) if p.is_file()]\n" +
+            "digest = hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).digest()\n" +
+            "print('b' + base64.b32encode(bytes.fromhex('01551220') + digest).decode().lower().rstrip('='))\n")
+        self.helper.chmod(0o700)
+        context = patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(self.helper)})
+        context.start()
+        self.addCleanup(context.stop)
         self.app = archive_bytes()
         self.metadata = archive_bytes([
             ("shell/capsule.json", json.dumps({"name": "shell", "role": "provider", "icon": "icon"}).encode(), None),
@@ -393,7 +406,7 @@ class PlatformInputTest(unittest.TestCase):
     def test_support_reuse_refuses_nested_origin_and_low_disk(self):
         args = self.reuse_fixture()
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(total=100_000, free=1)), \
-                self.assertRaisesRegex(ValueError, "needs free space for its copy"):
+                self.assertRaisesRegex(ValueError, "needs free space for its copy|bundle extraction needs"):
             inputs.copy_support(args)
         self.assertEqual(list(args.root.iterdir()), [])
         inputs.copy_support(args)
@@ -549,6 +562,39 @@ class PlatformInputTest(unittest.TestCase):
             self.assertTrue(descriptor["cid"].startswith("bafy"))
             self.assertEqual(descriptor["size"], 64)
         self.assertNotIn("cid", merged["external"]["home"]["platforms"]["*"])
+
+    def test_bundle_cid_names_the_installed_extraction_root_and_receipts(self):
+        archive = self.bundles["aarch64-darwin"] / "artifacts/home.tar.gz"
+        cid = signer.raw_cid(archive.read_bytes())
+        info = {"release_path": "home.tar.gz", "extract_path": "home",
+                "cid": cid, "checksum": "sha256:" + inputs.digest(archive)}
+        manifest = {"external": {"home": {"platforms": {"*": info}}}}
+        bound = inputs.signer.bind_bundle_cids(manifest, lambda name: archive.read_bytes())
+        installed = self.root / "installed-home"
+        installed.mkdir()
+        (installed / "index.html").write_bytes(b"Home")
+        (installed / ".elastos-cid").write_text(cid + "\n")
+        (installed / ".elastos-artifact-sha256").write_text(inputs.digest(archive) + "\n")
+        expected = subprocess.check_output([str(self.helper), str(installed)], text=True).strip()
+        actual = bound["external"]["home"]["platforms"]["*"]["bundle_cid"]
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual, cid)
+        self.assertNotIn("bundle_cid", info)
+        (installed / "index.html").write_bytes(b"different installed bytes")
+        changed = subprocess.check_output([str(self.helper), str(installed)], text=True).strip()
+        self.assertNotEqual(actual, changed)
+
+    def test_single_file_bundle_cid_uses_the_inherited_install_name(self):
+        data = b"native support bytes"
+        manifest = {"external": {"helper": {"install_path": "bin/installed-helper", "platforms": {"*": {
+            "release_path": "helper-platform", "cid": signer.raw_cid(data),
+            "checksum": "sha256:" + signer.sha256(data), "size": len(data)}}}}}
+        bound = inputs.signer.bind_bundle_cids(manifest, lambda name: data)
+        folder = self.root / "single-file"
+        folder.mkdir()
+        (folder / "installed-helper").write_bytes(data)
+        expected = subprocess.check_output([str(self.helper), str(folder)], text=True).strip()
+        self.assertEqual(bound["external"]["helper"]["platforms"]["*"]["bundle_cid"], expected)
 
     def test_input_staging_refuses_checksummed_cid_without_release_file(self):
         # The signer requires release_path on checksum-bearing CID descriptors; prepare fails first.
@@ -1527,7 +1573,9 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         policy = {"repository": signer.REPOSITORY, "develop_oid": commit, "commit": commit, "tree": tree,
                   "version": "0.7.1", "channel": "canary", "publisher_did": fixture.stamps["MAINTAINER_DID"],
                   "manifest_sha256": signer.sha256(signer.json_bytes(manifest)), "approval": approval_pin,
-                  "max_file_bytes": 1024 * 1024, "max_snapshot_bytes": 8 * 1024 * 1024}
+                  "max_file_bytes": 1024 * 1024, "max_snapshot_bytes": 8 * 1024 * 1024,
+                  "bundle_cid": {"path": str(self.helper.resolve()),
+                                 "sha256": signer.sha256(self.helper.read_bytes())}}
         snapshot = (self.root / "custodian-public-snapshot").resolve()
         snapshot.mkdir(mode=0o700)
         with patch.object(signer, "attestation_result", side_effect=verified_attestation) as verifier:
@@ -1545,6 +1593,9 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
                 approved = manifest["files"][record["release_path"]]
                 self.assertEqual((record["sha256"], record["size"], record["cid"], record["signer_did"]),
                                  (approved["sha256"], approved["size"], approved["cid"], policy["publisher_did"]))
+                self.assertEqual(record["schema"], "elastos.capsule.record/v2")
+                self.assertTrue(signer.cid_info(record["bundle_cid"]))
+                self.assertNotEqual(record["bundle_cid"], record["cid"])
                 self.assertIsNone(record["capsule_version"])
             self.assertEqual(verifier.call_count, 1)
             self.assertEqual(verifier.call_args.args[0], approval)
@@ -1627,7 +1678,7 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         platform = "aarch64-darwin"
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(total=100_000, free=1)), \
                 patch.object(inputs.shutil, "copyfile", side_effect=AssertionError("low-disk stage copied")):
-            with self.assertRaisesRegex(ValueError, "needs free space for its copy"):
+            with self.assertRaisesRegex(ValueError, "needs free space for its copy|bundle extraction needs"):
                 inputs.stage_inputs([f"{platform}={self.bundles[platform]}"], "0.7.1", output,
                                     preview_platform=platform)
         self.assertFalse(output.exists())
@@ -1769,7 +1820,7 @@ prepare_release_signing_input "$6/native-inputs" "$7" "$8"
             self.prepare_signing_fixture(fixture, channel="stable")
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(total=100_000, free=1)), \
                 patch.object(inputs.shutil, "copyfile", side_effect=AssertionError("low-disk input copied")):
-            with self.assertRaisesRegex(ValueError, "needs free space for its copy"):
+            with self.assertRaisesRegex(ValueError, "needs free space for its copy|bundle extraction needs"):
                 self.prepare_signing_fixture(fixture)
         self.assertFalse(fixture.output.exists())
         self.assertFalse(list(self.root.glob(".signing-input-*")))

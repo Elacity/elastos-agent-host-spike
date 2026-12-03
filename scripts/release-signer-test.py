@@ -58,6 +58,11 @@ class FakeBackend:
 
 class SignerTests(unittest.TestCase):
     def setUp(self):
+        # Provenance rows below use inert payload bytes. Folder walk behavior
+        # is covered with real archives in release-platform-input-test.py.
+        binder = mock.patch.object(S, "bind_bundle_cids", side_effect=lambda manifest, read, **kwargs: manifest)
+        binder.start()
+        self.addCleanup(binder.stop)
         # These directories are removed by unittest cleanup, including refusals.
         self.temp = tempfile.TemporaryDirectory(dir=SOURCE.parent.parent)
         self.addCleanup(self.temp.cleanup)
@@ -1040,7 +1045,7 @@ class SignerTests(unittest.TestCase):
         catalog_record = add("model-catalog.json", catalog)
         def external_ref(record, name):
             return {"cid": record["cid"], "checksum": "sha256:" + record["sha256"], "size": record["size"],
-                    "release_path": name, "install_path": "bin/localhost-provider"}
+                    "release_path": name, "install_path": "bin/localhost-provider", "bundle_cid": record["cid"]}
         components = {"schema": "elastos.components/v1", "capsules": {}, "external": {"localhost-provider": {
             "platforms": {"linux-amd64": external_ref(provider_record, "localhost-provider-linux-amd64")},
             "capsule_metadata": {"platforms": {"*": external_ref(metadata_record, "localhost-provider-capsule-metadata.tar.gz")}}}},
@@ -1518,9 +1523,9 @@ class SignerTests(unittest.TestCase):
         release = S.parse_json(publication["release.json"])["payload"]
         files = self.manifest["files"]
         def expected(name):
-            return {"schema": "elastos.capsule.record/v1", "name": "localhost-provider", "platform": platform[name],
+            return {"schema": "elastos.capsule.record/v2", "name": "localhost-provider", "platform": platform[name],
                     "capsule_version": None, "sha256": files[name]["sha256"], "size": files[name]["size"],
-                    "cid": files[name]["cid"], "release_path": name, "signer_did": DID}
+                    "cid": files[name]["cid"], "bundle_cid": files[name]["cid"], "release_path": name, "signer_did": DID}
         platform = {"localhost-provider-capsule-metadata.tar.gz": "*", "localhost-provider-linux-amd64": "linux-amd64"}
         records = release["capsule_records"]
         self.assertEqual([record["payload"] for record in records], [expected(name) for name in sorted(platform)])
@@ -1564,6 +1569,8 @@ class SignerTests(unittest.TestCase):
             ("size refused", lambda c: row(c).update(size=True)),
             ("size refused", lambda c: row(c).update(size=0)),
             ("CID refused", lambda c: row(c).update(cid=None)),
+            ("bundle CID refused", lambda c: row(c).pop("bundle_cid")),
+            ("CID|base32", lambda c: row(c).update(bundle_cid="bad")),
             ("unsafe relative path", lambda c: row(c).update(release_path="../escape")),
             ("conflicting capsule record", lambda c: c["external"]["localhost-provider"]["platforms"].update(
                 {"linux-arm64": {**row(c), "size": row(c)["size"] + 1}})),
@@ -1577,9 +1584,10 @@ class SignerTests(unittest.TestCase):
     def test_records_beyond_one_chunk_are_refused_before_key_use(self):
         def payload(index):
             data = str(index).encode()
-            return {"schema": "elastos.capsule.record/v1", "name": f"content-block-graph-provider-{index:03}",
+            return {"schema": "elastos.capsule.record/v2", "name": f"content-block-graph-provider-{index:03}",
                     "platform": "darwin-arm64", "capsule_version": None, "sha256": S.sha256(data), "size": 1,
-                    "cid": "Qm" + "a" * 44, "release_path": f"content-block-graph-provider-{index:03}-capsule-metadata.tar.gz",
+                    "cid": "Qm" + "a" * 44, "bundle_cid": S.raw_cid(data),
+                    "release_path": f"content-block-graph-provider-{index:03}-capsule-metadata.tar.gz",
                     "signer_did": DID}
         release = S.json_bytes(self.manifest["release"])
         # 0.8.0-alpha.14 published 123 distinct archives; records leave room for twice that.
@@ -1789,12 +1797,21 @@ class ModelCatalogTests(unittest.TestCase):
 
 
 class CapsuleRecordTests(unittest.TestCase):
+    def test_custodian_requires_a_pinned_helper_before_reading_capsules(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(ValueError, "helper pin required"):
+                S.bind_bundle_cids({"external": {}}, lambda name: self.fail("candidate read"), input_root=root)
+            with self.assertRaisesRegex(ValueError, "helper hash differs"):
+                S.bind_bundle_cids({"external": {}}, lambda name: self.fail("candidate read"), input_root=root,
+                    helper_pin={"path": str(SOURCE.resolve()), "sha256": "0" * 64})
+
     def test_signs_runtime_verified_fixture_byte_for_byte(self):
         fixture = RECORD_FIXTURE.read_bytes()
         envelope = json.loads(fixture)
         did, payload = envelope["signer_did"], envelope["payload"]
         components = {"external": {"system": {"install_path": "capsules/system", "platforms": {"*": {
-            "checksum": "sha256:" + payload["sha256"], "size": payload["size"], "cid": payload["cid"],
+            "checksum": "sha256:" + payload["sha256"], "size": payload["size"], "cid": payload["cid"], "bundle_cid": payload["bundle_cid"],
             "release_path": "system.tar.gz", "install_path": "capsules/system", "extract_path": "system"}}}}}
         self.assertEqual(S.capsule_record_payloads(components, did, "0.8.0"), (payload,))
         backend = FakeBackend()

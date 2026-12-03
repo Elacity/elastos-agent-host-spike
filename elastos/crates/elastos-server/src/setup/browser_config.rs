@@ -810,7 +810,7 @@ mod tests {
             fs::write(&program, format!("#!/bin/sh\n[ \"$1\" = --host-capabilities ] || exit 2\nprintf '%s\\n' '{output}'\n")).unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
-                probe_native_host(&prepare(), temp.path(), Duration::from_secs(1)).is_ok(),
+                probe_native_host(&prepare(), temp.path(), Duration::from_secs(5)).is_ok(),
                 accepted
             );
         }

@@ -678,6 +678,13 @@ pub fn checked_bundle_within_observed(
     ))
 }
 
+/// Name a release folder with the bundle walk and encoder. Release support
+/// folders can carry native files without a capsule manifest.
+pub fn folder_cid_within(folder: &Path, budget: Budget) -> Result<LabCid, Refusal> {
+    let entries = collect_entries(folder, &mut |_, _| {}, &mut Tally::new(budget))?;
+    encode_entries(&entries)
+}
+
 /// Check the name `claimed` against the bundle at `bundle`.
 ///
 /// A name that a URL, a Store row or any other record claims is checked

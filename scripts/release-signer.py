@@ -53,6 +53,8 @@ revision and signer set. The existing maintainer PEM stays with OpenSSL.
 """
 
 import argparse
+import io
+import tarfile
 import base64
 import copy
 from dataclasses import dataclass
@@ -98,7 +100,7 @@ MODEL_CATALOG_DOMAIN = "elastos.model.catalog.v1"
 MODEL_CATALOG_SCHEMA = "elastos.model.catalog/v1"
 MAX_MODEL_CATALOG = 128 * 1024
 CAPSULE_RECORD_DOMAIN = "elastos.capsule.record.v1"
-CAPSULE_RECORD_SCHEMA = "elastos.capsule.record/v1"
+CAPSULE_RECORD_SCHEMA = "elastos.capsule.record/v2"
 # A release is one UnixFS chunk; Runtime refuses larger release metadata.
 MAX_RELEASE_METADATA = 256 * 1024
 
@@ -512,8 +514,82 @@ def bind_component_cids(manifest, cids):
     return manifest
 
 
+def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=None):
+    """Name installed folder bytes, including setup's deterministic receipts."""
+    if input_root is not None:
+        require(type(helper_pin) is dict and set(helper_pin) == {"path", "sha256"}, "bundle CID helper pin required")
+        helper = Path(helper_pin["path"])
+        require(helper.is_absolute() and helper == helper.resolve() and not helper.is_relative_to(input_root),
+                "bundle CID helper must be outside candidate inputs")
+        require(sha256(regular_bytes(helper, MAX_FILE, trusted=True)) == checked_hash(helper_pin["sha256"]),
+                "bundle CID helper hash differs")
+    else:
+        helper = os.environ.get("ELASTOS_BUNDLE_CID_BIN", str(Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"))
+    manifest = copy.deepcopy(manifest)
+    for component in manifest["external"].values():
+        for entry in (component, component.get("capsule_metadata", {})):
+            for info in entry.get("platforms", {}).values():
+                if not info.get("release_path"):
+                    continue
+                archive = read_artifact(info["release_path"])
+                install_path = info.get("install_path") or entry.get("install_path") or component.get("install_path") or info["release_path"]
+                with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-") as temporary:
+                    root = Path(temporary)
+                    if info.get("extract_path"):
+                        relative_path(info["extract_path"])
+                        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as source:
+                            members = source.getmembers()
+                            require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
+                                    "bundle extraction needs its bytes plus 2 GiB free")
+                            seen = set()
+                            for member in members:
+                                name = member.name.rstrip("/")
+                                require(name and "\\" not in name and not name.startswith("/")
+                                        and all(part not in ("", ".", "..") for part in name.split("/")),
+                                        "unsafe bundle archive member")
+                                require(name not in seen, "duplicate bundle archive member")
+                                seen.add(name)
+                                require(member.isfile() or member.isdir(), "bundle archive requires regular files and directories")
+                                target = root / name
+                                if member.isdir():
+                                    target.mkdir(parents=True, exist_ok=True)
+                                else:
+                                    target.parent.mkdir(parents=True, exist_ok=True)
+                                    with source.extractfile(member) as incoming, target.open("xb") as output:
+                                        shutil.copyfileobj(incoming, output)
+                        folder = root / info["extract_path"]
+                        if folder.is_file():
+                            # A single installed file has no setup receipt folder.
+                            selected = root / "selected-file"
+                            selected.mkdir()
+                            shutil.copyfile(folder, selected / Path(install_path).name)
+                            folder = selected
+                        else:
+                            require(folder.is_dir(), "bundle extraction root is missing")
+                            (folder / ".elastos-cid").write_text(info["cid"] + "\n")
+                            (folder / ".elastos-artifact-sha256").write_text(info["checksum"].removeprefix("sha256:") + "\n")
+                            if entry is component.get("capsule_metadata"):
+                                executables = set()
+                                prefix = info["extract_path"] + "/"
+                                for binary in component.get("platforms", {}).values():
+                                    path = binary.get("extract_path", "")
+                                    if (not binary.get("binary_path") and binary.get("checksum") == info["checksum"]
+                                            and path.startswith(prefix)):
+                                        executables.add(sha256((folder / path[len(prefix):]).read_bytes()))
+                                require(len(executables) <= 1, "metadata executable receipts differ across platforms")
+                                if executables:
+                                    (folder / ".elastos-executable-sha256").write_text(executables.pop() + "\n")
+                    else:
+                        folder = root
+                        (root / Path(install_path).name).write_bytes(archive)
+                    result = subprocess.run([helper, str(folder)], check=True, capture_output=True, text=True)
+                    info["bundle_cid"] = result.stdout.strip()
+                    cid_info(info["bundle_cid"])
+    return manifest
+
+
 def capsule_record_payloads(manifest, publisher_did, release_version):
-    """One `elastos.capsule.record/v1` payload per released row of an
+    """One `elastos.capsule.record/v2` payload per released row of an
     `elastos.components/v1` manifest whose CIDs are bound: each component's own
     platform rows and its capsule metadata rows. The payload names only the
     capsule's bytes and declared version, never the release version, so it stays
@@ -538,9 +614,11 @@ def capsule_record_payloads(manifest, publisher_did, release_version):
                 require(type(info.get("size")) is int and info["size"] > 0, "capsule record size refused: " + name)
                 require(type(info.get("cid")) is str, "capsule record CID refused: " + name)
                 cid_info(info["cid"])
+                require(type(info.get("bundle_cid")) is str, "capsule record bundle CID refused: " + name)
+                cid_info(info["bundle_cid"])
                 payload = {"schema": CAPSULE_RECORD_SCHEMA, "name": name, "platform": platform,
                            "capsule_version": version, "sha256": checked_hash(checksum[len("sha256:"):]),
-                           "size": info["size"], "cid": info["cid"], "release_path": relative_path(info["release_path"]),
+                           "size": info["size"], "cid": info["cid"], "bundle_cid": info["bundle_cid"], "release_path": relative_path(info["release_path"]),
                            "signer_did": publisher_did}
                 key = (name, payload["release_path"])
                 require(records.setdefault(key, payload) == payload, f"conflicting capsule record: {name} ({payload['release_path']})")
@@ -759,8 +837,11 @@ def verify_release_provenance(policy, manifest, records, root_fd, fetch, scratch
     # the attested platform manifests; every other file is attested bytes.
     template = git_blob(tree_blob(approval["source"]["tree"], "components.json", fetch), fetch)
     require(templates == {(sha256(template), len(template))}, "attested components template differs from approved source")
-    derived = json_bytes(bind_component_cids(merge_components(parse_json(template), platform_components),
-                                             {name: record["cid"] for name, record in records.items()}))
+    derived = json_bytes(bind_bundle_cids(
+        bind_component_cids(merge_components(parse_json(template), platform_components),
+                            {name: record["cid"] for name, record in records.items()}),
+        lambda name: regular_bytes(relative_path(name), MAX_FILE, root_fd=root_fd),
+        helper_pin=policy.get("bundle_cid"), input_root=input_root))
     generated = {f"components-{platform}.json" for platform in platforms}
     for name in generated:
         require(name in records, "release components required: " + name)

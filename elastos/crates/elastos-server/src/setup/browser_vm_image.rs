@@ -1376,7 +1376,30 @@ pub(super) mod tests {
             "install_path":INSTALL_PATH,"platforms":{(platform.clone()):info}
         });
         fs::write(&manifest_path, serde_json::to_vec(&components).unwrap()).unwrap();
-        crate::installed_release::tests::sign_test_install(data);
+        let record_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+        let checksum = info
+            .checksum
+            .as_deref()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        let cid = info.cid.clone().unwrap();
+        let record = crate::capsule_record::signed_record(
+            &record_key,
+            json!({
+                "schema": "elastos.capsule.record/v2",
+                "name": NAME,
+                "platform": platform.clone(),
+                "capsule_version": serde_json::Value::Null,
+                "sha256": checksum,
+                "size": info.size.unwrap(),
+                "cid": cid.clone(),
+                "bundle_cid": cid,
+                "release_path": info.release_path.as_deref().unwrap(),
+                "signer_did": crate::crypto::encode_signing_key_did(&record_key),
+            }),
+        );
+        crate::installed_release::tests::sign_recorded_test_install(data, Some(json!([record])));
         install_archive(data, &archive, &info, &platform).unwrap();
         verify_installed(data, &info, &platform).unwrap();
     }

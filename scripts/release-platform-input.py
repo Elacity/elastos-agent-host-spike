@@ -1242,7 +1242,9 @@ def prepared_components_bytes(stage, record, cids):
     if set(cids) != set(record["files"]) or any(
             not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9]+", cid) for cid in cids.values()):
         raise ValueError("upload results must bind every admitted artifact to a nonempty CID")
-    manifest = signer.bind_component_cids(json.loads((stage / "components.json").read_text()), cids)
+    manifest = signer.bind_bundle_cids(
+        signer.bind_component_cids(json.loads((stage / "components.json").read_text()), cids),
+        lambda name: regular_file(stage / "artifacts", name).read_bytes())
     # Each selected platform gets the same complete manifest. Descriptors were
     # replaced as units during staging; each release descriptor names admitted bytes.
     output_bytes = (json.dumps(manifest, indent=2) + "\n").encode()
