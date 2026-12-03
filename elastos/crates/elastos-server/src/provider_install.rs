@@ -16,6 +16,11 @@ const MAX_PENDING: usize = 64;
 #[cfg(unix)]
 const MAX_GRANTS: usize = 128;
 const MAX_OPERATIONS: usize = 16_384;
+const MAX_UPDATE_CARD_RIGHTS: usize = 8;
+const MAX_UPDATE_CARD_RULES_PER_RIGHT: usize = 4;
+const MAX_UPDATE_CARD_RULE_CHARS: usize = 160;
+const MAX_UPDATE_CARD_RIGHT_ID_CHARS: usize = 64;
+const WATCHER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(unix)]
 const APPROVAL_FIELD_RESERVE_BYTES: usize = 512;
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -44,10 +49,12 @@ pub(crate) struct Store {
     schema: String, pub pending: BTreeMap<String, InstallRequest>, pub grants: BTreeMap<String, Grant>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub replacements: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub update_cards: BTreeMap<String, InstallRequest>,
 }
 #[cfg(unix)]
 #[rustfmt::skip]
-fn empty() -> Store { Store { schema: SCHEMA.into(), pending: BTreeMap::new(), grants: BTreeMap::new(), replacements: BTreeMap::new() } }
+fn empty() -> Store { Store { schema: SCHEMA.into(), pending: BTreeMap::new(), grants: BTreeMap::new(), replacements: BTreeMap::new(), update_cards: BTreeMap::new() } }
 
 // Keep the process lock and the file lock across the caller's step-up, audit and commit.
 #[cfg(unix)]
@@ -73,7 +80,7 @@ pub(crate) fn with_store<T>(data: &Path, create: bool, effect: impl FnOnce(&mut 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
         Err(e) => return Err(e.into()),
     };
-    anyhow::ensure!(store.schema == SCHEMA && store.pending.len() <= MAX_PENDING && grant_count(&store) <= MAX_GRANTS, "invalid provider install store");
+    anyhow::ensure!(store.schema == SCHEMA && store.pending.len() <= MAX_PENDING && store.update_cards.len() <= MAX_PENDING && grant_count(&store) <= MAX_GRANTS, "invalid provider install store");
     let (result, changed) = effect(&mut store)?;
     if changed {
         validate_store(&store)?;
@@ -99,6 +106,7 @@ fn grant_count(store: &Store) -> usize {
 pub(crate) fn validate_store(store: &Store) -> anyhow::Result<()> {
     anyhow::ensure!(
         store.pending.len() <= MAX_PENDING
+            && store.update_cards.len() <= MAX_PENDING
             && grant_count(store) <= MAX_GRANTS
             && serde_json::to_vec_pretty(store)?.len() <= MAX_BYTES,
         "provider install store is full"
@@ -187,27 +195,57 @@ fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::Ad
     }
     crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
 }
+fn bound_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    let remaining = chars.count();
+    if remaining == 0 {
+        kept
+    } else {
+        format!("{kept}... (and {remaining} more chars)")
+    }
+}
+
 fn added_rights(new: &BundleAuthoritySurface, old: &BundleAuthoritySurface) -> Vec<String> {
     let old = old
         .authority
         .as_ref()
         .map(|a| a.rights.as_slice())
         .unwrap_or_default();
-    new.authority
-        .iter()
-        .flat_map(|a| &a.rights)
-        .filter_map(|right| {
-            let prior = old.iter().find(|r| r.id == right.id);
-            let added: Vec<_> = right
-                .rules
-                .iter()
-                .filter(|r| !prior.is_some_and(|p| p.rules.contains(r)))
-                .cloned()
-                .collect();
-            (prior.is_none() || !added.is_empty())
-                .then(|| format!("{}: {}", right.id, added.join("; ")))
-        })
-        .collect()
+    let mut entries = Vec::new();
+    let mut extra_rights = 0usize;
+    for right in new.authority.iter().flat_map(|a| &a.rights) {
+        let prior = old.iter().find(|r| r.id == right.id);
+        let added: Vec<_> = right
+            .rules
+            .iter()
+            .filter(|r| !prior.is_some_and(|p| p.rules.contains(r)))
+            .collect();
+        if prior.is_none() || !added.is_empty() {
+            if entries.len() < MAX_UPDATE_CARD_RIGHTS {
+                let mut shown: Vec<String> = added
+                    .iter()
+                    .take(MAX_UPDATE_CARD_RULES_PER_RIGHT)
+                    .map(|rule| bound_text(rule, MAX_UPDATE_CARD_RULE_CHARS))
+                    .collect();
+                let extra_rules = added.len().saturating_sub(MAX_UPDATE_CARD_RULES_PER_RIGHT);
+                if extra_rules > 0 {
+                    shown.push(format!("and {extra_rules} more"));
+                }
+                entries.push(format!(
+                    "{}: {}",
+                    bound_text(&right.id, MAX_UPDATE_CARD_RIGHT_ID_CHARS),
+                    shown.join("; ")
+                ));
+            } else {
+                extra_rights += 1;
+            }
+        }
+    }
+    if extra_rights > 0 {
+        entries.push(format!("and {extra_rights} more"));
+    }
+    entries
 }
 
 fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
@@ -235,28 +273,65 @@ fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
     delta.rights.retain(|v| !old.rights.contains(v));
     delta
 }
-pub(crate) fn update_card(
+
+fn compute_update_card(
     data: &Path,
     request: &InstallRequest,
-) -> anyhow::Result<Option<InstallRequest>> {
-    with_store(data, false, |s| {
-        let delta = s
-            .replacements
-            .get(&request.bundle_cid)
-            .and_then(|old| s.grants.get(old))
-            .map(|old| {
-                let mut delta = added_asks(request, &old.request);
-                let new = stored_provider(data, &request.bundle_cid)
-                    .context("updated provider bundle missing")?;
-                let old = stored_provider(data, &old.request.bundle_cid)
-                    .context("previous provider bundle missing")?;
-                delta.rights = added_rights(&new.surface, &old.surface);
-                Ok::<_, anyhow::Error>(delta)
-            })
-            .transpose()?;
-        Ok((delta, false))
-    })
+    old_request: &InstallRequest,
+) -> anyhow::Result<InstallRequest> {
+    let mut delta = added_asks(request, old_request);
+    let Some(new) = stored_provider(data, &request.bundle_cid) else {
+        anyhow::bail!("updated provider bundle missing");
+    };
+    let Some(old) = stored_provider(data, &old_request.bundle_cid) else {
+        anyhow::bail!("previous provider bundle missing");
+    };
+    delta.rights = added_rights(&new.surface, &old.surface);
+    Ok(delta)
 }
+
+pub(crate) struct PendingCard {
+    pub request: InstallRequest,
+    pub update: Option<anyhow::Result<InstallRequest>>,
+}
+
+pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
+    enum PendingUpdate {
+        Cached(InstallRequest),
+        Fallback(InstallRequest),
+    }
+
+    let entries = with_store(data, false, |s| {
+        let entries = s
+            .pending
+            .values()
+            .cloned()
+            .map(|request| {
+                let update = s
+                    .replacements
+                    .get(&request.bundle_cid)
+                    .and_then(|old| s.grants.get(old))
+                    .map(|old| match s.update_cards.get(&request.bundle_cid) {
+                        Some(card) => PendingUpdate::Cached(card.clone()),
+                        None => PendingUpdate::Fallback(old.request.clone()),
+                    });
+                (request, update)
+            })
+            .collect::<Vec<_>>();
+        Ok((entries, false))
+    })?;
+    Ok(entries
+        .into_iter()
+        .map(|(request, update)| PendingCard {
+            update: update.map(|state| match state {
+                PendingUpdate::Cached(card) => Ok(card),
+                PendingUpdate::Fallback(old) => compute_update_card(data, &request, &old),
+            }),
+            request,
+        })
+        .collect())
+}
+
 #[rustfmt::skip]
 pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let request = install_request_from_surface(cid, publisher, surface)?;
@@ -265,16 +340,19 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
         }
-        let prior = name.and_then(|name| store.grants.iter().find(|(_, grant)| {
-            grant.request.publisher_did == publisher && stored_provider(data, &grant.request.bundle_cid).is_some_and(|b| b.manifest.name == name)
-        }).map(|(cid, grant)| (cid.clone(), grant.clone())));
-        if let Some((old, mut grant)) = prior {
+        let prior = name.and_then(|name| {
+            store.grants.iter().find_map(|(old_cid, grant)| {
+                if grant.request.publisher_did != publisher { return None; }
+                let bundle = stored_provider(data, &grant.request.bundle_cid)?;
+                (bundle.manifest.name == name).then(|| (old_cid.clone(), grant.clone(), bundle.surface))
+            })
+        });
+        if let Some((old, mut grant, previous_surface)) = prior {
             verify_saved_approval(data, &grant.request, &grant)?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
             let mut delta = added_asks(&request, &grant.request);
-            let previous = stored_provider(data, &old).context("previous provider bundle missing")?;
-            delta.rights = added_rights(surface, &previous.surface);
+            delta.rights = added_rights(surface, &previous_surface);
             if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
                 grant.request = request.clone();
                 let mut event = grant.signed_approval.take().context("missing approval")?;
@@ -285,6 +363,7 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
                 validate_approval_capacity(store)?;
                 return Ok((persist()?, true));
             }
+            store.update_cards.insert(cid.into(), delta);
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -320,6 +399,7 @@ pub(crate) fn record_staged_provider(
 ) -> anyhow::Result<()> {
     stage_provider(data, cid, publisher, surface, None, || Ok(()))
 }
+#[cfg(test)]
 #[rustfmt::skip]
 pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
 #[rustfmt::skip]
@@ -411,6 +491,35 @@ mod tests {
             .push("write".into());
         assert_eq!(added_rights(&new, &old), ["storage: write"]);
         assert!(added_rights(&old, &new).is_empty());
+    }
+
+    #[test]
+    fn added_rights_bounds_rights_rules_and_multibyte_rule_length() {
+        let old = surface();
+        let mut new = surface();
+        let long_rule = "é".repeat(MAX_UPDATE_CARD_RULE_CHARS + 40);
+        let mut rights = vec![serde_json::json!({
+            "id": "storage",
+            "rules": [long_rule, "rule-2", "rule-3", "rule-4", "rule-5", "rule-6"]
+        })];
+        for n in 0..(MAX_UPDATE_CARD_RIGHTS + 1) {
+            rights.push(serde_json::json!({
+                "id": format!("extra-{n}"),
+                "rules": [format!("r-{n}")]
+            }));
+        }
+        new.authority.as_mut().unwrap().rights =
+            serde_json::from_value(serde_json::json!(rights)).unwrap();
+        let bounded = added_rights(&new, &old);
+        assert_eq!(bounded.len(), MAX_UPDATE_CARD_RIGHTS + 1);
+        assert!(
+            bounded[0].contains("... (and 40 more chars)"),
+            "{}",
+            bounded[0]
+        );
+        assert!(bounded[0].ends_with("; and 2 more"), "{}", bounded[0]);
+        assert!(!bounded[0].contains("rule-5"), "{}", bounded[0]);
+        assert_eq!(bounded.last().map(String::as_str), Some("and 2 more"));
     }
     #[test]
     fn provider_install_stage_reserves_existing_grants_and_all_pending_approvals() {
@@ -1228,10 +1337,13 @@ fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
 /// A subordinate runtime cannot take that lock, so it starts none.
 #[rustfmt::skip]
 pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
-    reconcile_providers(runtime, registry, data_dir, false).await;
+    reconcile_providers(runtime, registry, data_dir, false, None).await;
 }
 #[rustfmt::skip]
-async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path, updates_only: bool) -> bool {
+async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path, updates_only: bool, stop: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+    if stop.is_some_and(|stop| *stop.borrow()) {
+        return true;
+    }
     if !crate::host_lock::process_holds_host_lock(data_dir) {
         if approved_providers_present(data_dir) {
             tracing::warn!("Approved provider start refused: this process does not hold the host lock");
@@ -1241,6 +1353,7 @@ async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>
     let mut healthy = true;
     match with_store(data_dir, false, |store| Ok((approved_start_candidates(store, updates_only), false))) {
         Ok(candidates) => for cid in candidates {
+            if stop.is_some_and(|stop| *stop.borrow()) { break; }
             let old = match with_store(data_dir, false, |s| Ok((s.replacements.get(&cid).cloned(), false))) { Ok(old) => old, Err(error) => { healthy = false; tracing::warn!(%error, "Provider update store refused"); continue; } };
             let started = runtime.running_bundle_providers.lock().await.values().any(|entry| entry.cid == cid);
             if !started {
@@ -1255,7 +1368,7 @@ async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>
                     // unchanged and release the slot for a later fixed bundle.
                     if let Some(old) = &old {
                         match with_store(data_dir, false, |s| {
-                            s.grants.remove(&cid); s.replacements.remove(&cid); Ok(((), true))
+                            s.grants.remove(&cid); s.replacements.remove(&cid); s.update_cards.remove(&cid); Ok(((), true))
                         }) {
                             Err(error) => tracing::warn!(%error, "Provider update rollback could not be saved"),
                             Ok(()) => {
@@ -1276,7 +1389,7 @@ async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>
             if let Some(old) = old {
                 if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await { healthy = false; tracing::warn!(%error, "Provider update stop refused"); continue; }
                 if let Err(error) = with_store(data_dir, false, |s| {
-                    s.grants.remove(&old); s.replacements.remove(&cid); Ok(((), true))
+                    s.grants.remove(&old); s.replacements.remove(&cid); s.update_cards.remove(&cid); Ok(((), true))
                 }) { healthy = false; tracing::warn!(%error, "Provider update record could not be settled"); }
             }
         },
@@ -1285,13 +1398,42 @@ async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>
     healthy
 }
 
-pub struct ProviderUpdates(tokio::task::JoinHandle<()>);
-impl Drop for ProviderUpdates {
-    fn drop(&mut self) {
-        self.0.abort();
+pub struct ProviderUpdates {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ProviderUpdates {
+    /// Signal the watcher and await its bounded teardown before provider
+    /// shutdown and host-lock release.
+    pub async fn shutdown(mut self) {
+        self.shutdown_within(WATCHER_SHUTDOWN_TIMEOUT).await;
+    }
+
+    async fn shutdown_within(&mut self, timeout: std::time::Duration) {
+        let _ = self.stop.send(true);
+        let Some(task) = self.task.as_mut() else {
+            return;
+        };
+        if tokio::time::timeout(timeout, &mut *task).await.is_err() {
+            tracing::warn!("Provider update watcher timed out during shutdown; aborting");
+            task.abort();
+            let _ = (&mut *task).await;
+        }
+        self.task = None;
     }
 }
-/// The Home owns this worker and drops it before provider shutdown.
+
+impl Drop for ProviderUpdates {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The Home owns this worker and shuts it down before provider shutdown.
 pub fn watch_updates(
     runtime: &Arc<Runtime>,
     registry: &Arc<ProviderRegistry>,
@@ -1300,14 +1442,27 @@ pub fn watch_updates(
     let runtime = Arc::downgrade(runtime);
     let registry = Arc::downgrade(registry);
     let data = data.to_path_buf();
-    ProviderUpdates(tokio::spawn(async move {
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
         let mut delay = std::time::Duration::from_millis(250);
         loop {
-            tokio::time::sleep(delay).await;
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if *stop_rx.borrow() {
+                break;
+            }
             let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
                 break;
             };
-            delay = if reconcile_providers(&runtime, &registry, &data, true).await {
+            let healthy =
+                reconcile_providers(&runtime, &registry, &data, true, Some(&stop_rx)).await;
+            delay = if healthy {
                 std::time::Duration::from_millis(250)
             } else {
                 (delay * 2).clamp(
@@ -1316,7 +1471,11 @@ pub fn watch_updates(
                 )
             };
         }
-    }))
+    });
+    ProviderUpdates {
+        stop: stop_tx,
+        task: Some(task),
+    }
 }
 
 #[rustfmt::skip]
@@ -1404,6 +1563,85 @@ mod lifecycle_tests {
         assert!(weak.upgrade().is_none());
         sender.send(Some(0)).unwrap();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_updates_shutdown_awaits_watcher_before_provider_shutdown() {
+        let (runtime, home) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(ProviderRegistry::new());
+        let data = home.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let _host = crate::host_lock::acquire_host_process_lock(&data, "serve", "watcher-shutdown")
+            .unwrap();
+        let plant_update = || {
+            let make_grant = |cid: &str| Grant {
+                request: InstallRequest {
+                    bundle_cid: cid.into(),
+                    publisher_did: "did:key:test".into(),
+                    scheme: "example".into(),
+                    operations: vec!["get".into()],
+                    asks: vec![],
+                    rights: vec![],
+                },
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            };
+            with_store(&data, true, |s| {
+                s.grants.insert("old".into(), make_grant("old"));
+                s.grants.insert("new".into(), make_grant("new"));
+                s.replacements.insert("new".into(), "old".into());
+                Ok(((), true))
+            })
+            .unwrap();
+        };
+
+        plant_update();
+        let held = runtime.running_bundle_providers.lock().await;
+        let worker = watch_updates(&runtime, &registry, &data);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&runtime) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher entered reconcile_providers");
+        let shutdown = tokio::spawn(async move {
+            worker.shutdown().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown returned before the in-flight watcher finished"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+            .await
+            .expect("watcher shutdown completed after in-flight reconcile unblocked")
+            .unwrap();
+        assert_eq!(Arc::strong_count(&runtime), 1);
+        assert_eq!(Arc::strong_count(&registry), 1);
+
+        plant_update();
+        let _held = runtime.running_bundle_providers.lock().await;
+        let mut wedged = watch_updates(&runtime, &registry, &data);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&runtime) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wedged watcher entered reconcile_providers");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wedged.shutdown_within(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("bounded watcher shutdown finished even while reconcile was wedged");
+        assert_eq!(Arc::strong_count(&runtime), 1);
+        assert_eq!(Arc::strong_count(&registry), 1);
     }
 }
 
@@ -1716,6 +1954,52 @@ mod startup_wiring_tests {
             !web[setup..shutdown].contains("return "),
             "web capsule serve returns before it shuts approved providers down"
         );
+    }
+
+    #[test]
+    fn provider_updates_shuts_down_before_providers_in_serve_and_gateway() {
+        let serve = source_fn(include_str!("serve_cmd.rs"), "pub async fn run_serve");
+        assert!(
+            !serve.contains("drop(provider_updates)"),
+            "serve_cmd drops provider_updates without awaiting shutdown"
+        );
+        let micro_at = serve.find("CapsuleType::MicroVM").expect("microvm branch");
+        let wasm_at = serve.find("CapsuleType::Wasm").expect("wasm branch");
+        let micro = &serve[micro_at..wasm_at];
+        let micro_watcher = micro
+            .find("provider_updates.shutdown().await")
+            .expect("microvm shuts update watcher down");
+        let micro_providers = micro
+            .find("shutdown_approved_providers")
+            .expect("microvm shuts providers down");
+        assert!(micro_watcher < micro_providers);
+        let tail = &serve[wasm_at..];
+        let serve_watcher = tail
+            .find("provider_updates.shutdown().await")
+            .expect("serve shuts update watcher down");
+        let serve_providers = tail
+            .rfind("shutdown_approved_providers")
+            .expect("serve shuts providers down");
+        assert!(serve_watcher < serve_providers);
+
+        let gateway = include_str!("gateway_cmd.rs");
+        for function in [
+            "pub async fn run_gateway_direct_with_ready",
+            "async fn run_gateway_public",
+        ] {
+            let body = source_fn(gateway, function);
+            assert!(
+                !body.contains("drop(provider_updates)"),
+                "{function} drops provider_updates without awaiting shutdown"
+            );
+            let watcher = body
+                .find("provider_updates.shutdown().await")
+                .unwrap_or_else(|| panic!("{function} shuts update watcher down"));
+            let providers = body
+                .find("shutdown_approved_providers")
+                .unwrap_or_else(|| panic!("{function} shuts providers down"));
+            assert!(watcher < providers, "{function}");
+        }
     }
 }
 

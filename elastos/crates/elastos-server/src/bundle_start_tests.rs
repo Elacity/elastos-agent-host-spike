@@ -6094,6 +6094,81 @@ int main(void) {
     }
 
     #[tokio::test]
+    async fn provider_update_bounds_oversized_rules_with_markers() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let long_rule = "r".repeat(2_000);
+        let new = update_manifest(&home, &old, "updated", false, |manifest| {
+            manifest["authority"]["rights"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": "storage",
+                    "rules": [
+                        long_rule.clone(),
+                        "rule-2",
+                        "rule-3",
+                        "rule-4",
+                        "rule-5",
+                        "rule-6",
+                    ]
+                }));
+        })
+        .await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        let body = card["body"].as_str().unwrap();
+        assert!(
+            body.contains("storage: ")
+                && body.contains("... (and 1840 more chars)")
+                && body.contains("and 2 more"),
+            "oversized rules must be bounded with explicit markers: {body}"
+        );
+        assert!(
+            !body.contains(&long_rule) && !body.contains("rule-5") && !body.contains("rule-6"),
+            "oversized or excess rules leaked into the Inbox card: {body}"
+        );
+        assert!(body.len() < 1_500, "update card was not bounded: {body}");
+        assert_eq!(
+            card["request_binding"]["bundle_cid"],
+            serde_json::json!(new)
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_update_poll_uses_stored_card_without_bundle_walk() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let new = update(&home, &old, "updated", true).await;
+        // Corrupt the staged bundle on disk so any bundle walk on poll fails.
+        home.overwrite(&new, "capsule.json", b"corrupt");
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        let body = card["body"].as_str().unwrap();
+        assert!(
+            body.starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
+            "poll walked the bundle instead of using the stored delta card: {card}"
+        );
+        assert!(!body.contains("Update details could not be read"), "{card}");
+        assert!(!body.contains("bound-executable"), "{card}");
+        // Removing the stored card exercises the legacy unreadable-bundle fallback.
+        install::with_store(&home.data(), false, |s| {
+            s.update_cards.remove(&new);
+            Ok(((), true))
+        })
+        .unwrap();
+        let fallback = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(fallback["title"], "Update updated");
+        assert!(
+            fallback["body"]
+                .as_str()
+                .unwrap()
+                .contains("Update details could not be read"),
+            "{fallback}"
+        );
+    }
+
+    #[tokio::test]
     async fn provider_update_same_asks_transfers_signed_grant_without_card() {
         let (home, old) = fixture(false).await;
         approve(&home, &old).await;

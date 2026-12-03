@@ -129,7 +129,9 @@ where
         on_ready,
     )
     .await;
-    drop(provider_updates);
+    if let Some(provider_updates) = provider_updates {
+        provider_updates.shutdown().await;
+    }
     if let Some(runtime) = &approved_provider_runtime {
         crate::provider_install::shutdown_approved_providers(runtime, &shutdown_registry).await;
     }
@@ -390,7 +392,9 @@ where
         Ok(())
     }
     .await;
-    drop(provider_updates);
+    if let Some(provider_updates) = provider_updates {
+        provider_updates.shutdown().await;
+    }
     if let Some(runtime) = &approved_provider_runtime {
         crate::provider_install::shutdown_approved_providers(runtime, &provider_registry).await;
     }

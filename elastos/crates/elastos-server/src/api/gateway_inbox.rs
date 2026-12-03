@@ -113,16 +113,17 @@ pub(super) async fn append_inbox_requests(
     if context.root().kind() == Some(crate::auth::PrincipalKind::Human)
         && ensure_admin_context(&state.data_dir, context).is_ok()
     {
-        for request in crate::provider_install::pending(&state.data_dir).unwrap_or_else(|error| {
-            tracing::warn!(%error, "install requests could not be read");
-            Vec::new()
-        }) {
-            let (delta, notice) = match crate::provider_install::update_card(
-                &state.data_dir,
-                &request,
-            ) {
-                Ok(delta) => (delta, ""),
-                Err(error) => {
+        let entries =
+            crate::provider_install::pending_cards(&state.data_dir).unwrap_or_else(|error| {
+                tracing::warn!(%error, "install requests could not be read");
+                Vec::new()
+            });
+        for entry in entries {
+            let request = entry.request;
+            let (delta, notice) = match entry.update {
+                None => (None, ""),
+                Some(Ok(delta)) => (Some(delta), ""),
+                Some(Err(error)) => {
                     tracing::warn!(%error, cid = %request.bundle_cid, "Provider update details could not be read");
                     (Some(request.clone()), "Update details could not be read. Review the full request below or deny this update.\n")
                 }
@@ -1533,6 +1534,7 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
         }
         if !approve { store.replacements.remove(cid); }
         store.pending.remove(cid);
+        store.update_cards.remove(cid);
         // Check the complete candidate, including its signed receipt, before spending proof.
         crate::provider_install::validate_store(store)?;
         provider_install_owner(data, launch)?;
