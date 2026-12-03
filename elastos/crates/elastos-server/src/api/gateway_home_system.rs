@@ -1642,6 +1642,16 @@ pub(in crate::api) async fn drop_frame_shells_for(principal: &str) {
         .retain(|(saved, _)| saved.strip_prefix(prefix.as_str()) != Some(principal));
 }
 
+/// Caches a frame shell for `principal` under the current Runtime prefix, as a
+/// served frame would, and returns its key.
+#[cfg(test)]
+pub(super) async fn seed_frame_shell_for_test(principal: &str) -> String {
+    let mut slot = frame_slot().lock().await;
+    let key = format!("{}{principal}", slot.prefix);
+    slot.shells.push((key.clone(), "seeded-frame-shell".into()));
+    key
+}
+
 #[cfg(test)]
 pub(super) async fn frame_shell_keys() -> Vec<String> {
     frame_slot()

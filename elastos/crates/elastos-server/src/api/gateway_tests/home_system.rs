@@ -17224,3 +17224,80 @@ async fn test_exit_refresh_keeps_walletconnect_and_rechecks_browser_helper() {
         }
     }
 }
+
+/// A passkey revoke commits before its later steps run. When one of them fails,
+/// the revoked person's cached frame shells must still be gone.
+#[tokio::test]
+async fn passkey_revoke_drops_frame_shells_even_when_a_later_step_fails() {
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "frame-shell-revoke-other",
+    );
+    let key =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&other.principal_id).await;
+    crate::api::auth_gateway::fail_next_passkey_revoke_followup(dir.path());
+    // An account's last passkey goes only by account removal, approved by a
+    // passkey step-up.
+    let removal = json!({
+        "proof_binding_id": other.proof_binding_id,
+        "account_id": other.principal_id,
+        "remove_account": true,
+    });
+    let step_up = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        dir.path(),
+        &owner.system_token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.remove",
+        &removal,
+    )
+    .unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let response = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(format!(
+                    "/api/auth/passkeys/{}/revoke",
+                    other.proof_binding_id
+                ))
+                .header("x-elastos-home-token", &owner.system_token)
+                .header("x-elastos-step-up-token", step_up)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"remove_account": true, "account_id": other.principal_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        body.contains("injected passkey revoke follow-up failure"),
+        "the revoke committed and a later step failed: {body}"
+    );
+    assert!(
+        crate::auth::load_principal_for_proof_binding(dir.path(), &other.proof_binding_id)
+            .unwrap()
+            .proof_binding
+            .passkey
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&key),
+        "the revoked person's frame shell stayed cached"
+    );
+}

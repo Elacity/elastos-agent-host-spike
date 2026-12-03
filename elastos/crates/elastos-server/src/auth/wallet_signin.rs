@@ -1233,7 +1233,14 @@ pub(crate) fn complete(
     Ok(result)
 }
 
-pub(crate) fn cancel(data: &Path, id: &str, browser: &str, origin: &str) -> anyhow::Result<()> {
+/// Cancels a pending ceremony. A committed sign-in is revoked instead, and
+/// its session's principal is returned so the caller can drop what it cached.
+pub(crate) fn cancel(
+    data: &Path,
+    id: &str,
+    browser: &str,
+    origin: &str,
+) -> anyhow::Result<Option<String>> {
     mutate(data, |_, store| {
         // Check secret on repeats as well; unknown IDs disclose no state.
         let p = store
@@ -1245,18 +1252,20 @@ pub(crate) fn cancel(data: &Path, id: &str, browser: &str, origin: &str) -> anyh
             p.origin == origin
                 && bool::from(p.browser.ct_eq(&digest(&hex::encode(secret(browser)?)))),
         )?;
+        let mut revoked = None;
         if let Terminal::Committed { result, .. } = &p.terminal {
             if let Some(id) = result["session_id"].as_str() {
                 for s in &mut store.sessions {
                     if s.grant.session_id == id {
                         s.revoked_at = Some(now_ts());
+                        revoked = Some(s.grant.principal_id.clone());
                     }
                 }
             }
         } else {
             p.terminal = Terminal::Cancelled;
         }
-        Ok(())
+        Ok(revoked)
     })
 }
 pub(crate) fn select(

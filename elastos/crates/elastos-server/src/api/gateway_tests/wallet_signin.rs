@@ -2229,3 +2229,71 @@ async fn walletconnect_one_grant_system_requests_and_only_inbox_allows() {
         assert_eq!(status, StatusCode::OK);
     }
 }
+
+/// Removing a wallet sign-in method revokes the sessions it signed in. The
+/// person's cached frame shells must go with them.
+#[tokio::test]
+async fn removing_a_wallet_method_drops_the_persons_frame_shells() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let f = wallet_fixture::fixture();
+    let token =
+        issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &f.actor).unwrap();
+    let app = gateway_router(test_state(f.data.path()));
+    let method = change(&app, &token, &f, "add", "", "wallet-metamask").await;
+    let id = method["proof_binding_id"].as_str().unwrap().to_string();
+    let key =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&f.actor.principal_id).await;
+    let removed = change(&app, &token, &f, "remove", &id, "wallet-metamask").await;
+    assert_eq!(removed["status"], "removed", "{removed}");
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&key),
+        "the removed method's person kept a cached frame shell"
+    );
+}
+
+/// Cancelling a committed wallet sign-in revokes its session. The person's
+/// cached frame shells must go with it.
+#[tokio::test]
+async fn cancelling_a_committed_wallet_signin_drops_the_persons_frame_shells() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let f = wallet_fixture::fixture();
+    let token =
+        issue_home_launch_token_for_auth_grant(f.data.path(), HOME_CAPSULE_ID, &f.actor).unwrap();
+    let app = gateway_router(test_state(f.data.path()));
+    change(&app, &token, &f, "add", "", "wallet-metamask").await;
+    let (status,b)=call(&app,"/api/auth/wallet/signin/begin",None,Some(json!({"connector":"wallet-metamask","address":f.address,"chain_id":20,"browser_secret":BROWSER}))).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let b: auth::BeginResult = serde_json::from_value(b).unwrap();
+    let c = wallet_fixture::completion(&f, &b);
+    let (status, session) = call(
+        &app,
+        "/api/auth/wallet/signin/complete",
+        None,
+        Some(json!({"ceremony_id":c.ceremony_id,"browser_secret":c.browser_secret,"signature":c.signature,"signature_type":c.signature_type})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+    let key =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&f.actor.principal_id).await;
+    let (status, result) = call(
+        &app,
+        "/api/auth/wallet/cancel",
+        None,
+        Some(json!({"ceremony_id":c.ceremony_id,"browser_secret":c.browser_secret})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(
+        crate::auth::load_active_session_grant(f.data.path(), &session_id, now_ts()).is_err(),
+        "the cancelled sign-in's session stayed active"
+    );
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&key),
+        "the cancelled sign-in's person kept a cached frame shell"
+    );
+}

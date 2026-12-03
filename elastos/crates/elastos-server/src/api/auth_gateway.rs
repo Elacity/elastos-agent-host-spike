@@ -567,13 +567,6 @@ pub async fn passkey_revoke(
     };
     match passkey_revoke_scoped_inner(&state, &headers, proof_binding_id, input).await {
         Ok((response, clear_current_cookie)) => {
-            let revoked = crate::auth::load_principal_for_proof_binding(
-                &state.data_dir,
-                &response.proof_binding_id,
-            );
-            if let Ok(principal) = revoked {
-                super::gateway::drop_frame_shells_for(&principal.principal_id).await;
-            }
             let mut http_response = Json(response).into_response();
             if clear_current_cookie {
                 let secure = super::gateway::request_uses_tls(&headers);
@@ -1561,6 +1554,9 @@ async fn passkey_revoke_scoped_inner(
     )?;
     drop(gate);
     drop(manager);
+    // The revocation is committed: the revoked person's cached frame shells go
+    // now, before any later step that can fail returns its error.
+    super::gateway::drop_frame_shells_for(&revoked.principal_id).await;
     // The agent stop, credential removal and audit row below still run when
     // retiring WalletConnect attempts fails; its error is reported after them.
     let retired = super::gateway::retire_inactive_walletconnect_attempts(state).await;

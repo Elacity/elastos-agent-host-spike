@@ -155,6 +155,11 @@ pub(super) async fn method_complete(
                 )
             },
         )?;
+        // Removing a method revokes the sessions it signed in; their person's
+        // cached frame shells go before any later step can fail.
+        if result["status"] == "removed" {
+            super::drop_frame_shells_for(&a.principal_id).await;
+        }
         gateway_walletconnect::retire_inactive_attempts(&state).await?;
         Ok::<_, anyhow::Error>(result)
     }
@@ -274,12 +279,17 @@ pub(super) async fn cancel(
     Json(input): Json<Cancel>,
 ) -> Response {
     let result = async {
-        auth::cancel(
+        let revoked = auth::cancel(
             &home_launch_auth_data_dir(&state.data_dir),
             &input.ceremony_id,
             &input.browser_secret,
             &management_origin(&state, &headers)?,
         )?;
+        // Cancelling a committed sign-in revokes its session; that person's
+        // cached frame shells go before any later step can fail.
+        if let Some(principal) = revoked {
+            super::drop_frame_shells_for(&principal).await;
+        }
         gateway_walletconnect::retire_attempt(&state, &input.ceremony_id).await?;
         Ok::<_, anyhow::Error>(json!({"status":"cancelled"}))
     }
