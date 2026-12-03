@@ -10777,7 +10777,7 @@ mod tests {
         );
         fs::remove_file(&checked_path).unwrap();
         fs::write(&calls, b"").unwrap();
-        let prepared = prepare_launch_rootfs(&paths).unwrap();
+        let mut prepared = prepare_launch_rootfs(&paths).unwrap();
         let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
         assert_eq!(prepared.path, overlay);
         let overlay_file = prepared.overlay_file.as_ref().unwrap();
@@ -10999,7 +10999,7 @@ mod tests {
         .unwrap();
         confirm_held_boot_bytes(&prepared.boot, paths.verified_rootfs.as_ref().unwrap()).unwrap();
         assert_eq!(
-            std::io::Seek::stream_position(prepared.boot.rootfs_copy_file.as_ref().unwrap())
+            std::io::Seek::stream_position(prepared.boot.rootfs_copy_file.as_mut().unwrap())
                 .unwrap(),
             7
         );
