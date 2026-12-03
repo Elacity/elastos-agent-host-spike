@@ -13,15 +13,17 @@
 #       signing command. SIGNER is the installed release-signer.py copy.
 #   scripts/release-publish.sh seed VERSION SIGNED_DIR
 #       Print the seed import sequence for that signed set. It uses the seed's
-#       installed Runtime and provider.
+#       signed installed provider and RELEASE_SEED_PUBLISH_RUNTIME (defaults
+#       to /opt/elastos/release-tools/elastos from seed-upgrade).
 #   scripts/release-publish.sh seed-upgrade RUN_ID
-#       Rarely: print the sequence that installs the run's Linux seed package
-#       (Runtime, IPFS provider and its source) on the seed.
+#       Print the sequence that installs the approved CI publication tool and
+#       its source, preserving the seed's signed Runtime/provider installation.
 #
 # Environment: RELEASE_SEED (ssh host) and RELEASE_SEED_DATA (seed service data
 # dir) for prepare; seed also needs RELEASE_SEED_UNIT (service unit),
 # RELEASE_SEED_STAGE (seed staging dir) and RELEASE_SEED_RUNTIME (installed
-# Runtime path); seed-upgrade also needs RELEASE_SEED_USER (service user).
+# Runtime path); RELEASE_SEED_PUBLISH_RUNTIME overrides the publication tool
+# path (default /opt/elastos/release-tools/elastos); seed-upgrade also needs RELEASE_SEED_USER.
 # RELEASE_WORK defaults to ~/.local/share/elastos-release. RELEASE_ORIGIN
 # defaults to the public origin. See docs/VERSIONING.md "Publishing a release".
 # RELEASE_APPROVAL names a pre-existing operator-owned approval outside RELEASE_WORK.
@@ -37,6 +39,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ORIGIN="${RELEASE_ORIGIN:-https://elastos.elacitylabs.com}"
 WORK_ROOT="${RELEASE_WORK:-$HOME/.local/share/elastos-release}"
 SOURCE_ROOT=/opt/elastos/release-source
+PUBLISH_TOOL=/opt/elastos/release-tools/elastos
 
 die() { echo "release-publish: $*" >&2; exit 1; }
 need_env() { local name; for name; do [[ -n "${!name:-}" ]] || die "set $name"; done; }
@@ -331,7 +334,8 @@ seed() {
     [[ $# == 2 ]] || die "usage: seed VERSION SIGNED_DIR"
     need_env RELEASE_SEED RELEASE_SEED_UNIT RELEASE_SEED_STAGE RELEASE_SEED_RUNTIME
     need_seed_data
-    local version="$1" signed work run name did prev platform id digest stage file artifact_commit artifact_attempt candidate recorded local_files=() state check channel
+    local version="$1" signed work run name did prev platform id digest stage file artifact_commit artifact_attempt candidate recorded local_files=() state check channel publish_runtime
+    publish_runtime="${RELEASE_SEED_PUBLISH_RUNTIME:-$PUBLISH_TOOL}"
     signed=$(realpath "$2") work=$(work_dir "$version")
     run=$(jq -er .run "$work/run.json")
     name=$(jq -er .input "$work/run.json")
@@ -396,9 +400,9 @@ done
 (cd signed && sha256sum -c --quiet ../signed.SHA256SUMS)
 [ "\$(ls signed | wc -l)" = "\$(wc -l < signed.SHA256SUMS)" ]
 export ELASTOS_DATA_DIR=$(q "$RELEASE_SEED_DATA") XDG_DATA_HOME=$(q "${RELEASE_SEED_DATA%/elastos}")
-publish() { $(q "$RELEASE_SEED_RUNTIME") publish-release --version $(q "$version") --channel $(q "$channel") --signed-publication signed \\
+publish() { $(q "$publish_runtime") publish-release --version $(q "$version") --channel $(q "$channel") --signed-publication signed \\
             --publisher-did $(q "$did") --ipfs-provider-bin $(q "$RELEASE_SEED_DATA/bin/ipfs-provider") "\$@"; }
-sudo -v; [ -x $(q "$RELEASE_SEED_RUNTIME") ]; [ -x $(q "$RELEASE_SEED_DATA/bin/ipfs-provider") ]; [ -w $(q "$RELEASE_SEED_DATA") ]
+sudo -v; [ -x $(q "$publish_runtime") ]; [ -x $(q "$RELEASE_SEED_RUNTIME") ]; [ -x $(q "$RELEASE_SEED_DATA/bin/ipfs-provider") ]; [ -w $(q "$RELEASE_SEED_DATA") ]
 unit=$(q "$RELEASE_SEED_UNIT"); sudo systemctl stop "\$unit"
 trap 'sudo systemctl start "\$unit"' EXIT  # the seed is never left down
 publish --preflight-only
@@ -412,6 +416,7 @@ seed_upgrade() {
     [[ $# == 1 && "$1" =~ ^[1-9][0-9]*$ ]] || die "usage: seed-upgrade RUN_ID"
     need_env RELEASE_SEED_USER RELEASE_SEED_UNIT RELEASE_SEED_STAGE RELEASE_SEED_RUNTIME
     need_seed_data
+    [[ "$RELEASE_SEED_RUNTIME" != "$PUBLISH_TOOL" ]] || die "publication tool needs a separate path from the signed service Runtime"
     local pkg id digest commit ci_run seed_proof_dir receipt source_tree artifact_attempt proof_id proof_digest proof_attempt
     pkg=$(checked_artifact "$1" release-seed)
     read -r id digest commit artifact_attempt <<< "$pkg"
@@ -436,23 +441,26 @@ seed_upgrade() {
 sudo install -d -o $RELEASE_SEED_USER /opt/elastos
 get seed $id $digest
 $(jq -r '.files | to_entries[] | "echo " + ((.value.sha256 + "  seed/" + .key) | @sh) + " | sha256sum -c --quiet"' <<< "$receipt")
-chmod 755 seed/elastos seed/ipfs-provider
+chmod 755 seed/elastos
 rm -rf $SOURCE_ROOT.new; mkdir $SOURCE_ROOT.new; tar -xzf seed/source.tar.gz -C $SOURCE_ROOT.new
 [ "\$(git -C $SOURCE_ROOT.new rev-parse HEAD)" = $commit ]
 [ "\$(git -C $SOURCE_ROOT.new rev-parse 'HEAD^{tree}')" = $source_tree ]
 [ -z "\$(git -C $SOURCE_ROOT.new status --porcelain)" ]
-jq --arg c "sha256:\$(sha256sum seed/ipfs-provider | cut -d ' ' -f 1)" --argjson s "\$(stat -c %s seed/ipfs-provider)" \\
-   '.external["ipfs-provider"].platforms["linux-amd64"] += {checksum: \$c, size: \$s}' \\
-   $RELEASE_SEED_DATA/components.json > components.json
-sudo -v; [ -w /opt/elastos ]; [ -w \$(dirname $RELEASE_SEED_RUNTIME) ]; [ -w $RELEASE_SEED_DATA/bin ]; [ -w $RELEASE_SEED_DATA ]
+# The installed signed release owns Runtime, provider and components.json.
+# This CI executable is a publication tool, kept outside that installation.
+sudo install -d -o $RELEASE_SEED_USER /opt/elastos/release-tools
+sudo -v; [ -w /opt/elastos ]; [ -w \$(dirname $PUBLISH_TOOL) ]
+[ ! -L $PUBLISH_TOOL ]
+[ "\$(readlink -f $PUBLISH_TOOL)" != "\$(readlink -f $RELEASE_SEED_RUNTIME)" ]
 export ELASTOS_DATA_DIR=$RELEASE_SEED_DATA XDG_DATA_HOME=${RELEASE_SEED_DATA%/elastos}
 sudo systemctl stop $RELEASE_SEED_UNIT
 trap 'sudo systemctl start $RELEASE_SEED_UNIT' EXIT  # the seed is never left down
 rm -rf $SOURCE_ROOT; mv $SOURCE_ROOT.new $SOURCE_ROOT
-install -m 755 seed/elastos $RELEASE_SEED_RUNTIME
-install -m 755 seed/ipfs-provider $RELEASE_SEED_DATA/bin/ipfs-provider
-install -m 600 components.json $RELEASE_SEED_DATA/components.json
+install -m 755 seed/elastos $PUBLISH_TOOL
 $SOURCE_ROOT/scripts/installed-provider-verify.sh --require-verified ipfs-provider
+# Use this tool for seed imports; its start gate reads the unchanged
+# signed installed release and holds the provider's matching executable bytes.
+echo 'Publication tool ready at $PUBLISH_TOOL (default for seed VERSION SIGNED_DIR).'
 trap - EXIT; sudo systemctl start $RELEASE_SEED_UNIT
 EOF
     rm -rf "$seed_proof_dir"
