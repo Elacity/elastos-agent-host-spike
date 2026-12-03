@@ -5245,8 +5245,7 @@ mod tests {
                     };
                     let err = state
                         .windowed_read(&request, had_body)
-                        .err()
-                        .expect("refused");
+                        .expect_err("refused");
                     assert!(
                         matches!(err, V2BusError::Unavailable(ref message)
                         if message == "Carrier-by-DID is not yet available"),
