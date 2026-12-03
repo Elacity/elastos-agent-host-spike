@@ -20,6 +20,7 @@ mod abi;
 mod backends;
 mod config;
 mod lifecycle;
+mod outbound_tls;
 mod protocol;
 mod rpc;
 mod validation;
@@ -74,6 +75,7 @@ impl ChainProvider {
 
     fn with_data_dir(data_dir: PathBuf) -> Self {
         let client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls(outbound_tls::outbound_https_config())
             .timeout(Duration::from_secs(15))
             .build()
             .expect("chain-provider HTTP client should initialize");
@@ -432,6 +434,7 @@ impl ChainProvider {
     #[cfg(test)]
     fn set_transport_timeout_for_test(&mut self, timeout: Duration) {
         self.client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls(outbound_tls::outbound_https_config())
             .timeout(timeout)
             .build()
             .expect("chain test client");

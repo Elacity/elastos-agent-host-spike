@@ -5,6 +5,7 @@ mod execution;
 mod journal;
 mod local_llama;
 mod local_memory;
+mod outbound_tls;
 mod process;
 mod state;
 #[cfg(test)]
