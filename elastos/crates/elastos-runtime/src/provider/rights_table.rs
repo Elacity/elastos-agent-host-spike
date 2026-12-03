@@ -56,6 +56,7 @@ const HELPER_RIGHT_IDS: &[&str] = DID_RIGHT_IDS;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RuntimeProviderId {
     Did,
+    BundleProvider,
     Wallet,
     Model,
     Localhost,
@@ -70,6 +71,7 @@ impl RuntimeProviderId {
     pub(super) fn from_component_key(key: &str) -> Option<Self> {
         match key {
             "did-provider" => Some(Self::Did),
+            "bundle-provider" => Some(Self::BundleProvider),
             "wallet-provider" => Some(Self::Wallet),
             "model-provider" => Some(Self::Model),
             // These three use the path allow-list, not the single storage root.
@@ -92,7 +94,7 @@ impl RuntimeProviderId {
     pub(super) fn rights(self) -> &'static [&'static str] {
         match self {
             Self::Worker => &[],
-            Self::Did => DID_RIGHT_IDS,
+            Self::Did | Self::BundleProvider => DID_RIGHT_IDS,
             Self::Wallet => WALLET_RIGHT_IDS,
             Self::Model => MODEL_RIGHT_IDS,
             Self::Localhost | Self::Object | Self::Chain => HELPER_RIGHT_IDS,
@@ -143,7 +145,7 @@ impl RuntimeProviderId {
             Self::Localhost => "munmap readlink rmdir set_tid_address stat lstat",
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
-            Self::Did | Self::Wallet | Self::Model => "",
+            Self::Did | Self::BundleProvider | Self::Wallet | Self::Model => "",
         }
     }
 }

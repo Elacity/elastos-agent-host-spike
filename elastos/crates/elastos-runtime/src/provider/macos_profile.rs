@@ -75,6 +75,7 @@ pub(super) fn render_macos_profile(
     forms.push(match provider {
         RuntimeProviderId::Model => "(allow file-read-data (literal \"/\"))",
         RuntimeProviderId::Did
+        | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object

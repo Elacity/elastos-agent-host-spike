@@ -1,6 +1,6 @@
 //! Fixed child install report. All allocation and path preparation finish before fork.
 
-use super::super::CheckedExecutable;
+use super::super::{checked_executable::PreparedExecutable, CheckedExecutable};
 use super::super::{landlock_plan, rights::AdmittedRights, rights_table::RuntimeProviderId};
 use super::preexec_installer;
 use std::{
@@ -91,7 +91,7 @@ pub(super) fn start(
     args: &[&CStr],
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
-) -> Result<libc::pid_t, LaunchError> {
+) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
     // The NUL check is the before-fork reason this row names. It runs before
     // the executable check, which refuses a path that cannot be opened.
     let _path = CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
@@ -148,6 +148,7 @@ pub(super) fn start(
             None,
         )
     })
+    .map(|pid| (pid, _hold_verified))
 }
 
 /// Start a child whose Landlock plan and seccomp filter are already prepared.
@@ -1062,7 +1063,7 @@ mod tests {
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
-            Ok(pid) => {
+            Ok((pid, _verified)) => {
                 let mut status = 0;
                 unsafe { libc::waitpid(pid, &mut status, 0) };
                 panic!("execve failure must refuse the launch");

@@ -93,6 +93,14 @@ impl ProviderBridge {
         Err(BridgeError::Refused(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 
+    pub async fn exited(&self) -> Option<i32> {
+        None
+    }
+
+    pub async fn clone_exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        None
+    }
+
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         Ok(())
     }
@@ -102,6 +110,8 @@ impl ProviderBridge {
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
     scheme: &'static str,
+    refusal: Option<&'static str>,
+    top_level: bool,
 }
 
 impl CapsuleProvider {
@@ -110,9 +120,34 @@ impl CapsuleProvider {
     }
 
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, true)
+    }
+
+    pub fn with_elastos_namespace(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, false)
+    }
+
+    fn with_scheme_routing(
+        bridge: Arc<ProviderBridge>,
+        scheme: impl Into<String>,
+        top_level: bool,
+    ) -> Self {
+        let (scheme, refusal) = match super::bridge_protocol::intern_scheme(scheme.into()) {
+            Ok(scheme) => (scheme, None),
+            Err(refusal) => ("", Some(refusal)),
+        };
         Self {
             bridge,
-            scheme: Box::leak(scheme.into().into_boxed_str()),
+            scheme,
+            refusal,
+            top_level,
+        }
+    }
+
+    fn reject_uninterned_scheme(&self) -> Result<(), ProviderError> {
+        match self.refusal {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -128,21 +163,35 @@ impl CapsuleProvider {
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
     async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.reject_uninterned_scheme()?;
         Err(ProviderError::Provider(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec![self.scheme]
+        if self.refusal.is_some() {
+            Vec::new()
+        } else {
+            vec![self.scheme]
+        }
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn name(&self) -> &'static str {
         "capsule-provider"
     }
 
+    fn top_level_scheme(&self) -> bool {
+        self.top_level
+    }
+
     async fn send_raw(
         &self,
         _request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
         Err(ProviderError::Provider(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 }

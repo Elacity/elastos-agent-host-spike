@@ -75,6 +75,7 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> 
         RuntimeProviderId::Object => OBJECT_ROOTS.to_vec(),
         RuntimeProviderId::Chain => CHAIN_ROOTS.iter().map(|name| (*name, *name)).collect(),
         RuntimeProviderId::Did
+        | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Model
         | RuntimeProviderId::Worker => Vec::new(),
