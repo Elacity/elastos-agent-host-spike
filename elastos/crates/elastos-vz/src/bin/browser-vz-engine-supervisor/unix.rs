@@ -3468,8 +3468,9 @@ struct PreparedBootFiles {
     kernel_file: Option<File>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     initrd_file: Option<File>,
-    /// Digest of the macOS rootfs after debugfs. The admitted seed digest no
-    /// longer matches once the guest control service is written.
+    /// Digest of the macOS rootfs after the trusted debugfs edit. Measured
+    /// while the inode has no name, and only after that same inode matched
+    /// the admitted digest while it already had no name.
     #[cfg(target_os = "macos")]
     rootfs_boot_sha256: String,
     #[cfg(target_os = "macos")]
@@ -3794,8 +3795,79 @@ fn reopen_macos_readonly(path: &Path, original: &File) -> Result<File, String> {
     durable_launch_descriptor(&file)
 }
 
+/// Remove one boot name. `ENOENT` means it is already gone. A name that is
+/// still there afterwards is a different directory entry and boot stops.
+#[cfg(target_os = "macos")]
+fn unlink_boot_name(dir: &File, name: &str) -> Result<(), String> {
+    let c_name = CString::new(name).map_err(|error| error.to_string())?;
+    match unlink_at(dir, &c_name) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+        Err(error) => {
+            return Err(format!("unlink checked Browser boot artifact: {error}"));
+        }
+    }
+    let mut listed = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let listed_rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            listed.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if listed_rc == 0 {
+        return Err("Browser boot artifact still has a name".into());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOENT) {
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+/// The inode has no directory entry and mode 0400. A same-user `chmod` of a
+/// name cannot reach it. This does not reset the mode: a writable inode is
+/// refused rather than recorded.
+#[cfg(target_os = "macos")]
+fn confirm_unlinked_readonly(file: &File, role: &str) -> Result<(), String> {
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.nlink() != 0 || metadata.mode() & 0o777 != 0o400 {
+        return Err(format!(
+            "Browser {role} boot artifact must be an unlinked read-only file"
+        ));
+    }
+    Ok(())
+}
+
+/// Hash `file` only after it is unreachable by name. A mismatch with the
+/// admitted digest refuses boot. Success leaves the descriptor at offset 0.
+#[cfg(any(target_os = "macos", test))]
+fn confirm_private_admitted_bytes(
+    file: &mut File,
+    expected_sha: &str,
+    expected_len: u64,
+    role: &str,
+) -> Result<(), String> {
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.nlink() != 0 || metadata.mode() & 0o777 != 0o400 {
+        return Err(format!(
+            "Browser {role} boot artifact must be an unlinked read-only file"
+        ));
+    }
+    let stored = hash_bounded(file, expected_len)?;
+    if stored != expected_sha {
+        return Err(
+            "Browser boot artifact changed after Runtime admission; retry Browser open".into(),
+        );
+    }
+    file.rewind().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Remove the three boot names. The descriptors stay open, with no directory
-/// entry a same-UID process can replace.
+/// entry a same-UID process can replace. The rootfs name is already gone
+/// before debugfs; unlinking it again is `ENOENT`.
 #[cfg(target_os = "macos")]
 fn unlink_copied_boot_names(dir: &File, boot: &PreparedBootFiles) -> Result<(), String> {
     for name in [
@@ -3803,25 +3875,7 @@ fn unlink_copied_boot_names(dir: &File, boot: &PreparedBootFiles) -> Result<(), 
         "verified-vmlinux",
         "verified-initrd",
     ] {
-        let c_name = CString::new(name).map_err(|error| error.to_string())?;
-        unlink_at(dir, &c_name)
-            .map_err(|error| format!("unlink checked Browser boot artifact: {error}"))?;
-        let mut listed = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let listed_rc = unsafe {
-            libc::fstatat(
-                dir.as_raw_fd(),
-                c_name.as_ptr(),
-                listed.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if listed_rc == 0 {
-            return Err("Browser boot artifact still has a name".into());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ENOENT) {
-            return Err(err.to_string());
-        }
+        unlink_boot_name(dir, name)?;
     }
     for file in [
         boot.rootfs_copy_file.as_ref(),
@@ -4376,9 +4430,19 @@ fn prepare_launch_rootfs_with_available(
     #[cfg(target_os = "macos")]
     {
         // The guest writes this inode through the descriptor VZ inherits.
-        // Mode 0400 makes a new open fail; the name is removed below.
+        // The name is removed before kernel and initrd copies and before
+        // debugfs. Mode 0400 makes a new open fail; a chmod needs the name.
         boot.owned[0] = true;
         boot.rootfs_copy_file = Some(rootfs_copy_file);
+        #[cfg(test)]
+        run_named_boot_rewrite_hook(&boot.rootfs_copy_path);
+        unlink_boot_name(&session, "verified-rootfs.ext4")?;
+        confirm_unlinked_readonly(
+            boot.rootfs_copy_file
+                .as_ref()
+                .ok_or_else(|| "Browser VZ rootfs descriptor owner".to_string())?,
+            "rootfs",
+        )?;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -4444,11 +4508,21 @@ fn prepare_launch_rootfs_with_available(
     {
         // The Mac overlay is separately shipped and remains part of that
         // host's closure; Linux consumes the admitted guest's baked service.
+        // Re-hash the unnamed rootfs against the admitted digest before
+        // debugfs. The boot digest is that image plus the trusted edit,
+        // measured while the inode still has no name. A hash of a named
+        // file is never stored.
         {
             let rootfs = boot
                 .rootfs_copy_file
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| "Browser VZ rootfs descriptor owner".to_string())?;
+            confirm_private_admitted_bytes(
+                rootfs,
+                rootfs_hash,
+                verified.admitted_len(),
+                "rootfs",
+            )?;
             overlay_guest_selkies_control_service(
                 rootfs,
                 &paths.session_dir,
@@ -4461,7 +4535,9 @@ fn prepare_launch_rootfs_with_available(
                 .rootfs_copy_file
                 .as_mut()
                 .ok_or_else(|| "Browser VZ rootfs descriptor owner".to_string())?;
-            fchmod_fd(rootfs, 0o400)?;
+            // Do not fchmod here. A same-user chmod that landed on this inode
+            // must refuse, not be reset and then recorded.
+            confirm_unlinked_readonly(rootfs, "rootfs")?;
             let rootfs_len = rootfs.metadata().map_err(|error| error.to_string())?.len();
             let rootfs_sha = hash_bounded(rootfs, rootfs_len)?;
             rootfs.rewind().map_err(|error| error.to_string())?;
@@ -4711,6 +4787,42 @@ fn host_selkies_control_service_path() -> Result<PathBuf, String> {
     Err("Browser selkies control service source is missing".to_string())
 }
 
+/// Test stand-in for a same-user process that rewrites a named boot copy
+/// after that copy's own hash and before the name is removed.
+#[cfg(all(test, target_os = "macos"))]
+static NAMED_BOOT_REWRITE_HOOK: std::sync::Mutex<Option<fn(&Path)>> =
+    std::sync::Mutex::new(None);
+
+/// Test stand-in for a same-user process that rewrites the named control
+/// service after the copy's own hash and before the name is removed.
+#[cfg(test)]
+static CONTROL_SERVICE_UNLINK_HOOK: std::sync::Mutex<Option<fn(&Path)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, target_os = "macos"))]
+fn set_named_boot_rewrite_hook(hook: Option<fn(&Path)>) {
+    *NAMED_BOOT_REWRITE_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = hook;
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn set_control_service_unlink_hook(hook: Option<fn(&Path)>) {
+    *CONTROL_SERVICE_UNLINK_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = hook;
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn run_named_boot_rewrite_hook(path: &Path) {
+    let hook = NAMED_BOOT_REWRITE_HOOK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(hook) = *hook {
+        hook(path);
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn overlay_guest_selkies_control_service(
     rootfs: &File,
@@ -4731,16 +4843,31 @@ fn overlay_guest_selkies_control_service(
         admitted.admitted_len(),
         |path| admitted.check(path),
     )?;
-    // Linux never creates this name. Removing it there is ENOENT and hides
-    // the debugfs failure the tests are looking for. A name that does exist
-    // is a different inode from the O_TMPFILE copy, so boot stops.
+    // Linux never creates this name. A name that does exist is a different
+    // inode from the O_TMPFILE copy, so boot stops. macOS unlinks the name
+    // and hashes the inode again before debugfs can read it. A digest taken
+    // while the name existed is not accepted here.
+    #[cfg(test)]
+    {
+        let hook = CONTROL_SERVICE_UNLINK_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(hook) = *hook {
+            hook(&staging);
+        }
+    }
     #[cfg(target_os = "linux")]
     if fs::symlink_metadata(&staging).is_ok() {
         return Err("Browser control service copy must stay unnamed".into());
     }
-    #[cfg(not(target_os = "linux"))]
-    fs::remove_file(&staging).map_err(|error| error.to_string())?;
-    checked.rewind().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    unlink_boot_name(&session, "verified-control-service.mjs")?;
+    confirm_private_admitted_bytes(
+        &mut checked,
+        &admitted.sha256,
+        admitted.admitted_len(),
+        "control service",
+    )?;
     let service_fd = checked.as_raw_fd();
     let rootfs_fd = rootfs.as_raw_fd();
     let debugfs = find_debugfs_bin()?;
@@ -9303,6 +9430,160 @@ mod tests {
             .contains("requires Runtime-admitted control-service digest"));
     }
 
+    /// Same-user rewrite of the named control-service copy. Mode is put back
+    /// to 0400, which is what the old `fchmod` did before hashing. The digest
+    /// check after `unlink_at` has to refuse; a refusal that only reports
+    /// `nlink != 0` means the name was still in place for the hash.
+    #[cfg(target_os = "macos")]
+    fn rewrite_named_control_service_in_place(path: &Path) {
+        let len = usize::try_from(fs::metadata(path).unwrap().len()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(&vec![b'X'; len]).unwrap();
+        file.sync_all().unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ClearNamedBootRewriteHook;
+
+    #[cfg(target_os = "macos")]
+    impl Drop for ClearNamedBootRewriteHook {
+        fn drop(&mut self) {
+            set_named_boot_rewrite_hook(None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_named_rootfs_rewrite_before_unlink_is_refused() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data_dir = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let _clear = ClearNamedBootRewriteHook;
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("config.toml"), b"dev_mode = true\n").unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", &data_dir);
+        let service = tmp.path().join("browser-selkies-control-service.mjs");
+        fs::write(
+            &service,
+            b"export function flushAndUnmountBrowserProfileDisk() {}\n",
+        )
+        .unwrap();
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &service);
+        let debugfs = tmp.path().join("debugfs");
+        fs::write(&debugfs, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", &debugfs);
+        let seed = tmp.path().join("rootfs.ext4");
+        let kernel = tmp.path().join("kernel");
+        let initrd = tmp.path().join("initrd");
+        fs::write(&seed, b"admitted-rootfs").unwrap();
+        fs::write(&kernel, b"admitted-kernel").unwrap();
+        fs::write(&initrd, b"admitted-initrd").unwrap();
+        let mut identity = admitted_boot_set(&seed, &kernel, &initrd);
+        identity.control_service = admitted_boot_set(&service, &service, &service).kernel;
+        let mut paths = launch_paths_for(tmp.path(), tmp.path().join("bvm/vz-launch"));
+        paths.verified_rootfs = Some(identity);
+        paths.kernel_path = kernel;
+        paths.rootfs_path = seed;
+        paths.initramfs_path = Some(initrd);
+        create_private_session(&paths.session_dir);
+        set_named_boot_rewrite_hook(Some(rewrite_named_control_service_in_place));
+        let error = prepare_launch_rootfs_with_available(&paths, |_| Ok(u64::MAX)).unwrap_err();
+        assert!(
+            error.contains("changed after Runtime admission"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ClearControlServiceHook;
+
+    #[cfg(target_os = "macos")]
+    impl Drop for ClearControlServiceHook {
+        fn drop(&mut self) {
+            set_control_service_unlink_hook(None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_control_service_in_place_rewrite_is_refused() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data_dir = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let _clear = ClearControlServiceHook;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("session");
+        create_private_session(&session);
+        let source = tmp.path().join("service.mjs");
+        let rootfs = session.join("rootfs.ext4");
+        fs::write(&rootfs, b"seed").unwrap();
+        fs::write(tmp.path().join("config.toml"), b"dev_mode = true\n").unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
+        let debugfs = tmp.path().join("debugfs");
+        fs::write(
+            &debugfs,
+            "#!/bin/sh\ncase \"$3\" in\nwrite*) set -- $3 \"$4\"; /bin/cat \"$2\" > \"$4\";;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", &debugfs);
+        let signed = b"signed service";
+        fs::write(&source, signed).unwrap();
+        let admitted = admitted_boot_set(&rootfs, &source, &source).kernel.unwrap();
+        let rootfs_file = OpenOptions::new().read(true).write(true).open(&rootfs).unwrap();
+        set_control_service_unlink_hook(Some(rewrite_named_control_service_in_place));
+        let error =
+            overlay_guest_selkies_control_service(&rootfs_file, &session, Some(&admitted))
+                .unwrap_err();
+        assert!(
+            error.contains("changed after Runtime admission"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&rootfs).unwrap(), b"seed");
+        assert!(!session.join("verified-control-service.mjs").exists());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn named_boot_copy_with_a_second_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("seed.ext4");
+        let launch = tmp.path().join("session/verified-rootfs.ext4");
+        fs::write(&seed, b"signed-image").unwrap();
+        fs::create_dir_all(launch.parent().unwrap()).unwrap();
+        let identity = BrowserVmSeedIdentity::read(&seed).unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"signed-image"));
+        let mut disk = copy_verified_boot_file(
+            &seed,
+            &launch,
+            &expected,
+            identity.admitted_len(),
+            |path| identity.check(path),
+        )
+        .unwrap();
+        let alias = tmp.path().join("alias.ext4");
+        fs::hard_link(&launch, &alias).unwrap();
+        fs::remove_file(&launch).unwrap();
+        assert_eq!(disk.metadata().unwrap().nlink(), 1);
+        let error = confirm_private_admitted_bytes(
+            &mut disk,
+            &expected,
+            identity.admitted_len(),
+            "rootfs",
+        )
+        .unwrap_err();
+        assert!(error.contains("unlinked read-only file"), "{error}");
+        assert_eq!(fs::read(&alias).unwrap(), b"signed-image");
+    }
+
     #[test]
     fn selkies_control_service_override_requires_source_home_dev_mode() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -9813,6 +10094,100 @@ mod tests {
         assert_eq!(
             fs::read(paths.session_dir.join("verified-vmlinux")).unwrap(),
             b"swapped-verified-vmlinux"
+        );
+    }
+
+    /// A same-user process chmod's `verified-rootfs.ext4` and rewrites it
+    /// while debugfs is editing that inode. The name has to be gone before
+    /// debugfs, or this prepare records the forged bytes as the boot digest.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_in_place_rootfs_rewrite_during_debugfs_is_refused() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data_dir = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("config.toml"), b"dev_mode = true\n").unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", &data_dir);
+        let service = tmp.path().join("browser-selkies-control-service.mjs");
+        fs::write(
+            &service,
+            b"export function flushAndUnmountBrowserProfileDisk() {}\n",
+        )
+        .unwrap();
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &service);
+        let marker = tmp.path().join("rewritten-rootfs");
+        let session_dir = tmp.path().join("bvm/vz-launch");
+        let debugfs = tmp.path().join("debugfs");
+        fs::write(
+            &debugfs,
+            format!(
+                "#!/bin/sh\ntarget=\"{}/verified-rootfs.ext4\"\nmarker=\"{}\"\nif [ -e \"$target\" ]; then\n  chmod 600 \"$target\" || exit 9\n  printf 'forged-rootfs!!' > \"$target\" || exit 9\n  chmod 400 \"$target\" || exit 9\n  printf 'verified-rootfs.ext4\\n' >> \"$marker\"\nfi\nexit 0\n",
+                session_dir.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", &debugfs);
+        let seed = tmp.path().join("rootfs.ext4");
+        let kernel = tmp.path().join("kernel");
+        let initrd = tmp.path().join("initrd");
+        let seed_bytes = b"admitted-rootfs";
+        let kernel_bytes = b"admitted-kernel";
+        let initrd_bytes = b"admitted-initrd";
+        fs::write(&seed, seed_bytes).unwrap();
+        fs::write(&kernel, kernel_bytes).unwrap();
+        fs::write(&initrd, initrd_bytes).unwrap();
+        let mut identity = admitted_boot_set(&seed, &kernel, &initrd);
+        identity.control_service = admitted_boot_set(&service, &service, &service).kernel;
+        let mut paths = launch_paths_for(tmp.path(), session_dir);
+        paths.verified_rootfs = Some(identity);
+        paths.kernel_path = kernel;
+        paths.rootfs_path = seed;
+        paths.initramfs_path = Some(initrd);
+        create_private_session(&paths.session_dir);
+
+        let mut prepared = prepare_launch_rootfs_with_available(&paths, |_| Ok(u64::MAX)).unwrap();
+        assert!(
+            !marker.exists(),
+            "chmod and in-place write reached the named rootfs during debugfs: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+        let read_fd = |file: &File| {
+            let mut reader = file.try_clone().unwrap();
+            std::io::Seek::rewind(&mut reader).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+            bytes
+        };
+        let rootfs_fd = {
+            let rootfs = prepared.boot.rootfs_copy_file.as_ref().unwrap();
+            assert_eq!(read_fd(rootfs), seed_bytes);
+            assert_eq!(rootfs.metadata().unwrap().nlink(), 0);
+            assert_eq!(rootfs.metadata().unwrap().mode() & 0o777, 0o400);
+            rootfs.as_raw_fd()
+        };
+        assert_eq!(
+            prepared.boot.rootfs_boot_sha256,
+            format!("{:x}", Sha256::digest(seed_bytes))
+        );
+        assert_ne!(
+            prepared.boot.rootfs_boot_sha256,
+            format!("{:x}", Sha256::digest(b"forged-rootfs!!"))
+        );
+        confirm_macos_held_boot(&mut prepared.boot, paths.verified_rootfs.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(unsafe { libc::fchmod(rootfs_fd, 0o600) }, 0);
+        let error =
+            confirm_macos_held_boot(&mut prepared.boot, paths.verified_rootfs.as_ref().unwrap())
+                .unwrap_err();
+        assert!(
+            error.contains("changed after Runtime admission"),
+            "{error}"
         );
     }
 

@@ -658,10 +658,21 @@ mod tests {
             .to_string();
         assert_eq!(ramdisk_path, format!("/dev/fd/{}", initrd.as_raw_fd()));
         assert_eq!(std::fs::read(&ramdisk_path).unwrap(), initrd_bytes);
+        let storage = unsafe { built.vz_config.storageDevices() };
         assert_eq!(
-            std::fs::read(format!("/dev/fd/{}", rootfs.as_raw_fd())).unwrap(),
-            rootfs_bytes
+            storage.count(),
+            1,
+            "held rootfs must be attached as a storage device"
         );
+        let image: Retained<objc2_virtualization::VZDiskImageStorageDeviceAttachment> =
+            unsafe { storage.objectAtIndex(0).attachment() }
+                .downcast()
+                .expect("held rootfs storage device must be a disk image");
+        let rootfs_url = unsafe { image.URL() }.path().unwrap().to_string();
+        assert_eq!(rootfs_url, format!("/dev/fd/{}", rootfs.as_raw_fd()));
+        std::io::Seek::seek(&mut rootfs, std::io::SeekFrom::Start(0)).unwrap();
+        assert_eq!(std::fs::read(&rootfs_url).unwrap(), rootfs_bytes);
+        assert_eq!(&std::fs::read(&rootfs_path).unwrap()[..8], b"DISKSWAP");
         assert_eq!(std::fs::read(&kernel_path).unwrap(), b"swapped-kernel");
     }
 
