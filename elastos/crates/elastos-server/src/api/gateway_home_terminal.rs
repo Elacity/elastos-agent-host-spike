@@ -955,18 +955,13 @@ struct HomeTerminalPty {
 fn open_home_terminal_pty(size: HomeTerminalSize) -> anyhow::Result<HomeTerminalPty> {
     let mut master_fd: libc::c_int = -1;
     let mut slave_fd: libc::c_int = -1;
-    let winsize = libc::winsize {
+    let mut winsize = libc::winsize {
         ws_row: size.rows,
         ws_col: size.cols,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    #[cfg(target_os = "macos")]
-    let mut winsize = winsize;
-    #[cfg(target_os = "macos")]
-    let winsize_ptr = &mut winsize;
-    #[cfg(not(target_os = "macos"))]
-    let winsize_ptr = &winsize;
+    let winsize_ptr = &raw mut winsize;
     let rc = unsafe {
         libc::openpty(
             &mut master_fd,
