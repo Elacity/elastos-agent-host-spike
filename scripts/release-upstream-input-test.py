@@ -68,6 +68,13 @@ class UpstreamTest(unittest.TestCase):
                 self.assertEqual(record["size"], len(data))
             self.assertTrue(all(entry.mtime == 0 and entry.uid == 0 and entry.gid == 0 for entry in archive.getmembers()))
 
+    def test_archive_executable_digest_names_the_packaged_bytes(self):
+        recipe = self.recipe()
+        recipe['binary_path'] = 'binary'
+        result = self.package(recipe)
+        self.assertEqual(result['executable_checksum'],
+                         'sha256:' + hashlib.sha256(b'inert binary bytes').hexdigest())
+
     def test_cache_fetches_pinned_network_input_once_and_checks_tampering(self):
         source = {"url": "https://software.example.test/input", "checksum": "sha256:" + hashlib.sha256(b"payload").hexdigest(), "max_bytes": 7}
         with patch.object(upstream, "response", return_value=io.BytesIO(b"payload")) as fetch:

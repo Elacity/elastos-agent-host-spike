@@ -562,6 +562,8 @@ def check_upstream_archive(path, recipe, receipt, platform):
     entrypoint = recipe["entrypoint"]
     if entrypoint not in headers:
         raise ValueError("upstream capsule entrypoint is missing")
+    if "binary_path" in recipe and receipt.get("executable_checksum") != "sha256:" + records[recipe["binary_path"]]["sha256"]:
+        raise ValueError("upstream executable digest differs from its actual bytes")
     header, mode = headers[entrypoint]
     if recipe.get("model_content"):
         if header[:4] != b"GGUF":
@@ -610,7 +612,7 @@ def admit_upstream_inputs(root, platform, manifest, template):
             raise ValueError("upstream input recipe/source binding differs")
         component = manifest["external"][recipe["component"]]
         _, info = integrity.resolve_platform_info(component, setup)
-        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path")
+        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum")
         if info != {key: receipt[key] for key in fields if key in receipt}:
             raise ValueError("upstream dependency descriptor differs from its build receipt")
         for key in ("extract_path", "install_path", "binary_path"):

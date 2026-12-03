@@ -1309,13 +1309,35 @@ fn prepare_installed_component(
         if name == "home-cli" && path == entry.install_root.join("capsules/home-cli/bin/home-cli") {
             verify_home_cli_receipts(&entry)
                 .context("Installed component binary verification failed")?;
-        } else {
+        } else if name != "node" {
             anyhow::bail!("Installed component binary verification failed: installed archive executable has no signed digest");
         }
         signed_executable_checksum(&entry.platform_info)
             .ok_or_else(|| anyhow::anyhow!("installed archive executable has no signed digest"))?
     } else {
         &entry.checksum
+    };
+    let resolved;
+    let path = if name == "node" {
+        resolved = fs::canonicalize(path)?;
+        let relative = entry
+            .platform_info
+            .install_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Node install path is missing"))?;
+        let binary = entry.platform_info.binary_path.as_deref().unwrap_or("");
+        anyhow::ensure!(
+            resolved
+                == entry
+                    .install_root
+                    .canonicalize()?
+                    .join(relative)
+                    .join(binary),
+            "Node executable differs from its signed install path"
+        );
+        resolved.as_path()
+    } else {
+        path
     };
     verified_executable::VerifiedExecutable::prepare(path, checksum)
         .context("Installed component binary verification failed")
@@ -2466,7 +2488,17 @@ fn write_cache_metadata(
         let (version, checksum, binary) =
             local_model_engine_receipt_args(component, platform_info.unwrap())?;
         if platform == "linux-arm64" && platform_info.unwrap().release_path.is_some() {
-            probe_arm64_model_engine(&dest.join(binary))?;
+            let executable_checksum = signed_executable_checksum(platform_info.unwrap())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("ARM64 model engine signed executable digest is missing")
+                })?;
+            let checked = elastos_runtime::provider::CheckedExecutable::pinned(
+                &dest.join(binary),
+                executable_checksum,
+            )
+            .map_err(anyhow::Error::msg)?
+            .with_home_data_dir(dest);
+            probe_arm64_model_engine(&checked)?;
         }
         local_model_engine_receipt::write(dest, version, platform, checksum, binary)?;
         let install_path = resolve_install_path(component, platform_info)
@@ -2605,12 +2637,16 @@ pub(crate) fn verify_arm64_model_host(platform: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
+fn probe_arm64_model_engine(
+    checked: &elastos_runtime::provider::CheckedExecutable,
+) -> anyhow::Result<()> {
+    let prepared = checked.verify_at_spawn().map_err(anyhow::Error::msg)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::process::Stdio;
         use std::time::{Duration, Instant};
 
+        let path = checked.path();
         verify_arm64_model_host("linux-arm64")?;
         let check_elf = |file: &Path| -> anyhow::Result<()> {
             let mut header = [0_u8; 20];
@@ -2637,15 +2673,17 @@ fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
             libraries += 1;
         }
         anyhow::ensure!(libraries > 0, "ARM64 model engine libraries are missing");
-        let mut command = std::process::Command::new(path);
+        let mut command = tokio::process::Command::new(prepared.exec_path());
         command
             .arg("--version")
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = crate::install_transaction::retry_text_file_busy(|| command.spawn())
-            .map_err(|error| anyhow::anyhow!("ARM64 model engine cannot start: {error}"))?;
+        prepared.configure_command(&mut command);
+        let mut child =
+            crate::install_transaction::retry_text_file_busy(|| command.as_std_mut().spawn())
+                .map_err(|error| anyhow::anyhow!("ARM64 model engine cannot start: {error}"))?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = child.try_wait()? {
@@ -2665,7 +2703,7 @@ fn probe_arm64_model_engine(path: &Path) -> anyhow::Result<()> {
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
-        let _ = path;
+        let _ = prepared;
         Ok(())
     }
 }
@@ -13802,5 +13840,36 @@ pub(crate) mod tests {
             fs::write(path, bytes).unwrap();
         }
         pack_tree(&folder, "pkg")
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_bytes_swap_tests {
+    use super::*;
+
+    #[test]
+    fn swapped_program_refuses_before_spawn() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("program");
+        let marker = temp.path().join("started");
+        crate::test_support::write_from_child(&path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let checked =
+            crate::test_support::fixture_executable(&path).with_home_data_dir(temp.path());
+        // Replace the directory entry after admission, before the production spawn.
+        let replacement = temp.path().join("replacement");
+        crate::test_support::write_from_child(
+            &replacement,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            0o700,
+        );
+        std::fs::rename(replacement, &path).unwrap();
+        let error = probe_arm64_model_engine(&checked).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from verified release checksum"),
+            "{error:#}"
+        );
+        assert!(!marker.exists(), "replaced executable started");
     }
 }

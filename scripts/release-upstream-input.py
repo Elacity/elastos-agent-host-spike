@@ -708,6 +708,8 @@ def package(recipe, cache, output):
                   "extract_path": root, "release_path": release_path}}
     if "binary_path" in recipe:
         result["binary_path"] = recipe["binary_path"]
+        result["executable_checksum"] = "sha256:" + next(
+            record["sha256"] for record in records if record["path"] == recipe["binary_path"])
     result["capsule_metadata"].update(checksum=result["checksum"], size=result["size"])
     return result
 

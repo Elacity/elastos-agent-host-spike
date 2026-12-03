@@ -687,10 +687,32 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
         data,
         platform,
         release_image,
-        &node.unwrap(),
+        &checked_node(data, &node.unwrap())?,
         &turn.unwrap(),
         replace_selection,
     )
+}
+
+#[cfg(unix)]
+fn checked_node(
+    data: &Path,
+    node: &Path,
+) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
+    let admitted = super::verify_installed_component_start(data, "node", node)?;
+    elastos_runtime::provider::CheckedExecutable::pinned(
+        &fs::canonicalize(node)?,
+        admitted.signed_checksum()?,
+    )
+    .map(|checked| checked.with_home_data_dir(data))
+    .map_err(anyhow::Error::msg)
+}
+
+#[cfg(windows)]
+fn checked_node(
+    _data: &Path,
+    _node: &Path,
+) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
+    anyhow::bail!("Browser configuration requires a verified Node executable")
 }
 
 #[cfg(unix)]
@@ -702,7 +724,8 @@ fn generate(
     node: &Path,
     turn: &Path,
 ) -> anyhow::Result<()> {
-    generate_with_migration(data, platform, release_image, node, turn, false)
+    let checked = crate::test_support::fixture_executable(node).with_home_data_dir(data);
+    generate_with_migration(data, platform, release_image, &checked, turn, false)
 }
 
 #[cfg(unix)]
@@ -710,13 +733,14 @@ fn generate_with_migration(
     data: &Path,
     platform: &str,
     release_image: bool,
-    node: &Path,
+    node: &elastos_runtime::provider::CheckedExecutable,
     turn: &Path,
     replace_selection: bool,
 ) -> anyhow::Result<()> {
     fs::create_dir_all(data.join("config"))?;
     let staged = tempfile::tempdir_in(data.join("config"))?;
-    let mut command = Command::new(node);
+    let prepared = node.verify_at_spawn().map_err(anyhow::Error::msg)?;
+    let mut command = tokio::process::Command::new(prepared.exec_path());
     command
         .env_clear()
         .env("ELASTOS_BROWSER_VM_TURN_PROGRAM", turn)
@@ -733,7 +757,9 @@ fn generate_with_migration(
     if release_image {
         command.arg("--release-image");
     }
-    let mut child = command.spawn()?;
+    #[cfg(target_os = "linux")]
+    prepared.configure_command(&mut command);
+    let mut child = command.as_std_mut().spawn()?;
     let written = child.stdin.take().unwrap().write_all(GENERATOR.as_bytes());
     let output = child.wait_with_output()?;
     written?;
@@ -765,7 +791,7 @@ fn generate_with_migration(
     _data: &Path,
     _platform: &str,
     _release_image: bool,
-    _node: &Path,
+    _node: &elastos_runtime::provider::CheckedExecutable,
     _turn: &Path,
     _replace_selection: bool,
 ) -> anyhow::Result<()> {
@@ -994,6 +1020,12 @@ mod tests {
             } else {
                 format!("{name} release fixture").into_bytes()
             };
+            if info.binary_path.is_some() {
+                info.extra.insert(
+                    "executable_checksum".into(),
+                    serde_json::json!(format!("sha256:{:x}", sha2::Sha256::digest(&program))),
+                );
+            }
             let bytes = match (&info.extract_path, &info.binary_path) {
                 (Some(root), Some(binary)) => {
                     let encoder =
@@ -1060,10 +1092,16 @@ mod tests {
             "{platform}: {error:#}"
         );
         assert!(!data.join("config/browser-engine-adapter.json").exists());
-        // Setup uses the helpers that open installed.
-        ensure_host_components(data, &manifest, platform, setup)
+        // The source-only transport fixture installs helpers, but configuration
+        // waits for a signed release. Generator behavior has its own explicit pin.
+        let error = ensure_host_components(data, &manifest, platform, setup)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("No trusted source configured"),
+            "{error:#}"
+        );
+        generate(data, platform, true, &node, Path::new("/host/turnserver")).unwrap();
         assert!(data.join("config/browser-engine-adapter.json").is_file());
         assert!(data.join("config/exit-provider.json").is_file());
         assert!(data.join("bin/node").is_symlink());
@@ -1882,11 +1920,10 @@ mod tests {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         symlink(node, data.join("bin/node")).unwrap();
-        configure(data, "darwin-arm64", true).unwrap();
-        assert!(data.join("config/browser-engine-adapter.json").is_file());
-        assert!(data
-            .join("config/browser-vz-vsock-transport.json")
-            .is_file());
+        let error = configure(data, "darwin-arm64", true).unwrap_err();
+        assert!(error.to_string().contains("No trusted source configured"));
+        assert!(!data.join("config/browser-engine-adapter.json").exists());
+        assert!(!data.join("config/browser-vz-vsock-transport.json").exists());
     }
 
     #[test]
@@ -1948,21 +1985,16 @@ mod tests {
             };
             let file = data.join("config/browser-engine-adapter.json");
             fs::write(&file, &bytes).unwrap();
-            configure(data, "linux-arm64", true).unwrap();
-            let after = fs::read(&file).unwrap();
+            let result = configure(data, "linux-arm64", true);
             if matches!(selection, "retired" | "legacy") {
-                let config: Value = serde_json::from_slice(&after).unwrap();
-                assert_eq!(
-                    config["adapters"][0]["supervisor"]["env"]
-                        ["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"],
-                    data.join("bin/browser-vz-engine-supervisor")
-                        .to_str()
-                        .unwrap()
-                );
-                assert!(!data.join("runtime-turn/turn-credentials.env").exists());
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("No trusted source configured"));
             } else {
-                assert_eq!(after, bytes, "{selection}");
+                result.unwrap();
             }
+            assert_eq!(fs::read(&file).unwrap(), bytes, "{selection}");
         }
     }
 
@@ -1991,5 +2023,44 @@ mod tests {
         );
         assert!(data.join("config/browser-engine-adapter.json").is_file());
         assert!(data.join("config/browser-local-exit.json").is_file());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_bytes_swap_tests {
+    use super::*;
+
+    #[test]
+    fn swapped_program_refuses_before_spawn() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("program");
+        let marker = temp.path().join("started");
+        crate::test_support::write_from_child(&path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let checked =
+            crate::test_support::fixture_executable(&path).with_home_data_dir(temp.path());
+        // Replace the directory entry after admission, before the production spawn.
+        let replacement = temp.path().join("replacement");
+        crate::test_support::write_from_child(
+            &replacement,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            0o700,
+        );
+        std::fs::rename(replacement, &path).unwrap();
+        let error = generate_with_migration(
+            temp.path(),
+            "darwin-arm64",
+            false,
+            &checked,
+            Path::new("/unused/turnserver"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from verified release checksum"),
+            "{error:#}"
+        );
+        assert!(!marker.exists(), "replaced executable started");
     }
 }
