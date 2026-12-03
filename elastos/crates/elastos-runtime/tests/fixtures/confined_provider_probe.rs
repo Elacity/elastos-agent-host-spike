@@ -1,8 +1,8 @@
 //! Protocol-speaking provider used by the slice 10 rows.
 //!
 //! The test substitutes `@@PID_FILE@@` (a path inside its storage root, or
-//! empty), `@@MODE@@` (`ok` or `reject_init`), and `@@STDERR_REPORT@@` (a path
-//! inside the storage root, or empty) before compiling this file.
+//! empty), `@@MODE@@` (`ok`, `reject_init`, or `hang`), and `@@STDERR_REPORT@@`
+//! (a path inside the storage root, or empty) before compiling this file.
 //!
 //! The confined child's standard error is `/dev/null`, so a pid written there
 //! would be discarded. When `@@PID_FILE@@` is set, the first stdin line is the
@@ -50,17 +50,24 @@ fn main() {
 }
 
 fn reply(line: &str, out: &mut impl Write) -> bool {
+    if MODE == "hang" {
+        return false;
+    }
     if line.contains("\"op\":\"init\"") {
-        if MODE == "reject_init" {
-            writeln!(
-                out,
-                "{{\"status\":\"error\",\"code\":\"invalid\",\"message\":\"refused\"}}"
-            )
-            .unwrap();
-            out.flush().unwrap();
-        } else {
-            writeln!(out, "{{\"status\":\"ok\"}}").unwrap();
-            out.flush().unwrap();
+        match MODE {
+            "reject_init" => {
+                writeln!(
+                    out,
+                    "{{\"status\":\"error\",\"code\":\"invalid\",\"message\":\"refused\"}}"
+                )
+                .unwrap();
+                out.flush().unwrap();
+            }
+            "ok" => {
+                writeln!(out, "{{\"status\":\"ok\"}}").unwrap();
+                out.flush().unwrap();
+            }
+            other => panic!("unknown confined probe mode: {other}"),
         }
         false
     } else if line.contains("\"op\":\"shutdown\"") {
