@@ -354,7 +354,9 @@ fn checked_control_service_in(
     );
     let source = source.context("Browser control service requires a signed release")?;
     let binary = fs::canonicalize(&source.install_path)?;
-    let signed = crate::installed_release::read_signed_components(data, &binary, &source, false)?;
+    // Launch-time VM boot admission uses the host-start reader.
+    let signed =
+        crate::installed_release::read_signed_components(data, &binary, &source, false, true)?;
     let path = data.join("scripts/browser-selkies-control-service.mjs");
     let identity = BrowserVmSeedIdentity::read(&path)?;
     let entry = super::installed_component_entry(

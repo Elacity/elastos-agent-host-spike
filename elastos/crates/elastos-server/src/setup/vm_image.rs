@@ -27,7 +27,9 @@ pub fn checked_vm_image(
     let source =
         installed_release_source(data)?.context("Unsigned VM image refused: no signed release")?;
     let binary = fs::canonicalize(&source.install_path)?;
-    let bytes = crate::installed_release::read_signed_components(data, &binary, &source, false)?;
+    // Launch-time VM boot admission uses the host-start reader.
+    let bytes =
+        crate::installed_release::read_signed_components(data, &binary, &source, false, true)?;
     let manifest: ComponentsManifest = serde_json::from_slice(&bytes)?;
     let platform = super::detect_platform();
     let (component, info) = selected_info(&manifest, name, &platform)?;
