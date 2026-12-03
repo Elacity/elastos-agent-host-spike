@@ -3827,6 +3827,70 @@ mod tests {
                 .is_err());
             provider.stop(&first).await.unwrap();
             provider.stop(&second).await.unwrap();
+
+            // Repeat the isolation check with actual guest-observed bytes. This
+            // path imports both interfaces and returns across Wasmtime's ABI.
+            let bytes = wat::parse_str(include_str!(
+                "../../../../tests/fixtures/components/v2-context.wat"
+            ))
+            .unwrap();
+            let first = load_v2_fixture(&provider, bytes.clone()).await;
+            let second = load_v2_fixture(&provider, bytes).await;
+            for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
+                provider
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .await
+                    .unwrap();
+            }
+            let expected = [&first, &second].map(|handle| handle.id.0.clone());
+            if copy_identity {
+                let mut entries = provider.instances.write().await;
+                let copied = entries[&first.id].launch.clone();
+                entries.get_mut(&second.id).unwrap().launch = copied;
+            }
+            let mut observed = Vec::new();
+            for handle in [&first, &second] {
+                provider.start(handle).await.unwrap();
+            }
+            for handle in [&first, &second] {
+                provider
+                    .deliver_grant_revoked(&handle.id, "context-probe")
+                    .await
+                    .unwrap();
+            }
+            for handle in [&first, &second] {
+                observed.push(v2_ending(&provider, handle).await);
+            }
+            for (index, handle) in [&first, &second].into_iter().enumerate() {
+                let report = format!(
+                    "cid-{}|{}|{}|{}",
+                    if index == 0 { "first" } else { "second" },
+                    handle.id.0,
+                    expected[index],
+                    device.as_deref().unwrap()
+                );
+                assert_eq!(
+                    observed[index].contains(&report),
+                    !(copy_identity && index == 1),
+                    "guest report: {}",
+                    observed[index]
+                );
+            }
+            if copy_identity {
+                let copied = format!(
+                    "cid-first|{}|{}|{}",
+                    second.id.0,
+                    first.id.0,
+                    device.as_deref().unwrap()
+                );
+                assert!(
+                    observed[1].contains(&copied),
+                    "guest report: {}",
+                    observed[1]
+                );
+            }
+            provider.stop(&first).await.unwrap();
+            provider.stop(&second).await.unwrap();
         }
     }
 

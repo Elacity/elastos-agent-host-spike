@@ -4256,7 +4256,8 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
-        if handle.manifest.is_component_capsule() {
+        if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        {
             self.bind_component_context(
                 &handle,
                 admitted_cid.or_else(|| folder_cid.map(|cid| cid.to_string())),
@@ -4669,16 +4670,12 @@ impl Runtime {
         if resident(&starts) {
             return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
         }
-        let launch_cid = starts.cid().to_string();
         let (manifest, bytes) = starts.into_component();
         let loaded = match manifest.asks.is_empty() {
             true => component.load_admitted_sealed(bytes, manifest).await,
             false => component.load_admitted(bytes, manifest).await,
         };
         let mut handle = loaded.map_err(failed)?;
-        self.bind_component_context(&handle, Some(launch_cid), Some(data_dir))
-            .await
-            .map_err(failed)?;
         // The launch's content is the program's to read from before it
         // starts until the start is over, kept under the program's own
         // capsule id. "Over" is when the start returns, and also when it is
@@ -4947,7 +4944,17 @@ impl Runtime {
             .map(|authority| authority.data_dir.clone());
         let device = data_dir
             .or(home.as_deref())
-            .map(crate::collaboration_profile_authority::load_existing_device_did)
+            .map(|data_dir| {
+                #[cfg(unix)]
+                {
+                    elastos_identity::store::load_optional_existing_did(data_dir)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = data_dir;
+                    Ok::<Option<String>, anyhow::Error>(None)
+                }
+            })
             .transpose()
             .map_err(|err| ElastosError::Compute(err.to_string()))
             .map(|device| device.flatten());
@@ -9833,6 +9840,215 @@ pub(crate) mod tests {
             _ => source.to_string(),
         };
         wat::parse_str(source).expect("v2 home guest")
+    }
+
+    /// The guest returns both context records through Wasmtime's task result.
+    /// Signed folder launches exercise run_signer's binding, including its
+    /// existing/absent device identity and the v1 path's independence from it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_runtime_launch_context_is_isolated() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let (runtime, temp) = component_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-context.wat"
+        ))
+        .unwrap();
+        let mut folders = Vec::new();
+        for name in ["first", "second"] {
+            let folder = temp.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(&component_manifest_json("agent-host")).unwrap();
+            manifest.description = Some(name.to_string());
+            manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+            elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+                .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(folder.join(&manifest.entrypoint), &bytes).unwrap();
+            crate::setup::record_install_cid(temp.path(), &folder, &folder);
+            let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+            folders.push((folder, cid));
+        }
+        assert_ne!(folders[0].1, folders[1].1);
+        // Neither launch creates identity files. Then both see the existing DID.
+        for existing in [false, true] {
+            let device = if existing {
+                elastos_identity::store::load_or_create_did(temp.path())
+                    .unwrap()
+                    .1
+            } else {
+                "-".into()
+            };
+            let mut handles = Vec::new();
+            for (folder, _) in &folders {
+                let (handle, _) = runtime
+                    .run_local_with_signer(folder, Vec::new(), None)
+                    .await
+                    .unwrap();
+                handles.push(handle);
+            }
+            assert_ne!(handles[0].id, handles[1].id);
+            for handle in &handles {
+                wait_v2_status(&runtime, handle.id.as_str(), true).await;
+            }
+            for handle in &handles {
+                runtime
+                    .component_provider
+                    .as_ref()
+                    .unwrap()
+                    .deliver_grant_revoked(&handle.id, "context-probe")
+                    .await
+                    .unwrap();
+            }
+            for (handle, (_, cid)) in handles.iter().zip(&folders) {
+                let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+                let report = format!("{cid}|{0}|{0}|{device}", handle.id.0);
+                assert!(
+                    ended.cause.as_deref().unwrap().contains(&report),
+                    "{ended:?}"
+                );
+                runtime
+                    .component_provider
+                    .as_ref()
+                    .unwrap()
+                    .stop(handle)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(temp.path().join("identity").exists(), existing);
+        }
+        let identity = temp.path().join("identity");
+        let device_key = identity.join("device.key");
+        // A permissive key and a symlinked identity directory each fail closed.
+        std::fs::set_permissions(&device_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = runtime
+            .run_local_with_signer(&folders[0].0, Vec::new(), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("owner-only"), "{error}");
+        std::fs::set_permissions(&device_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let held_identity = temp.path().join("held-identity");
+        std::fs::rename(&identity, &held_identity).unwrap();
+        symlink(&held_identity, &identity).unwrap();
+        assert!(runtime
+            .run_local_with_signer(&folders[0].0, Vec::new(), None)
+            .await
+            .is_err());
+        // Bus v1 owns no launch device context, so the same unsafe path is irrelevant.
+        let v1 = temp.path().join("legacy");
+        signed_component_folder(&v1, "legacy", &key);
+        crate::setup::record_install_cid(temp.path(), &v1, &v1);
+        runtime
+            .run_local_with_signer(&v1, Vec::new(), None)
+            .await
+            .unwrap();
+        // A by-CID start consumes the narrow bundle manifest and its external signature.
+        std::fs::write(v1.join("capsule.json"), component_manifest_json("legacy")).unwrap();
+        let cid = crate::stage_cmd::bundle_cid(&v1).unwrap();
+        let signature = temp.path().join("legacy-bundle.sig.json");
+        std::fs::write(
+            &signature,
+            crate::bundle_admission::tests::signed(&cid, &key),
+        )
+        .unwrap();
+        crate::stage_cmd::stage_bundle(&runtime, temp.path(), &v1, &signature)
+            .await
+            .unwrap();
+        runtime
+            .run_by_bundle(temp.path(), &cid, Vec::new(), None)
+            .await
+            .unwrap();
+        std::fs::remove_file(&identity).unwrap();
+        std::fs::rename(&held_identity, &identity).unwrap();
+        // With agents built, the admitted path carries the walked CID and
+        // resolves its device from this Runtime's Home, independent of folders.
+        for (folder, _) in &folders {
+            let mut manifest: CapsuleManifest =
+                serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap())
+                    .unwrap();
+            manifest.agent = Some(elastos_common::AgentDeclaration {
+                kind: elastos_common::AgentKind::Agent,
+            });
+            elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+                .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let cid = crate::stage_cmd::bundle_cid(folder).unwrap();
+            let Some((home, agents)) = crate::agents::tests::home_with_agents_if_built(1, &cid)
+            else {
+                continue;
+            };
+            let device = elastos_identity::store::load_or_create_did(home.path())
+                .unwrap()
+                .1;
+            let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+            runtime
+                .set_provider_registry(
+                    Arc::new(ProviderRegistry::new()),
+                    Arc::new(elastos_runtime::capability::CapabilityManager::new(
+                        Arc::new(elastos_runtime::capability::CapabilityStore::new()),
+                        audit.clone(),
+                        Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+                    )),
+                    Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit)),
+                    home.path().to_path_buf(),
+                )
+                .await;
+            let admission = crate::agent_admission::admit_launch(
+                home.path(),
+                home.path(),
+                Some(crate::agents::tests::OWNER_ID),
+                Some(&agents[0]),
+                crate::agent_admission::walk_launch(folder).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(admission.bundle_cid(), cid);
+            let (handle, _) = runtime
+                .run_local_admitted(folder, Vec::new(), admission)
+                .await
+                .unwrap();
+            wait_v2_status(&runtime, handle.id.as_str(), true).await;
+            runtime
+                .component_provider
+                .as_ref()
+                .unwrap()
+                .deliver_grant_revoked(&handle.id, "context-probe")
+                .await
+                .unwrap();
+            let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+            let report = format!("{cid}|{0}|{0}|{device}", handle.id.0);
+            assert!(
+                ended.cause.as_deref().unwrap().contains(&report),
+                "{ended:?}"
+            );
+            runtime
+                .component_provider
+                .as_ref()
+                .unwrap()
+                .stop(&handle)
+                .await
+                .unwrap();
+        }
     }
 
     /// Loads a v2 guest, registers it, and lets the watcher start it.

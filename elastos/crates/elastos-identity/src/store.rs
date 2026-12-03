@@ -286,6 +286,23 @@ pub fn load_existing_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::Sign
     Ok(derive_did(&key))
 }
 
+/// Read a public device DID through the checked identity descriptors. A launch
+/// can omit a missing identity; initialization alone owns its creation.
+pub fn load_optional_existing_did(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    let files = match IdentityFiles::open_existing(data_dir) {
+        Ok(files) => files,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(read_device_key(&files)?.map(|key| derive_did(&key).1))
+}
+
 /// Load the locally persisted DID nickname, if present.
 pub fn load_nickname(data_dir: &Path) -> anyhow::Result<Option<String>> {
     let device_key = load_or_create_device_key(data_dir)?;
@@ -1046,15 +1063,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
         assert!(load_existing_did(&missing).is_err());
+        assert_eq!(load_optional_existing_did(&missing).unwrap(), None);
         assert!(!missing.exists());
         assert!(load_existing_did(dir.path()).is_err());
+        assert_eq!(load_optional_existing_did(dir.path()).unwrap(), None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
         let (_, expected) = load_or_create_did(dir.path()).unwrap();
         let key = std::fs::read(device_key_path(dir.path())).unwrap();
         assert_eq!(load_existing_did(dir.path()).unwrap().1, expected);
+        assert_eq!(
+            load_optional_existing_did(dir.path()).unwrap(),
+            Some(expected)
+        );
         std::fs::remove_file(device_key_path(dir.path())).unwrap();
         assert!(load_existing_did(dir.path()).is_err());
+        assert_eq!(load_optional_existing_did(dir.path()).unwrap(), None);
         assert!(!device_key_path(dir.path()).exists());
         let files = IdentityFiles::open(dir.path()).unwrap();
         files.replace(c"device.key", &key, None).unwrap();
