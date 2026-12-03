@@ -67,9 +67,12 @@ fn fstat(fd: i32) -> Result<libc::stat, String> {
 fn hash_fd(fd: i32, len: u64) -> Result<String, String> {
     let mut digest = Sha256::new();
     let mut offset = 0u64;
+    let limit = len.saturating_add(1);
     let mut buffer = [0u8; 64 * 1024];
-    while offset < len {
-        let want = (len - offset).min(buffer.len() as u64) as usize;
+    while offset < limit {
+        let want = (limit - offset).min(buffer.len() as u64) as usize;
+        let read_offset = libc::off_t::try_from(offset)
+            .map_err(|_| "Browser boot artifact offset exceeds file limit".to_string())?;
         // SAFETY: `fd` is the supervisor-held descriptor just fstat'd. `buffer`
         // is a writable stack array of `want` bytes. `pread` does not move the
         // shared offset VZ later uses.
@@ -78,18 +81,28 @@ fn hash_fd(fd: i32, len: u64) -> Result<String, String> {
                 fd,
                 buffer.as_mut_ptr().cast::<libc::c_void>(),
                 want,
-                offset as libc::off_t,
+                read_offset,
             )
         };
         if read < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.to_string());
         }
         if read == 0 {
-            return Err("Browser boot artifact is smaller than the signed entry".into());
+            break;
         }
         let count = read as usize;
+        if offset.saturating_add(count as u64) > len {
+            return Err("Browser boot artifact is larger than the signed entry".into());
+        }
         digest.update(&buffer[..count]);
         offset += count as u64;
+    }
+    if offset != len {
+        return Err("Browser boot artifact is smaller than the signed entry".into());
     }
     Ok(format!("{:x}", digest.finalize()))
 }

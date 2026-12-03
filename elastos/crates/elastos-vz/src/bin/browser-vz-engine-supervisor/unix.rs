@@ -3838,7 +3838,7 @@ fn create_private_boot_file(dir: &File, name: &CStr) -> Result<File, String> {
             dir.as_raw_fd(),
             name.as_ptr(),
             libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
+            0o400 as libc::c_uint,
         )
     };
     if fd < 0 {
@@ -3851,8 +3851,8 @@ fn create_private_boot_file(dir: &File, name: &CStr) -> Result<File, String> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn fchmod_raw(fd: RawFd, mode: u32) -> Result<(), String> {
-    if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
+fn fchmod_raw(fd: RawFd, mode: libc::mode_t) -> Result<(), String> {
+    if unsafe { libc::fchmod(fd, mode) } != 0 {
         return Err(format!(
             "protect Browser boot artifact: {}",
             std::io::Error::last_os_error()
@@ -3861,7 +3861,7 @@ fn fchmod_raw(fd: RawFd, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn fchmod_fd(file: &File, mode: u32) -> Result<(), String> {
+fn fchmod_fd(file: &File, mode: libc::mode_t) -> Result<(), String> {
     fchmod_raw(file.as_raw_fd(), mode)
 }
 
@@ -5040,7 +5040,7 @@ fn overlay_guest_selkies_control_service(
 #[cfg(any(target_os = "macos", test))]
 struct DebugfsReopenMode {
     fd: RawFd,
-    mode: u32,
+    mode: libc::mode_t,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -5053,7 +5053,7 @@ impl DebugfsReopenMode {
                 std::io::Error::last_os_error()
             ));
         }
-        let mode = u32::from(unsafe { stat.assume_init() }.st_mode) & 0o777;
+        let mode = unsafe { stat.assume_init() }.st_mode & 0o777;
         fchmod_raw(fd, 0o600)?;
         Ok(Self { fd, mode })
     }
