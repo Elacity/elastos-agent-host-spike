@@ -3475,12 +3475,6 @@ impl v2::elastos::bus::random::Host for ComponentState {
     }
 }
 
-impl v2::elastos::bus::credentials::Host for ComponentState {
-    fn presented(&mut self) -> Vec<v2::elastos::bus::types::Credential> {
-        Vec::new()
-    }
-}
-
 impl v2::elastos::bus::capabilities::Host for ComponentState {}
 impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     /// The same call the v1 request makes: one action, the same bridge line,
