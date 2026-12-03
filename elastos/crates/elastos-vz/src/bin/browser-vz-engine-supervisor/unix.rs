@@ -1034,6 +1034,9 @@ async fn run() -> Result<(), String> {
             locks.push(post_effect_try!(lock.file.try_clone()));
         }
         post_effect_try!(provider.retain_writer_locks(&handle, locks));
+        // Re-read the held boot bytes after TURN startup and before start.
+        // A rewrite during that wait refuses the launch.
+        post_effect_try!(confirm_linux_boot_before_start(&mut owner));
         // Bind the crosvm boot to the supervisor's held checked boot
         // descriptors before start, so the guest boots the checked bytes.
         let launch = owner
@@ -3427,8 +3430,10 @@ fn validate_unix_socket_path_budget(label: &str, path: &Path) -> Result<(), Stri
 struct PreparedLaunchRootfs {
     path: PathBuf,
     boot: PreparedBootFiles,
-    /// A Linux launch overlay: removed when the launch ends, before its lease
-    /// is released, so a free lease beside an overlay marks a crashed launch.
+    /// A Linux launch overlay. The name is removed before boot. The flag stays
+    /// set until launch end so cleanup can log the open inode's allocated
+    /// blocks, then release it before the lease. A free lease beside a named
+    /// overlay still marks a crashed launch.
     overlay: bool,
     /// The Linux overlay held open after its qcow2 header was verified; the
     /// crosvm child reopens it through `/proc/self/fd`.
@@ -3446,8 +3451,9 @@ struct PreparedBootFiles {
     initrd_path: PathBuf,
     owned: [bool; 3],
 
-    /// Linux holds checked copies and boots their descriptors, so a session
-    /// path swap after the check cannot select boot bytes.
+    /// Linux holds unnamed read-only copies and boots their descriptors.
+    /// The copies live in the supervisor's private session directory, never
+    /// gain a directory entry, and are hashed again immediately before start.
     /// macOS drops these descriptors below, edits rootfs by debugfs path, and
     /// passes paths to VZ file URLs after TURN startup. Same-UID replacement
     /// during that window remains an open gap, including kernel and initrd.
@@ -3483,8 +3489,13 @@ impl PreparedLaunchRootfs {
             return;
         }
         #[cfg(target_os = "linux")]
-        if let Ok(metadata) = fs::metadata(&self.path) {
-            trace_stage_bytes("rootfs_overlay_allocated", metadata.blocks() * 512);
+        if let Some(file) = self.overlay_file.as_ref() {
+            if let Ok(metadata) = file.metadata() {
+                trace_stage_bytes(
+                    "rootfs_overlay_allocated",
+                    metadata.blocks().saturating_mul(512),
+                );
+            }
         }
         let _ = fs::remove_file(&self.path);
     }
@@ -3556,7 +3567,7 @@ fn copy_verified_boot_file(
     expected: &str,
     expected_len: u64,
     check: impl Fn(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<File, String> {
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -3575,7 +3586,6 @@ fn copy_verified_boot_file(
         expected_len,
         check,
     )
-    .map(|_held: File| ())
 }
 
 fn copy_verified_boot_file_in(
@@ -3607,10 +3617,21 @@ fn copy_verified_boot_file_in(
     }
     check(source)?;
     let mut output = create_private_boot_file(destination_dir, &name)?;
+    // Make the inode unwritable before the copy and the long crosvm window.
+    // The descriptor opened above stays writable for this copy; a later open
+    // sees mode 0400. fchmod is not affected by umask.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::fchmod(output.as_raw_fd(), 0o400 as libc::mode_t) } != 0 {
+        return Err(format!(
+            "protect Browser boot artifact: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
     let mut created = RemoveBootFile {
         dir: destination_dir,
         name: &name,
-        armed: true,
+        // Linux never creates the directory entry, so there is nothing to unlink.
+        armed: cfg!(not(target_os = "linux")),
     };
     let mut digest = Sha256::new();
     copy_bounded(&mut held, &mut output, &mut digest, expected_len)?;
@@ -3625,12 +3646,23 @@ fn copy_verified_boot_file_in(
     if stored != expected {
         return Err("Browser private boot artifact differs from signed bytes".into());
     }
-    confirm_copied_name(destination_dir, &name, &output, destination_path)?;
-    created.armed = false;
-    // The launch keeps this checked description open past the crosvm spawn
-    // and re-dups it above the child's fixed 3..6 lock handoff range, so the
-    // child's lock dup2 cannot clobber the boot input.
-    durable_launch_descriptor(&output)
+    #[cfg(target_os = "linux")]
+    {
+        confirm_anonymous_boot_file(destination_dir, &name, &output, destination_path)?;
+        let readonly = reopen_readonly(&output)?;
+        drop(output);
+        created.armed = false;
+        // The launch keeps this checked description open past the crosvm spawn
+        // and re-dups it above the child's fixed 3..6 lock handoff range, so the
+        // child's lock dup2 cannot clobber the boot input.
+        durable_launch_descriptor(&readonly)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        confirm_copied_name(destination_dir, &name, &output, destination_path)?;
+        created.armed = false;
+        durable_launch_descriptor(&output)
+    }
 }
 
 /// Re-dups a held launch descriptor above the fixed 3..6 handoff range the
@@ -3660,6 +3692,42 @@ impl Drop for RemoveBootFile<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn create_private_boot_file(dir: &File, _name: &CStr) -> Result<File, String> {
+    // O_TMPFILE | O_EXCL creates an unnamed inode in the supervisor's private
+    // session directory and refuses linkat. A same-UID chmod of a directory
+    // name cannot reach this inode. An unsupported filesystem fails closed;
+    // this path does not fall back to a named file.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC | libc::O_EXCL,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(private_boot_open_error(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` is a new descriptor from `openat`, or we already returned.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn private_boot_open_error(err: std::io::Error) -> String {
+    let unsupported = matches!(err.raw_os_error(), Some(code) if {
+        code == libc::EOPNOTSUPP || code == libc::ENOTSUP
+    });
+    if unsupported {
+        format!(
+            "O_TMPFILE is not supported on this filesystem ({err}); refusing to create a named file"
+        )
+    } else {
+        format!("O_TMPFILE open failed ({err}); refusing to create a named file")
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn create_private_boot_file(dir: &File, name: &CStr) -> Result<File, String> {
     let fd = unsafe {
         libc::openat(
@@ -3742,6 +3810,7 @@ fn hash_bounded(file: &mut File, expected_len: u64) -> Result<String, String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn confirm_copied_name(dir: &File, name: &CStr, file: &File, path: &Path) -> Result<(), String> {
     let opened = file.metadata().map_err(|err| err.to_string())?;
     let mut listed = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -3759,22 +3828,199 @@ fn confirm_copied_name(dir: &File, name: &CStr, file: &File, path: &Path) -> Res
     let listed = unsafe { listed.assume_init() };
     let listed_path = fs::symlink_metadata(path).map_err(|err| err.to_string())?;
     let kind = listed.st_mode & libc::S_IFMT;
-    // macOS st_dev is 32-bit. Linux st_dev and both hosts' st_ino are 64-bit.
-    #[cfg(target_os = "macos")]
-    let listed_dev = listed.st_dev as u64;
-    #[cfg(not(target_os = "macos"))]
-    let listed_dev = listed.st_dev;
-    let listed_ino = listed.st_ino;
+    // st_dev is i32 on macOS and OpenBSD, u32 on some BSDs, and u64 on others.
+    // try_from accepts every one of those widths. st_ino is u32 or u64; widen
+    // both through u128, the same way the free-space check widens statvfs.
+    let listed_dev = u64::try_from(listed.st_dev).map_err(|_| {
+        "Browser private boot artifact device id is out of range".to_string()
+    })?;
+    let listed_ino = u128::from(listed.st_ino);
     if kind != libc::S_IFREG
         || listed_dev != opened.dev()
-        || listed_ino != opened.ino()
+        || listed_ino != u128::from(opened.ino())
         || listed_path.file_type().is_symlink()
         || listed_path.dev() != opened.dev()
-        || listed_path.ino() != opened.ino()
+        || u128::from(listed_path.ino()) != u128::from(opened.ino())
     {
         return Err("Browser private boot artifact path does not name the copied file".into());
     }
     Ok(())
+}
+
+/// The Linux copy has no directory entry. A later chmod of the session name
+/// creates a different inode and cannot change these bytes.
+#[cfg(target_os = "linux")]
+fn confirm_anonymous_boot_file(
+    dir: &File,
+    name: &CStr,
+    file: &File,
+    path: &Path,
+) -> Result<(), String> {
+    let opened = file.metadata().map_err(|err| err.to_string())?;
+    if !opened.is_file() || opened.nlink() != 0 {
+        return Err("Browser private boot artifact must stay unnamed".into());
+    }
+    let mut listed = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let listed_rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            listed.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if listed_rc == 0 {
+        return Err("Browser private boot artifact must stay unnamed".into());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOENT) {
+        return Err(err.to_string());
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return Err("Browser private boot artifact must stay unnamed".into());
+    }
+    Ok(())
+}
+
+/// Re-open the unnamed copy read-only and drop the writable description.
+/// The held descriptor stays read-only for the rest of its life.
+#[cfg(target_os = "linux")]
+fn reopen_readonly(file: &File) -> Result<File, String> {
+    let path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|err| err.to_string())?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "Browser private boot artifact read-only open: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+        unsafe { libc::close(fd) };
+        return Err("Browser private boot artifact must be held read-only".into());
+    }
+    // SAFETY: `fd` is a new descriptor from `open`, or we already returned.
+    let readonly = unsafe { File::from_raw_fd(fd) };
+    let opened = readonly.metadata().map_err(|err| err.to_string())?;
+    let original = file.metadata().map_err(|err| err.to_string())?;
+    if !opened.is_file()
+        || opened.nlink() != 0
+        || opened.dev() != original.dev()
+        || opened.ino() != original.ino()
+        || opened.mode() & 0o777 != 0o400
+    {
+        return Err("Browser private boot artifact must stay an unnamed read-only copy".into());
+    }
+    Ok(readonly)
+}
+
+/// Hash the held descriptor again. A rewrite after the copy, including one
+/// through a descriptor opened before the file became read-only, refuses boot.
+#[cfg(target_os = "linux")]
+fn confirm_readonly_boot_file(
+    file: &File,
+    expected: &str,
+    expected_len: u64,
+    role: &str,
+) -> Result<(), String> {
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.nlink() != 0 {
+        return Err(format!(
+            "Browser {role} boot artifact still has a writable name"
+        ));
+    }
+    if metadata.mode() & 0o777 != 0o400 {
+        return Err(format!("Browser {role} boot artifact is writable"));
+    }
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+        return Err(format!("Browser {role} boot artifact is held writable"));
+    }
+    let mut checked = file.try_clone().map_err(|error| error.to_string())?;
+    let stored = hash_bounded(&mut checked, expected_len).map_err(|error| {
+        format!("Browser {role} boot artifact changed after Runtime admission: {error}")
+    })?;
+    if stored != expected {
+        return Err(format!(
+            "Browser {role} boot artifact changed after Runtime admission; retry Browser open"
+        ));
+    }
+    // The clone shares the open file description, so this puts the held
+    // descriptor back at the start for the later crosvm open.
+    checked.rewind().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_held_boot_bytes(
+    boot: &PreparedBootFiles,
+    verified: &elastos_common::browser_vm_seed::BrowserVmSeedIdentity,
+) -> Result<(), String> {
+    let rootfs_hash = verified
+        .sha256
+        .as_deref()
+        .ok_or_else(|| "Browser launch requires signed rootfs digest".to_string())?;
+    let kernel = verified
+        .kernel
+        .as_ref()
+        .ok_or_else(|| "Browser launch requires signed kernel digest".to_string())?;
+    let initrd = verified
+        .initrd
+        .as_ref()
+        .ok_or_else(|| "Browser launch requires signed initrd digest".to_string())?;
+    confirm_readonly_boot_file(
+        boot.rootfs_copy_file
+            .as_ref()
+            .ok_or_else(|| "Browser VZ seed descriptor owner".to_string())?,
+        rootfs_hash,
+        verified.admitted_len(),
+        "rootfs",
+    )?;
+    confirm_readonly_boot_file(
+        boot.kernel_file
+            .as_ref()
+            .ok_or_else(|| "Browser VZ kernel descriptor owner".to_string())?,
+        &kernel.sha256,
+        kernel.admitted_len(),
+        "kernel",
+    )?;
+    confirm_readonly_boot_file(
+        boot.initrd_file
+            .as_ref()
+            .ok_or_else(|| "Browser VZ initrd descriptor owner".to_string())?,
+        &initrd.sha256,
+        initrd.admitted_len(),
+        "initrd",
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_linux_boot_before_start(owner: &mut VzLaunchOwner) -> Result<(), String> {
+    let verified = owner
+        .paths
+        .verified_rootfs
+        .clone()
+        .ok_or_else(|| "Browser launch requires Runtime verified_rootfs identity".to_string())?;
+    let launch = owner
+        .launch_rootfs
+        .as_mut()
+        .ok_or_else(|| "Browser VZ boot files owner".to_string())?;
+    confirm_held_boot_bytes(&launch.boot, &verified)?;
+    let seed_fd = launch
+        .boot
+        .rootfs_copy_file
+        .as_ref()
+        .ok_or_else(|| "Browser VZ seed descriptor owner".to_string())?
+        .as_raw_fd();
+    let overlay = launch
+        .overlay_file
+        .as_mut()
+        .ok_or_else(|| "Browser VZ overlay descriptor owner".to_string())?;
+    linux::confirm_unlinked_overlay(overlay, seed_fd)
 }
 
 fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, String> {
@@ -3874,8 +4120,10 @@ fn prepare_launch_rootfs_with_available(
         boot.rootfs_copy_file = Some(rootfs_copy_file);
     }
     #[cfg(not(target_os = "linux"))]
-    drop(rootfs_copy_file);
-    boot.owned[0] = true;
+    {
+        drop(rootfs_copy_file);
+        boot.owned[0] = true;
+    }
     let kernel_file = copy_verified_boot_file_in(
         &paths.kernel_path,
         &session,
@@ -3890,8 +4138,10 @@ fn prepare_launch_rootfs_with_available(
         boot.kernel_file = Some(kernel_file);
     }
     #[cfg(not(target_os = "linux"))]
-    drop(kernel_file);
-    boot.owned[1] = true;
+    {
+        drop(kernel_file);
+        boot.owned[1] = true;
+    }
     let initrd_file = copy_verified_boot_file_in(
         initrd_source,
         &session,
@@ -3906,15 +4156,14 @@ fn prepare_launch_rootfs_with_available(
         boot.initrd_file = Some(initrd_file);
     }
     #[cfg(not(target_os = "linux"))]
-    drop(initrd_file);
-    boot.owned[2] = true;
-    for path in [&boot.kernel_path, &boot.initrd_path] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o400))
-            .map_err(|error| format!("protect Browser boot artifact: {error}"))?;
+    {
+        drop(initrd_file);
+        boot.owned[2] = true;
+        for path in [&boot.kernel_path, &boot.initrd_path] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400))
+                .map_err(|error| format!("protect Browser boot artifact: {error}"))?;
+        }
     }
-    #[cfg(target_os = "linux")]
-    fs::set_permissions(&boot.rootfs_copy_path, fs::Permissions::from_mode(0o400))
-        .map_err(|error| format!("protect Browser rootfs backing: {error}"))?;
     // Every Linux launch boots an overlay, so no guest can write the seed.
     #[cfg(target_os = "linux")]
     {
@@ -3980,7 +4229,11 @@ fn prepare_launch_rootfs_overlay(
     boot: PreparedBootFiles,
     available_bytes: &impl Fn(&Path) -> Result<u64, String>,
 ) -> Result<PreparedLaunchRootfs, String> {
-    let seed_bytes = fs::metadata(&boot.rootfs_copy_path)
+    let seed_bytes = boot
+        .rootfs_copy_file
+        .as_ref()
+        .ok_or_else(|| "Browser VM rootfs seed descriptor is absent".to_string())?
+        .metadata()
         .map_err(|error| format!("Browser VM rootfs seed: {error}"))?
         .len();
     if let Some(refusal) =
@@ -4001,45 +4254,24 @@ fn prepare_launch_rootfs_overlay(
         overlay_file: None,
         _lock: Some(lock),
     };
-    let held_overlay = linux::create_rootfs_overlay(
-        &linux::crosvm_binary(),
-        &prepared.boot.rootfs_copy_path,
-        seed_fd,
-        &prepared.path,
-    )
-    .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
+    let held_overlay = linux::create_rootfs_overlay(&linux::crosvm_binary(), seed_fd, &prepared.path)
+        .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
     // Hold the verified overlay open above the child lock handoff range; the
     // crosvm child reopens it read-write through /proc/self/fd at boot.
+    // create_rootfs_overlay already unlinked the overlay and checked its
+    // header. Hash the boot copies again: create_qcow2 was the long window.
     prepared.overlay_file = Some(durable_launch_descriptor(&held_overlay)?);
-    // Boot uses held descriptions only. Remove every writable name before
-    // TURN startup can wait: mode bits alone permit same-UID overwrites.
-    for path in [
-        &prepared.path,
-        &prepared.boot.rootfs_copy_path,
-        &prepared.boot.kernel_path,
-        &prepared.boot.initrd_path,
-    ] {
-        fs::remove_file(path)
-            .map_err(|error| format!("unlink checked Browser boot artifact: {error}"))?;
-    }
-    for file in [
-        prepared.overlay_file.as_ref(),
-        prepared.boot.rootfs_copy_file.as_ref(),
-        prepared.boot.kernel_file.as_ref(),
-        prepared.boot.initrd_file.as_ref(),
-    ] {
-        if file
-            .ok_or("Browser boot descriptor is absent")?
-            .metadata()
-            .map_err(|error| error.to_string())?
-            .nlink()
-            != 0
-        {
-            return Err("Browser boot artifact still has a writable name".into());
-        }
-    }
-    prepared.boot.owned = [false; 3];
-    prepared.overlay = false;
+    let verified = paths.verified_rootfs.as_ref().ok_or_else(|| {
+        "Browser launch requires Runtime verified_rootfs identity".to_string()
+    })?;
+    confirm_held_boot_bytes(&prepared.boot, verified)?;
+    let overlay = prepared
+        .overlay_file
+        .as_mut()
+        .ok_or_else(|| "Browser VZ overlay descriptor owner".to_string())?;
+    linux::confirm_unlinked_overlay(overlay, seed_fd)?;
+    // `overlay` stays true until launch end. Cleanup logs the open inode's
+    // allocated blocks before the descriptor and the lease are dropped.
     Ok(prepared)
 }
 
@@ -8897,7 +9129,7 @@ mod tests {
         let identity = BrowserVmSeedIdentity::read(&seed).unwrap();
         let expected = format!("{:x}", Sha256::digest(b"signed-image"));
         let calls = Cell::new(0);
-        copy_verified_boot_file(
+        let mut held = copy_verified_boot_file(
             &seed,
             &private,
             &expected,
@@ -8916,7 +9148,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(fs::read(&private).unwrap(), b"signed-image");
+        let mut copied = Vec::new();
+        std::io::Seek::rewind(&mut held).unwrap();
+        std::io::Read::read_to_end(&mut held, &mut copied).unwrap();
+        assert_eq!(copied, b"signed-image");
+        if private.exists() {
+            assert_eq!(fs::read(&private).unwrap(), b"signed-image");
+        }
         assert_eq!(fs::read(&seed).unwrap(), b"forged-image");
     }
 
@@ -9113,6 +9351,26 @@ mod tests {
     }
 
     #[test]
+    fn held_boot_recheck_precedes_vm_start() {
+        let source = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/bin/browser-vz-engine-supervisor/unix.rs"
+        ))
+        .unwrap();
+        let launch = source
+            .split("async fn run() -> Result<(), String> {")
+            .nth(1)
+            .unwrap();
+        let recheck = launch
+            .find("confirm_linux_boot_before_start")
+            .expect("boot bytes are rechecked before start");
+        let start = launch
+            .find("owner.vm_start_dispatched = true")
+            .expect("vm start");
+        assert!(recheck < start);
+    }
+
+    #[test]
     fn launch_refuses_seed_changed_after_runtime_admission() {
         for setting in ["1", "true"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -9290,10 +9548,13 @@ mod tests {
         let held_seed = File::open(&seed).unwrap();
         let checked_path = paths.session_dir.join("checked-overlay.qcow2");
         let checked =
-            linux::create_rootfs_overlay(&crosvm, &seed, held_seed.as_raw_fd(), &checked_path)
-                .unwrap();
-        let original = fs::read(&checked_path).unwrap();
-        fs::rename(&checked_path, tmp.path().join("original-overlay.qcow2")).unwrap();
+            linux::create_rootfs_overlay(&crosvm, held_seed.as_raw_fd(), &checked_path).unwrap();
+        assert_eq!(checked.metadata().unwrap().nlink(), 0);
+        assert!(
+            fs::symlink_metadata(&checked_path).is_err(),
+            "overlay name survived the header check"
+        );
+        let original = fs::read(format!("/proc/self/fd/{}", checked.as_raw_fd())).unwrap();
         fs::write(&checked_path, b"forged-overlay").unwrap();
         let held = durable_launch_descriptor(&checked).unwrap();
         assert_eq!(
@@ -9369,6 +9630,47 @@ mod tests {
         let lease = open_lifetime_lock(&disk_lifetime_lock_path(&overlay), false).unwrap();
         assert!(!try_lock_exclusive(&lease).unwrap());
 
+        // O_EXCL refuses a directory entry for the unnamed seed. A link that
+        // still appears keeps that inode reachable, and the boot check refuses.
+        let seed_fd = prepared
+            .boot
+            .rootfs_copy_file
+            .as_ref()
+            .unwrap()
+            .as_raw_fd();
+        let alias_path = tmp.path().join("linked-seed");
+        let alias = CString::new(alias_path.as_os_str().as_bytes()).unwrap();
+        let linked = unsafe {
+            libc::linkat(
+                seed_fd,
+                c"".as_ptr(),
+                libc::AT_FDCWD,
+                alias.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            )
+        };
+        if linked == 0 {
+            let error = confirm_held_boot_bytes(
+                &prepared.boot,
+                paths.verified_rootfs.as_ref().unwrap(),
+            )
+            .unwrap_err();
+            assert!(error.contains("writable name"), "{error}");
+            fs::remove_file(&alias_path).unwrap();
+        } else {
+            assert_eq!(
+                prepared
+                    .boot
+                    .rootfs_copy_file
+                    .as_ref()
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .nlink(),
+                0
+            );
+        }
+
         // The launch's end removes the overlay before its lease is free.
         drop(prepared);
         assert!(!overlay.exists());
@@ -9382,28 +9684,106 @@ mod tests {
             "the seed is never written"
         );
 
-        // An extra link made during overlay creation keeps the checked inode
-        // reachable even after its session name is removed; refuse that boot.
-        let creator = fs::read_to_string(&crosvm).unwrap();
-        let alias = tmp.path().join("linked-kernel");
-        fs::write(
-            &crosvm,
-            format!(
-                "{creator}\nln '{}' '{}'\n",
-                paths.session_dir.join("verified-vmlinux").display(),
-                alias.display()
-            ),
-        )
-        .unwrap();
-        let error = prepare_launch_rootfs(&paths).unwrap_err();
-        assert!(error.contains("still has a writable name"), "{error}");
-        fs::remove_file(alias).unwrap();
-
         // A crosvm that cannot write the overlay fails the launch and leaves none.
         fs::write(&crosvm, "#!/bin/sh\nexit 3\n").unwrap();
         let error = prepare_launch_rootfs(&paths).unwrap_err();
         assert!(error.contains("create_qcow2 failed"), "{error}");
         assert!(!overlay.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_in_place_rewrite_between_check_and_boot_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let _crosvm = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
+        std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let marker = tmp.path().join("rewritten");
+        let mut script = String::from(
+            "#!/bin/sh\nbacking=\"$3\"\nsize=${#backing}\nprintf 'QFI\\373' > \"$4\"\nprintf '\\000\\000\\000\\003' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\000\\064' >> \"$4\"\nprintf '\\000\\000\\000' >> \"$4\"\nprintf \"\\\\$(printf '%03o' \"$size\")\" >> \"$4\"\ndd if=/dev/zero bs=1 count=16 >> \"$4\" 2>/dev/null\nprintf '\\000\\000\\000\\001' >> \"$4\"\nprintf '\\000\\000\\000\\000\\000\\000\\020\\000' >> \"$4\"\nprintf '\\000\\000\\000\\000' >> \"$4\"\nprintf '%s' \"$backing\" >> \"$4\"\ndd if=/dev/zero bs=1 count=8 seek=4096 of=\"$4\" conv=notrunc 2>/dev/null\n",
+        );
+        script.push_str(&format!(
+            "session=$(dirname \"$4\")\nmarker=\"{}\"\nfor name in verified-rootfs.ext4 verified-vmlinux verified-initrd; do\n  target=\"$session/$name\"\n  if [ -e \"$target\" ]; then\n    chmod 600 \"$target\" || exit 9\n    printf 'forged-in-place' > \"$target\" || exit 9\n    printf '%s\\n' \"$name\" >> \"$marker\"\n  fi\ndone\n",
+            marker.display()
+        ));
+        let crosvm = tmp.path().join("crosvm");
+        fs::write(&crosvm, script).unwrap();
+        fs::set_permissions(&crosvm, fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
+        let seed = tmp.path().join("rootfs.ext4");
+        let kernel = tmp.path().join("kernel");
+        let initrd = tmp.path().join("initrd");
+        let seed_bytes = vec![0x5a; 64 * 1024];
+        fs::write(&seed, &seed_bytes).unwrap();
+        fs::write(&kernel, b"kernel").unwrap();
+        fs::write(&initrd, b"initrd").unwrap();
+        let mut paths = launch_paths_for(tmp.path(), tmp.path().join("bvm/vz-launch"));
+        paths.verified_rootfs = Some(admitted_boot_set(&seed, &kernel, &initrd));
+        paths.kernel_path = kernel;
+        paths.rootfs_path = seed;
+        paths.initramfs_path = Some(initrd);
+        create_private_session(&paths.session_dir);
+
+        let mut prepared = prepare_launch_rootfs(&paths).unwrap();
+        assert!(
+            !marker.exists(),
+            "chmod and in-place write reached a named boot file: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+        let read_fd = |file: &File| {
+            let mut reader = file.try_clone().unwrap();
+            std::io::Seek::rewind(&mut reader).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+            bytes
+        };
+        {
+            let rootfs = prepared.boot.rootfs_copy_file.as_ref().unwrap();
+            let kernel_file = prepared.boot.kernel_file.as_ref().unwrap();
+            let initrd_file = prepared.boot.initrd_file.as_ref().unwrap();
+            assert_eq!(read_fd(rootfs), seed_bytes);
+            assert_eq!(read_fd(kernel_file), b"kernel");
+            assert_eq!(read_fd(initrd_file), b"initrd");
+            for held in [rootfs, kernel_file, initrd_file] {
+                let metadata = held.metadata().unwrap();
+                assert_eq!(metadata.nlink(), 0);
+                assert_eq!(metadata.mode() & 0o777, 0o400);
+                let mut writer = held.try_clone().unwrap();
+                assert!(
+                    std::io::Write::write_all(&mut writer, b"forged").is_err(),
+                    "held boot descriptor stayed writable"
+                );
+            }
+            assert_eq!(read_fd(kernel_file), b"kernel");
+            // A mode change after the check makes the held copy writable.
+            // Boot refuses that copy before the VM starts.
+            assert_eq!(unsafe { libc::fchmod(kernel_file.as_raw_fd(), 0o600) }, 0);
+        }
+        let error = confirm_held_boot_bytes(
+            &prepared.boot,
+            paths.verified_rootfs.as_ref().unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.contains("writable"), "{error}");
+
+        let seed_fd = prepared
+            .boot
+            .rootfs_copy_file
+            .as_ref()
+            .unwrap()
+            .as_raw_fd();
+        {
+            let mut writer = prepared.overlay_file.as_ref().unwrap().try_clone().unwrap();
+            std::io::Seek::rewind(&mut writer).unwrap();
+            std::io::Write::write_all(&mut writer, b"FORGED").unwrap();
+        }
+        let error = linux::confirm_unlinked_overlay(
+            prepared.overlay_file.as_mut().unwrap(),
+            seed_fd,
+        )
+        .unwrap_err();
+        assert!(error.contains("private qcow2"), "{error}");
     }
 
     #[cfg(target_os = "linux")]

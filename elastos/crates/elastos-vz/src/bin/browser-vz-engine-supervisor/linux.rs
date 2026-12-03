@@ -89,22 +89,18 @@ pub(super) fn crosvm_binary() -> PathBuf {
         .unwrap_or_else(|| super::browser_data_dir().join("bin/crosvm"))
 }
 
-/// Creates a launch's qcow2 overlay of `seed` with crosvm's own writer
+/// Creates a launch's qcow2 overlay of the held seed with crosvm's own writer
 /// (version 3, 16-bit refcounts, the `/proc/self/fd` form of the held seed as
 /// backing file and `raw` as its format), the form crosvm boots. The overlay
-/// starts private and empty; crosvm opens the seed read-only, now and when it
-/// boots, so a seed path swapped after the check cannot boot.
+/// starts private and empty. crosvm opens the seed read-only, now and when it
+/// boots. The overlay's directory entry is removed, and its link count is
+/// zero, before the header and L1 table are read.
 pub(super) fn create_rootfs_overlay(
     crosvm: &Path,
-    seed: &Path,
     seed_fd: RawFd,
     overlay: &Path,
 ) -> Result<File, String> {
-    // The held descriptor is the boot input; the seed path only proves the
-    // seed still resolves to a regular file at prepare time.
-    if !fs::metadata(seed).map_err(|e| e.to_string())?.is_file() {
-        return Err("rootfs seed is not a regular file".into());
-    }
+    require_regular_file_descriptor(seed_fd)?;
     // create_qcow2 truncates the file it is given and keeps its mode.
     let mut file = OpenOptions::new()
         .read(true)
@@ -158,11 +154,39 @@ pub(super) fn create_rootfs_overlay(
     {
         return Err("crosvm overlay path replaced during creation".into());
     }
+    // Drop the name before trusting the bytes. A same-UID chmod and rewrite
+    // of this path can no longer reach the inode the launch holds.
+    fs::remove_file(overlay)
+        .map_err(|error| format!("unlink checked Browser boot artifact: {error}"))?;
+    confirm_unlinked_overlay(&mut file, seed_fd)?;
+    Ok(file)
+}
+
+fn require_regular_file_descriptor(fd: RawFd) -> Result<(), String> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let stat = unsafe { stat.assume_init() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err("rootfs seed is not a regular file".into());
+    }
+    Ok(())
+}
+
+/// Re-read an overlay that already has no directory entry. Launch preparation
+/// calls this after `create_qcow2`, and the supervisor calls it again
+/// immediately before the VM starts.
+pub(super) fn confirm_unlinked_overlay(file: &mut File, seed_fd: RawFd) -> Result<(), String> {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if metadata.nlink() != 0 {
+        return Err("Browser boot artifact still has a writable name".into());
+    }
+    file.rewind().map_err(|e| e.to_string())?;
     let mut header = [0_u8; 8];
     file.read_exact(&mut header)
         .map_err(|e| format!("read overlay header: {e}"))?;
     if !metadata.is_file()
-        || metadata.nlink() != 1
         || metadata.mode() & 0o777 != 0o600
         || &header[..4] != QCOW2_MAGIC
         || header[4..] != 3_u32.to_be_bytes()
@@ -193,8 +217,9 @@ pub(super) fn create_rootfs_overlay(
             "crosvm create_qcow2 did not bind the overlay to the held seed descriptor".into(),
         );
     }
-    verify_empty_overlay_l1(&mut file, metadata.len())?;
-    Ok(file)
+    verify_empty_overlay_l1(file, metadata.len())?;
+    file.rewind().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn verify_empty_overlay_l1(file: &mut File, length: u64) -> Result<(), String> {
@@ -1518,7 +1543,7 @@ os.chmod(path, 0o600)
             )
             .unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-            let result = create_rootfs_overlay(&program, &seed, held.as_raw_fd(), &overlay);
+            let result = create_rootfs_overlay(&program, held.as_raw_fd(), &overlay);
             if attack == "clean" {
                 assert!(result.is_ok(), "{result:?}");
             } else {
