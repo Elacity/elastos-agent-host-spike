@@ -5812,6 +5812,7 @@ mod approved_provider_start {
         self as install, start_approved_provider_bundle as start,
         stop_approved_provider_bundle as stop,
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use elastos_bundle_identity::checked_bundle_within as walk;
     use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceResponse};
 
@@ -5922,12 +5923,20 @@ int main(void) {
 "#;
 
     async fn fixture(executable: bool) -> (Home, String) {
+        fixture_manifest(executable, |_| {}).await
+    }
+
+    async fn fixture_manifest(
+        executable: bool,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (Home, String) {
         let publisher = key(144);
         let home = Home::trusting(&[&publisher]).await;
         let mut manifest = provider_manifest();
         manifest["authority"]["rights"] = serde_json::json!([{
             "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
         }]);
+        adjust(&mut manifest);
         let binary = if executable {
             let source = home.dir.path().join("probe.c");
             let target = home.dir.path().join("probe");
@@ -6128,6 +6137,145 @@ int main(void) {
             Ok(((), false))
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_update_same_asks_reserves_pending_card_capacity() {
+        let (home, old) = fixture_manifest(false, |manifest| {
+            manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!((0..400)
+                .map(|n| format!("operation-{n:04}"))
+                .collect::<Vec<_>>());
+        })
+        .await;
+        approve(&home, &old).await;
+        install::with_store(&home.data(), false, |s| {
+            let mut filler = s.grants[&old].clone();
+            filler.request.bundle_cid = "filler".into();
+            filler.signed_approval = None;
+            filler.granted_by_principal_id.clear();
+            s.grants.insert("filler".into(), filler);
+            let used = serde_json::to_vec_pretty(s)?.len();
+            s.grants.get_mut("filler").unwrap().granted_by_principal_id =
+                "f".repeat(install::MAX_BYTES - 32_000 - used);
+            Ok(((), true))
+        })
+        .unwrap();
+        let slot = bundle_slot(&home.data(), &old.parse().unwrap());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        let mut pending_authority: elastos_common::ProviderAuthority =
+            serde_json::from_value(manifest["authority"].clone()).unwrap();
+        pending_authority.capabilities[0].operations = vec!["get".into()];
+        let pending_surface = crate::bundle_admission::BundleAuthoritySurface {
+            needs: serde_json::from_value(manifest["asks"].clone()).unwrap(),
+            provides: Some("elastos://example/*".into()),
+            authority: Some(pending_authority),
+        };
+        install::record_staged_provider(
+            &home.data(),
+            "pending-card",
+            "did:key:pending",
+            &pending_surface,
+        )
+        .unwrap();
+        let path = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&path).unwrap();
+        // Prepare a genuine signed same-asks update, then exercise staging directly
+        // so rejection can assert that its bundle persistence callback was skipped.
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        manifest["version"] = "0.2.0".into();
+        let source = home.bundle(
+            "capacity-update",
+            &manifest.to_string(),
+            &fs::read(slot.join(ENTRYPOINT)).unwrap(),
+        );
+        let new = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("capacity-update.sig.json");
+        fs::write(&signature, signed(&new, &key(144))).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("provider install store is full"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!bundle_slot(&home.data(), &new.parse().unwrap()).exists());
+        approve(&home, "pending-card").await;
+        install::with_store(&home.data(), false, |s| {
+            assert!(s.grants.contains_key(&old));
+            assert!(s.grants.contains_key("pending-card"));
+            assert!(s.pending.is_empty());
+            Ok(((), false))
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_pending_restart_keeps_old_serving_through_owner_decision() {
+        for approved in [false, true] {
+            let (home, old) = fixture(true).await;
+            approve(&home, &old).await;
+            let _host = crate::host_lock::acquire_host_process_lock(
+                &home.data(),
+                "gateway",
+                "restart-update",
+            )
+            .unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            start(&home.runtime, &registry, &home.data(), &old)
+                .await
+                .unwrap();
+            let new = update(&home, &old, "updated", true).await;
+            install::shutdown_approved_providers(&home.runtime, &registry).await;
+            assert!(registry.schemes().await.is_empty());
+            assert!(home
+                .runtime
+                .running_bundle_providers
+                .lock()
+                .await
+                .is_empty());
+            let registry = Arc::new(ProviderRegistry::new());
+            install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+            let pid = probe(&registry).await;
+            assert!(!registry.has_provider("updated").await);
+            assert!(start(&home.runtime, &registry, &home.data(), &new)
+                .await
+                .is_err());
+            let worker = install::watch_updates(&home.runtime, &registry, &home.data());
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert_eq!(probe(&registry).await, pid);
+            crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, approved).await;
+            if approved {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !registry.has_provider("updated").await {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(!registry.has_provider("example").await);
+                assert!(registry
+                    .route(
+                        "elastos://updated/probe",
+                        "fixture",
+                        ResourceAction::Read,
+                        None
+                    )
+                    .await
+                    .is_ok());
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                assert_eq!(probe(&registry).await, pid);
+                assert!(install::pending(&home.data()).unwrap().is_empty());
+            }
+            drop(worker);
+            install::shutdown_approved_providers(&home.runtime, &registry).await;
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -282,6 +282,7 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
                 grant.signed_approval = Some(sign_decision(data, event)?);
                 store.grants.insert(cid.into(), grant);
                 validate_store(store)?;
+                validate_approval_capacity(store)?;
                 return Ok((persist()?, true));
             }
         }
@@ -362,6 +363,35 @@ mod tests {
             })).unwrap()),
         }
     }
+    #[test]
+    fn provider_update_pending_restart_selects_old_until_approval_or_denial() {
+        let mut store = empty();
+        let grant = Grant {
+            request: request(),
+            granted_by_principal_id: "owner".into(),
+            proof_binding_id: "proof".into(),
+            granted_at: 1,
+            signed_approval: None,
+        };
+        store.grants.insert("old".into(), grant.clone());
+        store.pending.insert("new".into(), request());
+        store.replacements.insert("new".into(), "old".into());
+        assert_eq!(
+            approved_start_candidates(&store, false),
+            ["old"],
+            "Home restart must select the approved predecessor while Inbox waits"
+        );
+        assert!(approved_start_candidates(&store, true).is_empty());
+        store.pending.remove("new");
+        store.grants.insert("new".into(), grant);
+        assert_eq!(approved_start_candidates(&store, false), ["new"]);
+        assert_eq!(approved_start_candidates(&store, true), ["new"]);
+        store.grants.remove("new");
+        store.replacements.remove("new");
+        assert_eq!(approved_start_candidates(&store, false), ["old"]);
+        assert!(approved_start_candidates(&store, true).is_empty());
+    }
+
     #[test]
     fn provider_update_only_added_actions_and_rules_need_approval() {
         let mut old = request();
@@ -1178,6 +1208,22 @@ pub async fn begin_stored_bundle(
         _lock: lock,
     }))
 }
+// A pending Inbox card leaves the predecessor eligible at Home startup.
+// Only an approved successor takes its place in the launch queue.
+fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
+    store
+        .grants
+        .keys()
+        .filter(|cid| {
+            (!updates_only || store.replacements.contains_key(*cid))
+                && !store
+                    .replacements
+                    .iter()
+                    .any(|(new, old)| old == *cid && store.grants.contains_key(new))
+        })
+        .cloned()
+        .collect()
+}
 /// Start every approved provider while this process holds the Home host lock.
 /// A subordinate runtime cannot take that lock, so it starts none.
 #[rustfmt::skip]
@@ -1193,7 +1239,7 @@ async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>
         return false;
     }
     let mut healthy = true;
-    match with_store(data_dir, false, |store| Ok((store.grants.keys().filter(|cid| (!updates_only || store.replacements.contains_key(*cid)) && !store.replacements.values().any(|old| old == *cid)).cloned().collect::<Vec<_>>(), false))) {
+    match with_store(data_dir, false, |store| Ok((approved_start_candidates(store, updates_only), false))) {
         Ok(candidates) => for cid in candidates {
             let old = match with_store(data_dir, false, |s| Ok((s.replacements.get(&cid).cloned(), false))) { Ok(old) => old, Err(error) => { healthy = false; tracing::warn!(%error, "Provider update store refused"); continue; } };
             let started = runtime.running_bundle_providers.lock().await.values().any(|entry| entry.cid == cid);
