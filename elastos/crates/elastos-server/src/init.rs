@@ -244,15 +244,16 @@ export!(Capsule);
 });
 
 use elastos::bus::types::{BusError, Event};
+use elastos::bus::ui::{Block, Span};
 
 struct Capsule;
 
 impl exports::elastos::bus::lifecycle::Guest for Capsule {
     async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        elastos::bus::ui::present(
-            "application/vnd.elastos.ui+json;v=0".to_string(),
-            br#"{"frame":[{"text":"Hello from Bus v2"}]}"#.to_vec(),
-        ).await?;
+        elastos::bus::ui::present(vec![Block::Paragraph(vec![Span::Plain(
+            "Hello from Bus v2".to_string(),
+        )])])
+        .await?;
         while let Some(event) = events.next().await {
             if matches!(event, Event::StopRequested | Event::GrantRevoked(_)) {
                 break;
@@ -509,9 +510,7 @@ mod tests {
     // CI lab-standin runs this exact row after fetching the fixture dependencies.
     #[ignore = "builds a component; run explicitly in CI lab-standin with cached crates and wasm32-unknown-unknown"]
     async fn bus2_generated_guest_builds_admits_and_presents() {
-        use elastos_compute::providers::{
-            bus2_ui::FrameNode, ActivationOutcome, ComponentProvider,
-        };
+        use elastos_compute::providers::{bus2_ui::Block, ActivationOutcome, ComponentProvider};
         use elastos_compute::ComputeProvider;
         use std::time::Duration;
 
@@ -613,7 +612,7 @@ mod tests {
             .expect("generated resident stops");
         assert_eq!(
             frame.expect("generated guest presents").nodes,
-            vec![FrameNode::Text("Hello from Bus v2".into())]
+            vec![Block::text("Hello from Bus v2")]
         );
         assert!(
             matches!(
