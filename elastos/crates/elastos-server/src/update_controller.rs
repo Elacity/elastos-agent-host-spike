@@ -190,10 +190,16 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
             &format!("sha256:{}", record.controller_sha256),
         )
     })();
-    let mut prepared = match prepared {
+    let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => return error,
     };
+    #[cfg(test)]
+    CONTROLLER_EXEC_PREPARED_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
     let inherited = unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_DUPFD, 3) };
     if inherited < 0 {
         return std::io::Error::last_os_error().into();
@@ -209,8 +215,8 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
         }
         return error;
     }
-    // The new controller still resolves its own executable after exec.
-    prepared.persist_private_copy();
+    // Successful exec skips destructors and run() adopts the copy's lock.
+    // Failed exec drops prepared and removes its private copy.
     // exec returns only on failure; retry a controller copy that was just written.
     let error = crate::install_transaction::retry_text_file_busy(|| Err::<(), _>(command.exec()))
         .unwrap_err();
@@ -218,6 +224,12 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
         libc::close(inherited);
     }
     error.into()
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CONTROLLER_EXEC_PREPARED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(windows)]
@@ -868,6 +880,7 @@ async fn admit_for_update(
 }
 
 pub async fn run(receipt_path: PathBuf) -> Result<()> {
+    let _private_exec = crate::host_lock::hold_running_exec_copy()?;
     let receipt: Receipt = read_private_json(&receipt_path)?;
     let directory = controller_directory(&receipt.data_dir)?;
     anyhow::ensure!(

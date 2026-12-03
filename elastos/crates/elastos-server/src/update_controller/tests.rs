@@ -3554,7 +3554,7 @@ use crate::install_transaction::shell_quote;
 /// Shell lines that export `settings` and exec the real fixture Home below.
 fn fixture_home_exec(settings: &str) -> String {
     format!(
-        "export {settings}\nexec {} --exact {} --ignored --nocapture\n",
+        "export {settings}\nexport RESTART_FIXTURE_EXECUTABLE=\"$0\"\nexec {} --exact {} --ignored --nocapture\n",
         shell_quote(std::env::current_exe().unwrap().to_str().unwrap()),
         shell_quote(&format!(
             "{}::restart_home_fixture",
@@ -4204,8 +4204,13 @@ async fn restart_home_fixture() {
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     child::watch_parent().unwrap();
-    crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
-        .unwrap();
+    #[cfg(target_os = "macos")]
+    let running = PathBuf::from(std::env::var_os("RESTART_FIXTURE_EXECUTABLE").unwrap());
+    #[cfg(not(target_os = "macos"))]
+    let running = data.join("installed-runtime");
+    #[cfg(target_os = "macos")]
+    assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    crate::install_transaction::authorize_host_start(&data, &running).unwrap();
     // DID admission reads release signers while the update journal still owns
     // this Home. This restart fixture has no DID row, so it starts no helper.
     if restarting {
@@ -4750,6 +4755,107 @@ fn host_start_signed_reader_refuses_unclaimed_or_invalid_installations() {
             .contains("differs from the installation retained for recovery"),
         "{error:#}"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn installed_private_exec_copy_update_rollback_and_recovery_pass_host_start() {
+    use crate::install_transaction::authorize_host_start_with_generation;
+    use crate::setup::verified_executable::VerifiedExecutable;
+
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let mut writer = prepare_host_fence_release(&fixture, &fixture.binary, true);
+    writer.commit_checked(|| Ok(())).unwrap();
+    let mut previous_generation = None;
+    for journey in ["update", "rollback", "recovery"] {
+        let claim = writer.claim_start(journey != "update").unwrap();
+        let expected = format!("sha256:{}", digest(&fs::read(&fixture.binary).unwrap()));
+        let held = VerifiedExecutable::prepare(&fixture.binary, &expected).unwrap();
+        assert_ne!(held.exec_path(), fixture.binary);
+        assert_eq!(
+            fs::metadata(held.exec_path()).unwrap().mode() & 0o777,
+            0o500
+        );
+        authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            Some(&claim.generation),
+            std::process::id(),
+        )
+        .unwrap_or_else(|error| panic!("{journey}: {error:#}"));
+        assert!(authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            previous_generation.as_deref(),
+            std::process::id(),
+        )
+        .is_err());
+        // A private directory grants location ownership, not byte authority.
+        fs::set_permissions(held.exec_path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(held.exec_path(), b"replacement image").unwrap();
+        fs::set_permissions(held.exec_path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let error = authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            Some(&claim.generation),
+            std::process::id(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("claimed Runtime binary changed"),
+            "{error:#}"
+        );
+        writer
+            .record_started(
+                &claim.generation,
+                std::process::id(),
+                "fixture birth".into(),
+            )
+            .unwrap();
+        match journey {
+            "update" => writer.restore_for_restart().unwrap(),
+            "rollback" => {
+                writer.retire_previous_start().unwrap();
+                drop(writer);
+                writer = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+            }
+            "recovery" => {
+                let journal_name = ".elastos.update-journal.json";
+                let mut copy_journal: Value =
+                    read_private_json(&fixture.data.join(journal_name)).unwrap();
+                writer
+                    .record_ready(&claim.generation, std::process::id())
+                    .unwrap();
+                writer.finish_restart().unwrap();
+                // Only the installation's journal can admit a private copy.
+                let unowned = VerifiedExecutable::prepare(&fixture.binary, &expected).unwrap();
+                copy_journal["binary_basename"] = json!("executable");
+                write_private(
+                    &unowned.exec_path().parent().unwrap().join(journal_name),
+                    &copy_journal,
+                )
+                .unwrap();
+                let error = authorize_host_start_with_generation(
+                    &fixture.data,
+                    unowned.exec_path(),
+                    Some(&claim.generation),
+                    std::process::id(),
+                )
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("differs from the installation retained"),
+                    "{error:#}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        previous_generation = Some(claim.generation);
+    }
+    assert_no_recovery_files(&fixture);
 }
 
 /// A claimed update restart reads its signed pair while that update's own
@@ -6173,6 +6279,10 @@ fn recovery_exec_refuses_controller_replaced_after_admission() {
         return;
     }
     let fixture = PrivateFixture::new();
+    // The verified image cannot exec: its interpreter is absent. A replacement
+    // can exec and write the marker, so reopening the checked path fails this test.
+    let original = b"#!/elastos-fixture-missing-interpreter\n";
+    fs::write(&fixture.binary, original).unwrap();
     fixture.publish_installed_release();
     publish_retained_receipt(&fixture);
     let receipt = fixture.directory.join(RECEIPT);
@@ -6187,5 +6297,33 @@ fn recovery_exec_refuses_controller_replaced_after_admission() {
     let lease = acquire_lease(&fixture.directory).unwrap();
     let error = exec_controller(&fixture.controller(), &receipt, &lease);
     assert!(error.to_string().contains("signed receipt"), "{error:#}");
+    assert!(!marker.exists());
+
+    let restored = fixture.directory.join("restored-controller");
+    fixture.file(&restored, original, 0o700);
+    fs::rename(restored, fixture.controller()).unwrap();
+    let replacement = fixture.directory.join("replacement-controller");
+    fixture.file(
+        &replacement,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+        0o700,
+    );
+    let controller = fixture.controller();
+    let replacement_for_hook = replacement.clone();
+    CONTROLLER_EXEC_PREPARED_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            fs::rename(replacement_for_hook, controller).unwrap();
+        }));
+    });
+    let error = exec_controller(&fixture.controller(), &receipt, &lease);
+    assert!(!replacement.exists(), "replacement ran after preparation");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::ENOENT),
+        "only the held image has the absent interpreter: {error:#}"
+    );
     assert!(!marker.exists());
 }

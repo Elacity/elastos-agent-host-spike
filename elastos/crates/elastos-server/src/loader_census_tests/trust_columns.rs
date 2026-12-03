@@ -1862,7 +1862,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     #[cfg(windows)]
     {
-        assert_eq!(times.get("never"), Some(&49));
+        assert_eq!(times.get("never"), Some(&44));
         assert_eq!(to_gate, 32);
     }
 }
