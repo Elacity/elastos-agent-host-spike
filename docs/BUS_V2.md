@@ -1,0 +1,104 @@
+# Bus v2 call scope
+
+Capsules use WebSpace file operations and Carrier operations addressed by DID.
+Runtime owns transport and routing. Capsules have no TCP/IP or routing interface.
+This scope follows Rong Chen's reply relayed on 19 November 2026, including his
+WASM clarification, in `RONG-REPLY-2026-11-19.md` (private design source:
+`designs/tiny-os/RONG-REPLY-2026-11-19.md`). He describes file reads and writes as
+the app model, and Carrier as the telephone API model with DIDs: messages,
+notifications, voice calls and file requests. The examples define categories,
+not permission to add unnamed operations.
+
+The following decisions remain OPEN:
+
+- Short human-friendly numbers mapped to DIDs.
+- Whether call audio and live streams are WebSpace files or separate Carrier operations.
+- Whether typed DID invoke qualifies as a Carrier operation.
+- The provider edge-adapter boundary.
+
+A decision comes before implementation. Each newly required host operation gets
+its own later slice under about 180 changed lines after that decision. This slice
+adds tests and documentation. Runtime-internal services retain their named local
+owner. New general provider calls, network locators, sockets and routing operations
+are outside the agreed capsule scope.
+
+## Closed inventory
+
+`elastos/crates/elastos-server/tests/bus_closed_list.rs` reads this table and
+compares exact operation sets in both directions. `mapped` rows name the resource
+scheme and required capability action; they include mapped-only operations that
+the resource builder currently refuses. `wit` rows name each imported interface
+and function; `types` supplies data types only, and lifecycle is a guest export.
+The independent [no-TCP/IP tripwire](../elastos/crates/elastos-server/tests/no_tcpip_tripwire.rs)
+continues to test source and import admission. A list entry does not prove dispatch
+or installed behavior. Existing count and dispatch-gap checks remain useful limits.
+
+Classes: `file` means a WebSpace file operation; `carrier` means an agreed
+Carrier-by-DID operation; `internal` names a shipped local host-service owner and
+why the service is not a network path. `legacy` records the existing Bus v1 generic
+provider compatibility surface as inventoried on **3 December 2026**, via
+`elastos/wit/elastos-bus-v1.wit` providers.invoke and
+`elastos/crates/elastos-server/src/provider_resource.rs`. The generic mapping is
+shared with v2; these exceptions are a frozen compatibility inventory, rather
+than approval of each provider as a new v2 host service. This date records the
+inventory, rather than an agreed removal date. Legacy entries preserve existing
+calls while their migration/removal decision remains separate from v2 scope.
+`open` records existing calls whose qualification still needs a decision. Every
+operation on a row has that row's class and reason. The current map has no entry
+that proves the agreed Carrier-by-DID class: peer topic calls remain open.
+
+| Layer | Class | Owner / reason | Interface or resource scheme | Action | Operations |
+| --- | --- | --- | --- | --- | --- |
+| wit | internal | Runtime metadata; returns launch facts, not a transport | runtime | - | info |
+| wit | internal | Identity context; returns caller facts, not a transport | identity | - | context |
+| wit | internal | Capability owner; grants authority locally, not a transport | capabilities | - | request |
+| wit | open | Typed invoke and provider edge boundary await decisions | providers | - | invoke |
+| wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
+| wit | internal | Random owner; byte generation, not a transport | random | - | fill |
+| wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
+| wit | internal | Credential owner; returns launch credentials, not a transport | credentials | - | presented |
+| mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |
+| mapped | file | WebSpace owner; named file changes | webspace | Write | write mkdir |
+| mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |
+| mapped | legacy | 2026-12-03 v1 compatibility; provider liveness | webspace | Read | ping |
+| mapped | open | Localhost owner; general rooted paths need the WebSpace/edge decision | localhost | Read | read list stat exists resolve ping |
+| mapped | open | Localhost owner; general rooted paths need the WebSpace/edge decision | localhost | Write | write mkdir |
+| mapped | open | Localhost owner; general rooted paths need the WebSpace/edge decision | localhost | Delete | delete |
+| mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Read | read digest |
+| mapped | legacy | 2026-12-03 v1 compatibility; launch file bridge | launch | Write | write |
+| mapped | legacy | 2026-12-03 v1 compatibility; availability provider | availability | Read | status |
+| mapped | legacy | 2026-12-03 v1 compatibility; availability provider | availability | Write | ensure |
+| mapped | legacy | 2026-12-03 v1 compatibility; block graph provider | block-graph | Read | status export_graph |
+| mapped | legacy | 2026-12-03 v1 compatibility; block graph provider | block-graph | Write | import_graph |
+| mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Read | networks status block_number sync_health balance transaction receipt proof erc1271_is_valid_signature contract_call estimate_gas transaction_count gas_price fee_history code logs |
+| mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Write | prepare_transaction |
+| mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Admin | broadcast_transaction node_lifecycle |
+| mapped | legacy | 2026-12-03 v1 compatibility; content provider | content | Read | status fetch |
+| mapped | legacy | 2026-12-03 v1 compatibility; content provider | content | Write | publish ensure repair unpublish |
+| mapped | legacy | 2026-12-03 v1 compatibility; DRM provider | drm | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
+| mapped | legacy | 2026-12-03 v1 compatibility; rights provider | rights | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
+| mapped | legacy | 2026-12-03 v1 compatibility; key provider | key | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
+| mapped | legacy | 2026-12-03 v1 compatibility; decrypt provider | decrypt | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
+| mapped | legacy | 2026-12-03 v1 compatibility; Runtime Net owns network locators | net | Read | status resolve |
+| mapped | legacy | 2026-12-03 v1 compatibility; Runtime Net owns network transport | net | Write | connect stream http |
+| mapped | legacy | 2026-12-03 v1 compatibility; Runtime Exit owns exit selection | exit | Read | status discover_remote_carrier_exits quote |
+| mapped | legacy | 2026-12-03 v1 compatibility; Runtime Exit owns exit transport | exit | Write | open_stream close_stream http_fetch |
+| mapped | legacy | 2026-12-03 v1 compatibility; Browser engine provider | browser-engine | Read | status readiness page_status diagnostics inspect |
+| mapped | legacy | 2026-12-03 v1 compatibility; Browser engine provider | browser-engine | Write | launch attach_stream input webrtc_signal |
+| mapped | legacy | 2026-12-03 v1 compatibility; Browser engine provider | browser-engine | Delete | close_page |
+| mapped | legacy | 2026-12-03 v1 compatibility; wallet provider | wallet | Read | status |
+| mapped | legacy | 2026-12-03 v1 compatibility; DID/model provider, not Carrier DID messaging | did | Execute | chat_completions list_backends ping status health list_models get_did resolve sign_chat_message verify verify_did_recovery get_nickname set_nickname get_persona_did |
+| mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Read | cat get_bytes ls health status |
+| mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Write | cat_to_path download_directory add_bytes add_path add_directory pin |
+| mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider | ipfs | Delete | unpin |
+| mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Read | offers_list runs_get runs_events |
+| mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Execute | runs_create runs_cancel |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Delete | delete_permanently empty_trash |
+| mapped | open | Drive adapter owner; provider edge-adapter boundary awaits decision | operator-drive-adapter | Read | status metadata_index read_bytes |
+| mapped | open | Drive adapter owner; provider edge-adapter boundary awaits decision | operator-drive-adapter | Write | write_bytes |
+| mapped | open | Carrier owner; node/topic operations do not establish DID-addressed calls | peer | Message | init get_node_id list_peers list_topics list_topic_peers gossip_join gossip_join_peers gossip_leave gossip_send gossip_recv |
+| mapped | legacy | 2026-12-03 v1 compatibility; Runtime tunnel lifecycle | tunnel | Admin | start stop status ping |
+| mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Read | capsules capsule self plan |
+| mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Write | submit_agent_plan revoke |
