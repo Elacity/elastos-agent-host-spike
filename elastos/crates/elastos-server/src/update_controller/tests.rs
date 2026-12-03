@@ -6327,3 +6327,200 @@ fn recovery_exec_refuses_controller_replaced_after_admission() {
     );
     assert!(!marker.exists());
 }
+
+/// `update_controller::run` adopts the macOS private exec copy created by
+/// `VerifiedExecutable::prepare`, holds `.exec-copy.lock` against
+/// `reap_dead_exec_copies` while it runs, and removes the private directory
+/// when `run` returns.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_controller_run_holds_and_cleans_private_exec_copy() {
+    use crate::setup::verified_executable::{reap_dead_exec_copies, VerifiedExecutable};
+
+    const TEST_NAME: &str =
+        "update_controller::tests::macos_controller_run_holds_and_cleans_private_exec_copy";
+    const RECEIPT_ENV: &str = "ELASTOS_TEST_CONTROLLER_EXEC_COPY_RECEIPT";
+
+    if let Some(receipt) = std::env::var_os(RECEIPT_ENV) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(run(PathBuf::from(receipt)));
+        result.expect("update_controller::run should return cleanly on SIGTERM");
+        return;
+    }
+
+    struct CleanupChild {
+        pgid: libc::pid_t,
+        reaped: bool,
+        private_dir: PathBuf,
+    }
+
+    impl Drop for CleanupChild {
+        fn drop(&mut self) {
+            if !self.reaped {
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                    libc::waitpid(self.pgid, std::ptr::null_mut(), 0);
+                }
+            }
+            let _ = fs::remove_dir_all(&self.private_dir);
+        }
+    }
+
+    let fixture = PrivateFixture::new();
+    let started = fixture.data.join("home-started");
+    let script = b"#!/bin/sh\n: > home-started\nexec sleep 60\n";
+    fs::write(&fixture.binary, script).unwrap();
+    let capsule = fixture.data.join("capsules/home");
+    fs::create_dir_all(capsule.join("web")).unwrap();
+    let manifest = json!({
+        "schema": "elastos.capsule/v1",
+        "name": "home",
+        "version": "0.1.0",
+        "description": "Controller exec copy fixture",
+        "author": "fixture",
+        "role": "app",
+        "type": "data",
+        "entrypoint": "web/home.html"
+    });
+    fixture.file(
+        &capsule.join("capsule.json"),
+        &serde_json::to_vec(&manifest).unwrap(),
+        0o600,
+    );
+    fixture.file(&capsule.join("web/home.html"), b"fixture home", 0o600);
+    let components_json = json!({
+        "schema": "elastos.components/v1",
+        "external": {"home": {"install_path": "capsules/home", "platforms": {}}},
+        "capsules": {},
+        "profiles": {}
+    });
+    let components = serde_json::to_vec(&components_json).unwrap();
+    fixture.publish_installed_release_with_components(&components);
+
+    let exe = std::env::current_exe().unwrap();
+    let controller = fixture.controller();
+    fs::copy(&exe, &controller).unwrap();
+    fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
+    let controller_sha256 = crate::runtime_control::sha256_file(&controller).unwrap();
+    let launch = LaunchPlan {
+        args: Vec::new(),
+        environment: vec![(BASE64.encode(b"PATH"), BASE64.encode(b"/usr/bin:/bin"))],
+        cwd: BASE64.encode(fixture.data.as_os_str().as_bytes()),
+    };
+    let receipt = Receipt {
+        schema: "elastos.update-controller/v1".into(),
+        data_dir: fixture.data.clone(),
+        binary: fixture.binary.clone(),
+        controller: controller.clone(),
+        controller_sha256: controller_sha256.clone(),
+        signed_controller_release: BASE64.encode(signed_release(&controller_sha256)),
+        trusted_source: source_config(&fixture.binary).sources.remove(0),
+        launch_sha256: launch.sha256().unwrap(),
+        launch,
+    };
+    let receipt_path = fixture.directory.join(RECEIPT);
+    write_private(&receipt_path, &receipt).unwrap();
+    validate_retained_receipt(&receipt).unwrap();
+
+    let checksum = format!("sha256:{controller_sha256}");
+    let mut prepared = VerifiedExecutable::prepare(&controller, &checksum).unwrap();
+    let exec_path = prepared.exec_path().to_path_buf();
+    let private_dir = exec_path.parent().unwrap().to_path_buf();
+    assert!(
+        private_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("elastos-exec-")),
+        "private copy path {}",
+        exec_path.display()
+    );
+
+    let mut command = std::process::Command::new(&exec_path);
+    command
+        .arg("--exact")
+        .arg(TEST_NAME)
+        .env(RECEIPT_ENV, &receipt_path)
+        .env_remove(LEASE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    let mut cleanup = CleanupChild {
+        pgid: child.id() as libc::pid_t,
+        reaped: false,
+        private_dir: private_dir.clone(),
+    };
+
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            cleanup.reaped = true;
+            panic!("controller child exited before starting Home: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < start_deadline,
+            "controller child did not start fixture Home within 60s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Release the parent's copy lock and TempDir cleanup, matching exec_controller.
+    prepared.persist_private_copy();
+    drop(prepared);
+
+    let lock_path = private_dir.join(".exec-copy.lock");
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    File::open(&private_dir).unwrap().set_modified(old).unwrap();
+    File::open(&lock_path).unwrap().set_modified(old).unwrap();
+
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "update_controller::run did not hold .exec-copy.lock"
+    );
+    drop(probe);
+
+    reap_dead_exec_copies();
+    assert!(
+        private_dir.exists() && exec_path.exists(),
+        "reap_dead_exec_copies removed the running controller's private copy"
+    );
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "controller child exited while running"
+    );
+
+    let kill_rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        kill_rc,
+        0,
+        "failed to send SIGTERM to controller child: {}",
+        std::io::Error::last_os_error()
+    );
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            cleanup.reaped = true;
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "controller child did not exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "controller child failed: {status}");
+    assert!(
+        !private_dir.exists(),
+        "private exec copy directory {} remained after update_controller::run returned",
+        private_dir.display()
+    );
+}

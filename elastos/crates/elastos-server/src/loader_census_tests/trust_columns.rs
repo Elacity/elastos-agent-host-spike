@@ -1811,10 +1811,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // S8 drops launch_internal's compute.load and compute.start. Both calls
     // sit on cfg(test) items, and each column was class n/a, trust root none,
     // verified never. Those two columns are not in this list.
-    // Five signed-start rows (three own-command, two managed-runtime) are
-    // release-signature and at-every-start on Unix. On Windows those five
-    // keep trust root none and their own verified-when text, so they leave
-    // never and do not join at-every-start.
+    // Ten signed-start rows (three own-command, two managed-runtime, five
+    // update-runtime) are release-signature and at-every-start on Unix. On
+    // Windows those ten keep trust root none and their own verified-when text,
+    // so they leave never and do not join at-every-start.
     // release-signature is only that exact root. The separate root
     // "release-signature or source Home dev-pinned image" stays one row
     // and is not added into this number.
