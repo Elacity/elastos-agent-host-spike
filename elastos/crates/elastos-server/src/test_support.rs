@@ -38,11 +38,9 @@ pub(crate) fn write_from_child(path: &Path, contents: impl AsRef<[u8]>, mode: u3
 
 /// Run the command site in a separate process with executable PATH traps.
 /// The canary first proves that each trap writes the marker when executed.
-pub(crate) fn fixed_tool_path_test(tools: &[&str], check: impl FnOnce()) {
-    let thread = std::thread::current();
-    let name = thread
-        .name()
-        .expect("command-site test has a named test thread");
+pub(crate) fn fixed_tool_path_test(name: &str, tools: &[&str], check: impl FnOnce()) {
+    // module_path includes the crate name; libtest lists paths within the crate.
+    let name = name.split_once("::").expect("fully qualified test name").1;
     const MARKER: &str = "ELASTOS_FIXED_TOOL_MARKER";
     if let Some(marker) = std::env::var_os(MARKER) {
         check();
@@ -67,7 +65,7 @@ pub(crate) fn fixed_tool_path_test(tools: &[&str], check: impl FnOnce()) {
         std::fs::remove_file(&marker).unwrap();
     }
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env("PATH", temp.path())
         .env(MARKER, &marker)
         .output()

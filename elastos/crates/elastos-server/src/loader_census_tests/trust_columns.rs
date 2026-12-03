@@ -65,6 +65,16 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     vec![
         TrustColumn {
+            file: "elastos-server/src/fixed_tools.rs",
+            function: "command",
+            call: "command",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "Command::new(path); owner: OS installation; caller-owned fixed candidate lists start with / before construction".into(),
+            os_path: "/",
+        },
+        TrustColumn {
             file: "elastos-runtime/src/provider/failure_record.rs",
             function: "launch",
             call: "libc::fexecve",
@@ -210,7 +220,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(\"/usr/bin/hostname\"); owner: OS installation; fixed system tool; network discovery; /usr/bin/hostname".into(),
+            evidence: "fixed_tools::command(&[\"/usr/bin/hostname\", \"/bin/hostname\"]); owner: OS installation; fixed system tool; network discovery; /usr/bin/hostname".into(),
             os_path: "/usr/bin/hostname",
         },
         TrustColumn {
@@ -350,7 +360,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(cmd); owner: OS installation; fixed system tool; browser opening; Linux /usr/bin/wslview or /usr/bin/xdg-open; macOS /usr/bin/open; Windows refuses; /usr/bin/open".into(),
+            evidence: "fixed_tools::command(&[cmd]); owner: OS installation; fixed system tool; browser opening; Linux /usr/bin/wslview or /usr/bin/xdg-open; macOS /usr/bin/open; Windows refuses; /usr/bin/open".into(),
             os_path: "/usr/bin/open",
         },
         TrustColumn {
@@ -360,7 +370,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(cmd); owner: OS installation; fixed system tool; browser opening; Linux /usr/bin/wslview or /usr/bin/xdg-open; macOS /usr/bin/open; Windows refuses; /usr/bin/open".into(),
+            evidence: "fixed_tools::command(&[cmd]); owner: OS installation; fixed system tool; browser opening; Linux /usr/bin/wslview or /usr/bin/xdg-open; macOS /usr/bin/open; Windows refuses; /usr/bin/open".into(),
             os_path: "/usr/bin/open",
         },
         TrustColumn {
@@ -642,7 +652,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(\"/bin/ps\"); owner: OS installation; fixed system tool; process ownership probe; /bin/ps".into(),
+            evidence: "fixed_tools::command(&[\"/bin/ps\"]); owner: OS installation; fixed system tool; process ownership probe; /bin/ps".into(),
             os_path: "/bin/ps",
         },
         TrustColumn {
@@ -672,7 +682,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(\"/bin/ps\"); owner: OS installation; fixed system tool; process ownership probe; /bin/ps".into(),
+            evidence: "fixed_tools::command(&[\"/bin/ps\"]); owner: OS installation; fixed system tool; process ownership probe; /bin/ps".into(),
             os_path: "/bin/ps",
         },
         TrustColumn {
@@ -873,7 +883,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(\"/usr/bin/tar\"); owner: OS installation; fixed system tool; component archive extraction; /usr/bin/tar".into(),
+            evidence: "fixed_tools::command(&[\"/usr/bin/tar\", \"/bin/tar\"]); owner: OS installation; fixed system tool; component archive extraction; /usr/bin/tar".into(),
             os_path: "/usr/bin/tar",
         },
         TrustColumn {
@@ -978,12 +988,12 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/setup/browser_linux.rs",
-            function: "enable",
+            function: "home_user",
             call: "command",
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(\"/usr/bin/id\"); owner: OS installation; fixed system tool; Browser setup user probe; /usr/bin/id".into(),
+            evidence: "fixed_tools::command(&[\"/usr/bin/id\", \"/bin/id\"]); owner: OS installation; fixed system tool; Browser setup user probe; /usr/bin/id".into(),
             os_path: "/usr/bin/id",
         },
         TrustColumn {
@@ -993,7 +1003,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(program); owner: OS installation; fixed system tool; Browser setup; /usr/bin/python3 or /usr/bin/sudo only; /usr/bin/python3".into(),
+            evidence: "fixed_tools::command(&[program]); owner: OS installation; fixed system tool; Browser setup; /usr/bin/python3 or /usr/bin/sudo only; /usr/bin/python3".into(),
             os_path: "/usr/bin/python3",
         },
         TrustColumn {
@@ -1003,7 +1013,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "OS installation",
             verified_when: "fixed-path-at-start",
-            evidence: "Command::new(program); owner: OS installation; fixed system tool; Browser setup; /usr/bin/python3 or /usr/bin/sudo only; /usr/bin/python3".into(),
+            evidence: "fixed_tools::command(&[program]); owner: OS installation; fixed system tool; Browser setup; /usr/bin/python3 or /usr/bin/sudo only; /usr/bin/python3".into(),
             os_path: "/usr/bin/python3",
         },
         TrustColumn {
@@ -1621,13 +1631,13 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/main.rs",
             "open_browser",
-            ["Command::", "new(cmd)"].concat(),
+            ["fixed_tools::", "command(&[cmd])"].concat(),
             1,
         ),
         (
             "elastos-server/src/main.rs",
             "open_browser",
-            ["Command::", "new(\"/usr/bin/open\")"].concat(),
+            ["fixed_tools::", "command(&[\"/usr/bin/open\"])"].concat(),
             1,
         ),
         (
@@ -1815,11 +1825,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // and is not added into this number.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // The scaffold row covers two owner-selected probes, rustc and rustup.
-    // Nine rows select fixed OS paths; eight leave the unresolved other class.
+    // The shared fixed-tool constructor adds one row to the ten OS-tool rows.
     // Four owner-selected development rows are outside product-loader acceptance.
-    assert_eq!(columns.len(), 106);
+    assert_eq!(columns.len(), 107);
     assert_eq!(classes.get("n/a"), Some(&56));
-    assert_eq!(classes.get("os-tool"), Some(&10));
+    assert_eq!(classes.get("os-tool"), Some(&11));
     assert_eq!(classes.get("other"), Some(&30));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
@@ -1852,8 +1862,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
     assert_eq!(times.get("never"), Some(&40));
-    assert_eq!(roots.get("OS installation"), Some(&9));
-    assert_eq!(times.get("fixed-path-at-start"), Some(&9));
+    assert_eq!(roots.get("OS installation"), Some(&10));
+    assert_eq!(times.get("fixed-path-at-start"), Some(&10));
     assert_eq!(to_gate, 20);
 }
 
@@ -2134,7 +2144,7 @@ fn named_server_tools_have_an_explicit_disposition() {
             named += 1;
         }
     }
-    assert_eq!(named, 12);
+    assert_eq!(named, 6);
 }
 
 #[test]
@@ -2144,6 +2154,29 @@ fn fixed_tool_location_lists_stay_bound_to_their_owners() {
         .contains("&[\"/usr/bin/wslview\", \"/usr/bin/xdg-open\"]"));
     assert!(sources["elastos-server/src/setup/browser_linux.rs"]
         .contains("matches!(program, \"/usr/bin/python3\" | \"/usr/bin/sudo\")"));
+    for (file, expression) in [
+        (
+            "elastos-server/src/setup.rs",
+            "&[\"/usr/bin/tar\", \"/bin/tar\"]",
+        ),
+        (
+            "elastos-server/src/api/gateway_server.rs",
+            "&[\"/usr/bin/hostname\", \"/bin/hostname\"]",
+        ),
+        (
+            "elastos-server/src/setup/browser_linux.rs",
+            "&[\"/usr/bin/id\", \"/bin/id\"]",
+        ),
+        (
+            "elastos-server/src/fixed_tools.rs",
+            "candidates.iter().all(|path| path.starts_with('/'))",
+        ),
+    ] {
+        assert!(
+            sources[file].contains(expression),
+            "fixed locations changed: {file}"
+        );
+    }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     assert!(
         std::fs::read_to_string(root.join("scripts/browser-vm-linux-network.py"))
