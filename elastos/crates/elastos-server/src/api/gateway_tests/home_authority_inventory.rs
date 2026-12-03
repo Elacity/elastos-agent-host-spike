@@ -48,6 +48,7 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_internal_shell_launch_grant_principal", (true, "")),
         ("require_internal_shell_agent_launch_grant", (true, "")),
         ("require_internal_shell_projection_context", (true, "")),
+        ("require_internal_shell_resident_principal", (true, "")),
         ("require_launch_bound_token", (true, "")),
         ("require_home_token", (true, "")),
         ("require_home_token_context", (true, "")),
@@ -89,6 +90,10 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         (
             "require_grant_proof_binding_owner",
             (false, "Mint-side grant binding ownership check"),
+        ),
+        (
+            "require_resident_owner",
+            (false, "Human Home owner principal check only"),
         ),
         (
             "require_exact_home_browser_origin",
@@ -479,6 +484,13 @@ fn rows() -> Vec<AuthorityRow> {
             "app-grant:launch-bound page token; Home actor only when the kept page resolves to home",
         ),
         row(
+            ROUTES,
+            "resident_launch",
+            "require_internal_shell_resident_principal",
+            1,
+            "runtime-admin:human Home owner only on POST /api/launch/resident; 60-second home-shell launch grant bound to elastos://bundle/<cid>",
+        ),
+        row(
             VIEWER,
             "require_viewer_library_launch_context",
             "require_home_viewer_launch_token_context",
@@ -512,6 +524,13 @@ fn rows() -> Vec<AuthorityRow> {
             "require_gateway_launch_for",
             1,
             "home-own:front door admission before route checks",
+        ),
+        row(
+            FRONTDOOR,
+            "home_resident_owner_context",
+            "require_home_page_or_cli_launch_context",
+            1,
+            "runtime-admin:human Home owner only on POST /api/apps/home/launch/resident; Home-page provenance via home_admin_context or exported owner CLI grant via require_resident_owner",
         ),
         row(
             EXTERNAL,
