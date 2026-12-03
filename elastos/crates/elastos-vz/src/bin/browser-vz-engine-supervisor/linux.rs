@@ -2672,4 +2672,263 @@ os.chmod(path, 0o600)
         assert!(!root.path().join("state").join(RETAINED_EXIT_LOG).exists());
         assert!(provider.release_terminal_native_vm(&handle).await);
     }
+
+    struct SavedEnv {
+        name: &'static str,
+        value: Option<String>,
+    }
+
+    impl SavedEnv {
+        fn capture(name: &'static str) -> Self {
+            Self {
+                name,
+                value: std::env::var(name).ok(),
+            }
+        }
+    }
+
+    impl Drop for SavedEnv {
+        fn drop(&mut self) {
+            match self.value.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    fn require_file_env(name: &str) -> PathBuf {
+        let value = std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
+        let path = PathBuf::from(&value);
+        assert!(path.is_file(), "{name} is not a file: {value}");
+        path
+    }
+
+    fn sha256_file(path: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let mut file = File::open(path).unwrap();
+        let mut digest = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buf).unwrap();
+            if count == 0 {
+                break;
+            }
+            digest.update(&buf[..count]);
+        }
+        format!("{:x}", digest.finalize())
+    }
+
+    fn private_dir(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn admitted_real_crosvm_set(
+        rootfs: &Path,
+        kernel: &Path,
+        initrd: &Path,
+    ) -> elastos_common::browser_vm_seed::BrowserVmSeedIdentity {
+        let artifact = |path: &Path| {
+            let read = elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(path).unwrap();
+            elastos_common::browser_vm_seed::BrowserVmBootArtifact {
+                link: read.link,
+                target: read.target,
+                sha256: sha256_file(path),
+            }
+        };
+        let mut identity =
+            elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(rootfs).unwrap();
+        identity.sha256 = Some(sha256_file(rootfs));
+        identity.kernel = Some(artifact(kernel));
+        identity.initrd = Some(artifact(initrd));
+        identity
+    }
+
+    async fn wait_for_real_crosvm_guest(
+        provider: &CrosvmBrowserProvider,
+        handle: &CapsuleHandle,
+        log_path: &Path,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut running_since = None;
+        loop {
+            let log = fs::read_to_string(log_path).unwrap_or_default();
+            if log.contains("Linux version") || log.contains("init: hello from vm smoke test") {
+                eprintln!("real crosvm guest signal");
+                return;
+            }
+            let state = provider.guest_state_label(handle).await;
+            if state == "Running" {
+                let since = running_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(5) {
+                    eprintln!("real crosvm stayed Running");
+                    return;
+                }
+            } else if state == "Stopped" || state == "Error" {
+                panic!("crosvm left {state} before a guest signal\n{log}");
+            } else {
+                running_since = None;
+            }
+            if Instant::now() >= deadline {
+                panic!("no guest signal and crosvm did not stay Running\n{log}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn stage_real_crosvm(
+        root: &Path,
+        kernel: PathBuf,
+        initrd: PathBuf,
+        rootfs: PathBuf,
+        crosvm: PathBuf,
+    ) -> (
+        CrosvmBrowserProvider,
+        CapsuleHandle,
+        super::super::PreparedLaunchRootfs,
+        PathBuf,
+    ) {
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", root.join("data"));
+        private_dir(&root.join("data"));
+        private_dir(&root.join("bvm"));
+        private_dir(&root.join("bvm/vz-launch"));
+        let paths = super::super::LaunchPaths {
+            verified_rootfs: Some(admitted_real_crosvm_set(&rootfs, &kernel, &initrd)),
+            kernel_path: kernel.clone(),
+            rootfs_path: rootfs.clone(),
+            initramfs_path: Some(initrd.clone()),
+            state_dir: root.join("state"),
+            rootfs_cache_dir: root.join("cache"),
+            session_dir: root.join("bvm/vz-launch"),
+            socket_dir: root.join("sockets"),
+            control_socket_path: root.join("sockets/c.sock"),
+            runtime_stream_path: root.join("runtime.sock"),
+            control_port: super::super::DEFAULT_CONTROL_PORT,
+            memory_mib: 2048,
+            vcpu_count: 2,
+        };
+        let prepared = super::super::prepare_launch_rootfs(&paths)
+            .expect("held crosvm boot copy and qcow2 overlay");
+        let manifest = super::super::browser_vm_manifest(2048, 2);
+        let mut vm = VmConfig::from_manifest(&manifest, root, &kernel);
+        vm.vm_id = "real-crosvm".into();
+        vm.network_disabled = true;
+        vm.network = None;
+        vm.carrier_socket_path = None;
+        vm.interactive_stdio = false;
+        vm.rootfs_readonly = false;
+        vm.data_disk_path = None;
+        vm.mem_size_mib = 2048;
+        vm.vcpu_count = 2;
+        vm.kernel_path = kernel;
+        vm.rootfs_path = rootfs;
+        vm.initramfs_path = Some(initrd);
+        vm.boot_args =
+            "console=ttyS0 reboot=k panic=1 root=/dev/vda rootfstype=ext4 rw init=/init".into();
+        let provider = CrosvmBrowserProvider {
+            config: VzConfig {
+                state_dir: root.join("state"),
+                ..VzConfig::default()
+            },
+            binary: crosvm,
+            socket_dir: root.join("sockets"),
+            transport: Transport::Kernel,
+            vms: Mutex::new(BTreeMap::new()),
+        };
+        fs::create_dir_all(&provider.socket_dir).unwrap();
+        provider.init().await.unwrap();
+        let handle = bind_real_crosvm_descriptors(&provider, vm, manifest, &prepared);
+        let log_path = root.join("state/real-crosvm/crosvm.log");
+        (provider, handle, prepared, log_path)
+    }
+
+    fn bind_real_crosvm_descriptors(
+        provider: &CrosvmBrowserProvider,
+        vm: VmConfig,
+        manifest: CapsuleManifest,
+        prepared: &super::super::PreparedLaunchRootfs,
+    ) -> CapsuleHandle {
+        let lease =
+            super::super::open_lifetime_lock(&provider.socket_dir.join("slot.lock"), true).unwrap();
+        assert!(super::super::try_lock_exclusive(&lease).unwrap());
+        let fd = unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+        assert!(fd >= 64);
+        let handle = provider
+            .load_reserved_vm(
+                vm,
+                manifest,
+                unsafe { LockFile::new(File::from_raw_fd(fd)) },
+            )
+            .unwrap();
+        let profile =
+            super::super::open_lifetime_lock(&provider.socket_dir.join("profile.lock"), true)
+                .unwrap();
+        assert!(super::super::try_lock_exclusive(&profile).unwrap());
+        provider
+            .retain_writer_locks(&handle, vec![profile])
+            .unwrap();
+        let boot = LaunchBootDescriptors {
+            kernel_fd: prepared.boot.kernel_file.as_ref().unwrap().as_raw_fd(),
+            initrd_fd: prepared.boot.initrd_file.as_ref().unwrap().as_raw_fd(),
+            seed_fd: prepared.boot.rootfs_copy_file.as_ref().unwrap().as_raw_fd(),
+            overlay_fd: prepared.overlay_file.as_ref().unwrap().as_raw_fd(),
+        };
+        provider
+            .retain_launch_boot_descriptors(&handle, boot)
+            .unwrap();
+        handle
+    }
+
+    /// Opt-in proof of the real crosvm path with held `/proc/self/fd` boot
+    /// files. Skipped unless `ELASTOS_REAL_CROSVM_TEST=1`. Not run in the
+    /// macOS lab: no crosvm binary is present and nothing is downloaded.
+    #[tokio::test]
+    async fn real_crosvm_boot_held_descriptors() {
+        if std::env::var("ELASTOS_REAL_CROSVM_TEST").ok().as_deref() != Some("1") {
+            eprintln!("real_crosvm_boot_held_descriptors: skipped");
+            return;
+        }
+        let _crosvm_env = SavedEnv::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
+        let _data_dir = SavedEnv::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let _per_launch = SavedEnv::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        let _webrtc = SavedEnv::capture("ELASTOS_BROWSER_WEBRTC_SEND_OVERLAY");
+        std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
+        std::env::remove_var("ELASTOS_BROWSER_WEBRTC_SEND_OVERLAY");
+        let kernel_src = require_file_env("ELASTOS_REAL_CROSVM_KERNEL");
+        let initrd_src = require_file_env("ELASTOS_REAL_CROSVM_INITRD");
+        let rootfs_src = require_file_env("ELASTOS_REAL_CROSVM_ROOTFS");
+        let crosvm = require_file_env("ELASTOS_REAL_CROSVM_BIN");
+        let before = [
+            sha256_file(&kernel_src),
+            sha256_file(&initrd_src),
+            sha256_file(&rootfs_src),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let scratch = root.path().join("inputs");
+        fs::create_dir_all(&scratch).unwrap();
+        let kernel = scratch.join("vmlinux");
+        let initrd = scratch.join("initrd");
+        let rootfs = scratch.join("rootfs.ext4");
+        fs::copy(&kernel_src, &kernel).unwrap();
+        fs::copy(&initrd_src, &initrd).unwrap();
+        fs::copy(&rootfs_src, &rootfs).unwrap();
+        let (provider, handle, prepared, log_path) =
+            stage_real_crosvm(root.path(), kernel, initrd, rootfs, crosvm).await;
+        if let Err(error) = provider.start(&handle).await {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("crosvm start failed: {error}\n{log}");
+        }
+        wait_for_real_crosvm_guest(&provider, &handle, &log_path).await;
+        provider.stop(&handle).await.expect("stop crosvm");
+        assert_ne!(provider.guest_state_label(&handle).await, "Running");
+        assert!(provider.release_terminal_native_vm(&handle).await);
+        drop(prepared);
+        let after = [
+            sha256_file(&kernel_src),
+            sha256_file(&initrd_src),
+            sha256_file(&rootfs_src),
+        ];
+        assert_eq!(before, after, "real crosvm inputs were modified");
+    }
 }

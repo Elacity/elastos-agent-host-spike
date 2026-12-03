@@ -100,6 +100,17 @@ pub(crate) fn build_block_device_from_held(
     read_only: bool,
 ) -> Result<Retained<VZVirtioBlockDeviceConfiguration>, String> {
     held_fd::reverify_unlinked(fd, len, sha256_hex)?;
+    if !read_only {
+        // VZ opens `/dev/fd/N` itself. macOS applies the inode mode to that
+        // open, so mode 0400 makes a writable attachment fail at start.
+        // reverify already required 0400 and nlink 0. The name stays absent.
+        if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+            return Err(format!(
+                "block device: writable held rootfs mode: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
     let url = held_fd::fd_url(fd);
     // SAFETY: the URL names this process's held descriptor. The initializer
     // runs on the calling thread.
