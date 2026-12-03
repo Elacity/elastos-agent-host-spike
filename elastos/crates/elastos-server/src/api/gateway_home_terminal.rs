@@ -3378,6 +3378,25 @@ mod tests {
         assert!(!marker.exists(), "changed shell never runs");
     }
 
+    async fn wait_for_ctime_tick(dir: &FsPath, baseline: &libc::stat) {
+        let scratch = dir.join("ctime-tick");
+        let baseline_ctime = (baseline.st_ctime, baseline.st_ctime_nsec);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            std::fs::write(&scratch, b"tick").unwrap();
+            let observed = home_terminal_shell_stat(&File::open(&scratch).unwrap()).unwrap();
+            std::fs::remove_file(&scratch).unwrap();
+            if (observed.st_ctime, observed.st_ctime_nsec) > baseline_ctime {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "filesystem ctime clock did not advance within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
     #[tokio::test]
     async fn terminal_os_shell_identity_swap_refuses_before_marker() {
         let fixture = tempfile::tempdir().unwrap();
@@ -3400,11 +3419,9 @@ mod tests {
             std::fs::metadata(&selected).unwrap().permissions(),
         )
         .unwrap();
+        wait_for_ctime_tick(fixture.path(), &checked).await;
         std::fs::rename(replacement, &selected).unwrap();
         let result = command.status().await;
-        #[cfg(target_os = "linux")]
-        assert!(result.unwrap().success(), "held original shell runs");
-        #[cfg(not(target_os = "linux"))]
         assert_eq!(
             result
                 .expect_err("identity swap refused at exec")
