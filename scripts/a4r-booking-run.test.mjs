@@ -24,7 +24,7 @@ function fixture() {
     const before = 0;
     r.agents[label] = { agent_id: id, root: `localhost://UsersAI/${label}/`, task_file_sha256: hash(TASKS[label]),
       model_grant_id: binding.grant_id, runtime_binding: binding,
-      capability_audit: { event_type: 'capability_grant', token_id: binding.grant_id, capsule_id: binding.capsule_id }, egress_decision_id: 'decision-1',
+      capability_audit: { event_type: 'capability_grant', token_id: binding.grant_id, capsule_id: binding.capsule_id, resource: RESOURCE, action: 'execute' }, egress_decision_id: 'decision-1',
       egress_grant: { run_id: runId, request_id: binding.request_id, decision_id: 'decision-1', expires_at_ms: 2000 },
       run: { run_id: runId, status: 'completed', output_text: text, output_sha256: hash(text), backend_report: {
         resolved_model: { status: 'reported', value: MODEL }, usage: { status: 'reported', value: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } } },
@@ -70,6 +70,8 @@ for (const [name, mutate] of [
   ['grant minted on approval', r => { r.egress_grants_before_success = 1; }],
   ['cross-agent binding', r => { r.agents['agent-a'].runtime_binding.principal_id = r.agents['agent-b'].agent_id; }],
   ['wrong capability token', r => { r.agents['agent-a'].capability_audit.token_id = 'another'; }],
+  ['wrong capability resource', r => { r.agents['agent-a'].capability_audit.resource = 'elastos://other'; }],
+  ['wrong capability action', r => { r.agents['agent-a'].capability_audit.action = 'read'; }],
   ['wrong egress request', r => { r.agents['agent-a'].egress_grant.request_id = 'another'; }],
   ['empty answer', r => { r.agents['agent-a'].run.output_text = ''; }],
   ['fake written answer', r => { r.agents['agent-a'].written.sha256 = hash('fallback'); }],

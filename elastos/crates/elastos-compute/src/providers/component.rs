@@ -2507,9 +2507,13 @@ fn encode_b64(bytes: &[u8]) -> String {
 fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::BusError {
     let message = message.into();
     match code {
-        "denied" | "capability_denied" | "missing_token" | "invalid_token" => {
-            elastos::bus::types::BusError::Denied(message)
-        }
+        // The hosted owner gate refuses before any provider dispatch. The
+        // guest keeps this sentence only when the bridge calls it a denial.
+        "denied"
+        | "capability_denied"
+        | "missing_token"
+        | "invalid_token"
+        | "hosted_agent_run_refused" => elastos::bus::types::BusError::Denied(message),
         "not_found" => elastos::bus::types::BusError::NotFound(message),
         "timeout" => elastos::bus::types::BusError::Timeout(message),
         "unavailable" => elastos::bus::types::BusError::Unavailable(message),
@@ -7727,6 +7731,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json_line(&line), json_line(&expected));
+    }
+
+    /// The hosted owner gate answers the bridge with this code and sentence.
+    /// The guest must see a denial that still carries that sentence.
+    #[test]
+    fn hosted_agent_run_refused_reaches_the_guest_as_denied() {
+        const SENTENCE: &str = "An agent's hosted run needs its stored owner to be an admin with a current approval of this offer.";
+        let mut state = ComponentState {
+            hostcall: Some(Arc::new(|_line, _capsule, _principal| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "error",
+                        "code": "hosted_agent_run_refused",
+                        "message": SENTENCE
+                    }
+                })
+                .to_string())
+            })),
+            capsule_id: "capsule-1".into(),
+            principal_id: Some("person:local:test".into()),
+            ..ComponentState::new(None, String::new(), None)
+        };
+
+        let err = elastos::bus::providers::Host::invoke(
+            &mut state,
+            elastos::bus::types::InvokeRequest {
+                resource: "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs"
+                    .into(),
+                operation: "runs_create".into(),
+                body: b"{}".to_vec(),
+                grant: Some("grant-token".into()),
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                elastos::bus::types::BusError::Denied(ref message) if message == SENTENCE
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

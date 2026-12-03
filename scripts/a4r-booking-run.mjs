@@ -99,6 +99,8 @@ export function checkReceipt(r, { allowDryRun = false } = {}) {
     assert.equal(agent.capability_audit.token_id, binding.grant_id);
     assert.equal(agent.capability_audit.event_type, 'capability_grant');
     assert.equal(agent.capability_audit.capsule_id, binding.capsule_id);
+    assert.equal(agent.capability_audit.resource, RESOURCE);
+    assert.equal(agent.capability_audit.action, 'execute');
     const request = r.sparks.requests[label === 'agent-a' ? 0 : 1];
     assert.ok(request.body.messages.some(message => typeof message.content === 'string' && message.content.includes(TASKS[label])), 'upstream received this agent task');
     assert.equal(agent.written.path, FILES[label]);
@@ -406,7 +408,8 @@ export async function dryAdapter(modelUrl, out, { relayFactory = startRelay, req
         r.agents ||= {};
         r.agents[label] = { agent_id: a.agent_id, root: a.root, task_file_sha256: hash(TASKS[label]),
           model_grant_id: binding.grant_id, runtime_binding: binding,
-          capability_audit: { event_type: 'capability_grant', token_id: binding.grant_id, capsule_id: binding.capsule_id },
+          capability_audit: { event_type: 'capability_grant', token_id: binding.grant_id, capsule_id: binding.capsule_id,
+            resource: RESOURCE, action: 'execute' },
           egress_decision_id: 'dry-decision', egress_grant: { decision_id: 'dry-decision', run_id: runId,
             request_id: binding.request_id, expires_at_ms: Date.now() + 60000 }, run,
           budget: { ceiling: BOOKING_CEILING, held_before: before, held_after: a.spent,
@@ -582,6 +585,10 @@ async function installedAdapter(options) {
     assert.ok(capEvent, 'capability grant audit');
     assert.equal(capEvent.type, 'capability_grant');
     assert.equal(capEvent.capsule_id, run.runtime_binding.capsule_id);
+    const resource = capEvent.event?.resource ?? capEvent.resource;
+    const action = capEvent.event?.action ?? capEvent.action;
+    assert.equal(resource, RESOURCE);
+    assert.equal(action, 'execute');
     const after = stored(agent.agent_id).model_tokens_spent;
     const spend = helpers.auditEvents().filter(event => event.event_type === 'agent.record.spend' && event.principal_id === agent.agent_id).at(-1);
     assert.ok(spend?.signature);
@@ -589,7 +596,8 @@ async function installedAdapter(options) {
     r.agents ||= {};
     r.agents[label] = { ...agent, task_file_sha256: hash((await document('Documents/task.txt')).content),
       runtime_binding: run.runtime_binding, model_grant_id: run.runtime_binding.grant_id,
-      capability_audit: { ...capEvent, event_type: capEvent.type, token_id: capEvent.event?.token_id ?? capEvent.token_id },
+      capability_audit: { ...capEvent, event_type: capEvent.type, token_id: capEvent.event?.token_id ?? capEvent.token_id,
+        resource, action },
       egress_decision_id: grant.decision_id, egress_grant: grant,
       run: { run_id: run.run_id, status: run.status, output_text: text, output_sha256: hash(text), backend_report: run.events.at(-1).backend_report },
       budget: { ceiling: BOOKING_CEILING, held_before: before, held_after: after, model_tokens_spent_before: before,

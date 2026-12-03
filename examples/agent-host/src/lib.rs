@@ -10556,6 +10556,38 @@ mod tests {
         );
     }
 
+    /// A denied runs_create keeps the hosted owner sentence. The activation
+    /// returns that string, and the capsule list stores it as `cause`.
+    #[test]
+    fn model_invoke_keeps_the_hosted_owner_refusal_sentence() {
+        const SENTENCE: &str = "An agent's hosted run needs its stored owner to be an admin with a current approval of this offer.";
+        struct Refused;
+        impl ResourceBus for Refused {
+            fn request_grant(&mut self, _: &str, _: &str, _: &str) -> Result<String, BusFailure> {
+                Ok("grant".into())
+            }
+            fn invoke(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: &str,
+            ) -> Result<Vec<u8>, BusFailure> {
+                Err(BusFailure::DeniedMessage(SENTENCE.into()))
+            }
+        }
+        assert_eq!(
+            model_call(
+                &mut Refused,
+                "model",
+                "execute",
+                "runs_create",
+                serde_json::json!({})
+            ),
+            Err(SENTENCE.to_string())
+        );
+    }
+
     #[test]
     fn a_new_process_resumes_the_stored_activation_journal() {
         let (mut bus, mut first) = fake_runtime();
