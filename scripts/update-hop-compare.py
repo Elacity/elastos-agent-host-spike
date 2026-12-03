@@ -195,6 +195,19 @@ def need(condition, message):
         raise ValueError(message)
 
 
+def run_exit(result, passed):
+    if passed:
+        return 0
+    reasons = [result.get("failure") or result.get("prerequisite_failure")]
+    reasons.extend(result.get("cleanup", {}).get("errors", []))
+    for role, entry in result.get("paths", {}).items():
+        if entry.get("status") != "passed":
+            reasons.append(role + ": " + str(entry.get("reason", "checks failed")))
+    reason = next((reason for reason in reasons if reason), "update hop checks failed")
+    print("update hop failed: " + " ".join(str(reason).split()), file=sys.stderr)
+    return 1
+
+
 def inside(root, relative):
     path = root / relative
     need(not Path(relative).is_absolute(), "fixture paths must be relative")
@@ -582,7 +595,7 @@ def run(config, output):
             result["paths"].setdefault(role, unavailable_path("prerequisite failed before this path"))
         write(output / "result.json", result)
     print(str(output / "result.json"))
-    return 0 if not cleanup_errors and all(p["status"] == "passed" for p in result["paths"].values()) else 1
+    return run_exit(result, not cleanup_errors and all(p["status"] == "passed" for p in result["paths"].values()))
 
 
 CLI_MODE = "cli-install-update"
@@ -4055,7 +4068,7 @@ def cli_run(config, output, local_rehearsal=None):
         result["status"] = "passed" if "failure" not in result and result["cleanup"]["passed"] and len(result["paths"]) == 2 and all(entry["status"] == "passed" for entry in result["paths"].values()) else "failed"
         write(output / "result.json", result)
     print(str(output / "result.json"))
-    return 0 if result["status"] == "passed" else 1
+    return run_exit(result, result["status"] == "passed")
 
 
 def cli_check_result(result, platform):
