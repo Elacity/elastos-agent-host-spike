@@ -3678,7 +3678,16 @@ async fn restart_scenario(
         candidate_exit: None,
         candidate_phase: None,
     };
-    owner.controller.start_initial().await.unwrap();
+    owner
+        .controller
+        .start_initial()
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "initial fixture Home failed: {error:#}\n{}",
+                fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
+            )
+        });
     owner.controller.request = Some(request.clone());
     write_private(&fixture.directory.join(ACTIVE_REQUEST), &request).unwrap();
     let old = [
@@ -3747,7 +3756,8 @@ async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
     let error = format!("{:#}", result.unwrap_err());
     assert!(
         error.contains("previous release restored and Home restarted; user data preserved"),
-        "{error}"
+        "{error}\nfixture Home log:\n{}",
+        fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
     );
     match failure {
         "loader" => {
@@ -4204,6 +4214,32 @@ async fn restart_home_fixture() {
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     child::watch_parent().unwrap();
+    if restarting {
+        // spawn returns before record_started replaces the claim with the child's
+        // PID. Observe that replacement before startup admission reads the journal;
+        // otherwise its open descriptor can be unlinked by the controller.
+        let journal = data.join(".elastos.update-journal.json");
+        wait_for_fixture(
+            "controller did not record fixture Home's running PID and generation",
+            || {
+                fs::read(&journal)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|record| {
+                        let restart = &record["restart"];
+                        restart["generation"] == generation
+                            && restart["pid"] == std::process::id()
+                            && restart["phase"]
+                                == if role == "previous" {
+                                    "previous_running"
+                                } else {
+                                    "candidate_running"
+                                }
+                    })
+            },
+        )
+        .await;
+    }
     crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
         .unwrap();
     // DID admission reads release signers while the update journal still owns

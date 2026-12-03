@@ -10854,6 +10854,23 @@ fn main() {
                 )
                 .unwrap();
             }
+            // Observe the exact journal bytes before checking rollback discovery.
+            // Keep the paused clock fixed while observing filesystem work.
+            let journal = bin.path().join(".elastos.update-journal.json");
+            let write_deadline = Instant::now() + Duration::from_secs(30);
+            std::future::poll_fn(|cx| {
+                if fs::read(&journal).is_ok_and(|bytes| bytes == b"{}") {
+                    return std::task::Poll::Ready(());
+                }
+                assert!(
+                    Instant::now() < write_deadline,
+                    "{kind}: pending update journal write was not observable at {} within 30 seconds",
+                    journal.display()
+                );
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
             assert!(
                 elastos_server::update_controller::update_can_roll_back(data),
                 "{kind}"
