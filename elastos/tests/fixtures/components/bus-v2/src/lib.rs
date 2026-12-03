@@ -71,7 +71,10 @@ async fn sweep_host_interfaces() -> Result<(), BusError> {
     )
     .await;
 
-    let _present = elastos::bus::ui::present("text/plain".to_string(), b"bus-v2".to_vec()).await;
+    let _present = elastos::bus::ui::present(vec![elastos::bus::ui::Block::Paragraph(vec![
+        elastos::bus::ui::Span::Plain("bus-v2".to_string()),
+    ])])
+    .await;
 
     Ok(())
 }

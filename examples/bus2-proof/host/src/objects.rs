@@ -21,6 +21,9 @@ pub const READ_CHUNK: usize = 64 * 1024;
 /// The host's own cap on one read, whatever the guest asks for.
 pub const HOST_MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 
+/// Held grants per guest, matching Runtime GrantBook.
+pub const MAX_HELD_GRANTS: usize = 32;
+
 /// An object in the stub's store.
 #[derive(Clone, Debug, Default)]
 pub struct StubObject {
@@ -73,6 +76,14 @@ pub fn request_grant(
         actions,
         expires_at_ms: None,
     };
+    if state.grants.len() == MAX_HELD_GRANTS {
+        let old = state.grants.remove(0);
+        state.seen_image.remove(&old.id);
+        if state.dropped.len() == crate::ui::MAX_REVOKED {
+            state.dropped.remove(0);
+        }
+        state.dropped.push(old.id);
+    }
     state.grants.push(grant.clone());
     Ok(grant)
 }
@@ -100,6 +111,7 @@ fn guest_cap(params: &[u8]) -> Result<usize, BusError> {
 /// A read that passed every check, ready to stream.
 pub struct Read {
     pub resource: String,
+    pub grant_id: String,
     pub object: StubObject,
     pub cap: usize,
     pub audit: String,
@@ -123,6 +135,22 @@ pub fn start_read(
     let grant_id = request
         .grant
         .ok_or_else(|| BusError::Denied(format!("reading {} needs a grant", request.resource)))?;
+    // A revoke takes the grant out of `grants`. The refusal runs first, so a
+    // revoked or dropped id still says so.
+    let expires_at_ms = state
+        .grants
+        .iter()
+        .find(|grant| grant.id == grant_id)
+        .and_then(|grant| grant.expires_at_ms);
+    if let Some(why) = elastos_frame_rules::read_refusal(
+        &grant_id,
+        &state.revoked,
+        &state.dropped,
+        expires_at_ms,
+        state.now_ms,
+    ) {
+        return Err(BusError::Denied(why));
+    }
     let grant = state
         .grants
         .iter()
@@ -157,6 +185,7 @@ pub fn start_read(
     state.next_id += 1;
     Ok(Read {
         resource: request.resource,
+        grant_id,
         object,
         cap,
         audit: format!("read:{}", state.next_id),
@@ -182,6 +211,9 @@ impl ObjectStream {
     }
 
     fn finish(&mut self, state: &mut HostState, result: Result<(), BusError>) {
+        if result.is_ok() {
+            crate::ui::note_read(state, &self.read.grant_id, &self.read.object.bytes);
+        }
         state.reads.push(ReadRecord {
             resource: self.read.resource.clone(),
             chunks: self.chunks,
@@ -248,5 +280,109 @@ impl Drop for ObjectStream {
                 "the read was not completed".into(),
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HostState;
+
+    #[test]
+    fn image_ness_is_marked_when_the_read_completes() {
+        let mut state = HostState::default();
+        let uri = "localhost://Users/self/Pictures/a.png";
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0xA5; 8]);
+        state
+            .objects
+            .insert(uri.to_string(), StubObject::new(bytes));
+        let grant = request_grant(&mut state, uri.to_string(), vec!["read".to_string()]).unwrap();
+        let request = || InvokeRequest {
+            resource: uri.to_string(),
+            operation: "read".to_string(),
+            grant: Some(grant.id.clone()),
+            params: br#"{"max_bytes":64}"#.to_vec(),
+        };
+        let started = start_read(&mut state, request(), false).unwrap();
+        assert!(
+            !state.seen_image.contains_key(&grant.id),
+            "a read that has not finished is not an image yet"
+        );
+        let (done, _waiting) = oneshot::channel();
+        drop(ObjectStream::new(started, done));
+        assert!(
+            !state.seen_image.contains_key(&grant.id),
+            "dropping the stream is not a completed read"
+        );
+        let started = start_read(&mut state, request(), false).unwrap();
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(started, done);
+        stream.finish(&mut state, Err(BusError::Invalid("stopped".into())));
+        assert!(
+            !state.seen_image.contains_key(&grant.id),
+            "a read that ends in an error is not marked"
+        );
+        let started = start_read(
+            &mut state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant.id.clone()),
+                params: br#"{"max_bytes":64}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(started, done);
+        stream.finish(&mut state, Ok(()));
+        assert_eq!(state.seen_image.get(&grant.id), Some(&true));
+    }
+
+    /// A revoked, dropped, or expired grant is refused before any byte is streamed.
+    /// A grant with no expiry still reads.
+    #[test]
+    fn a_closed_grant_is_not_streamed() {
+        let mut state = HostState::default();
+        let uri = "localhost://Users/self/Documents/note.txt";
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+        state
+            .objects
+            .insert(uri.to_string(), StubObject::new(b"hello".to_vec()));
+        let grant = request_grant(&mut state, uri.to_string(), vec!["read".to_string()]).unwrap();
+        let request = || InvokeRequest {
+            resource: uri.to_string(),
+            operation: "read".to_string(),
+            grant: Some(grant.id.clone()),
+            params: br#"{"max_bytes":64}"#.to_vec(),
+        };
+        state.now_ms = 10;
+        let open = start_read(&mut state, request(), false).unwrap();
+        assert_eq!(open.resource, uri);
+        state.grants[0].expires_at_ms = Some(10);
+        let Err(BusError::Denied(why)) = start_read(&mut state, request(), false) else {
+            panic!("an expired grant was streamed");
+        };
+        assert!(why.contains("expired"), "{why}");
+        state.grants[0].expires_at_ms = None;
+        // A revoke and an eviction both take the grant out of `grants`.
+        state.grants.retain(|held| held.id != grant.id);
+        state.revoked.push(grant.id.clone());
+        let Err(BusError::Denied(why)) = start_read(&mut state, request(), false) else {
+            panic!("a revoked grant was streamed");
+        };
+        assert!(why.contains("revoked"), "{why}");
+        state.revoked.clear();
+        state.dropped.push(grant.id.clone());
+        let Err(BusError::Denied(why)) = start_read(&mut state, request(), false) else {
+            panic!("a dropped grant was streamed");
+        };
+        assert!(why.contains("not among"), "{why}");
     }
 }
