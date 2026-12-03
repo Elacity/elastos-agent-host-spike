@@ -1364,7 +1364,7 @@ async function main() {
 
   const rootfs = process.env.ELASTOS_BROWSER_VM_ROOTFS || path.join(dataDir, "browser-vm/rootfs.ext4");
   requireFile(rootfs, "Browser VM rootfs");
-  const kernel = process.env.ELASTOS_BROWSER_VM_KERNEL || path.join(path.dirname(fs.realpathSync(rootfs)), "vmlinux");
+  const kernel = process.env.ELASTOS_BROWSER_VM_KERNEL || path.join(dataDir, "bin/vmlinux");
   const initrd = process.env.ELASTOS_BROWSER_VM_INITRD || path.join(dataDir, "browser-vm/initrd");
   const crosvm = process.env.ELASTOS_BROWSER_VM_CROSVM_BIN || path.join(dataDir, "bin/crosvm");
   requireFile(kernel, "Browser VM kernel");

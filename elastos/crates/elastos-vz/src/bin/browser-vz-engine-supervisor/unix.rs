@@ -4011,6 +4011,35 @@ fn prepare_launch_rootfs_overlay(
     // Hold the verified overlay open above the child lock handoff range; the
     // crosvm child reopens it read-write through /proc/self/fd at boot.
     prepared.overlay_file = Some(durable_launch_descriptor(&held_overlay)?);
+    // Boot uses held descriptions only. Remove every writable name before
+    // TURN startup can wait: mode bits alone permit same-UID overwrites.
+    for path in [
+        &prepared.path,
+        &prepared.boot.rootfs_copy_path,
+        &prepared.boot.kernel_path,
+        &prepared.boot.initrd_path,
+    ] {
+        fs::remove_file(path)
+            .map_err(|error| format!("unlink checked Browser boot artifact: {error}"))?;
+    }
+    for file in [
+        prepared.overlay_file.as_ref(),
+        prepared.boot.rootfs_copy_file.as_ref(),
+        prepared.boot.kernel_file.as_ref(),
+        prepared.boot.initrd_file.as_ref(),
+    ] {
+        if file
+            .ok_or("Browser boot descriptor is absent")?
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .nlink()
+            != 0
+        {
+            return Err("Browser boot artifact still has a writable name".into());
+        }
+    }
+    prepared.boot.owned = [false; 3];
+    prepared.overlay = false;
     Ok(prepared)
 }
 
@@ -9276,14 +9305,11 @@ mod tests {
         let prepared = prepare_launch_rootfs(&paths).unwrap();
         let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
         assert_eq!(prepared.path, overlay);
-        let metadata = fs::metadata(&overlay).unwrap();
+        let overlay_file = prepared.overlay_file.as_ref().unwrap();
+        let metadata = overlay_file.metadata().unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o600);
-        let seed_fd = prepared.boot.rootfs_copy_file.as_ref().unwrap().as_raw_fd();
         assert_eq!(metadata.len(), 4104);
-        assert_eq!(
-            fs::read(&prepared.boot.rootfs_copy_path).unwrap(),
-            seed_bytes
-        );
+        let seed_fd = prepared.boot.rootfs_copy_file.as_ref().unwrap().as_raw_fd();
         assert_eq!(
             fs::read_to_string(&calls).unwrap(),
             format!(
@@ -9291,17 +9317,54 @@ mod tests {
                 overlay.display()
             )
         );
-        // The create call named the held seed descriptor, and a same-UID
-        // swap of the checked copy's path cannot reach it: the descriptor
-        // still holds the checked bytes.
-        let swapped = tmp.path().join("swapped-seed.ext4");
-        fs::rename(&prepared.boot.rootfs_copy_path, &swapped).unwrap();
-        fs::write(&prepared.boot.rootfs_copy_path, b"forged-after-check").unwrap();
-        assert_eq!(
-            fs::read(format!("/proc/self/fd/{seed_fd}")).unwrap(),
-            seed_bytes
-        );
-        assert_eq!(fs::read_dir(&paths.session_dir).unwrap().count(), 5);
+        for (path, held, expected) in [
+            (
+                &prepared.path,
+                overlay_file,
+                fs::read(format!("/proc/self/fd/{}", overlay_file.as_raw_fd())).unwrap(),
+            ),
+            (
+                &prepared.boot.rootfs_copy_path,
+                prepared.boot.rootfs_copy_file.as_ref().unwrap(),
+                seed_bytes.clone(),
+            ),
+            (
+                &prepared.boot.kernel_path,
+                prepared.boot.kernel_file.as_ref().unwrap(),
+                b"kernel".to_vec(),
+            ),
+            (
+                &prepared.boot.initrd_path,
+                prepared.boot.initrd_file.as_ref().unwrap(),
+                b"initrd".to_vec(),
+            ),
+        ] {
+            // Exercise the in-place attack on the old implementation too:
+            // chmod and truncate the existing inode whenever it is reachable.
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            match OpenOptions::new().write(true).truncate(true).open(path) {
+                Ok(mut writer) => writer.write_all(b"forged-in-place").unwrap(),
+                Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+            }
+            assert_eq!(
+                fs::read(format!("/proc/self/fd/{}", held.as_raw_fd())).unwrap(),
+                expected
+            );
+            assert_eq!(held.metadata().unwrap().nlink(), 0);
+            // Recreating the former name selects a different inode. A child
+            // reopens the inherited description exactly as crosvm does.
+            fs::write(path, b"forged-after-check").unwrap();
+            let mut command = Command::new("/bin/cat");
+            command
+                .arg("/proc/self/fd/0")
+                .stdin(Stdio::from(held.try_clone().unwrap()))
+                .stdout(Stdio::piped());
+            let output = command.spawn_gated().unwrap().wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, expected);
+            fs::remove_file(path).unwrap();
+        }
+        assert_eq!(fs::read_dir(&paths.session_dir).unwrap().count(), 1);
         // The launch holds the overlay's lease (crosvm's disk workers get it too).
         let lease = open_lifetime_lock(&disk_lifetime_lock_path(&overlay), false).unwrap();
         assert!(!try_lock_exclusive(&lease).unwrap());
@@ -9318,6 +9381,23 @@ mod tests {
             before,
             "the seed is never written"
         );
+
+        // An extra link made during overlay creation keeps the checked inode
+        // reachable even after its session name is removed; refuse that boot.
+        let creator = fs::read_to_string(&crosvm).unwrap();
+        let alias = tmp.path().join("linked-kernel");
+        fs::write(
+            &crosvm,
+            format!(
+                "{creator}\nln '{}' '{}'\n",
+                paths.session_dir.join("verified-vmlinux").display(),
+                alias.display()
+            ),
+        )
+        .unwrap();
+        let error = prepare_launch_rootfs(&paths).unwrap_err();
+        assert!(error.contains("still has a writable name"), "{error}");
+        fs::remove_file(alias).unwrap();
 
         // A crosvm that cannot write the overlay fails the launch and leaves none.
         fs::write(&crosvm, "#!/bin/sh\nexit 3\n").unwrap();

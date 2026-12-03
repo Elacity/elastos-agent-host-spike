@@ -203,7 +203,16 @@ async fn browser_engine_runtime_image_path(
             }
         }
     }
-    if !browser_engine_config_uses_runtime_image(&config, data_dir, adapter_id, platform) {
+    browser_engine_config_runtime_image_paths(&config, data_dir, adapter_id, platform)
+}
+
+fn browser_engine_config_runtime_image_paths(
+    config: &serde_json::Value,
+    data_dir: &FsPath,
+    adapter_id: &str,
+    platform: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    if !browser_engine_config_uses_runtime_image(config, data_dir, adapter_id, platform) {
         return None;
     }
     let adapter = config["adapters"]
@@ -217,11 +226,25 @@ async fn browser_engine_runtime_image_path(
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| data_dir.join(default))
     };
+    let (initrd_key, initrd_default) = browser_engine_initrd_selection(env);
     Some((
         selected("ELASTOS_BROWSER_VM_ROOTFS", "browser-vm/rootfs.ext4"),
         selected("ELASTOS_BROWSER_VM_KERNEL", "bin/vmlinux"),
-        selected("ELASTOS_BROWSER_VM_INITRAMFS", "bin/initrd"),
+        selected(initrd_key, initrd_default),
     ))
+}
+
+// Each launcher owns its environment contract and default alias.
+fn browser_engine_initrd_selection(env: &serde_json::Value) -> (&'static str, &'static str) {
+    if env["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"]
+        .as_str()
+        .and_then(|launcher| FsPath::new(launcher).file_name())
+        == Some(std::ffi::OsStr::new("browser-vm-local-crosvm-launcher"))
+    {
+        ("ELASTOS_BROWSER_VM_INITRD", "browser-vm/initrd")
+    } else {
+        ("ELASTOS_BROWSER_VM_INITRAMFS", "bin/initrd")
+    }
 }
 
 fn browser_engine_config_uses_runtime_image(
@@ -242,6 +265,7 @@ fn browser_engine_config_uses_runtime_image(
     };
     let supervisor = &adapter["supervisor"];
     let env = &supervisor["env"];
+    let (initrd_key, initrd_default) = browser_engine_initrd_selection(env);
     let path_matches = |value: &serde_json::Value, relative: &str| {
         value
             .as_str()
@@ -265,14 +289,14 @@ fn browser_engine_config_uses_runtime_image(
                 "browser-vm/browser-vm-rootfs-manifest.json",
             ),
             ("ELASTOS_BROWSER_VM_KERNEL", "bin/vmlinux"),
-            ("ELASTOS_BROWSER_VM_INITRAMFS", "bin/initrd"),
+            (initrd_key, initrd_default),
         ]
         .iter()
         .all(|(key, path)| {
             env[*key].is_null()
                 || path_matches(&env[*key], path)
                 || (platform == "linux-arm64"
-                    && *key == "ELASTOS_BROWSER_VM_INITRAMFS"
+                    && *key == initrd_key
                     && path_matches(&env[*key], "browser-vm/initrd"))
         }) || [
             ("ELASTOS_BROWSER_VM_ROOTFS", "rootfs.ext4"),
@@ -281,7 +305,7 @@ fn browser_engine_config_uses_runtime_image(
                 "browser-vm-rootfs-manifest.json",
             ),
             ("ELASTOS_BROWSER_VM_KERNEL", "vmlinux"),
-            ("ELASTOS_BROWSER_VM_INITRAMFS", "initrd"),
+            (initrd_key, "initrd"),
         ]
         .iter()
         .all(|(key, file)| path_matches(&env[*key], &format!("browser-vm/image-set/{file}"))))
@@ -895,6 +919,16 @@ mod tests {
             ("darwin-arm64", vec!["--release-image"], true),
             ("linux-arm64", vec!["--release-image"], true),
             (
+                "linux-arm64",
+                vec!["--vm-control-launcher", "LOCAL_CROSVM"],
+                true,
+            ),
+            (
+                "linux-arm64",
+                vec!["--vm-control-launcher", "LOCAL_CROSVM", "--release-image"],
+                true,
+            ),
+            (
                 "darwin-arm64",
                 vec!["--vm-rootfs", "/manual/custom.ext4"],
                 false,
@@ -923,6 +957,17 @@ mod tests {
             ("linux-amd64", vec![], false),
         ] {
             let dir = tempfile::tempdir().unwrap();
+            let local_launcher = dir.path().join("bin/browser-vm-local-crosvm-launcher");
+            let options: Vec<&str> = options
+                .iter()
+                .map(|option| {
+                    if *option == "LOCAL_CROSVM" {
+                        local_launcher.to_str().unwrap()
+                    } else {
+                        option
+                    }
+                })
+                .collect();
             let mut child = Command::new(node.trim())
                 .env_clear()
                 .env(
@@ -974,6 +1019,36 @@ mod tests {
                 expected,
                 "{platform} {options:?}"
             );
+            if options.contains(&local_launcher.to_str().unwrap()) {
+                let paths = browser_engine_config_runtime_image_paths(
+                    &config,
+                    dir.path(),
+                    "browser-vm-product",
+                    platform,
+                )
+                .expect("Runtime must admit the generated crosvm boot set");
+                let output = Command::new(node.trim())
+                    .args(["--test", "--test-name-pattern=generated crosvm environment boots Runtime-selected files"])
+                    .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../scripts/browser-vm-local-crosvm-launcher.test.mjs"))
+                    .env("ELASTOS_TEST_BROWSER_BOOT_CONFIG", json!({"config": config, "paths": paths}).to_string())
+                    .output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let mut custom = config.clone();
+                custom["adapters"][0]["supervisor"]["env"]["ELASTOS_BROWSER_VM_INITRD"] =
+                    json!("/manual/initrd");
+                assert!(browser_engine_config_runtime_image_paths(
+                    &custom,
+                    dir.path(),
+                    "browser-vm-product",
+                    platform
+                )
+                .is_none());
+            }
         }
     }
 

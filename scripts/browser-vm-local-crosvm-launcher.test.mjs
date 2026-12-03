@@ -527,3 +527,74 @@ test("main boots a Runtime open envelope with exact identities and reclaims its 
   await assert.rejects(main(), /fixture reached guest control/);
   assert.equal(boots, 1);
 });
+
+test("generated crosvm environment boots Runtime-selected files", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "browser-generated-boot-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const supplied = process.env.ELASTOS_TEST_BROWSER_BOOT_CONFIG;
+  for (const release of supplied ? [false] : [false, true]) {
+    let fixture;
+    if (supplied) {
+      fixture = JSON.parse(supplied);
+    } else {
+      const data = path.join(root, release ? "release" : "aliases");
+      const result = spawnSync(process.execPath, [new URL("./browser-source-home-config.mjs", import.meta.url).pathname,
+        "--data-dir", data, "--platform", "linux-arm64", "--vm-control-launcher",
+        path.join(data, "bin/browser-vm-local-crosvm-launcher"), ...(release ? ["--release-image"] : [])], {
+        env: { ELASTOS_BROWSER_VM_TURN_PROGRAM: "/fixture/turnserver", ELASTOS_BROWSER_VZ_TURN_ADVERTISED_HOST: "192.0.2.10" },
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      fixture = { config: JSON.parse(fs.readFileSync(path.join(data, "config/browser-engine-adapter.json"))),
+        paths: release ? ["rootfs.ext4", "vmlinux", "initrd"].map(file => path.join(data, "browser-vm/image-set", file))
+          : ["browser-vm/rootfs.ext4", "bin/vmlinux", "browser-vm/initrd"].map(file => path.join(data, file)) };
+    }
+    const env = fixture.config.adapters[0].supervisor.env;
+    const [seed, kernel, initrd] = fixture.paths;
+    const identity = stat => {
+      const split = ns => [String(ns / 1000000000n), String(ns % 1000000000n)];
+      return { dev: String(stat.dev), ino: String(stat.ino), len: Number(stat.size), mode: Number(stat.mode),
+        mtime: split(stat.mtimeNs), ctime: split(stat.ctimeNs) };
+    };
+    const admit = file => ({ link: identity(fs.lstatSync(file, { bigint: true })),
+      target: identity(fs.statSync(file, { bigint: true })), sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") });
+    const files = [seed, kernel, initrd];
+    const bytes = ["admitted rootfs", "admitted kernel", "admitted initrd"];
+    files.forEach((file, i) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes[i]); });
+    const verified = { ...admit(seed), kernel: admit(kernel), initrd: admit(initrd) };
+    const request = { schema: "elastos.browser.vm-engine.open/v1", launch_request: {
+      schema: "elastos.browser.engine.launch-request/v1", adapter: "local", stream_id: "generated",
+      engine: "chromium_microvm", display_mode: "webrtc_remote_display", network_mode: "runtime_net_only",
+      direct_network: false, wallet_injection: false, relay_ipc: { kind: "unix_socket", path: "/fixture/relay" }, verified_rootfs: verified } };
+    let boots = 0;
+    const context = vm.createContext({ path, crypto, Buffer, os,
+      fs: { ...fs, statSync(file, options) { return file === "/fixture/relay" ? { isSocket: () => true } : fs.statSync(file, options); } },
+      process: { platform: process.platform, arch: process.arch, env: { ...env, SESSIONS: root, ELASTOS_BROWSER_VM_CROSVM_PIVOT_ROOT: path.join(root, "pivot") }, stdout: { write() {} } },
+      fileURLToPath: () => "/fixture/launcher.mjs", ROOT_ENV: "SESSIONS", cleanupFns: [],
+      readOpenRequest: () => request, defaultDataDir: () => env.ELASTOS_BROWSER_VM_DATA_DIR, defaultVmRoot: () => root,
+      sessionSuffix: () => "session", requireFile() {}, requireLinuxNetwork() {},
+      prepareProfileDisk: () => ({ lockFd: 0 }), acquireLinuxNetwork: async () => ({}),
+      linuxSessionTurn: () => ({ iceConfig: {}, turn: { port: 1, relay: { min: 2, max: 3 } } }),
+      logPhase() {}, startSessionTurnServer: async () => {}, startTcpToUnixBridge: async () => {}, startUnixToTcpBridge: async () => {},
+      prepareLaunchRootfs({ rootfs, launchRootfs }) { fs.copyFileSync(rootfs, launchRootfs); return { mode: "copy" }; },
+      browserVmVcpus, hasTurnServer: () => true, iceBootConfigHex: () => "",
+      waitForGuestControl: async () => { throw new Error("fixture reached guest control"); },
+      spawnTracked(_command, args, options) {
+        boots++;
+        const refs = [args[args.indexOf("--block") + 1].match(/^path=(.*),root=true$/)[1],
+          args.at(-1), args[args.indexOf("--initrd") + 1]];
+        const child = spawnSync(process.execPath, ["-e", `const fs = require('fs'); process.stdout.write(JSON.stringify(${JSON.stringify(refs)}.map(p => fs.readFileSync(Number(p.split('/').at(-1)), 'utf8'))))`],
+          { stdio: ["ignore", "pipe", "pipe", ...options.stdio.slice(3)], encoding: "utf8" });
+        assert.equal(child.status, 0, child.stderr);
+        assert.deepEqual(JSON.parse(child.stdout), bytes);
+        return { once() {} };
+      },
+    });
+    const validate = source.slice(source.indexOf("function safeId("), source.indexOf("\nfunction defaultDataDir("));
+    vm.runInContext(validate.replace(/function readOpenRequest\(\) \{[\s\S]*?\n\}/, ""), context);
+    vm.runInContext(source.slice(source.indexOf("export function linuxTmpfileFlag"), source.indexOf("\nfunction tailFile(")).replace("export function", "function"), context);
+    const main = vm.runInContext(`${source.slice(source.indexOf("async function main()"), source.indexOf("\nif (process.argv[1]")).replace("import.meta.url", '"file:///fixture/launcher.mjs"')}\nmain`, context);
+    await assert.rejects(main(), /fixture reached guest control/);
+    assert.equal(boots, 1);
+  }
+});
