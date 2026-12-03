@@ -132,6 +132,65 @@ impl Fixture {
     }
 }
 
+/// Give launch-policy fixtures a real entrypoint, publisher and install record.
+/// Provider fixtures also need authority metadata before admission can pass.
+pub(crate) fn install_signed_folder(home: &Path, folder: &Path) {
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let mut manifest: CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap()).unwrap();
+    if manifest.role == elastos_common::CapsuleRole::Provider && manifest.authority.is_none() {
+        manifest.authority = Some(serde_json::from_value(serde_json::json!({
+            "reason": "isolated launch-policy fixture",
+            "capabilities": [{"resource": "elastos://fixture/*", "actions": ["read"], "operations": ["get"]}],
+            "audit_events": ["fixture.get"]
+        })).unwrap());
+    }
+    let entrypoint = folder.join(&manifest.entrypoint);
+    if !entrypoint.exists() {
+        std::fs::write(&entrypoint, b"isolated fixture payload").unwrap();
+    }
+    manifest.validate().unwrap();
+    sign_capsule(
+        &key,
+        &mut manifest,
+        &hash_content(&std::fs::read(entrypoint).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let trusted = hex::encode(key.verifying_key().to_bytes());
+    std::fs::write(
+        home.join("config.toml"),
+        format!("dev_mode = false\ntrusted_keys = [\"{trusted}\"]\n"),
+    )
+    .unwrap();
+    // The CLI test crate shares this fixture but cannot call the library's
+    // private install writer. Write its isolated install record in that format.
+    let cid = crate::stage_cmd::bundle_cid(folder).unwrap();
+    let ledger = home.join("capsules/install-cids.json");
+    let mut entries: std::collections::BTreeMap<String, String> = if ledger.exists() {
+        serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap()
+    } else {
+        Default::default()
+    };
+    entries.insert(
+        std::fs::canonicalize(folder)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        cid.clone(),
+    );
+    std::fs::write(&ledger, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let record = format!(
+        ".{}.elastos-install-cid",
+        folder.file_name().unwrap().to_str().unwrap()
+    );
+    std::fs::write(folder.with_file_name(record), cid).unwrap();
+}
+
 #[derive(Debug)]
 pub(crate) struct Compute;
 #[async_trait::async_trait]

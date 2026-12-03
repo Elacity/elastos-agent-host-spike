@@ -305,13 +305,13 @@ fn places() -> Vec<Place> {
             1,
             "update version probe; outside capsule start",
         ),
-        // The load moved into load_microvm_capsule, which checks the entrypoint first.
+        // The load moved into load_microvm_capsule, which admits the folder first.
         place(
             "elastos-server/src/serve_cmd.rs",
             "load_microvm_capsule",
             label_of("provider", &load),
             1,
-            "entrypoint file checked before MicroVM load; P2-2 authority pending",
+            "folder CID, signer and closure admitted before MicroVM load; P2-2",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
@@ -531,7 +531,7 @@ fn census_preload_checks_run_before_their_loads() {
     let required_orders = [(
         "elastos-server/src/serve_cmd.rs",
         "load_microvm_capsule",
-        "check_entrypoint_file(",
+        "admit_folder(",
         "provider.load",
     )];
 

@@ -122,13 +122,6 @@ pub async fn run_serve(
 
             #[cfg(windows)]
             if manifest.capsule_type == elastos_common::CapsuleType::MicroVM {
-                if let Some(requested) = cid.as_deref() {
-                    runtime
-                        .admit_content_folder(&capsule_dir, requested)
-                        .await?;
-                } else {
-                    runtime.admit_folder(&capsule_dir).await?;
-                }
                 return Err(elastos_server::supervisor::MicroVmUnavailable.into());
             }
 
@@ -735,7 +728,7 @@ mod tests {
 
     #[cfg(unix)]
     #[derive(Debug)]
-    struct LoadMustNotRun;
+    struct LoadMustNotRun(Arc<std::sync::atomic::AtomicUsize>);
 
     #[cfg(unix)]
     #[async_trait::async_trait]
@@ -749,7 +742,8 @@ mod tests {
             _path: &Path,
             _manifest: elastos_common::CapsuleManifest,
         ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
-            panic!("compute load ran before entrypoint refusal")
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("compute load ran before folder admission")
         }
 
         async fn start(
@@ -808,15 +802,50 @@ mod tests {
             .configure_capsule_admission(dir.path(), &[], true)
             .await
             .unwrap();
-        let error = load_microvm_capsule(&runtime, &capsule, None, async || Ok(LoadMustNotRun))
-            .await
-            .unwrap_err();
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let error = load_microvm_capsule(&runtime, &capsule, None, async || {
+            Ok(LoadMustNotRun(loads.clone()))
+        })
+        .await
+        .unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("Entrypoint rootfs.ext4 leads out of the capsule directory"),
             "{error}"
         );
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Good).await;
+        crate::folder_entry_tests::install_signed_folder(f.home.path(), &f.folder);
+        f.runtime.admit_folder(&f.folder).await.unwrap();
+        std::fs::remove_file(f.folder.join("payload.bin")).unwrap();
+        std::os::unix::fs::symlink(&outside, f.folder.join("payload.bin")).unwrap();
+        let error = load_microvm_capsule(&f.runtime, &f.folder, None, async || {
+            Ok(LoadMustNotRun(loads.clone()))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn microvm_folder_without_admission_is_refused_before_load() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        assert!(!f.home.path().join("capsules/by-cid").exists());
+        assert!(!f.home.path().join("capsules/install-cids.json").exists());
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result = load_microvm_capsule(&f.runtime, &f.folder, None, async || {
+            Ok(LoadMustNotRun(loads.clone()))
+        })
+        .await
+        .map(|(_, handle)| handle.manifest);
+        f.check(Case::Unrecorded, result).await;
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     async fn shell_route_status(

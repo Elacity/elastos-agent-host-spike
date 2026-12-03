@@ -691,15 +691,8 @@ impl Supervisor {
         name: &str,
     ) -> Result<(PathBuf, elastos_common::CapsuleManifest)> {
         let capsule_dir = self.ensure_capsule(name).await?;
-        let manifest_path = capsule_dir.join("capsule.json");
-        let manifest_data = tokio::task::spawn_blocking(move || {
-            elastos_common::capsule_manifest_file::read(&manifest_path)
-        })
-        .await
-        .context("reading capsule.json task")?
-        .with_context(|| format!("reading capsule.json for '{name}'"))?;
-        let manifest: elastos_common::CapsuleManifest = serde_json::from_slice(&manifest_data)
-            .with_context(|| format!("parsing capsule.json for '{name}'"))?;
+        let manifest =
+            crate::runtime::Runtime::admit_home_folder(&self.data_dir, &capsule_dir).await?;
         anyhow::ensure!(
             manifest.name == name,
             "launch_name_not_walked: requested '{name}', walked '{}'",
@@ -1597,6 +1590,7 @@ mod tests {
         use crate::folder_entry_tests::{Case, Fixture};
         let f = Fixture::new("microvm", Case::Good).await;
         std::fs::write(f.folder.join(CACHED_CID_FILE), "fixture-cid").unwrap();
+        f.store_folder();
         let mut supervisor = make_test_supervisor();
         supervisor.data_dir = f.home.path().to_path_buf();
         supervisor.capsules_dir = f.home.path().join("capsules");
@@ -1735,6 +1729,49 @@ mod tests {
                 .await
         };
         f.check(Case::Unrecorded, result).await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_launch_capsule_refuses_unadmitted_microvm_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        // Satisfy the fetch cache only; this marker grants no start authority.
+        std::fs::write(f.folder.join(CACHED_CID_FILE), "fixture-cid").unwrap();
+        let mut supervisor = Supervisor::new(
+            f.home.path().to_path_buf(),
+            ComponentsManifest {
+                extra: Default::default(),
+                model_catalog: None,
+                collaboration_network: None,
+                external: Default::default(),
+                capsules: Default::default(),
+                profiles: Default::default(),
+            },
+        );
+        supervisor.capsules_dir = f.home.path().join("capsules");
+        supervisor.registry.capsules.insert(
+            "folder-entry".into(),
+            CapsuleEntry {
+                extra: Default::default(),
+                cid: "fixture-cid".into(),
+                sha256: String::new(),
+                size: 0,
+                repository: None,
+                platforms: vec![],
+            },
+        );
+        assert!(!f.home.path().join("capsules/by-cid").exists());
+        assert!(crate::setup::recorded_install_cid(f.home.path(), &f.folder).is_none());
+        // This seam is before VM construction and vm.start. Reaching it fails.
+        supervisor.before_vm_admission = Some(|_| panic!("unadmitted VM reached launch"));
+        let next_cid = *supervisor.next_cid.read().await;
+        let result = supervisor
+            .launch_capsule("folder-entry", serde_json::json!({}), false, vec![], None)
+            .await
+            .map(|_| unreachable!("an unadmitted VM started"));
+        f.check(Case::Unrecorded, result).await;
+        assert_eq!(*supervisor.next_cid.read().await, next_cid);
+        assert!(supervisor.running.read().await.is_empty());
     }
 
     #[tokio::test]
@@ -2080,6 +2117,8 @@ mod tests {
         )
         .unwrap();
 
+        crate::folder_entry_tests::install_signed_folder(data_dir, &capsule_dir);
+
         let mut capsules = std::collections::HashMap::new();
         capsules.insert(
             "provider-test".to_string(),
@@ -2148,6 +2187,8 @@ mod tests {
         )
         .unwrap();
 
+        crate::folder_entry_tests::install_signed_folder(data_dir, &capsule_dir);
+
         let mut capsules = std::collections::HashMap::new();
         capsules.insert(
             "agent-vm-test".to_string(),
@@ -2186,7 +2227,10 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(err.to_string(), crate::agent_admission::NO_VM_AGENT);
+        assert_eq!(
+            err.to_string(),
+            format!("Invalid manifest: {}", crate::agent_admission::NO_LAUNCHER)
+        );
         assert!(
             supervisor.running.read().await.is_empty(),
             "no VM was recorded"
@@ -2221,6 +2265,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+
+        crate::folder_entry_tests::install_signed_folder(data_dir, &capsule_dir);
 
         let mut capsules = std::collections::HashMap::new();
         capsules.insert(
@@ -2751,13 +2797,8 @@ mod tests {
         .unwrap()
     }
 
-    /// A capsule folder the supervisor already holds. With a capability alone,
-    /// the loaded manifest's ceiling is that capability, for any action (the
-    /// control). With asks beside the capability, and with asks alone, the
-    /// ceiling is the asks and nothing else: the action asked for passes and
-    /// another on the same resource is refused, although the capability
-    /// beside the asks names no action. The bounds function decides it,
-    /// whatever else the manifest holds.
+    /// Admission preserves a capability-only or asks-only ceiling and refuses
+    /// a manifest that mixes asks with legacy capabilities.
     #[tokio::test]
     async fn a_loaded_manifest_with_asks_is_held_to_its_asks() {
         let temp = tempfile::tempdir().unwrap();
@@ -2806,6 +2847,14 @@ mod tests {
                 serde_json::to_vec(&manifest).unwrap(),
             )
             .unwrap();
+            if !manifest["capabilities"].as_array().unwrap().is_empty()
+                && !manifest["asks"].as_array().unwrap().is_empty()
+            {
+                let error = supervisor.load_capsule_manifest(name).await.unwrap_err();
+                assert!(error.to_string().contains("asks_conflict"), "{error}");
+                continue;
+            }
+            crate::folder_entry_tests::install_signed_folder(temp.path(), &capsule_dir);
             let (_, loaded) = supervisor.load_capsule_manifest(name).await.unwrap();
             let ceiling = loaded.resource_authority_bounds();
             let allowed = |action: &str| {
@@ -2822,15 +2871,14 @@ mod tests {
             ceilings,
             vec![
                 (vec!["elastos://did/*".to_string()], true, true),
-                (asked.clone(), true, false),
                 (asked, true, false),
             ]
         );
     }
 
     /// The supervisor's launch of a capsule it already holds stops at its
-    /// manifest parse when the manifest pins a requirement. The serde text is
-    /// under the context line, so the whole chain is read (`{:#}`).
+    /// shared admission parse when the manifest pins a requirement. The
+    /// Runtime error keeps the parser's unknown-field reason.
     #[tokio::test]
     async fn the_supervisors_launch_stops_at_its_manifest_parse_for_a_pinned_requirement() {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
@@ -2871,7 +2919,7 @@ mod tests {
             .await
             .unwrap_err();
         let chain = format!("{error:#}");
-        let expected = "parsing capsule.json for 'pinned-fixture': unknown field `cid`";
+        let expected = "Invalid manifest: Failed to parse capsule.json: unknown field `cid`";
         assert!(chain.starts_with(expected), "{chain}");
         assert!(supervisor.running.read().await.is_empty());
     }
@@ -3787,14 +3835,15 @@ mod claim_lifecycle_tests {
         let home = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
         let mut supervisor = fixture_supervisor(home.path(), registry.clone());
-        let holder = provider("http".into());
-        provider_claims::register_capsule(&registry, &owner("holder"), holder.clone())
+        let holder = provider("localhost".into());
+        provider_claims::register_builtin(&registry, "localhost", holder.clone())
             .await
             .unwrap();
         let capsule_dir = home.path().join("capsules/fixture");
         std::fs::create_dir_all(&capsule_dir).unwrap();
         let mut manifest = fixture_manifest();
         manifest.permissions.host_process = true;
+        manifest.provides = Some("localhost://*".into());
         std::fs::write(
             capsule_dir.join("capsule.json"),
             serde_json::to_vec(&manifest).unwrap(),
@@ -3814,18 +3863,22 @@ mod claim_lifecycle_tests {
                 platforms: vec![],
             },
         );
+        crate::folder_entry_tests::install_signed_folder(home.path(), &capsule_dir);
         let error = supervisor
             .launch_carrier_service("fixture", &capsule_dir, &manifest, serde_json::json!({}))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("http"), "{error}");
+        assert!(error.to_string().contains("localhost"), "{error}");
         let error = supervisor
             .launch_capsule("fixture", serde_json::json!({}), false, Vec::new(), None)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("http"), "{error}");
+        assert!(error.to_string().contains("localhost"), "{error}");
         assert!(supervisor.running.read().await.is_empty());
-        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &holder));
+        assert!(Arc::ptr_eq(
+            &registry.get("localhost").await.unwrap(),
+            &holder
+        ));
     }
 
     #[tokio::test]

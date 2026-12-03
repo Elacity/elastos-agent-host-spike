@@ -529,12 +529,14 @@ mod tests {
                     "name": name,
                     "version": "0.1.0",
                     "role": role,
+                    "provides": (role == "provider").then_some("elastos://provider-test/*"),
                     "type": "microvm",
                     "entrypoint": "rootfs.ext4"
                 })
                 .to_string(),
             )
             .unwrap();
+            crate::folder_entry_tests::install_signed_folder(data_dir, &capsule_dir);
         }
 
         let mut capsules = std::collections::HashMap::new();

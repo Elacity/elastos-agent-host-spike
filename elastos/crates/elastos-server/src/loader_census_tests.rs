@@ -655,18 +655,18 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/serve_cmd.rs",
             "load_microvm_capsule",
             "provider.load",
-            "folder capsule",
+            "VM capsule; admitted folder CID, signer and closure",
             "CID+DID+closure",
-            "P2-8",
+            "P2-2",
             1,
         ),
         row(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "vm_provider.start",
-            "folder capsule",
+            "VM capsule; admitted folder CID, signer and closure",
             "CID+DID+closure",
-            "P2-8",
+            "P2-2",
             1,
         ),
         row(
@@ -1478,6 +1478,22 @@ fn binds() -> Vec<Bind> {
     for row in rows() {
         if row.checks == "CID+DID+closure" && !matches!(row.function, "run_signer" | "stage_bundle")
         {
+            if row.kind == "VM capsule; admitted folder CID, signer and closure" {
+                for needle in [
+                    "admit_folder(",
+                    "admit_folder_start(",
+                    "verify_capsule_signature(",
+                    "requirement.name",
+                ] {
+                    binds.push(Bind {
+                        file: row.file,
+                        function: row.function,
+                        call: row.call.clone(),
+                        needle: needle.to_owned(),
+                    });
+                }
+                continue;
+            }
             if row.kind == "folder capsule" {
                 for needle in [
                     "admit_folder_start(",
@@ -1626,11 +1642,14 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let install_pin = "verify_bundle_closure(";
     let release_pin = "verify_release_artifact_closure_async(";
     let is_closure = |bind: &Bind| {
-        bind.needle == start_pin || bind.needle == install_pin || bind.needle == release_pin
+        bind.needle == start_pin
+            || bind.needle == install_pin
+            || bind.needle == release_pin
+            || bind.needle == "admit_folder("
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 14, "a closure row was added or dropped");
+    assert_eq!(closure, 16, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1638,7 +1657,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        14,
+        16,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1698,7 +1717,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        46,
+        48,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

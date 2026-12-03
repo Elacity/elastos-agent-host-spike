@@ -710,7 +710,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "load_microvm_capsule",
             call: "provider.load",
             class: "n/a",
-            trust_root: "folder-cid+publisher-did",
+            trust_root: "staged-cid",
             verified_when: "at-every-start",
             evidence: [".load(capsule_", "dir, manifest)"].concat(),
             os_path: "",
@@ -720,7 +720,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_serve",
             call: "vm_provider.start",
             class: "n/a",
-            trust_root: "folder-cid+publisher-did",
+            trust_root: "staged-cid",
             verified_when: "at-every-start",
             evidence: [".start(", "&handle)"].concat(),
             os_path: "",
@@ -1843,8 +1843,8 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
-    assert_eq!(roots.get("folder-cid+publisher-did"), Some(&8));
-    assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("folder-cid+publisher-did"), Some(&6));
+    assert_eq!(roots.get("staged-cid"), Some(&10));
     #[cfg(not(windows))]
     assert_eq!(times.get("at-every-start"), Some(&50));
     #[cfg(windows)]
@@ -1895,7 +1895,14 @@ fn vm_folder_entries_use_shared_admission_at_load() {
             .iter()
             .find(|column| (column.file, column.function, column.call) == (file, function, call))
             .unwrap();
-        assert_eq!(column.trust_root, "folder-cid+publisher-did");
+        assert_eq!(
+            column.trust_root,
+            if file.ends_with("serve_cmd.rs") {
+                "staged-cid"
+            } else {
+                "folder-cid+publisher-did"
+            }
+        );
         assert_eq!(column.verified_when, "at-every-start");
     }
 }
