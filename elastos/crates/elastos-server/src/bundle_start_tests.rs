@@ -5965,6 +5965,10 @@ int main(void) {
     }
 
     async fn fixture(executable: bool) -> (Home, String) {
+        fixture_with_shutdown(executable, "clean").await
+    }
+
+    async fn fixture_with_shutdown(executable: bool, shutdown: &str) -> (Home, String) {
         let publisher = key(144);
         let home = Home::trusting(&[&publisher]).await;
         trust(&home, &[&publisher]).await;
@@ -6010,6 +6014,11 @@ int main(void) {
     return 0;
 }
 "#
+            };
+            let code = match shutdown {
+                "hang" => code.replace("return 0; }", "for (;;) {} }"),
+                "nonzero" => code.replace("return 0; }", "return 23; }"),
+                _ => code.to_string(),
             };
             fs::write(&source, code).unwrap();
             let compiler = if cfg!(target_os = "macos") {
@@ -6248,6 +6257,115 @@ int main(void) {
     }
 
     #[tokio::test]
+    async fn provider_start_rejects_invalid_config_schema_without_resetting_admission() {
+        let (home, cid) = fixture(false).await;
+        let path = home.data().join("config.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        let invalid = format!("dev_mode = \"invalid\"\n{original}");
+        fs::write(&path, &invalid).unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let error = start(&home.runtime, &registry, &home.data(), &cid)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("invalid type"), "{error:#}");
+        assert_eq!(fs::read_to_string(path).unwrap(), invalid);
+        assert!(registry.schemes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_start_leaves_first_config_to_the_locked_approval_writer() {
+        let (home, cid) = fixture(false).await;
+        let data = home.data();
+        let config = crate::config_file::read(&data).unwrap();
+        fs::remove_file(data.join("config.toml")).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_data = data.clone();
+        let writer = std::thread::spawn(move || {
+            crate::config_file::update(&writer_data, |table| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                *table = config;
+                Ok(())
+            })
+        });
+        entered_rx.recv().unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        assert!(start(&home.runtime, &registry, &data, &cid).await.is_err());
+        let created = data.join("config.toml").exists();
+        release_tx.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(
+            !created,
+            "start wrote defaults while the approval writer owned config.lock"
+        );
+        assert!(crate::config_file::read(&data)
+            .unwrap()
+            .contains_key("trusted_publishers"));
+    }
+
+    #[tokio::test]
+    async fn uninstall_and_revoke_find_hosts_through_an_alternate_home_path() {
+        for revoke in [false, true] {
+            let (home, cid) = fixture(true).await;
+            approve(&home, &cid).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            start(&home.runtime, &registry, &home.data(), &cid)
+                .await
+                .unwrap();
+            let pid = probe(&registry).await;
+            let alias = home.dir.path().join("home-alias");
+            std::os::unix::fs::symlink(home.data(), &alias).unwrap();
+            let route = if revoke {
+                "publisher-trust/revoke"
+            } else {
+                "provider-bundles/uninstall"
+            };
+            let input = if revoke {
+                serde_json::json!({"did":did(&key(144).verifying_key())})
+            } else {
+                serde_json::json!({"cid":cid})
+            };
+            crate::api::gateway::provider_lifecycle_for_start_test(&alias.join("."), route, input)
+                .await;
+            removed_route(&registry, "example").await;
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+            no_grant(&home, &cid);
+        }
+    }
+
+    #[tokio::test]
+    async fn uninstall_and_revoke_remove_slots_after_hung_or_nonzero_shutdown() {
+        for shutdown in ["hang", "nonzero"] {
+            for revoke in [false, true] {
+                let (home, cid) = fixture_with_shutdown(true, shutdown).await;
+                approve(&home, &cid).await;
+                let registry = Arc::new(ProviderRegistry::new());
+                start(&home.runtime, &registry, &home.data(), &cid)
+                    .await
+                    .unwrap();
+                let pid = probe(&registry).await;
+                if revoke {
+                    crate::api::gateway::provider_lifecycle_for_start_test(
+                        &home.data(),
+                        "publisher-trust/revoke",
+                        serde_json::json!({"did":did(&key(144).verifying_key())}),
+                    )
+                    .await;
+                } else {
+                    remove(&home, &cid).await;
+                }
+                removed_route(&registry, "example").await;
+                no_grant(&home, &cid);
+                assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "{shutdown} child lives");
+                let parsed = cid.parse().unwrap();
+                assert!(!bundle_slot(&home.data(), &parsed).exists());
+                assert!(!bundle_signature_path(&home.data(), &parsed).exists());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn uninstall_withdraws_claim_deletes_grant_and_stops_process() {
         uninstall_case(false).await;
     }
@@ -6312,12 +6430,23 @@ int main(void) {
         })
         .unwrap();
         let did = crate::crypto::encode_did_key(&a.verifying_key()).unwrap();
+        let parsed = cid.parse().unwrap();
+        let slot = bundle_slot(&home.data(), &parsed);
+        let manifest = fs::read(slot.join("capsule.json")).unwrap();
+        let binary = fs::read(slot.join(ENTRYPOINT)).unwrap();
+        let signature = fs::read(bundle_signature_path(&home.data(), &parsed)).unwrap();
         crate::api::gateway::provider_lifecycle_for_start_test(
             &home.data(),
             "publisher-trust/revoke",
             serde_json::json!({"did":did}),
         )
         .await;
+        assert!(!slot.exists());
+        assert!(!bundle_signature_path(&home.data(), &parsed).exists());
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("capsule.json"), manifest).unwrap();
+        fs::write(slot.join(ENTRYPOINT), binary).unwrap();
+        fs::write(bundle_signature_path(&home.data(), &parsed), signature).unwrap();
         no_grant(&home, &cid);
         install::with_store(&home.data(), false, |store| {
             store

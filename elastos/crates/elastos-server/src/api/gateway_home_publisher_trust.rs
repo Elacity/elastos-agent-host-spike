@@ -78,7 +78,10 @@ fn table(data_dir: &Path) -> anyhow::Result<HomeTable> {
         .get_or_init(Default::default)
         .lock()
         .map_err(|_| anyhow::anyhow!("publisher registry lock unavailable"))?;
-    Ok(tables.entry(data_dir.to_path_buf()).or_default().clone())
+    Ok(tables
+        .entry(crate::auth_state_files::home_key(data_dir))
+        .or_default()
+        .clone())
 }
 #[derive(Debug)]
 struct ConfigFailure;
@@ -112,7 +115,12 @@ fn reply(result: anyhow::Result<serde_json::Value>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
-            if error.is::<ConfigFailure>() {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                StatusCode::CONFLICT
+            } else if error.is::<ConfigFailure>() || error.is::<std::io::Error>() {
                 StatusCode::INTERNAL_SERVER_ERROR
             } else {
                 StatusCode::FORBIDDEN
@@ -374,6 +382,26 @@ pub(super) fn expire_for_test(data_dir: &Path, request_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publisher_trust_operational_errors_report_retry_or_server_failure() {
+        for (kind, expected) in [
+            (std::io::ErrorKind::WouldBlock, StatusCode::CONFLICT),
+            (
+                std::io::ErrorKind::PermissionDenied,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (std::io::ErrorKind::Other, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let error =
+                anyhow::Error::from(std::io::Error::from(kind)).context("provider lifecycle");
+            assert_eq!(reply(Err(error)).status(), expected);
+        }
+        assert_eq!(
+            reply(Err(anyhow::anyhow!("owner refused"))).status(),
+            StatusCode::FORBIDDEN
+        );
+    }
 
     #[test]
     fn publisher_trust_registry_releases_global_lock_before_home_work() {

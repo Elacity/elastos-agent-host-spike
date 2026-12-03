@@ -78,7 +78,6 @@ async fn stage_bundle_observed(
     signature: &Path,
     after_walk: impl FnOnce(),
 ) -> Result<Staged, BundleRefusal> {
-    let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // The one walk of the source. Everything written below comes from this
     // value; the folder is not read again. Empty folders are named, not stored.
     let mut report = WalkReport::default();
@@ -96,6 +95,7 @@ async fn stage_bundle_observed(
         if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
         Some(admitted.surface)
     } else { None };
+    let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn staging_excludes_uninstall_until_its_slot_and_approval_are_saved() {
+    async fn staging_leaves_lifecycle_free_during_walk_and_verification() {
         use std::future::Future;
         let publisher = key(1);
         let home = Home::trusting(&[&publisher], false).await;
@@ -298,8 +298,11 @@ mod tests {
             ));
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(
-                uninstall.as_mut().poll(&mut context).is_pending(),
-                "uninstall passed an in-flight stage"
+                matches!(
+                    uninstall.as_mut().poll(&mut context),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "walk held the lifecycle lock before verification"
             );
         })
         .await
@@ -308,6 +311,18 @@ mod tests {
             .await
             .unwrap();
         assert!(home.store_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_stage_leaves_home_and_lifecycle_lock_uncreated() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let data = home.dir.path().join("uncreated-home");
+        let source = home.dir.path().join("missing-source");
+        assert!(stage_bundle(&home.runtime, &data, &source, &source)
+            .await
+            .is_err());
+        assert!(!data.exists());
     }
 
     #[tokio::test]

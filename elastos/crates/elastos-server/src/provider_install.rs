@@ -568,7 +568,7 @@ fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(data.to_path_buf())
+        .entry(crate::auth_state_files::home_key(data))
         .or_default()
         .clone()
 }
@@ -615,18 +615,21 @@ pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result
     let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
     let cid = parsed.to_string();
     let (hosts, _file) = lock_lifecycle(data).await?;
-    let slot = crate::bundle_admission::bundle_slot(data, &parsed);
     with_store(data, false, |store| {
         let grant = store.grants.remove(&cid).is_some();
         let pending = store.pending.remove(&cid).is_some();
         Ok(((), grant || pending))
     })?;
     stop_hosts(&hosts, std::slice::from_ref(&cid)).await?;
-    let signature = crate::bundle_admission::bundle_signature_path(data, &parsed);
-    for result in [
-        std::fs::remove_dir_all(slot),
-        std::fs::remove_file(signature),
-    ] {
+    remove_bundle_slot(data, &parsed)
+}
+
+fn remove_bundle_slot(data: &Path, cid: &elastos_bundle_identity::LabCid) -> anyhow::Result<()> {
+    let results = [
+        std::fs::remove_dir_all(crate::bundle_admission::bundle_slot(data, cid)),
+        std::fs::remove_file(crate::bundle_admission::bundle_signature_path(data, cid)),
+    ];
+    for result in results {
         if let Err(error) = result {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(error.into());
@@ -650,6 +653,15 @@ pub(crate) async fn revoke_publisher(
             .iter()
             .filter(|(_, g)| g.request.publisher_did == did)
             .map(|(cid, _)| cid.clone())
+            .chain(
+                store
+                    .pending
+                    .iter()
+                    .filter(|(_, r)| r.publisher_did == did)
+                    .map(|(cid, _)| cid.clone()),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>();
         for cid in &cids {
             store.grants.remove(cid);
@@ -678,7 +690,19 @@ pub(crate) async fn revoke_publisher(
     }
     let saved = persist();
     let stopped = stop_hosts(&hosts, &cids).await;
-    saved.and(stopped)
+    let mut removed = Ok(());
+    if stopped.is_ok() {
+        for cid in &cids {
+            if let Err(error) = cid
+                .parse()
+                .map_err(anyhow::Error::from)
+                .and_then(|cid| remove_bundle_slot(data, &cid))
+            {
+                removed = Err(error);
+            }
+        }
+    }
+    saved.and(stopped).and(removed)
 }
 
 pub(crate) struct RunningBundleProvider {
@@ -823,10 +847,14 @@ pub async fn start_approved_provider_bundle(
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
     let (mut hosts, _file) = lock_lifecycle(data_dir).await?;
-    crate::config_file::read(data_dir)?;
-    let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(data_dir);
+    let config: elastos_runtime::bootstrap::ConfigFile =
+        toml::Value::Table(crate::config_file::read(data_dir)?).try_into()?;
     runtime
-        .configure_capsule_admission(data_dir, &config.trusted_keys, config.dev_mode)
+        .configure_capsule_admission(
+            data_dir,
+            &config.trusted_keys.unwrap_or_default(),
+            config.dev_mode.unwrap_or(false),
+        )
         .await?;
     let cid: LabCid = cid.parse()?;
     let slot = bundle_admission::bundle_slot(data_dir, &cid);
@@ -998,7 +1026,7 @@ async fn stop_running_provider(
     }
     let exit_watch = bridge.clone_exit_watch().await;
     let result = bridge.shutdown().await;
-    let _status = watch_exit_status(exit_watch).await;
+    let status = watch_exit_status(exit_watch).await;
     let watcher = {
         let mut running = providers.lock().await;
         match running.get_mut(&scheme) {
@@ -1010,7 +1038,13 @@ async fn stop_running_provider(
         let _ = watcher.await;
     }
     withdraw(providers, registry, &scheme, launch_id).await;
-    result.map_err(Into::into)
+    if status.is_none() {
+        return result.map_err(Into::into);
+    }
+    if let Err(error) = result {
+        tracing::warn!(%cid, ?status, %error, "Provider stopped and reaped after an unclean shutdown; removal can continue");
+    }
+    Ok(())
 }
 
 /// Stop every approved bundle provider this Runtime started, then let the
@@ -1279,6 +1313,34 @@ mod lifecycle_tests {
 #[cfg(test)]
 mod stop_gate_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn alternate_home_paths_share_live_hosts_and_serialize_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let spelling = alias.join("data/.");
+        let before_creation = lifecycle(&spelling);
+        let running: RunningBundleProviders = Arc::default();
+        let registry = Arc::new(ProviderRegistry::new());
+        let (mut hosts, _file) = lock_lifecycle(&data).await.unwrap();
+        hosts.push((Arc::downgrade(&running), Arc::downgrade(&registry)));
+        assert!(Arc::ptr_eq(&before_creation, &lifecycle(&data)));
+        assert!(Arc::ptr_eq(&before_creation, &lifecycle(&spelling)));
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            lock_lifecycle(&spelling)
+        )
+        .await
+        .is_err());
+        drop(hosts);
+        drop(_file);
+        let (hosts, _file) = lock_lifecycle(&spelling).await.unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert!(Arc::ptr_eq(&hosts[0].0.upgrade().unwrap(), &running));
+    }
 
     #[tokio::test]
     async fn cancelled_owner_stop_lets_the_next_caller_finish() {
