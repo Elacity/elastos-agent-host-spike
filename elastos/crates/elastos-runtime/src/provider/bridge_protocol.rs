@@ -173,3 +173,109 @@ pub fn is_bridge_transport_failure(error: &ProviderError) -> bool {
             if message == BRIDGE_PROCESS_EXITED || message.starts_with(BRIDGE_IO_ERROR_PREFIX)
     )
 }
+
+static SCHEMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+    std::sync::OnceLock::new();
+
+pub(super) const PROVIDER_SCHEME_INTERNER_FULL: &str = "provider_scheme_interner_full";
+pub(super) const EMPTY_SCHEME_CLAIM: &str = "empty scheme claim";
+
+/// Each scheme has one process-lifetime allocation; exhausted capacity refuses a claim.
+pub(super) fn intern_scheme(scheme: String) -> Result<&'static str, &'static str> {
+    if scheme.is_empty() {
+        return Err(EMPTY_SCHEME_CLAIM);
+    }
+    let mut schemes = SCHEMES
+        .get_or_init(Default::default)
+        .lock()
+        .expect("scheme interner lock");
+    if let Some(existing) = schemes.get(scheme.as_str()) {
+        return Ok(*existing);
+    }
+    if schemes.len() == 256 {
+        return Err(PROVIDER_SCHEME_INTERNER_FULL);
+    }
+    let scheme = Box::leak(scheme.into_boxed_str());
+    schemes.insert(scheme);
+    Ok(scheme)
+}
+
+/// Reserve one interned scheme before a provider process is created.
+/// A full table refuses the claim and does not allocate another entry.
+pub fn reserve_provider_scheme(scheme: &str) -> Result<&'static str, &'static str> {
+    intern_scheme(scheme.to_string())
+}
+
+/// Whether this process has already reserved `scheme`.
+pub fn provider_scheme_interned(scheme: &str) -> bool {
+    SCHEMES.get().is_some_and(|schemes| {
+        schemes
+            .lock()
+            .expect("scheme interner lock")
+            .contains(scheme)
+    })
+}
+
+#[cfg(test)]
+mod scheme_tests {
+    use super::*;
+    #[test]
+    fn schemes_are_reused_and_bounded() {
+        const MARKER: &str = "ELASTOS_INTERNER_LIMIT_TEST";
+        if std::env::var_os(MARKER).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::bridge_protocol::scheme_tests::schemes_are_reused_and_bounded",
+                ])
+                .env(MARKER, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(intern_scheme(String::new()), Err(EMPTY_SCHEME_CLAIM));
+        assert_ne!(EMPTY_SCHEME_CLAIM, PROVIDER_SCHEME_INTERNER_FULL);
+        let first = intern_scheme("example".into()).expect("example");
+        assert!(std::ptr::eq(
+            first,
+            intern_scheme("example".into()).expect("example again")
+        ));
+        for index in 1..256 {
+            assert!(intern_scheme(format!("fixture-{index}")).is_ok());
+        }
+        assert_eq!(
+            intern_scheme("over-capacity".into()),
+            Err(PROVIDER_SCHEME_INTERNER_FULL)
+        );
+        assert!(std::ptr::eq(
+            first,
+            intern_scheme("example".into()).expect("example stays")
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            use super::super::bridge::CapsuleProvider;
+            use super::super::registry::{Provider as _, ProviderRegistry};
+            let registry = ProviderRegistry::new();
+            let bridge = std::sync::Arc::new(super::super::bridge::ProviderBridge::from_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+            ));
+            let provider = CapsuleProvider::with_scheme(bridge, "over-capacity");
+            assert!(provider.schemes().is_empty());
+            assert_eq!(
+                provider.scheme_refusal(),
+                Some(PROVIDER_SCHEME_INTERNER_FULL)
+            );
+            let error = registry
+                .register("builtin:overflow", std::sync::Arc::new(provider), false)
+                .await
+                .expect_err("a full interner still registered");
+            let text = error.to_string();
+            assert!(text.contains(PROVIDER_SCHEME_INTERNER_FULL), "{text}");
+            assert!(!text.contains("invalid claim"), "{text}");
+        });
+    }
+}

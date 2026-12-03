@@ -87,6 +87,7 @@ fn control_plane(
 ) -> elastos_server::gateway_cmd::GatewayControlPlane {
     elastos_server::gateway_cmd::GatewayControlPlane {
         provider_registry: infra.provider_registry,
+        approved_provider_runtime: infra.approved_provider_runtime,
         host_helpers: infra.host_helpers,
         carrier_service: infra.carrier_service,
         collaboration_context: infra.collaboration_context,

@@ -1618,7 +1618,12 @@ impl ProviderBridge {
                 None
             }
         };
-        let fork = ForkChild::start(launched.pid).map_err(|error| refused(&error.to_string()))?;
+        #[cfg(all(not(elastos_unsupported_os_check), target_os = "linux"))]
+        let prepared = Some(launched.prepared);
+        #[cfg(not(all(not(elastos_unsupported_os_check), target_os = "linux")))]
+        let prepared: Option<PreparedExecutable> = None;
+        let fork = ForkChild::start_with_guard(launched.pid, prepared)
+            .map_err(|error| refused(&error.to_string()))?;
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
             use std::io::Write as _;
@@ -1662,6 +1667,28 @@ impl ProviderBridge {
     /// the plan and the fork. The child's stdin and stdout are fresh pipes. A
     /// refusal returns `Err` and starts nothing; there is no fallback to the
     /// plain `spawn`.
+    pub async fn exited(&self) -> Option<i32> {
+        let mut status = self.clone_exit_watch().await?;
+        loop {
+            if let Some(code) = *status.borrow_and_update() {
+                return Some(code);
+            }
+            if status.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Clone the exit watch while the fork is still owned by this bridge.
+    /// Stop can take the fork later; this receiver still sees the real exit.
+    pub async fn clone_exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.fork
+            .lock()
+            .await
+            .as_ref()
+            .map(|fork| fork.exit_watch())
+    }
+
     pub async fn spawn_confined(
         component_key: &str,
         authority: &ProviderAuthority,
@@ -3362,8 +3389,12 @@ impl ProviderBridge {
 /// A provider that delegates to a capsule process via ProviderBridge.
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
-    /// Leaked once at construction — providers live for program lifetime.
+    /// Interned once per distinct scheme, with a process-wide bound.
     scheme_static: &'static str,
+    /// Set when the scheme table refuses the claim. The scheme is not stored.
+    refusal: Option<&'static str>,
+    /// Bundle namespaces are reached only through `elastos://<scheme>/...`.
+    top_level: bool,
 }
 
 impl CapsuleProvider {
@@ -3375,10 +3406,35 @@ impl CapsuleProvider {
 
     /// Create a new CapsuleProvider with a custom scheme name.
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
-        let scheme_static = Box::leak(scheme.into().into_boxed_str()) as &'static str;
+        Self::with_scheme_routing(bridge, scheme, true)
+    }
+
+    /// A bundle claim. `<scheme>://` does not route here.
+    pub fn with_elastos_namespace(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, false)
+    }
+
+    fn with_scheme_routing(
+        bridge: Arc<ProviderBridge>,
+        scheme: impl Into<String>,
+        top_level: bool,
+    ) -> Self {
+        let (scheme_static, refusal) = match super::bridge_protocol::intern_scheme(scheme.into()) {
+            Ok(scheme) => (scheme, None),
+            Err(refusal) => ("", Some(refusal)),
+        };
         Self {
             bridge,
             scheme_static,
+            refusal,
+            top_level,
+        }
+    }
+
+    fn reject_uninterned_scheme(&self) -> Result<(), ProviderError> {
+        match self.refusal {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -3538,6 +3594,7 @@ impl CapsuleProvider {
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.reject_uninterned_scheme()?;
         let action = request.action;
         let provider_req = Self::to_provider_request(&request);
 
@@ -3551,17 +3608,30 @@ impl Provider for CapsuleProvider {
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec![self.scheme_static]
+        if self.refusal.is_some() {
+            Vec::new()
+        } else {
+            vec![self.scheme_static]
+        }
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn name(&self) -> &'static str {
         "capsule-provider"
     }
 
+    fn top_level_scheme(&self) -> bool {
+        self.top_level
+    }
+
     async fn send_raw(
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
         self.bridge
             .send_raw(request)
             .await
@@ -3727,19 +3797,6 @@ mod tests {
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
-    }
-
-    #[cfg(unix)]
-    fn wait_for_file(path: &std::path::Path) {
-        // Generous real-time budget: the marker is written by a freshly
-        // spawned child process, which can be slow under machine load.
-        for _ in 0..250 {
-            if path.is_file() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        panic!("expected test provider marker {} to exist", path.display());
     }
 
     #[cfg(target_os = "macos")]
@@ -4654,26 +4711,54 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
+    fn try_read_pid(path: &Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let pid_text = text.trim();
+        let digits = !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
+        if !digits {
+            return None;
+        }
+        let pid = pid_text.parse::<libc::pid_t>().ok()?;
+        (pid > 0).then_some(pid)
+    }
+
     /// A child can create the file before the pid bytes land. The macOS
     /// launcher also sweeps descriptors before exec, so the wait covers that.
     #[cfg(unix)]
     fn read_pid_when_written(path: &Path) -> libc::pid_t {
         for _ in 0..500 {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let pid_text = text.trim();
-                let digits =
-                    !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
-                if digits {
-                    if let Ok(pid) = pid_text.parse::<libc::pid_t>() {
-                        if pid > 0 {
-                            return pid;
-                        }
-                    }
-                }
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("pid file {} was not written", path.display());
+    }
+
+    /// Same as `read_pid_when_written`, yielding to the runtime on each poll so
+    /// a `current_thread` `start_paused` test always drives the spawning task
+    /// while waiting for the child's pid file, without advancing mock time.
+    #[cfg(unix)]
+    async fn read_pid_when_written_yielding(path: &Path) -> libc::pid_t {
+        for _ in 0..500 {
+            tokio::task::yield_now().await;
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("pid file {} was not written", path.display());
+    }
+
+    /// Advance the paused clock past `INIT_TIMEOUT`, yield so the waiting
+    /// `init_provider` task observes the timeout and enters `shutdown`, then
+    /// resume real time so shutdown settle stages race real OS child events.
+    #[cfg(unix)]
+    async fn trigger_init_timeout_and_resume() {
+        tokio::time::advance(INIT_TIMEOUT + std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
     }
 
     #[cfg(unix)]
@@ -4795,15 +4880,13 @@ mod tests {
                 result
             }
         });
-        tokio::task::yield_now().await;
-        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        let grandchild = read_pid_when_written_yielding(&grandchild_pid_path).await;
         let leader = owned_parent_of(grandchild);
         let reap = ReapProviderTree::new(leader, grandchild);
         let provider = leader
             .expect("the hanging provider is this test's child")
             .get();
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -4945,15 +5028,11 @@ mod tests {
             )
             .await
         });
-        tokio::task::yield_now().await;
-        wait_for_file(&provider_pid_path);
-        wait_for_file(&grandchild_pid_path);
-        let provider_pid = read_pid_when_written(&provider_pid_path);
-        let grandchild_pid = read_pid_when_written(&grandchild_pid_path);
+        let provider_pid = read_pid_when_written_yielding(&provider_pid_path).await;
+        let grandchild_pid = read_pid_when_written_yielding(&grandchild_pid_path).await;
         assert_ne!(provider_pid, grandchild_pid);
         let reap = ReapProviderTree::new(ProviderPid::new(provider_pid), grandchild_pid);
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -5167,8 +5246,7 @@ mod tests {
                     // synchronously on the first poll, so the whole retry
                     // loop resolves within a single poll and stays correct
                     // under start_paused tests, where an async sleep could
-                    // never fire while the test body blocks the runtime
-                    // thread in wait_for_file.
+                    // never fire while the test body polls for the pid file.
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 result => return result,
@@ -6198,13 +6276,8 @@ int main(void) {
             )
             .await
         });
-        tokio::task::yield_now().await;
-        wait_for_file(&pid_path);
-        // Fire the init timeout deterministically, then resume real time so
-        // the settle stages race real child events (SIGKILL + reap) instead
-        // of the auto-advancing paused clock.
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        let pid = read_pid_when_written_yielding(&pid_path).await;
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -6214,8 +6287,7 @@ int main(void) {
             error,
             BridgeError::InitFailed(ref detail) if detail.starts_with("provider init timed out")
         ));
-        let pid = std::fs::read_to_string(&pid_path).unwrap();
-        assert_process_absent(pid.trim());
+        assert_process_absent(&pid.to_string());
     }
 
     #[cfg(unix)]
@@ -6773,6 +6845,10 @@ int main(void) {
         mode: &str,
         stderr_report: &str,
     ) -> PathBuf {
+        assert!(
+            matches!(mode, "ok" | "reject_init" | "hang"),
+            "unsupported confined probe mode: {mode}"
+        );
         let source = root.join("confined-provider-probe.rs");
         let binary = root.join("confined-provider-probe");
         let pid = pid_file.to_str().unwrap();

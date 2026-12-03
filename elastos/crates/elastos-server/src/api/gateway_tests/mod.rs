@@ -1389,7 +1389,7 @@ mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
 #[cfg(unix)]
-mod provider_install;
+pub(crate) mod provider_install;
 #[cfg(unix)]
 mod public_ipfs;
 mod r3_stored_roots;

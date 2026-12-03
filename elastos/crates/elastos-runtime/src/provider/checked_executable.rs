@@ -1,16 +1,13 @@
 //! An executable pinned by the caller's verified release metadata.
 use sha2::{Digest, Sha256};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{Seek, SeekFrom};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt as _;
 #[cfg(target_os = "linux")]
-use std::os::{
-    fd::{AsRawFd, FromRawFd},
-    unix::fs::FileExt as _,
-};
+use std::os::unix::fs::FileExt as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::unix::fs::PermissionsExt as _;
 use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -29,23 +26,23 @@ pub struct PreparedExecutable {
     /// provider that resolves `current_exe()` after Init still finds itself.
     /// The bridge keeps the lock until it reaps the provider. The lock is
     /// close-on-exec so the provider and its descendants receive no access to it.
-    #[cfg(target_os = "macos")]
-    _private_dir: tempfile::TempDir,
-    #[cfg(target_os = "macos")]
-    _liveness_lock: std::fs::File,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _private_dir: Option<tempfile::TempDir>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    _liveness_lock: Option<std::fs::File>,
     exec_path: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const COPY_PREFIX: &str = "elastos-provider-";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const COPY_LOCK: &str = ".copy-live.lock";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn copy_root(data_dir: &Path) -> PathBuf {
     data_dir.join("provider-copies")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn private_copy_root(data_dir: &Path, create: bool) -> Result<Option<PathBuf>, String> {
     if create {
         std::fs::create_dir_all(data_dir)
@@ -94,7 +91,7 @@ fn private_copy_root(data_dir: &Path, create: bool) -> Result<Option<PathBuf>, S
     Ok(Some(root))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn create_copy_lock(directory: &Path) -> Result<std::fs::File, String> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -122,9 +119,28 @@ fn create_copy_lock(directory: &Path) -> Result<std::fs::File, String> {
     Ok(held)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn remove_copy_contents(
+    entries: impl IntoIterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> std::io::Result<()> {
+    for entry in entries {
+        let entry = entry?;
+        // A failed removal must leave the lock available for the next recovery.
+        if entry.file_name() == COPY_LOCK {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Recover only copies whose own lock is free. Commands that start providers
 /// without the Home host lock can still own copies in this directory.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
     let Some(root) = private_copy_root(data_dir, false)? else {
         return Ok(());
@@ -219,8 +235,18 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
                 continue;
             }
         }
-        if let Err(error) = std::fs::remove_dir_all(&path) {
+        let removed = (|| {
+            remove_copy_contents(std::fs::read_dir(&path)?)?;
+            std::fs::remove_file(&lock_path)?;
+            std::fs::remove_dir(&path)
+        })();
+        if let Err(error) = removed {
             tracing::warn!(path = %path.display(), "provider copy cannot be removed: {error}");
+        }
+        // A concurrent fork can inherit this descriptor before exec. Release
+        // its shared lock now so a failed removal can be retried immediately.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } < 0 {
+            tracing::warn!(path = %lock_path.display(), "provider copy lock cannot be released: {}", std::io::Error::last_os_error());
         }
     }
     Ok(())
@@ -288,6 +314,10 @@ pub struct CheckedExecutable {
     refusal: Option<String>,
     siblings: Vec<&'static str>,
     home_data_dir: Option<PathBuf>,
+    /// An approved bundle provider sets this. On Linux that executable is
+    /// copied into a private slot even when the staged file is executable.
+    /// Every other provider leaves it unset and keeps the verified inode.
+    private_copy_required: bool,
 }
 
 impl CheckedExecutable {
@@ -304,6 +334,7 @@ impl CheckedExecutable {
             refusal: None,
             siblings: Vec::new(),
             home_data_dir: None,
+            private_copy_required: false,
         })
     }
 
@@ -314,12 +345,22 @@ impl CheckedExecutable {
             refusal: Some(reason),
             siblings: Vec::new(),
             home_data_dir: None,
+            private_copy_required: false,
         }
     }
 
     /// Bind the verified provider's private copy to the Home it serves.
     pub fn with_home_data_dir(mut self, data_dir: &Path) -> Self {
         self.home_data_dir = Some(data_dir.to_path_buf());
+        self
+    }
+
+    /// Copy this executable into its private slot even when the file is
+    /// already executable. An approved bundle provider asks for this, so a
+    /// same-uid chmod cannot fexecve the live inode. Other providers leave
+    /// the flag unset and keep the verified inode on Linux.
+    pub fn require_private_copy(mut self) -> Self {
+        self.private_copy_required = true;
         self
     }
 
@@ -346,7 +387,35 @@ impl CheckedExecutable {
             refusal: self.refusal.clone(),
             siblings: self.siblings.clone(),
             home_data_dir: self.home_data_dir.clone(),
+            private_copy_required: self.private_copy_required,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_prepared(
+        file: std::fs::File,
+        private_dir: Option<tempfile::TempDir>,
+        liveness_lock: Option<std::fs::File>,
+    ) -> Result<PreparedExecutable, String> {
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err(format!(
+                "provider executable descriptor cannot be held: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut magic = [0; 2];
+        let read = file
+            .read_at(&mut magic, 0)
+            .map_err(|e| format!("provider executable cannot be read: {e}"))?;
+        Ok(PreparedExecutable {
+            file,
+            script: read == 2 && magic == *b"#!",
+            exec_path: format!("/proc/self/fd/{fd}").into(),
+            _private_dir: private_dir,
+            _liveness_lock: liveness_lock,
+        })
     }
 
     pub fn verify_at_spawn(&self) -> Result<PreparedExecutable, String> {
@@ -380,28 +449,15 @@ impl CheckedExecutable {
         if hash.finalize().as_slice() != self.digest {
             return Err("provider executable differs from verified release checksum".into());
         }
+        // An approved bundle asks for a private copy even when its slot is
+        // already executable, so a same-uid chmod cannot fexecve the live
+        // inode. Every other Linux provider keeps the verified inode and
+        // lets the kernel enforce its execute permissions.
         #[cfg(target_os = "linux")]
-        {
-            // An fd below 3 could be replaced by the child's standard I/O.
-            let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-            if fd < 0 {
-                return Err(format!(
-                    "provider executable descriptor cannot be held: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            let mut magic = [0u8; 2];
-            let read = file
-                .read_at(&mut magic, 0)
-                .map_err(|e| format!("provider executable cannot be read: {e}"))?;
-            let file = unsafe { std::fs::File::from_raw_fd(fd) };
-            Ok(PreparedExecutable {
-                file,
-                script: read == 2 && magic == *b"#!",
-                exec_path: format!("/proc/self/fd/{fd}").into(),
-            })
+        if !self.private_copy_required {
+            return Self::linux_prepared(file, None, None);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let data_dir = self
                 .home_data_dir
@@ -465,21 +521,35 @@ impl CheckedExecutable {
                     }
                 }
             }
-            Ok(PreparedExecutable {
-                _private_dir: private_dir,
-                _liveness_lock: liveness_lock,
-                exec_path,
-            })
+            #[cfg(target_os = "linux")]
+            {
+                Self::linux_prepared(copy, Some(private_dir), Some(liveness_lock))
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Ok(PreparedExecutable {
+                    _private_dir: Some(private_dir),
+                    _liveness_lock: Some(liveness_lock),
+                    exec_path,
+                })
+            }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Err("provider executable execution is unsupported on this OS".into())
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod macos_recovery_tests {
     use super::*;
 
+    fn create_stale_copy_lock(directory: &Path) {
+        let lock = create_copy_lock(directory).unwrap();
+        // Forking sibling tests can inherit the descriptor before it closes.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn provider_exec_closes_copy_lock_descriptor() {
         let home = tempfile::tempdir().unwrap();
@@ -523,6 +593,7 @@ int main(void) {
         assert!(status.success(), "provider received a regular descriptor");
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn owner_keeps_copy_lock_until_provider_is_reaped() {
         let home = tempfile::tempdir().unwrap();
@@ -538,7 +609,12 @@ int main(void) {
             .with_home_data_dir(home.path())
             .verify_at_spawn()
             .unwrap();
-        let flags = unsafe { libc::fcntl(prepared._liveness_lock.as_raw_fd(), libc::F_GETFD) };
+        let flags = unsafe {
+            libc::fcntl(
+                prepared._liveness_lock.as_ref().unwrap().as_raw_fd(),
+                libc::F_GETFD,
+            )
+        };
         assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
         let mut child = tokio::process::Command::new(prepared.exec_path())
             .kill_on_drop(true)
@@ -604,7 +680,7 @@ int main(void) {
             .unwrap();
         let stale_path = stale.path().to_path_buf();
         std::fs::set_permissions(&stale_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&stale_path).unwrap());
+        create_stale_copy_lock(&stale_path);
         let target = home.path().join("target");
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, stale_path.join("external")).unwrap();
@@ -636,7 +712,7 @@ int main(void) {
             .unwrap();
         let copy_path = copy.path().to_path_buf();
         std::fs::set_permissions(&copy_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&copy_path).unwrap());
+        create_stale_copy_lock(&copy_path);
         std::mem::forget(copy);
         // The caller warns and continues when this root is unsafe.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -656,7 +732,8 @@ int main(void) {
             .unwrap();
         let blocked_path = blocked.path().to_path_buf();
         std::fs::set_permissions(&blocked_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&blocked_path).unwrap());
+        create_stale_copy_lock(&blocked_path);
+        let original_lock = blocked_path.join(COPY_LOCK).metadata().unwrap();
         let inner = blocked_path.join("inner");
         std::fs::create_dir(&inner).unwrap();
         std::fs::write(inner.join("file"), b"held").unwrap();
@@ -668,11 +745,34 @@ int main(void) {
             .unwrap();
         let removable_path = removable.path().to_path_buf();
         std::fs::set_permissions(&removable_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        drop(create_copy_lock(&removable_path).unwrap());
+        create_stale_copy_lock(&removable_path);
         std::mem::forget(removable);
 
+        // Filesystem iteration order differs between macOS and Linux. Force
+        // the lock first: deleting it before the blocked child loses the only
+        // lock that lets a later recovery safely retry this directory.
+        let mut entries = std::fs::read_dir(&blocked_path)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        entries.sort_by_key(|entry| entry.file_name() != COPY_LOCK);
+        assert_eq!(entries.first().unwrap().file_name(), COPY_LOCK);
+        assert_eq!(
+            remove_copy_contents(entries.into_iter().map(Ok))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(blocked_path.join(COPY_LOCK).is_file());
+        assert!(inner.join("file").is_file());
         recover_verified_copies(home.path()).unwrap();
         assert!(blocked_path.exists());
+        let retained_lock = blocked_path.join(COPY_LOCK).metadata().unwrap();
+        assert_eq!(
+            (original_lock.dev(), original_lock.ino()),
+            (retained_lock.dev(), retained_lock.ino())
+        );
+        assert!(inner.join("file").is_file());
         assert!(!removable_path.exists());
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
         recover_verified_copies(home.path()).unwrap();
@@ -697,6 +797,7 @@ impl CheckedExecutable {
             refusal: None,
             siblings: Vec::new(),
             home_data_dir: path.parent().map(Path::to_path_buf),
+            private_copy_required: false,
         }
     }
 }
@@ -752,5 +853,198 @@ mod symlink_home_tests {
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o777)).unwrap();
         let error = private_copy_root(&link, false).unwrap_err();
         assert!(error.contains("unsafe ownership or permissions"), "{error}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod readonly_linux_tests {
+    use super::*;
+    #[test]
+    fn readonly_staged_executable_uses_locked_executable_copy() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(&slot, bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .require_private_copy()
+            .verify_at_spawn()
+            .unwrap();
+        assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
+        assert!(prepared._liveness_lock.is_some());
+        let directory = prepared._private_dir.as_ref().unwrap().path().to_path_buf();
+        assert_eq!(directory.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o444);
+        drop(prepared);
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn executable_staged_slot_uses_the_explicitly_required_private_copy() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(&slot, bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .require_private_copy()
+            .verify_at_spawn()
+            .unwrap();
+        assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
+        assert!(
+            prepared._private_dir.is_some(),
+            "an executable slot skipped the private copy"
+        );
+        assert!(prepared._liveness_lock.is_some());
+        assert_ne!(
+            prepared.file.metadata().unwrap().ino(),
+            slot.metadata().unwrap().ino(),
+            "a chmodded slot was executed in place"
+        );
+        assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn locked_private_copy_survives_recovery_until_the_lock_is_released() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(&slot, bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .require_private_copy()
+            .verify_at_spawn()
+            .unwrap();
+        assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, 0o500);
+        let directory = prepared._private_dir.as_ref().unwrap().path().to_path_buf();
+        recover_verified_copies(home.path()).unwrap();
+        assert!(
+            directory.exists(),
+            "recovery leaves the copy directory while its lock is held"
+        );
+        assert!(
+            directory.join("provider").exists(),
+            "recovery leaves the private executable while its lock is held"
+        );
+        assert!(
+            directory.join(COPY_LOCK).exists(),
+            "recovery leaves the copy lock while it is held"
+        );
+        let PreparedExecutable {
+            file: _file,
+            script: _script,
+            _private_dir,
+            _liveness_lock,
+            exec_path: _,
+        } = prepared;
+        std::mem::forget(_private_dir);
+        // Forked sibling tests can inherit this open file description. Unlock
+        // it explicitly so their handles cannot extend the lock's lifetime.
+        let lock = _liveness_lock.unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        drop(lock);
+        recover_verified_copies(home.path()).unwrap();
+        assert!(
+            !directory.exists(),
+            "recovery removes the copy after the lock and directory owner are gone"
+        );
+    }
+
+    #[test]
+    fn executable_with_a_home_keeps_the_verified_inode() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = home.path().join("entry");
+        let bytes = std::fs::read("/bin/true").unwrap();
+        std::fs::write(&slot, &bytes).unwrap();
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let prepared = CheckedExecutable::pinned(&slot, &checksum)
+            .unwrap()
+            .with_home_data_dir(home.path())
+            .verify_at_spawn()
+            .unwrap();
+        assert!(
+            prepared._private_dir.is_none(),
+            "a Home copied an executable that did not ask for a private slot"
+        );
+        assert_eq!(
+            prepared.file.metadata().unwrap().ino(),
+            slot.metadata().unwrap().ino(),
+            "the verified inode was replaced"
+        );
+    }
+
+    // Linux-only: native providers retain chmod -x and fail at kernel exec.
+    #[test]
+    fn non_executable_native_provider_keeps_inode_and_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let slot = home.path().join("entry");
+        let bytes = std::fs::read("/bin/true").unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        for mode in [0o644, 0o444] {
+            std::fs::write(&slot, &bytes).unwrap();
+            std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(mode)).unwrap();
+            let prepared = CheckedExecutable::pinned(&slot, &checksum)
+                .unwrap()
+                .with_home_data_dir(home.path())
+                .verify_at_spawn()
+                .unwrap();
+            assert!(prepared._private_dir.is_none(), "mode {mode:o} was copied");
+            assert_eq!(
+                prepared.file.metadata().unwrap().ino(),
+                slot.metadata().unwrap().ino()
+            );
+            assert_eq!(prepared.file.metadata().unwrap().mode() & 0o777, mode);
+            let error = std::process::Command::new(prepared.exec_path())
+                .spawn()
+                .expect_err("the kernel refuses a native provider with execute bits cleared");
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES), "mode {mode:o}");
+            assert!(!copy_root(home.path()).exists());
+            // Replace the read-only fixture before the next mode.
+            std::fs::remove_file(&slot).unwrap();
+        }
+    }
+
+    #[test]
+    fn foreign_executable_is_the_verified_inode() {
+        let prepared = CheckedExecutable::for_test(Path::new("/bin/true"))
+            .verify_at_spawn()
+            .expect("an executable outside a Home is the verified inode");
+        assert!(prepared._private_dir.is_none());
+    }
+}
+
+#[cfg(test)]
+mod copy_gate {
+    #[test]
+    fn linux_copy_follows_the_bundle_flag_not_the_home() {
+        let text = include_str!("checked_executable.rs")
+            .split_once("\n#[cfg(test)]")
+            .unwrap()
+            .0;
+        let gate = ["home_data_dir", ".is_none()"].concat();
+        assert!(
+            !text.contains(&gate),
+            "a Home data directory copied every executable provider"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.trim() == ["if !self.private_copy_required", " {"].concat()),
+            "Linux keeps every native provider inode unless the bundle flag is set"
+        );
     }
 }

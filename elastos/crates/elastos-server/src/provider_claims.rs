@@ -1,29 +1,8 @@
 //! Server policy owns provider claim identities; the registry owns atomic mutation.
-use elastos_runtime::provider::{
-    Provider, ProviderError, ProviderRegistry, RESERVED_RUNTIME_PROVIDER_TARGETS,
-    RESERVED_SUB_NAMES,
-};
+use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry};
 use std::sync::Arc;
 
-pub const RESERVED_SCHEMES: &[&str] = &[
-    "launch",
-    "operator-drive-adapter",
-    "localhost",
-    "elastos",
-    "webspace",
-    "content",
-    "documents",
-    "inspect",
-    "collaboration",
-    "collaboration-direct",
-    "collaboration-profile",
-    // Legacy protected-content names that upstream 2.0.2 dropped from the
-    // Runtime's reserved sub-provider names stay refused to capsule claims.
-    "drm",
-    "rights",
-    "key",
-    "decrypt",
-];
+pub use elastos_runtime::provider::RESERVED_SCHEMES;
 
 #[derive(Clone, Debug)]
 pub enum ClaimOwner {
@@ -77,14 +56,7 @@ pub async fn register_capsule(
         }
         for scheme in &schemes {
             let normalized = scheme.to_ascii_lowercase();
-            if [
-                RESERVED_SCHEMES,
-                RESERVED_SUB_NAMES,
-                RESERVED_RUNTIME_PROVIDER_TARGETS,
-            ]
-            .iter()
-            .any(|reserved| reserved.contains(&normalized.as_str()))
-            {
+            if elastos_runtime::provider::scheme_is_reserved(&normalized) {
                 return Err(ProviderError::PermissionDenied(format!(
                     "reserved scheme '{scheme}'"
                 )));

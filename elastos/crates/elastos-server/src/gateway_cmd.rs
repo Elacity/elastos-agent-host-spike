@@ -15,6 +15,7 @@ const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 
 pub struct GatewayControlPlane {
     pub provider_registry: Arc<provider::ProviderRegistry>,
+    pub approved_provider_runtime: Option<Arc<crate::runtime::Runtime>>,
     pub host_helpers: Vec<api::server::HostHelperProcess>,
     pub carrier_service: Option<crate::carrier::CarrierRuntimeService>,
     pub collaboration_context: api::gateway::GatewayCollaborationContext,
@@ -109,6 +110,7 @@ where
     std::fs::create_dir_all(&cache_path)?;
     let GatewayControlPlane {
         provider_registry,
+        approved_provider_runtime,
         host_helpers: _host_helpers,
         mut carrier_service,
         collaboration_context,
@@ -119,6 +121,7 @@ where
         provider_registry.clone(),
         data_dir.clone(),
     );
+    let shutdown_registry = provider_registry.clone();
     let server_result = api::gateway::start_gateway_server_with_ready(
         &addr,
         Some(provider_registry.clone()),
@@ -128,6 +131,11 @@ where
         on_ready,
     )
     .await;
+    if let Some(runtime) = &approved_provider_runtime {
+        crate::provider_install::shutdown_approved_providers(runtime, &shutdown_registry).await;
+    }
+    drop(shutdown_registry);
+    drop(approved_provider_runtime);
     finish_gateway_result(
         server_result,
         &mut collaboration_service,
@@ -181,6 +189,7 @@ where
 
     let GatewayControlPlane {
         provider_registry,
+        approved_provider_runtime,
         host_helpers: _host_helpers,
         mut carrier_service,
         collaboration_context,
@@ -385,6 +394,11 @@ where
         Ok(())
     }
     .await;
+    if let Some(runtime) = &approved_provider_runtime {
+        crate::provider_install::shutdown_approved_providers(runtime, &provider_registry).await;
+    }
+    drop(provider_registry);
+    drop(approved_provider_runtime);
     finish_gateway_result(
         run_result,
         &mut collaboration_service,

@@ -536,3 +536,45 @@ async fn provider_install_crash_before_audit_feed_keeps_grant_and_signed_approva
         .await
         .is_none());
 }
+
+/// The startup journey uses the same passkey and Inbox route as an owner.
+pub(crate) async fn approve_bundle_for_start_test(data: &std::path::Path, cid: &str) {
+    let owner = passkey_authority(data);
+    let token = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let request = install::pending_step_up_request(data, cid).unwrap();
+    let step =
+        step_up_token_for_app_context(data, INBOX_CAPSULE_ID, &token, install::APPROVE, &request);
+    let state = GatewayState {
+        provider_registry: None,
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        walletconnect: Default::default(),
+        identity_manager: Arc::new(std::sync::OnceLock::new()),
+        cache_dir: data.join("cache"),
+        data_dir: data.to_path_buf(),
+    };
+    let request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/apps/inbox/actions")
+        .header("x-elastos-home-token", token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"action_id": format!("provider-install-approve:{cid}"), "step_up_token": step})
+                .to_string(),
+        ))
+        .unwrap();
+    let response = gateway_router(state).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
