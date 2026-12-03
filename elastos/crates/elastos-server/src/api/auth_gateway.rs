@@ -1062,7 +1062,8 @@ async fn owner_recovery_complete_inner(
         &input.response,
         &kit,
     )?;
-    for principal in replaced.iter().chain([&grant.principal_id]) {
+    // `replaced` names the Kit's principal, which is also the new grant's.
+    for principal in &replaced {
         super::gateway::drop_frame_shells_for(principal).await;
     }
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
@@ -1368,6 +1369,29 @@ pub(in crate::api) fn fail_next_passkey_revoke_followup(data_dir: &std::path::Pa
 #[cfg(test)]
 fn take_passkey_revoke_followup(data_dir: &std::path::Path) -> bool {
     PASSKEY_REVOKE_FOLLOWUP
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(data_dir)
+}
+
+#[cfg(test)]
+static RECOVERY_IMPORT_AUDIT_FAULT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The next same-account Recovery Kit import stores its root protection, then
+/// fails its audit row.
+#[cfg(test)]
+pub(in crate::api) fn fail_next_recovery_import_audit(data_dir: &std::path::Path) {
+    RECOVERY_IMPORT_AUDIT_FAULT
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(data_dir.to_path_buf());
+}
+
+#[cfg(test)]
+fn take_recovery_import_audit_fault(data_dir: &std::path::Path) -> bool {
+    RECOVERY_IMPORT_AUDIT_FAULT
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .remove(data_dir)
@@ -3765,6 +3789,9 @@ pub(crate) async fn recovery_kit_import_inner(
     } else {
         Vec::new()
     };
+    // The person whose sessions a committed change already ended, even when a
+    // later step in the closure fails.
+    let mut committed: Option<String> = None;
     let response = (|| -> anyhow::Result<RecoveryKitImportResponse> {
         // Every import that stores a protection takes the writer first. The
         // stored protection is loaded inside that writer, and the writer is held
@@ -3905,6 +3932,13 @@ pub(crate) async fn recovery_kit_import_inner(
 
         crate::auth::attach_recovery_archive(&state.data_dir, &mut protection, &kit)?;
         crate::auth::store_principal_root_protection(&state.data_dir, protection)?;
+        // A new root key ends the account's wallet sign-in sessions inside that
+        // commit, so the frame shells go even when the audit row then fails.
+        committed = Some(principal.principal_id.clone());
+        #[cfg(test)]
+        if take_recovery_import_audit_fault(&state.data_dir) {
+            anyhow::bail!("injected recovery import audit failure");
+        }
         crate::auth::append_audit_event(
             &state.data_dir,
             audit_event(AuditEventInput {
@@ -3928,18 +3962,23 @@ pub(crate) async fn recovery_kit_import_inner(
             home_token: None,
             system_token: None,
         })
-    })()?;
-    // An import also ends the account's wallet sign-in sessions (reconcile reads
-    // its audit row as an account reset), so its frame shells go too. A
-    // reassignment also ends the importer's former identity and the records it
-    // replaced. All go before the WalletConnect clean-up, which can fail.
-    let mut ended = vec![&response.principal_id];
-    if let Some(previous) = &response.previous_principal_id {
-        ended.push(previous);
-        ended.extend(replaced.iter());
-    }
-    for principal in ended {
+    })();
+    // A same-account import ends the account's wallet sign-in sessions when its
+    // root protection commits (reconcile also reads its audit row as an account
+    // reset), so the person's shells go, also when a later step failed.
+    if let Some(principal) = &committed {
         super::gateway::drop_frame_shells_for(principal).await;
+    }
+    let response = response?;
+    // A reassignment ends the importer's former identity and every record under
+    // the Kit's principal or root (`replaced` names the Kit's principal, which
+    // the importer now is). Their shells go before the WalletConnect clean-up,
+    // which can fail.
+    if let Some(previous) = &response.previous_principal_id {
+        super::gateway::drop_frame_shells_for(previous).await;
+        for principal in &replaced {
+            super::gateway::drop_frame_shells_for(principal).await;
+        }
     }
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     Ok(response)

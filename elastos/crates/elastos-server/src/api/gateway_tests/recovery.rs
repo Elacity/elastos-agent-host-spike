@@ -2590,11 +2590,15 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
         "http://localhost:61180",
         b"replacement-owner-passkey",
     );
-    // Recovery revokes the replaced owner's sessions; a frame shell cached for
-    // that person must not outlive them.
-    let replaced_shell =
-        super::super::gateway_home_system::seed_frame_shell_for_test(&owner_principal.principal_id)
-            .await;
+    // Recovery revokes the sessions of every record under the Kit's principal or
+    // root, here also an older record of the same root under another id. A frame
+    // shell cached for any of them must not outlive them; another person's stays.
+    let sharer = "person:local:owner-root-sharer";
+    root_sharing_principal(dir.path(), sharer, &owner_principal.localhost_root);
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let replaced_shell = seed(&owner_principal.principal_id).await;
+    let sharer_shell = seed(sharer).await;
+    let bystander_shell = seed("person:local:owner-bystander").await;
     let complete = app
         .clone()
         .oneshot(request(
@@ -2609,11 +2613,18 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
         .unwrap();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let complete: Value = serde_json::from_slice(&body).unwrap();
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
     assert!(
-        !super::super::gateway_home_system::frame_shell_keys()
-            .await
-            .contains(&replaced_shell),
+        !keys.contains(&replaced_shell),
         "owner recovery left the replaced owner's frame shell cached"
+    );
+    assert!(
+        !keys.contains(&sharer_shell),
+        "owner recovery left a root-sharing record's frame shell cached"
+    );
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
     );
 
     let recovered = crate::auth::load_principal_for_proof_binding(
@@ -2923,4 +2934,179 @@ fn recovery_status_reports_agents_built_on_a_protected_root() {
     .unwrap();
     assert!(status.protection_configured);
     assert_eq!(status.agents_built, crate::agents::build_allows());
+}
+
+/// The headers a Home's own Recovery Kit import carries.
+fn kit_import_headers(home_token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-elastos-home-token", home_token.parse().unwrap());
+    headers.insert("host", "localhost:61180".parse().unwrap());
+    headers.insert("origin", "http://localhost:61180".parse().unwrap());
+    headers
+}
+
+/// A Recovery Kit for `principal_id`'s freshly stored root protection.
+fn stored_kit(dir: &std::path::Path, principal_id: &str) -> elastos_runtime::auth::RecoveryKitV1 {
+    let stored = crate::auth::store_test_principal_root_protection(dir, principal_id);
+    crate::auth::recovery_kit_from_archive(dir, stored.protectors[0].archive.as_ref().unwrap())
+        .unwrap()
+}
+
+/// Gives another principal id a record under `root`, as an older record of
+/// the same account can have.
+fn root_sharing_principal(dir: &std::path::Path, principal_id: &str, root: &str) {
+    crate::auth::store_test_human_principal(dir, principal_id);
+    crate::auth::mutate_auth_state_for_test(dir, |state| {
+        let record = state
+            .principals
+            .iter_mut()
+            .find(|record| record.principal_id == principal_id)
+            .unwrap();
+        record.localhost_root = root.to_string();
+    });
+}
+
+async fn import_kit_as(
+    state: &GatewayState,
+    importer: &TestPasskeyAuthority,
+    kit: elastos_runtime::auth::RecoveryKitV1,
+    reassign: bool,
+) -> anyhow::Result<crate::api::auth_gateway::RecoveryKitImportResponse> {
+    let record =
+        crate::auth::load_principal_for_proof_binding(&state.data_dir, &importer.proof_binding_id)
+            .unwrap();
+    crate::api::auth_gateway::recovery_kit_import_inner(
+        state,
+        &kit_import_headers(&importer.home_token),
+        crate::api::auth_gateway::RecoveryKitMaterialImport {
+            principal_id: record.principal_id,
+            localhost_root: record.localhost_root,
+            kit,
+            did_recovery_proof: None,
+            reassign_to_current_principal: reassign,
+        },
+    )
+    .await
+}
+
+/// A reassignment onto another account's Kit revokes the importer's former
+/// identity and every record under the Kit's root. Frame shells cached for
+/// each of them go; another person's stays.
+#[tokio::test]
+async fn kit_reassignment_drops_every_ended_persons_frame_shell() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let importer = passkey_authority(dir.path());
+    crate::auth::store_test_principal_root_protection(dir.path(), &importer.principal_id);
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "kit-reassignment-other",
+    );
+    let other_record =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &other.proof_binding_id).unwrap();
+    let kit = stored_kit(dir.path(), &other.principal_id);
+    let sharer = "person:local:kit-root-sharer";
+    root_sharing_principal(dir.path(), sharer, &other_record.localhost_root);
+    let bystander = "person:local:kit-bystander";
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let importer_shell = seed(&importer.principal_id).await;
+    let other_shell = seed(&other.principal_id).await;
+    let sharer_shell = seed(sharer).await;
+    let bystander_shell = seed(bystander).await;
+
+    let response = import_kit_as(&state, &importer, kit, true)
+        .await
+        .expect("the reassignment commits");
+    assert_eq!(response.status, "reassigned");
+    assert_eq!(response.principal_id, other.principal_id);
+    assert_eq!(
+        response.previous_principal_id.as_deref(),
+        Some(importer.principal_id.as_str())
+    );
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        !keys.contains(&importer_shell),
+        "the importer's former shell"
+    );
+    assert!(!keys.contains(&other_shell), "the replaced account's shell");
+    assert!(
+        !keys.contains(&sharer_shell),
+        "the root-sharing record's shell"
+    );
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
+}
+
+/// A same-account import ends the account's wallet sign-in sessions; its frame
+/// shells go, and another person's stays.
+#[tokio::test]
+async fn same_account_kit_import_drops_the_persons_frame_shell() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let kit = stored_kit(dir.path(), &owner.principal_id);
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let owner_shell = seed(&owner.principal_id).await;
+    let bystander_shell = seed("person:local:import-bystander").await;
+    let response = import_kit_as(&state, &owner, kit, false)
+        .await
+        .expect("the import commits");
+    assert_eq!(response.status, "imported");
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(!keys.contains(&owner_shell), "the person's frame shell");
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
+}
+
+/// A same-account import with a new root key ends the account's wallet sign-in
+/// sessions when the key commits. When its audit row then fails, the person's
+/// frame shells must still be gone.
+#[tokio::test]
+async fn kit_import_drops_the_persons_frame_shell_when_its_audit_fails() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let record =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &owner.proof_binding_id).unwrap();
+    let current =
+        crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id);
+    let kit = stored_kit(dir.path(), &owner.principal_id);
+    assert_ne!(kit.data_key_id, current.data_key_id);
+    crate::auth::store_principal_root_protection(dir.path(), current).unwrap();
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let owner_shell = seed(&owner.principal_id).await;
+    let bystander_shell = seed("person:local:audit-bystander").await;
+    crate::api::auth_gateway::fail_next_recovery_import_audit(dir.path());
+
+    let error = import_kit_as(&state, &owner, kit.clone(), false)
+        .await
+        .expect_err("the audit row fails after the key commits")
+        .to_string();
+    assert!(
+        error.contains("injected recovery import audit failure"),
+        "{error}"
+    );
+    let stored = crate::auth::load_principal_root_protection(
+        dir.path(),
+        &owner.principal_id,
+        &record.localhost_root,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(stored.data_key_id, kit.data_key_id, "the new key committed");
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(!keys.contains(&owner_shell), "the person's frame shell");
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
 }
