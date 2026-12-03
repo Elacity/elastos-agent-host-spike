@@ -42,7 +42,7 @@ struct Envelope {
 }
 
 /// The verified records of one release, keyed by capsule name and release path.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapsuleRecords(BTreeMap<(String, String), CapsuleRecord>);
 
 impl CapsuleRecords {
@@ -191,10 +191,14 @@ fn verify(envelope: &serde_json::Value, publisher_dids: &[String]) -> Result<Cap
 /// it is checked here, and only rows of the admitted manifest are admitted.
 /// Only this module constructs an `Admission`.
 pub(crate) struct Admission {
+    #[cfg(unix)]
+    publisher: Option<String>,
     records: Option<CapsuleRecords>,
     signed: bool,
     /// The admitted manifest's fetchable rows; tests of planning may leave it unbound.
     rows: Option<ManifestRows>,
+    #[cfg(unix)]
+    pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
 }
 
 /// Every fetchable row of one manifest, as signed: `external` rows, their
@@ -241,8 +245,12 @@ impl ManifestRows {
 /// so no acquisition path can skip admission.
 #[derive(Clone)]
 pub(crate) struct AdmittedRow {
+    #[cfg(unix)]
+    publisher: Option<String>,
     name: String,
     info: PlatformInfo,
+    #[cfg(unix)]
+    pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
 }
 
 impl AdmittedRow {
@@ -254,12 +262,32 @@ impl AdmittedRow {
         &self.info
     }
 
+    /// Archive closure checks use the signer admitted with this row, even while
+    /// its update owns a pending journal. Installed readers keep their own gate.
+    #[cfg(unix)]
+    pub(crate) fn release_trust(
+        &self,
+    ) -> Result<Option<elastos_runtime::signature::SignatureVerifier>> {
+        self.publisher
+            .as_ref()
+            .map(|publisher| {
+                let mut trust = elastos_runtime::signature::SignatureVerifier::new();
+                trust.add_trusted_key(crate::crypto::decode_did_key(publisher)?)?;
+                Ok(trust)
+            })
+            .transpose()
+    }
+
     /// A row for transport tests that exercise the fetch path itself.
     #[cfg(test)]
     pub(crate) fn for_test(name: &str, info: &PlatformInfo) -> Self {
         Self {
             name: name.to_owned(),
             info: info.clone(),
+            #[cfg(unix)]
+            pins: None,
+            #[cfg(unix)]
+            publisher: None,
         }
     }
 }
@@ -280,6 +308,10 @@ impl Admission {
             records: None,
             signed: false,
             rows: Some(ManifestRows::of(manifest)?),
+            #[cfg(unix)]
+            pins: None,
+            #[cfg(unix)]
+            publisher: None,
         })
     }
 
@@ -291,6 +323,10 @@ impl Admission {
             records,
             signed: true,
             rows: None,
+            #[cfg(unix)]
+            pins: None,
+            #[cfg(unix)]
+            publisher: None,
         }
     }
 
@@ -320,6 +356,10 @@ impl Admission {
         Ok(AdmittedRow {
             name: name.to_owned(),
             info: info.clone(),
+            #[cfg(unix)]
+            pins: self.pins.clone(),
+            #[cfg(unix)]
+            publisher: self.publisher.clone(),
         })
     }
 
@@ -357,6 +397,10 @@ impl Admission {
         Ok(AdmittedRow {
             name: name.to_owned(),
             info,
+            #[cfg(unix)]
+            pins: None,
+            #[cfg(unix)]
+            publisher: None,
         })
     }
 }
@@ -388,6 +432,9 @@ pub(crate) fn admit_release(
     let admission = admit_components(
         CapsuleRecords::from_release(payload, publisher_dids)?,
         &manifest,
+        envelope["signer_did"]
+            .as_str()
+            .context("release signer missing")?,
     )?;
     Ok((manifest, admission))
 }
@@ -399,17 +446,179 @@ pub(crate) fn admit_release(
 fn admit_components(
     records: Option<CapsuleRecords>,
     manifest: &crate::setup::ComponentsManifest,
+    publisher: &str,
 ) -> Result<Admission> {
+    #[cfg(not(unix))]
+    let _ = publisher;
     match &records {
         Some(records) => records.admit_manifest(manifest)?,
         None if REQUIRED => anyhow::bail!("The release lists no capsule records"),
         None => {}
     }
     Ok(Admission {
+        #[cfg(unix)]
+        publisher: Some(publisher.to_owned()),
+        #[cfg(unix)]
+        pins: records.as_ref().map(|records| {
+            std::sync::Arc::new(ReleasePins {
+                manifest: manifest.clone(),
+                records: records.clone(),
+                publisher: publisher.to_owned(),
+            })
+        }),
         records,
         signed: true,
         rows: Some(ManifestRows::of(manifest)?),
     })
+}
+
+/// Names and destinations from an admitted release, never from a capsule's own name.
+#[cfg(unix)]
+pub(crate) struct ReleasePins {
+    manifest: crate::setup::ComponentsManifest,
+    records: CapsuleRecords,
+    publisher: String,
+}
+
+#[cfg(unix)]
+impl ReleasePins {
+    pub(crate) fn trust(&self) -> Result<elastos_runtime::signature::SignatureVerifier> {
+        let mut trust = elastos_runtime::signature::SignatureVerifier::new();
+        trust.add_trusted_key(crate::crypto::decode_did_key(&self.publisher)?)?;
+        Ok(trust)
+    }
+
+    pub(crate) fn resolve(&self, name: &str, external: bool) -> Result<AdmittedRow> {
+        let component = self
+            .manifest
+            .external
+            .get(name)
+            .with_context(|| format!("{name} is not in the signed release"))?;
+        let platform = crate::setup::detect_platform();
+        let info =
+            if let Some(metadata) = component.capsule_metadata.as_ref().filter(|_| !external) {
+                metadata
+                    .platforms
+                    .get(&platform)
+                    .or_else(|| metadata.platforms.get("*"))
+            } else {
+                crate::setup::resolve_platform_info(component, &platform)
+            }
+            .with_context(|| format!("{name} is not in the signed release"))?;
+        self.records.admit(name, info)?;
+        let path = info
+            .install_path
+            .as_deref()
+            .or_else(|| {
+                if external {
+                    None
+                } else {
+                    component.capsule_metadata.as_ref()?.install_path.as_deref()
+                }
+            })
+            .or(component.install_path.as_deref())
+            .context("signed dependency has no destination")?;
+        crate::install_transaction::validate_support_path(std::path::Path::new(path))?;
+        anyhow::ensure!(
+            external || path == format!("capsules/{name}"),
+            "{name} is not in the signed release capsule destinations"
+        );
+        let mut info = info.clone();
+        info.install_path = Some(path.to_owned());
+        Ok(AdmittedRow {
+            name: name.to_owned(),
+            info,
+            #[cfg(unix)]
+            pins: None,
+            #[cfg(unix)]
+            publisher: Some(self.publisher.clone()),
+        })
+    }
+
+    pub(crate) fn by_cid(&self, cid: &str) -> Result<AdmittedRow> {
+        self.manifest
+            .external
+            .keys()
+            .filter_map(|name| self.resolve(name, false).ok())
+            .find(|row| row.info.cid.as_deref() == Some(cid))
+            .context("dependency CID is not in the signed release")
+    }
+
+    pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
+        let Ok(dest) = canonical_install_path(dest) else {
+            return false;
+        };
+        self.manifest.external.keys().any(|name| {
+            self.resolve(name, false).is_ok_and(|row| {
+                let Some(path) = row.info.install_path.as_deref() else {
+                    return false;
+                };
+                canonical_install_path(&data.join(path)).is_ok_and(|signed| signed == dest)
+            })
+        })
+    }
+}
+
+/// The same path after resolving the existing ancestor. A missing final
+/// component stays on that ancestor, so an install destination matches its
+/// signed path before the directory is created. A symlink in the ancestor,
+/// including macOS `/var` and `/private/var`, resolves to one path. Any other
+/// error refuses the path.
+#[cfg(unix)]
+pub(crate) fn canonical_install_path(
+    path: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let mut pending = Vec::new();
+    let mut cursor = path.to_path_buf();
+    let existing = loop {
+        if cursor.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "install path has no existing ancestor",
+            ));
+        }
+        match std::fs::canonicalize(&cursor) {
+            Ok(found) => break found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(error);
+                };
+                pending.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return Err(error);
+                };
+                if parent == cursor {
+                    return Err(error);
+                }
+                cursor = parent.to_path_buf();
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut resolved = existing;
+    for part in pending.iter().rev() {
+        if part == ".." {
+            if !resolved.pop() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "install path leaves its existing ancestor",
+                ));
+            }
+        } else if part != "." {
+            resolved.push(part);
+        }
+    }
+    Ok(resolved)
+}
+
+#[cfg(not(unix))]
+pub(crate) enum ReleasePins {}
+
+#[cfg(not(unix))]
+impl ReleasePins {
+    pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
+        match *self {}
+    }
 }
 
 /// Records of the installed release and the admission of the release an
@@ -712,7 +921,7 @@ mod tests {
         // An empty record list with a registry entry and no external rows is refused.
         let empty =
             CapsuleRecords::from_release(&listed(vec![]), std::slice::from_ref(&did)).unwrap();
-        let error = admit_components(empty, &registry).err().unwrap();
+        let error = admit_components(empty, &registry, "").err().unwrap();
         assert!(error.to_string().contains("capsule registry must be empty"));
         let listing = CapsuleRecords::from_release(&listed(vec![envelope]), &[did]).unwrap();
         let error = Admission::listing(listing)
@@ -722,7 +931,7 @@ mod tests {
         assert!(error.to_string().contains("capsule registry must be empty"));
         // A release before records, or a Home without a signed release, keeps
         // registry downloads, each with its signed checksum.
-        assert!(admit_components(None, &registry)
+        assert!(admit_components(None, &registry, "")
             .unwrap()
             .registry_entry("fixture-app", &entry)
             .is_ok());
@@ -736,7 +945,7 @@ mod tests {
         let admission = Admission::unsigned_home(home.path(), &local).unwrap();
         assert!(admission.registry_entry("fixture-app", &unsigned).is_err());
         // Only rows of the admitted manifest are admitted.
-        let error = admit_components(None, &registry)
+        let error = admit_components(None, &registry, "")
             .unwrap()
             .registry_entry("fixture-app", &unsigned)
             .err()
@@ -768,7 +977,7 @@ mod tests {
             "profiles": {}, "external": {"system": {"platforms": {"*": row(&envelope["payload"])}}}
         }))
         .unwrap();
-        assert!(admit_components(None, &manifest)
+        assert!(admit_components(None, &manifest, "")
             .unwrap()
             .row("system", &row(&envelope["payload"]))
             .is_ok());
