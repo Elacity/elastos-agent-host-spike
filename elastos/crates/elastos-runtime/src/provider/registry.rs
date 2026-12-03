@@ -676,6 +676,17 @@ pub trait Provider: Send + Sync {
     async fn shutdown(&self) -> Result<(), ProviderError> {
         Ok(())
     }
+
+    /// Ordinary scheme claims answer `<scheme>://`. A bundle namespace answers
+    /// only `elastos://<scheme>/...`.
+    fn top_level_scheme(&self) -> bool {
+        true
+    }
+
+    /// The scheme table refused this provider. Registration returns this name.
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Reserved sub-provider names for `elastos://` hierarchical dispatch.
@@ -717,6 +728,35 @@ pub const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "collaboration.history",
     "collaboration.shared",
 ];
+
+/// Schemes a capsule or bundle claim cannot take. One list for admission,
+/// claim registration, and `elastos://` routing.
+pub const RESERVED_SCHEMES: &[&str] = &[
+    "launch",
+    "operator-drive-adapter",
+    "localhost",
+    "elastos",
+    "webspace",
+    "content",
+    "documents",
+    "inspect",
+    "collaboration",
+    "collaboration-direct",
+    "collaboration-profile",
+];
+
+/// A reserved scheme, sub-provider name, or Runtime-only target.
+pub fn scheme_is_reserved(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
+    RESERVED_SCHEMES.contains(&name)
+        || RESERVED_SUB_NAMES.contains(&name)
+        || RESERVED_RUNTIME_PROVIDER_TARGETS.contains(&name)
+}
+
+fn bundle_namespace(name: &str) -> bool {
+    !scheme_is_reserved(name)
+}
 
 type SchemeClaim = (String, Arc<dyn Provider>);
 
@@ -893,6 +933,13 @@ impl ProviderRegistry {
         invoker.remember_peer_ticket(peer_did, ticket).await
     }
 
+    fn refused_scheme(provider: &dyn Provider) -> Result<(), ProviderError> {
+        match provider.scheme_refusal() {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
+        }
+    }
+
     /// Claim every scheme atomically; replacement requires the same owner.
     pub async fn register(
         &self,
@@ -900,6 +947,7 @@ impl ProviderRegistry {
         provider: Arc<dyn Provider>,
         replace_own: bool,
     ) -> Result<(), ProviderError> {
+        Self::refused_scheme(provider.as_ref())?;
         let schemes: Vec<String> = provider
             .schemes()
             .iter()
@@ -1005,6 +1053,7 @@ impl ProviderRegistry {
         provider: Arc<dyn Provider>,
         visibility: ProviderTargetVisibility,
     ) -> Result<(), ProviderError> {
+        Self::refused_scheme(provider.as_ref())?;
         let mut sub_providers = self.sub_providers.write().await;
         if sub_providers.contains_key(&name) {
             let label = match visibility {
@@ -1226,7 +1275,7 @@ impl ProviderRegistry {
         // elastos:// sub-dispatch: try sub-provider before main lookup
         if scheme == "elastos" {
             if let Some((sub_name, sub_path)) = Self::split_sub_path(&path) {
-                if let Some(provider) = self.get_sub_provider(sub_name).await {
+                if let Some(provider) = self.namespace_provider(sub_name).await {
                     let request = ResourceRequest {
                         uri: uri.to_string(),
                         _scheme: sub_name.to_string(),
@@ -1246,6 +1295,9 @@ impl ProviderRegistry {
             .get(&scheme)
             .await
             .ok_or_else(|| ProviderError::NoProvider(scheme.clone()))?;
+        if !provider.top_level_scheme() {
+            return Err(ProviderError::NoProvider(scheme));
+        }
 
         let request = ResourceRequest {
             uri: uri.to_string(),
@@ -1258,6 +1310,14 @@ impl ProviderRegistry {
         };
 
         provider.handle(request).await
+    }
+
+    async fn namespace_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        match self.get_sub_provider(name).await {
+            Some(provider) => Some(provider),
+            None if bundle_namespace(&name.to_ascii_lowercase()) => self.get(name).await,
+            None => None,
+        }
     }
 
     /// Parse a URI into scheme and path
@@ -1323,10 +1383,17 @@ impl ProviderRegistry {
         let sub_providers = self.sub_providers.read().await;
         let mut registrations = providers
             .iter()
-            .map(|(route, (_, provider))| ProviderRegistration {
-                route_kind: "scheme".to_string(),
-                route: route.clone(),
-                provider: provider.name().to_string(),
+            .map(|(route, (_, provider))| {
+                let route_kind = if provider.top_level_scheme() {
+                    "scheme"
+                } else {
+                    "elastos-sub-provider"
+                };
+                ProviderRegistration {
+                    route_kind: route_kind.to_string(),
+                    route: route.clone(),
+                    provider: provider.name().to_string(),
+                }
             })
             .chain(sub_providers.iter().filter_map(|(route, provider)| {
                 provider
@@ -1361,7 +1428,7 @@ impl ProviderRegistry {
         }
         if scheme == "elastos" {
             let (route, _) = Self::split_sub_path(&path)?;
-            let provider = self.get_sub_provider(route).await?;
+            let provider = self.namespace_provider(route).await?;
             return Some(ProviderRegistration {
                 route_kind: "elastos-sub-provider".to_string(),
                 route: route.to_string(),
@@ -1369,6 +1436,9 @@ impl ProviderRegistry {
             });
         }
         let provider = self.get(&scheme).await?;
+        if !provider.top_level_scheme() {
+            return None;
+        }
         Some(ProviderRegistration {
             route_kind: "scheme".to_string(),
             route: scheme,
@@ -3918,6 +3988,46 @@ mod tests {
         assert_eq!(registry.registrations().await.len(), 3);
     }
 
+    struct BundleNamespace;
+
+    #[async_trait::async_trait]
+    impl Provider for BundleNamespace {
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["example"]
+        }
+
+        fn name(&self) -> &'static str {
+            "bundle-namespace"
+        }
+
+        fn top_level_scheme(&self) -> bool {
+            false
+        }
+
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("bundle namespace fixture".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn registrations_report_a_bundle_namespace_as_elastos_sub_provider() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("bundle", Arc::new(BundleNamespace), true)
+            .await
+            .unwrap();
+        registry
+            .register("raw-owner", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
+        let rows = registry.registrations().await;
+        let namespace = rows.iter().find(|row| row.route == "example").unwrap();
+        assert_eq!(namespace.route_kind, "elastos-sub-provider");
+        assert_eq!(namespace.provider, "bundle-namespace");
+        let raw = rows.iter().find(|row| row.route == "raw").unwrap();
+        assert_eq!(raw.route_kind, "scheme");
+    }
+
     #[tokio::test]
     async fn test_registry_route() {
         let registry = ProviderRegistry::new();
@@ -5617,6 +5727,96 @@ mod claim_guard_tests {
     fn claim(schemes: Vec<&'static str>) -> Arc<dyn Provider> {
         Arc::new(Claims(schemes))
     }
+    #[tokio::test]
+    async fn bundle_elastos_namespace_routes_only_unreserved_claims() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("capsule:fixture", claim(vec!["example"]), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .route(
+                "elastos://example/read",
+                "fixture",
+                ResourceAction::Read,
+                None
+            )
+            .await
+            .is_ok());
+        assert!(registry
+            .route("example://read", "fixture", ResourceAction::Read, None)
+            .await
+            .is_ok());
+        assert!(registry
+            .registration_for_uri("elastos://example/read")
+            .await
+            .is_some());
+        assert!(registry
+            .registration_for_uri("example://read")
+            .await
+            .is_some());
+        for reserved in RESERVED_SUB_NAMES
+            .iter()
+            .chain(RESERVED_RUNTIME_PROVIDER_TARGETS)
+            .chain(
+                [
+                    "localhost",
+                    "launch",
+                    "webspace",
+                    "documents",
+                    "collaboration",
+                ]
+                .iter(),
+            )
+        {
+            registry
+                .register("builtin:fixture", claim(vec![reserved]), false)
+                .await
+                .unwrap();
+            assert!(
+                registry
+                    .route(
+                        &format!("elastos://{reserved}/read"),
+                        "fixture",
+                        ResourceAction::Read,
+                        None
+                    )
+                    .await
+                    .is_err(),
+                "{reserved}"
+            );
+            assert!(
+                registry
+                    .registration_for_uri(&format!("elastos://{reserved}/read"))
+                    .await
+                    .is_none(),
+                "{reserved}"
+            );
+            assert!(
+                registry
+                    .registration_for_uri(&format!(
+                        "elastos://{}/read",
+                        reserved.to_ascii_uppercase()
+                    ))
+                    .await
+                    .is_none(),
+                "{reserved}"
+            );
+        }
+        registry
+            .register("builtin:fixture", claim(vec!["elastos"]), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .registration_for_uri("elastos://elastos/read")
+            .await
+            .is_none());
+        assert!(registry
+            .registration_for_uri("elastos://ELASTOS/read")
+            .await
+            .is_none());
+    }
+
     struct DropProbe(std::sync::Weak<ProviderRegistry>);
     impl Drop for DropProbe {
         fn drop(&mut self) {
