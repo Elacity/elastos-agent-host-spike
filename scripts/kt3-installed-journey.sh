@@ -5,7 +5,7 @@
 set -euo pipefail
 # Python owns signal handling and child reaping for the lifetime of the journey.
 exec python3 - "$@" <<'PY'
-import fcntl, getpass, hashlib, json, os, platform, secrets, shutil, signal, subprocess, sys, tempfile, time
+import errno, fcntl, getpass, hashlib, json, os, platform, secrets, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import suppress
 from urllib.error import HTTPError, URLError
@@ -23,51 +23,65 @@ def process_table():
     # ps is a leaf command. Popen's context handles its direct child on failure;
     # do not signal a numeric process group after communicate() has reaped it.
     out = subprocess.check_output(
-        ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,sess=,stat='],
+        ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,stat='],
         text=True, env=dict(env, LC_ALL='C'))
-    return {int(p[0]): (int(p[1]), int(p[2]), int(p[3]), p[4], p[5])
-            for row in out.splitlines() if len(p := row.split()) == 6}
+    return {int(p[0]): (int(p[1]), int(p[2]), int(p[3]), p[4])
+            for row in out.splitlines() if len(p := row.split()) == 5}
 
 class ProcessTree:
-    """Own a session created at spawn, with its leader held until cleanup.
+    """Track the child we spawn, its groups, and observed descendants.
 
-    The unreaped direct child pins the session identity even after self-exit.
-    Runtime's process_group(0) children remain in this session. Coordinates and
-    argv are data, and carry no process ownership authority.
+    Keep the direct child unreaped until cleanup so its PID and initial group
+    remain pinned. Only spawn records, parent links, and owned groups establish
+    ownership; argv and Home coordinates carry no ownership authority.
     """
     def __init__(self, args, **kw):
-        self.session = None
         self.closed = False
+        self.pids = set()
+        self.groups = set()
+        self.cleanup_notes = []
         # Deliver pending signals only after the child has an ownership record.
         blocked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
         try:
-            # Restore the child's signal mask before exec. The runner has one
-            # thread, so preexec_fn cannot inherit another thread's held lock.
             self.child = subprocess.Popen(
                 args, start_new_session=True,
                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, blocked), **kw)
+            # start_new_session creates this group before Popen returns. Record
+            # it directly, including when the child exits before the first ps.
+            self.pids.add(self.child.pid)
+            self.groups.add(self.child.pid)
             trees.append(self)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
 
     def observe(self):
-        assert not self.closed, 'Session leader has already been reaped'
+        assert not self.closed, 'Direct child has already been reaped'
         rows = process_table()
         leader = rows.get(self.child.pid)
-        # Neither poll(), wait(), nor communicate() may reap the session leader
-        # before the final empty-session check. Its PID cannot then be reused.
-        assert leader is not None and leader[2] == os.geteuid(), 'Lost session leader ownership'
+        assert leader is not None and leader[2] == os.geteuid(), 'Lost direct child ownership'
         assert leader[1] == self.child.pid, 'Spawn did not create the expected process group'
-        if self.session is None:
-            self.session = leader[3]  # Darwin sess is an opaque session ID.
-        assert leader[3] == self.session, 'Session identity changed'
-        members = {pid: row for pid, row in rows.items() if row[3] == self.session}
-        assert all(row[2] == os.geteuid() for row in members.values()), 'Session owner changed'
-        assert os.getpid() not in members, 'Cleanup session overlaps the journey runner'
+        # Forget absent descendants before following parent links. The direct
+        # child stays present until wait(); an absent PID supplies no authority.
+        self.pids.intersection_update(rows)
+        # Retain groups only while a recorded member anchors their ownership.
+        self.groups.intersection_update({rows[pid][1] for pid in self.pids})
+        members = {pid: rows[pid] for pid in self.pids}
+        while True:
+            found = {pid: row for pid, row in rows.items()
+                     if row[0] in members or row[1] in self.groups}
+            if found.keys() <= members.keys():
+                break
+            members.update(found)
+            self.groups.update(row[1] for row in found.values())
+        assert all(row[2] == os.geteuid() for row in members.values()), 'Process owner changed'
+        assert os.getpid() not in members, 'Cleanup overlaps the journey runner'
+        assert os.getpgrp() not in self.groups, 'Cleanup overlaps the journey process group'
+        self.pids.update(members)
+        self.groups.update(row[1] for row in members.values())
         return members
 
     def running(self):
-        return 'Z' not in self.observe()[self.child.pid][4]
+        return 'Z' not in self.observe()[self.child.pid][3]
 
     def stop(self):
         blocked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
@@ -83,13 +97,13 @@ class ProcessTree:
             deadline = time.monotonic() + 5
             while True:
                 members = self.observe()
-                alive = {pid: row for pid, row in members.items() if 'Z' not in row[4]}
+                alive = {pid: row for pid, row in members.items() if 'Z' not in row[3]}
                 zombies = {pid for pid, row in members.items()
-                           if pid != self.child.pid and 'Z' in row[4]}
+                           if pid != self.child.pid and 'Z' in row[3]}
                 for pid in zombies:
                     # Reap direct/adopted children when the kernel permits it.
                     # Reparented descendants belong to the system reaper; keep
-                    # the leader pinned until those rows disappear as well.
+                    # the direct child pinned until those rows disappear as well.
                     with suppress(ChildProcessError):
                         os.waitpid(pid, os.WNOHANG)
                 if not alive and not zombies:
@@ -97,8 +111,20 @@ class ProcessTree:
                     self.closed = True
                     return
                 for group in sorted({row[1] for row in alive.values()}):
-                    with suppress(ProcessLookupError):
+                    try:
                         os.killpg(group, sig)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError as error:
+                        if error.errno != errno.EPERM:
+                            raise
+                        # Darwin can report EPERM when an owned group exits.
+                        # Continue other groups, then check the process table;
+                        # a surviving process still fails cleanup honestly.
+                        note = f'Owned group {group}: signal {sig} returned EPERM (possibly exited)'
+                        if note not in self.cleanup_notes:
+                            self.cleanup_notes.append(note)
+                            print(note, file=sys.stderr, flush=True)
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(.05)
@@ -228,7 +254,7 @@ def remember_home_processes():
     if gateway is None or gateway.closed:
         return set(), set()
     members = gateway.observe()
-    alive = {pid: row for pid, row in members.items() if 'Z' not in row[4]}
+    alive = {pid: row for pid, row in members.items() if 'Z' not in row[3]}
     return set(alive), {row[1] for row in alive.values()}
 def stop_home():
     failures = []
@@ -238,10 +264,11 @@ def stop_home():
             tree.stop()
         except BaseException as error:
             failures.append(str(error))
+    receipt['cleanup_notes'] = [note for tree in trees for note in tree.cleanup_notes]
     if failures:
         receipt['cleanup'] = '; '.join(failures)
         raise RuntimeError(receipt['cleanup'])
-    receipt['cleanup'] = 'All started sessions exited; direct children reaped'
+    receipt['cleanup'] = 'All tracked process trees exited; direct children reaped'
 cleaned_up = False
 def cleanup_and_receipt():
     global cleaned_up
