@@ -615,3 +615,46 @@ pub(crate) async fn bundle_card_for_start_test(data: &std::path::Path) -> Value 
     assert_eq!(cards.len(), 1, "{summary}");
     cards[0].clone()
 }
+
+#[tokio::test]
+async fn provider_update_unreadable_bundle_keeps_full_card_and_denial() {
+    let home = Home::new();
+    let request = home.plant();
+    install::with_store(home.dir.path(), false, |s| {
+        let mut old = s.pending[TEST_CIDV1].clone();
+        old.bundle_cid = "missing-predecessor".into();
+        s.grants.insert(
+            old.bundle_cid.clone(),
+            install::Grant {
+                request: old,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        s.replacements
+            .insert(TEST_CIDV1.into(), "missing-predecessor".into());
+        Ok(((), true))
+    })
+    .unwrap();
+    let (status, summary) = home.call(&home.token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
+    assert_eq!(cards.len(), 1, "{summary}");
+    assert_eq!(cards[0]["title"], "Update example");
+    assert!(cards[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("Update details could not be read"));
+    assert_eq!(cards[0]["request_binding"], request);
+    let (status, body) = home.call(&home.token, Some(("deny", None))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    install::with_store(home.dir.path(), false, |s| {
+        assert!(s.pending.is_empty());
+        assert!(s.replacements.is_empty());
+        assert!(s.grants.contains_key("missing-predecessor"));
+        Ok(((), false))
+    })
+    .unwrap();
+}

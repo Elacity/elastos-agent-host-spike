@@ -6123,13 +6123,14 @@ int main(void) {
             "the inherited grant must pass before the invalid fixture executable: {error:#}"
         );
         install::with_store(&home.data(), false, |s| {
-            assert!(!s.grants.contains_key(&old));
+            assert!(s.grants.contains_key(&old));
             assert!(s.grants[&new].signed_approval.is_some());
             Ok(((), false))
         })
         .unwrap();
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_delta_keeps_old_serving_until_owner_approval() {
         let (home, old) = fixture(true).await;
@@ -6179,6 +6180,7 @@ int main(void) {
         stop(&home.runtime, &registry, &new).await.unwrap();
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refused_successor_keeps_old_claims_serving() {
         let (home, old) = fixture(true).await;
@@ -6213,6 +6215,7 @@ int main(void) {
         stop(&home.runtime, &registry, &old).await.unwrap();
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refusal_keeps_old_bytes_and_process() {
         let (home, old) = fixture(true).await;
@@ -6239,6 +6242,7 @@ int main(void) {
         stop(&home.runtime, &registry, &old).await.unwrap();
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_same_asks_swaps_without_card() {
         let (home, old) = fixture(true).await;
@@ -6256,6 +6260,216 @@ int main(void) {
         assert_ne!(probe(&registry).await, pid);
         stop(&home.runtime, &registry, &new).await.unwrap();
     }
+    // This also runs without OS confinement: refusal must preserve the signed
+    // predecessor and release the replacement even when Home starts after reboot.
+    #[tokio::test(start_paused = true)]
+    async fn provider_update_worker_failed_start_rolls_back_and_accepts_fixed_update() {
+        for same_asks in [true, false] {
+            let (home, old) = fixture(false).await;
+            approve(&home, &old).await;
+            let original = install::with_store(&home.data(), false, |s| {
+                Ok((serde_json::to_value(&s.grants[&old])?, false))
+            })
+            .unwrap();
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
+                    .unwrap();
+            let runtime = Arc::clone(&home.runtime);
+            let registry = Arc::new(ProviderRegistry::new());
+            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            // The live worker only starts replacements, never an ordinary grant.
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert!(!home.data().join(format!("provider-{old}")).exists());
+            let new = update_manifest(&home, &old, "example", !same_asks, |m| {
+                if same_asks {
+                    m["authority"]["rights"] = serde_json::json!([]);
+                } else {
+                    m["authority"]["rights"][1]["rules"] = serde_json::json!(["invalid template"]);
+                }
+            })
+            .await;
+            if !same_asks {
+                approve(&home, &new).await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                loop {
+                    if install::with_store(&home.data(), false, |s| {
+                        Ok((!s.replacements.contains_key(&new), false))
+                    })
+                    .unwrap()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a refused replacement must settle");
+            install::with_store(&home.data(), false, |s| {
+                assert_eq!(serde_json::to_value(&s.grants[&old])?, original);
+                assert!(!s.grants.contains_key(&new));
+                Ok(((), false))
+            })
+            .unwrap();
+            // A fixed, distinct successor can be staged after failure.
+            let fixed = update_manifest(&home, &old, "example", false, |m| {
+                m["version"] = "0.3.0".into();
+            })
+            .await;
+            let saved = fs::read(
+                home.data()
+                    .join("ElastOS/System/Auth/provider-install-grants.json"),
+            )
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert_eq!(
+                fs::read(
+                    home.data()
+                        .join("ElastOS/System/Auth/provider-install-grants.json")
+                )
+                .unwrap(),
+                saved,
+                "failed worker retried without backoff"
+            );
+            drop(worker);
+            tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+            assert_eq!(
+                fs::read(
+                    home.data()
+                        .join("ElastOS/System/Auth/provider-install-grants.json")
+                )
+                .unwrap(),
+                saved,
+                "dropped worker kept running"
+            );
+            install::with_store(&home.data(), false, |s| {
+                assert_eq!(s.replacements.get(&fixed), Some(&old));
+                Ok(((), false))
+            })
+            .unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_worker_same_scheme_refusal_preserves_process_and_grant() {
+        for same_asks in [true, false] {
+            let (home, old) = fixture(true).await;
+            approve(&home, &old).await;
+            let original = install::with_store(&home.data(), false, |s| {
+                Ok((serde_json::to_value(&s.grants[&old])?, false))
+            })
+            .unwrap();
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
+                    .unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            start(&home.runtime, &registry, &home.data(), &old)
+                .await
+                .unwrap();
+            let pid = probe(&registry).await;
+            let runtime = Arc::clone(&home.runtime);
+            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            let new = update_manifest(&home, &old, "example", !same_asks, |m| {
+                if same_asks {
+                    m["authority"]["rights"] = serde_json::json!([]);
+                } else {
+                    m["authority"]["rights"][1]["rules"] = serde_json::json!(["invalid template"]);
+                }
+            })
+            .await;
+            if !same_asks {
+                approve(&home, &new).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            assert_eq!(probe(&registry).await, pid);
+            install::with_store(&home.data(), false, |s| {
+                assert_eq!(serde_json::to_value(&s.grants[&old])?, original);
+                assert!(s.replacements.is_empty());
+                Ok(((), false))
+            })
+            .unwrap();
+            let fixed = update_manifest(&home, &old, "example", false, |m| {
+                m["version"] = "0.3.0".into();
+            })
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                loop {
+                    if install::with_store(&home.data(), false, |s| {
+                        Ok((!s.replacements.contains_key(&fixed), false))
+                    })
+                    .unwrap()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_ne!(
+                probe(&registry).await,
+                pid,
+                "fixed update did not replace the predecessor"
+            );
+            drop(worker);
+            stop(&home.runtime, &registry, &fixed).await.unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_worker_approval_and_same_asks_switch_then_drop() {
+        for same_asks in [true, false] {
+            let (home, old) = fixture(true).await;
+            approve(&home, &old).await;
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
+                    .unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            let runtime = Arc::clone(&home.runtime);
+            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert!(
+                !registry.has_provider("example").await,
+                "update worker started an ordinary grant"
+            );
+            start(&home.runtime, &registry, &home.data(), &old)
+                .await
+                .unwrap();
+            let pid = probe(&registry).await;
+            let new = update(&home, &old, "example", !same_asks).await;
+            if !same_asks {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                assert_eq!(probe(&registry).await, pid);
+                approve(&home, &new).await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if install::with_store(&home.data(), false, |s| {
+                        Ok((!s.replacements.contains_key(&new), false))
+                    })
+                    .unwrap()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_ne!(probe(&registry).await, pid);
+            install::with_store(&home.data(), false, |s| {
+                assert!(!s.grants.contains_key(&old));
+                assert!(s.grants.contains_key(&new));
+                Ok(((), false))
+            })
+            .unwrap();
+            drop(worker);
+            stop(&home.runtime, &registry, &new).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn provider_start_requires_exact_grant() {
         let (home, cid) = fixture(false).await;
