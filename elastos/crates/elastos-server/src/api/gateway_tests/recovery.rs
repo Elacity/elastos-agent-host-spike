@@ -2509,6 +2509,7 @@ async fn test_owner_recovery_with_a_kit_imported_here_before_records_its_outcome
 }
 
 async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
@@ -2589,6 +2590,11 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
         "http://localhost:61180",
         b"replacement-owner-passkey",
     );
+    // Recovery revokes the replaced owner's sessions; a frame shell cached for
+    // that person must not outlive them.
+    let replaced_shell =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&owner_principal.principal_id)
+            .await;
     let complete = app
         .clone()
         .oneshot(request(
@@ -2603,6 +2609,12 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
         .unwrap();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let complete: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&replaced_shell),
+        "owner recovery left the replaced owner's frame shell cached"
+    );
 
     let recovered = crate::auth::load_principal_for_proof_binding(
         dir.path(),

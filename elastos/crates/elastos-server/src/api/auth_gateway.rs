@@ -1049,6 +1049,9 @@ async fn owner_recovery_complete_inner(
             .cloned()
             .ok_or(crate::auth::OwnerEnrollmentDenied)?,
     )?;
+    // Recovery revokes every session of the records it replaces; their
+    // people's cached frame shells go with them.
+    let replaced = principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?;
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     let grant = crate::auth::complete_owner_recovery(
@@ -1059,6 +1062,9 @@ async fn owner_recovery_complete_inner(
         &input.response,
         &kit,
     )?;
+    for principal in replaced.iter().chain([&grant.principal_id]) {
+        super::gateway::drop_frame_shells_for(principal).await;
+    }
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     record_passkey_added_from(
         &state.data_dir,
@@ -3752,6 +3758,13 @@ pub(crate) async fn recovery_kit_import_inner(
     // Keep the agent writer and the root activation lock inside the
     // synchronous commit boundary, so neither is held across the WalletConnect
     // retirement await below.
+    // A reassignment revokes the importer's sessions and every session of the
+    // records it replaces; their people's cached frame shells go with them.
+    let replaced = if input.reassign_to_current_principal {
+        principals_of_root(&state.data_dir, &kit.principal_id, &kit.localhost_root)?
+    } else {
+        Vec::new()
+    };
     let response = (|| -> anyhow::Result<RecoveryKitImportResponse> {
         // Every import that stores a protection takes the writer first. The
         // stored protection is loaded inside that writer, and the writer is held
@@ -3916,8 +3929,39 @@ pub(crate) async fn recovery_kit_import_inner(
             system_token: None,
         })
     })()?;
+    // An import also ends the account's wallet sign-in sessions (reconcile reads
+    // its audit row as an account reset), so its frame shells go too. A
+    // reassignment also ends the importer's former identity and the records it
+    // replaced. All go before the WalletConnect clean-up, which can fail.
+    let mut ended = vec![&response.principal_id];
+    if let Some(previous) = &response.previous_principal_id {
+        ended.push(previous);
+        ended.extend(replaced.iter());
+    }
+    for principal in ended {
+        super::gateway::drop_frame_shells_for(principal).await;
+    }
     super::gateway::retire_inactive_walletconnect_attempts(state).await?;
     Ok(response)
+}
+
+/// Every principal recorded under `principal_id` or `localhost_root`: the
+/// records a recovery of that root replaces.
+fn principals_of_root(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    localhost_root: &str,
+) -> anyhow::Result<Vec<String>> {
+    let mut replaced: Vec<String> = crate::auth::load_auth_state(data_dir)?
+        .principals
+        .into_iter()
+        .filter(|p| p.principal_id == principal_id || p.localhost_root == localhost_root)
+        .map(|p| p.principal_id)
+        .collect();
+    replaced.push(principal_id.to_string());
+    replaced.sort();
+    replaced.dedup();
+    Ok(replaced)
 }
 
 #[cfg(test)]

@@ -874,6 +874,52 @@ fn kit_holding(
     kit
 }
 
+/// A reassignment revokes the importer's sessions and those of the records it
+/// replaces. Frame shells cached for those people must go with them.
+#[tokio::test]
+async fn reassignment_drops_the_revoked_peoples_frame_shells() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let home = imported_home();
+    let shell =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&home.principal_id).await;
+    let kit = kit_holding(home.temp.path(), &home.principal_id, &home.localhost_root);
+    let response = import_kit(&home, kit, true)
+        .await
+        .expect("the reassignment commits");
+    assert_eq!(response.status, "reassigned");
+    assert_eq!(
+        response.previous_principal_id.as_deref(),
+        Some(home.principal_id.as_str())
+    );
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&shell),
+        "the reassignment left a revoked person's frame shell cached"
+    );
+}
+
+/// A same-account import ends the account's wallet sign-in sessions. Frame
+/// shells cached for that person must go with them.
+#[tokio::test]
+async fn same_account_import_drops_the_persons_frame_shells() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let home = imported_home();
+    let shell =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&home.principal_id).await;
+    let kit = kit_holding(home.temp.path(), &home.principal_id, &home.localhost_root);
+    let response = import_kit(&home, kit, false)
+        .await
+        .expect("the import commits");
+    assert_eq!(response.status, "imported");
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&shell),
+        "the import left the person's frame shell cached"
+    );
+}
+
 #[tokio::test]
 async fn reassignment_allows_when_the_owner_id_and_the_key_stay() {
     let home = imported_home();
