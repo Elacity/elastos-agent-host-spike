@@ -121,13 +121,8 @@ async fn home_frame_comes_from_the_managed_runtime() {
         &app_id,
         Some(owner.principal_id.as_str()),
         vec![
-            elastos_compute::providers::bus2_ui::FrameNode::Text(
-                "<script>alert(1)</script>".into(),
-            ),
-            elastos_compute::providers::bus2_ui::FrameNode::Image {
-                grant: "grant-frame".into(),
-                resource: "localhost://photo".into(),
-            },
+            elastos_compute::providers::bus2_ui::Block::text("<script>alert(1)</script>"),
+            elastos_compute::providers::bus2_ui::Block::image("grant-frame", "localhost://photo"),
         ],
     );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
@@ -145,10 +140,42 @@ async fn home_frame_comes_from_the_managed_runtime() {
     let (status, body) = frame_body(&app, &owner.home_token, &app_query).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let owner_frame: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(owner_frame["nodes"][0]["text"], "<script>alert(1)</script>");
+    assert_eq!(
+        owner_frame["nodes"][0]["spans"][0]["text"],
+        "<script>alert(1)</script>"
+    );
     assert_eq!(owner_frame["nodes"][1]["resource"], "localhost://photo");
-    assert!(owner_frame.get("grant").is_none());
-    assert!(owner_frame["nodes"][1].get("grant").is_none());
+    assert_eq!(owner_frame["nodes"][1]["empty"], false);
+    fn no_grant(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    no_grant(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                assert!(
+                    !map.contains_key("grant"),
+                    "a grant id does not reach the page, got {value}"
+                );
+                for item in map.values() {
+                    no_grant(item);
+                }
+            }
+            serde_json::Value::String(text) => {
+                assert!(
+                    !text.contains("grant-frame"),
+                    "a grant id does not reach the page, got {text}"
+                );
+            }
+            _ => {}
+        }
+    }
+    no_grant(&owner_frame);
+    assert!(
+        !body.contains("grant-frame"),
+        "a grant id does not reach the page, got {body}"
+    );
 
     let (other_status, other_body) = frame_body(&app, &other.home_token, &app_query).await;
     assert_eq!(other_status, StatusCode::OK, "{other_body}");
@@ -217,8 +244,8 @@ async fn home_frame_comes_from_the_managed_runtime() {
     provider.testing_store_v2_frame(
         &app_id,
         Some(other.principal_id.as_str()),
-        vec![elastos_compute::providers::bus2_ui::FrameNode::Text(
-            "other-home".into(),
+        vec![elastos_compute::providers::bus2_ui::Block::text(
+            "other-home",
         )],
     );
     let stolen = reqwest::Client::new()
@@ -248,23 +275,38 @@ async fn home_frame_comes_from_the_managed_runtime() {
     assert!(refusal.contains("guest session"), "{refusal}");
     assert!(refusal.contains("Home app session"), "{refusal}");
 
+    // The naming check above stored another person's frame. Put the owner's
+    // picture back so the revoke is the owner's document.
+    provider.testing_store_v2_frame(
+        &app_id,
+        Some(owner.principal_id.as_str()),
+        vec![
+            elastos_compute::providers::bus2_ui::Block::text("<script>alert(1)</script>"),
+            elastos_compute::providers::bus2_ui::Block::image("grant-frame", "localhost://photo"),
+        ],
+    );
     let _ = provider
         .deliver_grant_revoked(&handle.id, "grant-frame")
         .await;
     let (_, revoked) = frame_body(&app, &owner.home_token, &app_query).await;
+    let revoked_nodes = serde_json::from_str::<serde_json::Value>(&revoked).unwrap();
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&revoked).unwrap()["nodes"]
-            .as_array()
-            .map(Vec::len),
-        Some(0),
-        "revoke clears the node list, got {revoked}"
+        revoked_nodes["nodes"][0]["spans"][0]["text"], "<script>alert(1)</script>",
+        "the paragraph stays, got {revoked}"
+    );
+    assert_eq!(revoked_nodes["nodes"][1]["empty"], true, "{revoked}");
+    assert_eq!(revoked_nodes["nodes"][1]["resource"], "localhost://photo");
+    no_grant(&revoked_nodes);
+    assert!(
+        !revoked.contains("grant-frame"),
+        "a grant id does not reach the page, got {revoked}"
     );
 
     provider.testing_store_v2_frame(
         &app_id,
         Some(owner.principal_id.as_str()),
-        vec![elastos_compute::providers::bus2_ui::FrameNode::Text(
-            "still here".into(),
+        vec![elastos_compute::providers::bus2_ui::Block::text(
+            "still here",
         )],
     );
     let (_, still) = frame_body(&app, &owner.home_token, &app_query).await;
@@ -275,7 +317,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
     provider.testing_store_v2_frame(
         &app_id,
         Some(owner.principal_id.as_str()),
-        vec![elastos_compute::providers::bus2_ui::FrameNode::Text(
+        vec![elastos_compute::providers::bus2_ui::Block::text(
             "x".repeat(crate::component::V2_FRAME_ANSWER_MAX),
         )],
     );
@@ -837,7 +879,7 @@ async fn thirty_three_principals_each_get_their_frame_again() {
         provider.testing_store_v2_frame(
             &app_id,
             Some(principal),
-            vec![elastos_compute::providers::bus2_ui::FrameNode::Text(
+            vec![elastos_compute::providers::bus2_ui::Block::text(
                 text.to_string(),
             )],
         );
@@ -928,8 +970,8 @@ async fn ordinary_attaches_do_not_change_a_frame_answer() {
     provider.testing_store_v2_frame(
         &app_id,
         Some(owner.principal_id.as_str()),
-        vec![elastos_compute::providers::bus2_ui::FrameNode::Text(
-            "owner-frame".into(),
+        vec![elastos_compute::providers::bus2_ui::Block::text(
+            "owner-frame",
         )],
     );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
@@ -1055,6 +1097,55 @@ async fn forty_runtime_restarts_keep_at_most_32_frame_shells() {
     let keys = super::super::gateway_home_system::frame_shell_keys().await;
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert!(keys[0].contains("rev-39"), "{keys:?}");
+}
+
+/// Signing out drops that person's cached frame shell. Another person's
+/// shell stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signed_out_session_leaves_no_frame_shell() {
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let attach = Router::new().route(
+        "/api/auth/attach",
+        post(|| async { Json(json!({ "token": "shell-out" })) }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, attach).await.unwrap();
+    });
+    let shells = super::super::gateway_home_system::testing_frame_shell;
+    let mine = shells(&api_url, "sign-out", owner.principal_id.as_str()).await;
+    assert_eq!(mine.as_deref(), Some("shell-out"));
+    let theirs = shells(&api_url, "sign-out", "person:local:someone-else").await;
+    assert_eq!(theirs.as_deref(), Some("shell-out"));
+    let app = gateway_router(test_state(dir.path()));
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/auth/sessions/sign-out")
+                .header("x-elastos-home-token", owner.home_token.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        keys.iter()
+            .all(|key| !key.ends_with(owner.principal_id.as_str())),
+        "the signed-out session's shell stays cached: {keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .any(|key| key.ends_with("person:local:someone-else")),
+        "another person's shell is kept: {keys:?}"
+    );
 }
 
 #[cfg(unix)]
