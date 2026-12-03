@@ -355,7 +355,10 @@ pub(crate) fn advertised_gateway_urls(addr: &str) -> Vec<String> {
 
 fn detect_advertisable_ips() -> Vec<IpAddr> {
     let mut ips = Vec::new();
-    if let Ok(output) = std::process::Command::new("hostname").arg("-I").output() {
+    if let Ok(output) = crate::fixed_tools::command(&["/usr/bin/hostname", "/bin/hostname"])
+        .arg("-I")
+        .output()
+    {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for part in stdout.split_whitespace() {
@@ -431,6 +434,19 @@ fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + S
 
 #[cfg(test)]
 mod trusted_gateway_tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_hostname_ignores_path_substitute() {
+        crate::test_support::fixed_tool_path_test(
+            concat!(module_path!(), "::fixed_hostname_ignores_path_substitute"),
+            &["hostname"],
+            || {
+                let _ = super::detect_advertisable_ips();
+            },
+        );
+    }
+
     use super::*;
     use std::sync::Mutex;
     #[cfg(unix)]

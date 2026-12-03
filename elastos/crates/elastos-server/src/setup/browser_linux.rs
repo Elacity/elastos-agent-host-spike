@@ -1,7 +1,7 @@
 //! The Linux owner explicitly grants Browser host access before image acquisition.
 use std::io::{Read as _, Write as _};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub(super) const ENABLE_COMMAND: &str = "elastos setup --browser";
 pub(crate) const SETUP_MESSAGE: &str =
@@ -38,7 +38,7 @@ pub(super) async fn enable(data: &Path, platform: &str) -> anyhow::Result<()> {
     )
     .await?;
     let (checksum, payload) = read_admitted_helper(data, platform)?;
-    let user = Command::new("/usr/bin/id").arg("-un").output()?;
+    let user = home_user()?;
     anyhow::ensure!(user.status.success(), "Could not identify the Home user");
     let user = String::from_utf8(user.stdout)?;
     enable_with(
@@ -58,6 +58,12 @@ pub(super) async fn enable(data: &Path, platform: &str) -> anyhow::Result<()> {
     );
     println!("Browser is ready. Close Home, then start it again with elastos home --browser.");
     Ok(())
+}
+
+fn home_user() -> std::io::Result<std::process::Output> {
+    crate::fixed_tools::command(&["/usr/bin/id", "/bin/id"])
+        .arg("-un")
+        .output()
 }
 
 fn retire_rootfs_pool(data: &Path) -> anyhow::Result<()> {
@@ -168,7 +174,11 @@ fn run_host_command(
     payload: Option<&[u8]>,
     quiet: bool,
 ) -> anyhow::Result<bool> {
-    let mut command = Command::new(program);
+    anyhow::ensure!(
+        matches!(program, "/usr/bin/python3" | "/usr/bin/sudo"),
+        "Browser setup requires an OS-owned tool"
+    );
+    let mut command = crate::fixed_tools::command(&[program]);
     command.args(args);
     if quiet {
         command
@@ -243,6 +253,70 @@ fn setup_host_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fixed_network_tools_ignore_path_substitutes() {
+        let tools = [
+            "ip",
+            "iptables",
+            "ip6tables",
+            "modprobe",
+            "sysctl",
+            "setfacl",
+            "getfacl",
+            "systemctl",
+            "udevadm",
+        ];
+        crate::test_support::fixed_tool_path_test(
+            concat!(
+                module_path!(),
+                "::fixed_network_tools_ignore_path_substitutes"
+            ),
+            &tools,
+            || {
+                let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../scripts/browser-vm-linux-network.py");
+                let probe = "import runpy,sys; m=runpy.run_path(sys.argv[1]);\nfor tool in sys.argv[2:]:\n try: m['run'](tool, '--version', optional=True)\n except RuntimeError: pass\n";
+                let result = crate::fixed_tools::command(&["/usr/bin/python3"])
+                    .args(["-I", "-B", "-c", probe])
+                    .arg(script)
+                    .args(tools)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn fixed_host_tools_ignore_path_substitutes() {
+        crate::test_support::fixed_tool_path_test(
+            concat!(module_path!(), "::fixed_host_tools_ignore_path_substitutes"),
+            &["python3", "sudo", "id"],
+            || {
+                let args = [std::ffi::OsStr::new("--version")];
+                assert!(run_host_command("python3", &args, None, true).is_err());
+                assert!(run_host_command("/usr/bin/python3", &args, None, true).unwrap());
+                match run_host_command("/usr/bin/sudo", &args, None, true) {
+                    Ok(success) => assert!(success),
+                    Err(error) => {
+                        assert!(matches!(
+                            error
+                                .downcast_ref::<std::io::Error>()
+                                .and_then(|error| error.raw_os_error()),
+                            Some(libc::EPERM) | Some(libc::ENOENT)
+                        ));
+                        eprintln!("Fixed sudo is absent or refused by the sandbox; PATH marker remains absent");
+                    }
+                }
+                assert!(home_user().unwrap().status.success());
+            },
+        );
+    }
+
     use super::*;
     use std::cell::RefCell;
 

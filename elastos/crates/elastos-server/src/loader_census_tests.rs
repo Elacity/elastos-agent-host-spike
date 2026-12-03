@@ -65,6 +65,15 @@ fn rows() -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     vec![
         row(
+            "elastos-server/src/fixed_tools.rs",
+            "command",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/provider_install.rs",
             "start_approved_provider_bundle",
             &confined_spawn,
@@ -883,7 +892,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/setup/browser_linux.rs",
-            "enable",
+            "home_user",
             "command",
             "host process",
             "none",
@@ -1058,6 +1067,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         let staged_folder = ["::run_staged", "_folder("].concat();
         for (label, needle) in [
             ("command", "Command::new("),
+            ("command", "fixed_tools::command("),
             ("content import", "prepare_capsule_from_content_provider("),
             ("bundle start", bundle_start.as_str()),
             ("bundle start", bundle_run.as_str()),

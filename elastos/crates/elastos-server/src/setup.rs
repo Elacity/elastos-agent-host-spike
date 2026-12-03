@@ -5734,8 +5734,8 @@ fn verify_checksum(name: &str, data: &[u8], platform_info: &PlatformInfo) -> any
     Ok(())
 }
 
-/// Component installs keep the shared free-space reserve. A tarball is written
-/// and unpacked under the system temp directory, then copied to `dest`.
+/// Component installs keep the shared free-space reserve. A decoded tar archive
+/// and its extracted tree are staged under temp, then copied to `dest`.
 #[cfg(unix)]
 pub(crate) fn require_component_space(
     dest: &Path,
@@ -5765,7 +5765,11 @@ fn component_space_fits(
     for entry in tar::Archive::new(flate2::read::GzDecoder::new(bytes)).entries()? {
         unpacked += u128::from(entry?.size());
     }
-    let staged = bytes.len() as u128 + unpacked;
+    let archive_bytes = std::io::copy(
+        &mut flate2::read::GzDecoder::new(bytes),
+        &mut std::io::sink(),
+    )?;
+    let staged = u128::from(archive_bytes) + unpacked;
     if temp.0 == dest.0 {
         return Ok(elastos_common::require_free_space(
             dest.1,
@@ -6703,6 +6707,46 @@ pub(crate) fn copy_dir_recursive(src: &Path, dest: &Path) -> anyhow::Result<()> 
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_tar_ignores_path_substitute() {
+        crate::test_support::fixed_tool_path_test(
+            concat!(module_path!(), "::fixed_tar_ignores_path_substitute"),
+            &["tar", "gzip"],
+            || {
+                let temp = tempfile::tempdir().unwrap();
+                let payload = b"fixed-tool extraction fixture";
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                let encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                let mut archive = tar::Builder::new(encoder);
+                archive
+                    .append_data(&mut header, "fixture", &payload[..])
+                    .unwrap();
+                let data = archive.into_inner().unwrap().finish().unwrap();
+                let info: PlatformInfo = serde_json::from_value(serde_json::json!({
+                    "extract_path": "fixture",
+                    "release_path": "fixture.tar.gz",
+                    "checksum": format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)))
+                }))
+                .unwrap();
+                let dest = temp.path().join("out");
+                extract_from_tarball(
+                    temp.path(),
+                    &data,
+                    &dest,
+                    &crate::capsule_record::AdmittedRow::for_test("fixture", &info),
+                )
+                .unwrap();
+                assert_eq!(fs::read(dest).unwrap(), payload);
+            },
+        );
+    }
+
     use super::*;
     use crate::sources::{save_trusted_sources, TrustedSource, TrustedSourcesConfig};
     use elastos_common::{CapsuleManifest, CapsuleRole};
@@ -7002,7 +7046,14 @@ pub(crate) mod tests {
         }
         let tarball = archive.into_inner().unwrap().finish().unwrap();
         let unpacked = 8000;
-        let staged = tarball.len() as u128 + unpacked;
+        let mut decoded = Vec::new();
+        std::io::copy(
+            &mut flate2::read::GzDecoder::new(&tarball[..]),
+            &mut decoded,
+        )
+        .unwrap();
+        assert!(decoded.len() > tarball.len());
+        let staged = decoded.len() as u128 + unpacked;
         // Separate volumes: the archive and its unpacked tree on temp, the tree on dest.
         let temp_fits = Some((2, staged + reserve));
         assert!(fits(&tarball, temp_fits, unpacked + reserve));

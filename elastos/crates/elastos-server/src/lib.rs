@@ -51,6 +51,7 @@ pub(crate) mod collaboration_transport;
 pub(crate) mod component;
 #[cfg(test)]
 mod confine_helper_tests;
+pub mod fixed_tools;
 #[cfg(test)]
 mod loader_census_tests;
 pub mod provider_install;

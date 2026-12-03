@@ -65,6 +65,16 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     vec![
         TrustColumn {
+            file: "elastos-server/src/fixed_tools.rs",
+            function: "command",
+            call: "command",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "Command::new(path); owner: OS installation; caller-owned fixed candidate lists start with / before construction".into(),
+            os_path: "/",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -217,11 +227,11 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/api/gateway_server.rs",
             function: "detect_advertisable_ips",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new", "(\"hostname\")"].concat(),
-            os_path: "",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[\"/usr/bin/hostname\", \"/bin/hostname\"]); owner: OS installation; fixed system tool; network discovery; /usr/bin/hostname".into(),
+            os_path: "/usr/bin/hostname",
         },
         TrustColumn {
             file: "elastos-server/src/carrier.rs",
@@ -270,7 +280,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["Command::new", "(\"rustc\")"].concat(),
+            evidence: ["Command::new", "(\"rustc\")"].concat() + "; development tool, owner-selected, outside product-loader acceptance; owner: developer/publisher; rustc and rustup; gate: explicit init --bus2 scaffold command",
             os_path: "",
         },
         TrustColumn {
@@ -357,21 +367,21 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/main.rs",
             function: "open_browser",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command:", ":new(cmd)"].concat(),
-            os_path: "",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[cmd]); owner: OS installation; fixed system tool; browser opening; Linux /usr/bin/wslview or /usr/bin/xdg-open; macOS /usr/bin/open; Windows refuses; /usr/bin/open".into(),
+            os_path: "/usr/bin/open",
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "open_browser",
             call: "spawn()",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command:", ":new(cmd)"].concat(),
-            os_path: "",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[cmd]); owner: OS installation; fixed system tool; browser opening; Linux /usr/bin/wslview or /usr/bin/xdg-open; macOS /usr/bin/open; Windows refuses; /usr/bin/open".into(),
+            os_path: "/usr/bin/open",
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
@@ -452,7 +462,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["Command::n", "ew(\"bash\")"].concat(),
+            evidence: ["Command::n", "ew(\"bash\")"].concat() + "; development tool, owner-selected, outside product-loader acceptance; owner: developer/publisher; bash; gate: publish-release --prepare-only after input validation",
             os_path: "",
         },
         TrustColumn {
@@ -462,7 +472,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["Command::n", "ew(\"bash\")"].concat(),
+            evidence: ["Command::n", "ew(\"bash\")"].concat() + "; development tool, owner-selected, outside product-loader acceptance; owner: developer/publisher; bash; gate: publish-release --signed-publication after validation",
             os_path: "",
         },
         TrustColumn {
@@ -492,7 +502,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["Command::ne", "w(\"python3\")"].concat(),
+            evidence: ["Command::ne", "w(\"python3\")"].concat() + "; development tool, owner-selected, outside product-loader acceptance; owner: developer/publisher; python3; gate: publish-release with --platform-input validation",
             os_path: "",
         },
         TrustColumn {
@@ -649,11 +659,11 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/runtime_control.rs",
             function: "current_process_child_pids",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::", "new(\"ps\")"].concat(),
-            os_path: "",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[\"/bin/ps\"]); owner: OS installation; fixed system tool; process ownership probe; /bin/ps".into(),
+            os_path: "/bin/ps",
         },
         TrustColumn {
             file: "elastos-server/src/runtime_control.rs",
@@ -679,11 +689,11 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/runtime_control.rs",
             function: "process_env_contains_runtime_kind",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::", "new(\"ps\")"].concat(),
-            os_path: "",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[\"/bin/ps\"]); owner: OS installation; fixed system tool; process ownership probe; /bin/ps".into(),
+            os_path: "/bin/ps",
         },
         TrustColumn {
             file: "elastos-server/src/serve_cmd.rs",
@@ -978,33 +988,33 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/setup/browser_linux.rs",
-            function: "enable",
+            function: "home_user",
             call: "command",
             class: "os-tool",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(", "\"/usr/bin/id\")"].concat(),
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[\"/usr/bin/id\", \"/bin/id\"]); owner: OS installation; fixed system tool; Browser setup user probe; /usr/bin/id".into(),
             os_path: "/usr/bin/id",
         },
         TrustColumn {
             file: "elastos-server/src/setup/browser_linux.rs",
             function: "run_host_command",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::n", "ew(program)"].concat(),
-            os_path: "",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[program]); owner: OS installation; fixed system tool; Browser setup; /usr/bin/python3 or /usr/bin/sudo only; /usr/bin/python3".into(),
+            os_path: "/usr/bin/python3",
         },
         TrustColumn {
             file: "elastos-server/src/setup/browser_linux.rs",
             function: "run_host_command",
             call: "spawn()",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::n", "ew(program)"].concat(),
-            os_path: "",
+            class: "os-tool",
+            trust_root: "OS installation",
+            verified_when: "fixed-path-at-start",
+            evidence: "fixed_tools::command(&[program]); owner: OS installation; fixed system tool; Browser setup; /usr/bin/python3 or /usr/bin/sudo only; /usr/bin/python3".into(),
+            os_path: "/usr/bin/python3",
         },
         TrustColumn {
             file: "elastos-server/src/share_cmd.rs",
@@ -1621,13 +1631,13 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/main.rs",
             "open_browser",
-            ["Command::", "new(cmd)"].concat(),
+            ["fixed_tools::", "command(&[cmd])"].concat(),
             1,
         ),
         (
             "elastos-server/src/main.rs",
             "open_browser",
-            ["Command::", "new(\"open\")"].concat(),
+            ["fixed_tools::", "command(&[\"/usr/bin/open\"])"].concat(),
             1,
         ),
         (
@@ -1791,6 +1801,9 @@ fn trust_column_counts_and_chokepoint_queue() {
         .filter(|column| {
             matches!(column.class, "release-component" | "other")
                 && matches!(column.trust_root, "none" | "components-json-in-data-dir")
+                && !column
+                    .evidence
+                    .contains("outside product-loader acceptance")
         })
         .count();
     // Counts are the columns() list on this merged tree.
@@ -1812,11 +1825,14 @@ fn trust_column_counts_and_chokepoint_queue() {
     // and is not added into this number.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
-    // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    assert_eq!(columns.len(), 106);
+    // Scaffold hints add one unchecked owner-selected PATH-probe row covering
+    // rustc and rustup. The shared fixed-tool constructor adds one row to the
+    // nine remaining OS-tool rows, and start_approved_provider_bundle adds one n/a row.
+    // Four owner-selected development rows are outside product-loader acceptance.
+    assert_eq!(columns.len(), 107);
     assert_eq!(classes.get("n/a"), Some(&57));
-    assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&37));
+    assert_eq!(classes.get("os-tool"), Some(&10));
+    assert_eq!(classes.get("other"), Some(&30));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
@@ -1828,12 +1844,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&48));
+        assert_eq!(roots.get("none"), Some(&40));
         assert_eq!(roots.get("release-signature"), Some(&32));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&53));
+        assert_eq!(roots.get("none"), Some(&45));
         assert_eq!(roots.get("release-signature"), Some(&27));
     }
     assert_eq!(
@@ -1851,8 +1867,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&48));
-    assert_eq!(to_gate, 31);
+    assert_eq!(times.get("never"), Some(&40));
+    assert_eq!(roots.get("OS installation"), Some(&9));
+    assert_eq!(times.get("fixed-path-at-start"), Some(&9));
+    assert_eq!(to_gate, 20);
 }
 
 #[test]
@@ -2041,4 +2059,130 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
             "{file}::{function} execs before the release door"
         );
     }
+}
+
+/// Supplement to the server/runtime command rows: host adapters and operator
+/// scripts have their own launch boundaries. These entries keep their gaps
+/// visible rather than carrying a server fixed-path result across that boundary.
+#[test]
+fn host_and_operator_tool_dispositions_bind_to_source() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let dev = "development tool, owner-selected, outside product-loader acceptance";
+    let rows = [
+        ("elastos/crates/elastos-server/src/init.rs", "init_component_capsule_in", "rustc", dev, "developer; explicit init --bus2 command; rustc and rustup from owner PATH"),
+        ("elastos/crates/elastos-server/src/publish.rs", "run_publish_release", "bash", dev, "publisher; explicit publish-release --prepare-only; script tools cargo/git/node remain owner-selected"),
+        ("elastos/crates/elastos-server/src/publish.rs", "run_signed_publication", "bash", dev, "publisher; explicit publish-release --signed-publication; script tools remain owner-selected"),
+        ("elastos/crates/elastos-server/src/publish.rs", "validate_publish_inputs", "python3", dev, "publisher; explicit publish-release --platform-input validation"),
+        ("elastos/crates/elastos-server/src/setup/browser_config.rs", "generate_with_migration", "Command::new(node)", "open", "Browser setup owner; installed bin/node is caller-selected; signed generator/interpreter closure needs review"),
+        ("elastos/crates/elastos-tls/src/lib.rs", "detect_ips", "Command::new(\"hostname\")", "open", "TLS owner; hostname from PATH; TLS crate sits outside the server/runtime census closure"),
+        ("elastos/crates/elastos-crosvm/src/rootfs.rs", "get_or_create_data_disk", "Command::new(\"mkfs.ext4\")", "open", "crosvm adapter owner; mkfs.ext4 from PATH; target filesystem tool locations need adapter review"),
+        ("elastos/crates/elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs", "verify_virtualization_entitlement", "Command::new(\"/usr/bin/codesign\")", "fixed system tool", "macOS owns /usr/bin/codesign; both signature and entitlement probes"),
+        ("elastos/crates/elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs", "clone_or_copy_writable_rootfs", "Command::new(\"/bin/cp\")", "fixed system tool", "macOS owns /bin/cp; rootfs copy"),
+        ("elastos/crates/elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs", "shutdown_signal_sender_comm", "Command::new(\"ps\")", "open", "VZ adapter owner; ps from PATH; adapter process ownership needs target review"),
+        ("elastos/crates/elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs", "find_debugfs_bin", "\"/usr/sbin/debugfs\"", "open", "VZ adapter owner; fixed candidates include /opt/homebrew/opt/e2fsprogs/sbin/debugfs, /usr/local/opt/e2fsprogs/sbin/debugfs, /usr/sbin/debugfs, /sbin/debugfs; owner-selected override needs review"),
+        ("scripts/browser-vm-linux-network.py", "run", "subprocess.run((program, *args[1:])", "fixed system tool", "Linux OS owns ip, iptables, ip6tables, modprobe, sysctl, setfacl, getfacl, systemctl, udevadm; search /usr/sbin, /usr/bin, /sbin, /bin in that order; absence refuses before spawn"),
+        ("scripts/browser-vm-local-crosvm-launcher.mjs", "runSync", "runSync(\"cp\"", "open", "Linux adapter owner; cp from PATH; rootfs lifecycle belongs to adapter review"),
+        ("scripts/browser-vm-local-crosvm-launcher.mjs", "ports", "spawnSync(\"ss\"", "open", "Linux adapter owner; ss from PATH; listener ownership needs target review"),
+        ("scripts/browser-vm-prepare-rootfs-pool.mjs", "copy", "spawn(\"cp\"", "open", "Linux adapter owner; cp from PATH; pool lifecycle needs target review"),
+        ("scripts/browser-python.mjs", "browserPythonCommand", "return { command, args:", "open", "Browser adapter owner; python and configured interpreter use PATH or an owner path; release interpreter closure needs review"),
+        ("scripts/publish-release.sh", "prepare", "cargo", dev, "publisher; explicit publish-release --prepare-only invokes this script; cargo, git, node, python3, bash and archive tools remain owner-selected"),
+        ("scripts/release-publish.sh", "publish", "python3", dev, "publisher; explicit scripts/release-publish.sh operator invocation; host command selection belongs to the release operator"),
+        ("scripts/dev/sign-elastos-vz/sign.sh", "sign", "/usr/bin/codesign", dev, "developer; explicit scripts/dev/sign-elastos-vz/sign.sh invocation; OS codesign path stays fixed and developer chooses the ad-hoc signing input"),
+        ("elastos/crates/elastos-crosvm/src/vm.rs", "start", "Command::new(crosvm_bin)", "open", "crosvm adapter owner; configured VM executable can be a name; executable admission and system-tool ownership need adapter review"),
+        ("elastos/crates/elastos-crosvm/src/vm.rs", "stop", "Command::new(crosvm)", "open", "crosvm adapter owner; control command defaults to crosvm through PATH; it needs the same ownership decision as VM start"),
+        ("scripts/browser-vm-remote-vz-launcher.mjs", "runSsh and tracked SSH starts", "spawnSync(sshBin", "open", "remote VZ adapter owner; configured SSH client defaults to ssh resolved through PATH; fixed OS client versus owner-selected staging client needs a decision"),
+    ];
+    assert_eq!(rows.len(), 22);
+    let mut keys = BTreeSet::new();
+    for (file, site, expression, disposition, ownership) in rows {
+        assert!(keys.insert((file, site)));
+        assert!([dev, "open", "fixed system tool"].contains(&disposition));
+        assert!(!ownership.is_empty());
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(text.contains(expression), "tool site moved: {file}::{site}");
+        if file.ends_with(".rs") {
+            let code = source::code_only(&text);
+            assert!(
+                text.match_indices(expression)
+                    .any(|(at, _)| source::enclosing_fn(&code, at) == site),
+                "tool owner moved: {file}::{site}"
+            );
+        }
+    }
+}
+
+#[test]
+fn named_server_tools_have_an_explicit_disposition() {
+    let sources = source::production_sources();
+    let columns = columns();
+    let needle = ["Command::", "new("].concat();
+    let mut named = 0;
+    for (file, text) in &sources {
+        let code = source::code_only(text);
+        for (at, _) in text.match_indices(&needle) {
+            if !code[at..].starts_with(&needle) {
+                continue;
+            }
+            let argument = text[at + needle.len()..].trim_start();
+            if !argument.starts_with('"') {
+                continue;
+            }
+            let program = argument[1..].split('"').next().unwrap();
+            let function = source::enclosing_fn(&code, at);
+            let column = columns
+                .iter()
+                .find(|row| row.file == file && row.function == function && row.call == "command")
+                .unwrap();
+            assert!(
+                column.class == "os-tool"
+                    || column.evidence.contains(
+                        "development tool, owner-selected, outside product-loader acceptance"
+                    ),
+                "unclassified named tool: {file}::{function}"
+            );
+            assert!(
+                column.evidence.contains(program),
+                "unlisted program: {file}::{function}::{program}"
+            );
+            if column.class == "os-tool" {
+                assert!(program.starts_with('/'));
+            }
+            named += 1;
+        }
+    }
+    assert_eq!(named, 6);
+}
+
+#[test]
+fn fixed_tool_location_lists_stay_bound_to_their_owners() {
+    let sources = source::production_sources();
+    assert!(sources["elastos-server/src/main.rs"]
+        .contains("&[\"/usr/bin/wslview\", \"/usr/bin/xdg-open\"]"));
+    assert!(sources["elastos-server/src/setup/browser_linux.rs"]
+        .contains("matches!(program, \"/usr/bin/python3\" | \"/usr/bin/sudo\")"));
+    for (file, expression) in [
+        (
+            "elastos-server/src/api/gateway_server.rs",
+            "&[\"/usr/bin/hostname\", \"/bin/hostname\"]",
+        ),
+        (
+            "elastos-server/src/setup/browser_linux.rs",
+            "&[\"/usr/bin/id\", \"/bin/id\"]",
+        ),
+        (
+            "elastos-server/src/fixed_tools.rs",
+            "candidates.iter().all(|path| path.starts_with('/'))",
+        ),
+    ] {
+        assert!(
+            sources[file].contains(expression),
+            "fixed locations changed: {file}"
+        );
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    assert!(
+        std::fs::read_to_string(root.join("scripts/browser-vm-linux-network.py"))
+            .unwrap()
+            .contains("for directory in ('/usr/sbin', '/usr/bin', '/sbin', '/bin'):")
+    );
 }

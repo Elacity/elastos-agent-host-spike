@@ -51,8 +51,22 @@ def networks(uid):
             for i in range(SLOTS)]
 
 
+def system_tool(name):
+    """The OS owns host tools; the Home user's PATH selects none of them."""
+    if Path(name).name != name:
+        raise RuntimeError('Browser host tool requires a plain name')
+    for directory in ('/usr/sbin', '/usr/bin', '/sbin', '/bin'):
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def run(*args, optional=False):
-    result = subprocess.run(args, text=True, capture_output=True)
+    program = system_tool(args[0])
+    if program is None:
+        raise RuntimeError(f'Install the OS tool {args[0]} before Browser setup')
+    result = subprocess.run((program, *args[1:]), text=True, capture_output=True)
     if result.returncode and not optional:
         raise RuntimeError(result.stderr.strip() or f'{args[0]} failed')
     return result
@@ -253,7 +267,7 @@ def invalidate(user):
 def prepare_vsock_device():
     # The root-owned boot service repeats module preparation after each reboot.
     if not Path('/dev/vhost-vsock').exists():
-        if not shutil.which('modprobe'):
+        if not system_tool('modprobe'):
             raise RuntimeError('Install modprobe before Browser vsock setup')
         run('modprobe', 'vhost_vsock')
     if not stat.S_ISCHR(os.stat('/dev/vhost-vsock', follow_symlinks=False).st_mode):
@@ -414,7 +428,7 @@ def configure(user, remove=False, transport=None, data_dir=None):
             HELPER.unlink(missing_ok=True)
     else:
         for command in ['ip', 'iptables', 'ip6tables', 'setfacl', 'getfacl', 'systemctl', 'udevadm']:
-            if not shutil.which(command):
+            if not system_tool(command):
                 raise RuntimeError(f'Install {command} before Browser network setup')
         transport = select_transport(user, transport, data_dir)
         if state.exists() and saved_transport(trusted_json(state)) != transport:
@@ -446,7 +460,7 @@ def configure(user, remove=False, transport=None, data_dir=None):
             shutil.copyfile(__file__, HELPER)
         HELPER.chmod(0o755)
         devices = ['kvm'] + (['vhost-vsock'] if transport == 'kernel-vsock' else [])
-        udev.write_text(''.join(f'KERNEL=="{device}", RUN+="{shutil.which("setfacl")} -m u:{uid}:rw /dev/{device}"\n' for device in devices))
+        udev.write_text(''.join(f'KERNEL=="{device}", RUN+="{system_tool("setfacl")} -m u:{uid}:rw /dev/{device}"\n' for device in devices))
         # removal-ok: exact UID legacy rule; trusted_path verifies root-owned parents above.
         legacy_udev.unlink(missing_ok=True)
         command = f'{sys.executable} {HELPER}'
