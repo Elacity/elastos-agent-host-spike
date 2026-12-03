@@ -192,6 +192,7 @@ pub(crate) fn principal_root_protected_object_inventory(
 pub(in crate::api) use gateway_home_runtime::capsule_icon_variants;
 pub(super) use gateway_home_runtime::{gateway_attach_runtime_token, load_live_runtime_coords};
 pub(super) use gateway_home_runtime::{viewer_object_shell_description, viewer_object_shell_title};
+pub(in crate::api) use gateway_home_system::drop_frame_shells_for;
 pub(in crate::api) use gateway_home_system::profile_readiness_for_principal;
 use gateway_home_system::*;
 pub(crate) use gateway_home_system::{
@@ -1798,3 +1799,6 @@ mod gateway_browser_tests;
 // fixtures only they use are unused in the Windows test build.
 #[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 pub(in crate::api) mod gateway_tests;
+
+#[cfg(all(test, unix))]
+pub(crate) use gateway_tests::provider_install::approve_bundle_for_start_test;

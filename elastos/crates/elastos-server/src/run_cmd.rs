@@ -118,9 +118,11 @@ pub async fn run_capsule(
                 return run_staged_component(&capsule_dir, capsule_args).await;
             }
             elastos_common::CapsuleType::Data => {
-                let runtime =
-                    crate::create_runtime(crate::default_data_dir().join("storage")).await?;
+                let data_dir = crate::default_data_dir();
                 let addr = crate::find_free_local_addr()?;
+                let _host_lock =
+                    elastos_server::host_lock::acquire_host_process_lock(&data_dir, "run", &addr)?;
+                let runtime = crate::create_runtime(data_dir.join("storage")).await?;
                 return crate::serve_web_capsule(runtime, capsule_dir, &addr, true, Some(20)).await;
             }
             _ => {}
@@ -160,18 +162,34 @@ pub async fn run_capsule(
 pub async fn run_bundle(cid: &str) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let runtime = crate::create_runtime(data_dir.join("storage")).await?;
-    let (handle, accepted) = runtime
-        .run_by_bundle(&data_dir, cid, Vec::new(), None)
-        .await?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "cid": cid,
-            "name": handle.manifest.name,
-            "signer_did": accepted.signer_did,
-            "ended": "ok",
-        })
-    );
+    match elastos_server::provider_install::begin_stored_bundle(&data_dir, cid, &runtime).await? {
+        elastos_server::provider_install::StoredBundleStart::Finished { name, signer_did } => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "cid": cid,
+                    "name": name,
+                    "signer_did": signer_did,
+                    "ended": "ok",
+                })
+            );
+        }
+        elastos_server::provider_install::StoredBundleStart::Provider(session) => {
+            println!("{}", serde_json::json!({"cid": cid, "started": "provider"}));
+            let exit_watch = session.exit_watch();
+            tokio::select! {
+                signal = tokio::signal::ctrl_c() => {
+                    let received = signal;
+                    session.shutdown(&runtime).await;
+                    received?;
+                }
+                exit = elastos_server::provider_install::provider_run_ended(exit_watch) => {
+                    session.shutdown(&runtime).await;
+                    return exit;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
