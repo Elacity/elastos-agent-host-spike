@@ -34,7 +34,6 @@ pub(super) const HOLD: StreamProtocol = StreamProtocol::new("/elastos/carrier/ho
 pub(super) enum StreamClass {
     Request,
     Topic,
-    Hold,
 }
 
 #[derive(Default)]
@@ -65,9 +64,11 @@ pub(super) enum HandlerEvent {
 pub(super) struct InboundProtocols;
 impl UpgradeInfo for InboundProtocols {
     type Info = StreamProtocol;
-    type InfoIter = std::array::IntoIter<StreamProtocol, 3>;
+    type InfoIter = std::array::IntoIter<StreamProtocol, 2>;
     fn protocol_info(&self) -> Self::InfoIter {
-        [REQUEST, TOPIC, HOLD].into_iter()
+        // HOLD is not offered. A remote peer cannot pin an inbound slot by
+        // opening it. A local authenticated hold does not use this protocol.
+        [REQUEST, TOPIC].into_iter()
     }
 }
 impl InboundUpgrade<libp2p::Stream> for InboundProtocols {
@@ -77,8 +78,6 @@ impl InboundUpgrade<libp2p::Stream> for InboundProtocols {
     fn upgrade_inbound(self, stream: libp2p::Stream, info: StreamProtocol) -> Self::Future {
         let class = if info == TOPIC {
             StreamClass::Topic
-        } else if info == HOLD {
-            StreamClass::Hold
         } else {
             StreamClass::Request
         };

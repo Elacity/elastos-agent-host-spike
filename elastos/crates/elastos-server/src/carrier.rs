@@ -9116,6 +9116,19 @@ impl std::fmt::Display for CarrierTransportFailure {
     }
 }
 
+/// The per-peer stream slots are full. This is local capacity, not a broken
+/// connection: the caller waits or retries, and the live connection stays up.
+#[derive(Debug)]
+pub(crate) struct CarrierStreamBusy;
+
+impl std::fmt::Display for CarrierStreamBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Carrier stream capacity is in use")
+    }
+}
+
+impl std::error::Error for CarrierStreamBusy {}
+
 /// A failed read of a Carrier answer is in transit only when the stream broke
 /// (reset, lost connection, early end); an answer that is not valid UTF-8 or
 /// otherwise unreadable is the peer's bad answer and stays permanent.

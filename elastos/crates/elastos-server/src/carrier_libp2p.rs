@@ -178,6 +178,10 @@ enum Command {
         permit: OwnedSemaphorePermit,
         reply: oneshot::Sender<Result<TrackedStream>>,
     },
+    Hold {
+        client: Libp2pClient,
+        reply: oneshot::Sender<Result<Libp2pClientGuard>>,
+    },
     Failed {
         key: Libp2pPeerKey,
         conn: ConnectionId,
@@ -332,7 +336,7 @@ impl Drop for StreamLifecycleGuard {
     }
 }
 pub(crate) struct Libp2pClientGuard {
-    _stream: TrackedStream,
+    _hold: ProductiveGuard,
 }
 pub struct TrackedStream {
     inner: libp2p::Stream,
@@ -433,7 +437,8 @@ impl Libp2pEndpoint {
             .map_err(|_| transport_error())?
             .map_err(|_| transport_error())?
     }
-    async fn hold_stream(&self, client: &Libp2pClient) -> Result<TrackedStream> {
+    #[cfg(test)]
+    async fn open_hold(&self, client: &Libp2pClient) -> Result<TrackedStream> {
         self.open_stream(client, false, true).await
     }
     async fn open(&self, client: &Libp2pClient, topic: bool) -> Result<TrackedStream> {
@@ -455,9 +460,11 @@ impl Libp2pEndpoint {
                 .clone()
         };
         let until = Instant::now() + CARRIER_PEER_LINE_WAIT;
-        let permit = tokio::time::timeout_at(until, semaphore.acquire_owned())
-            .await
-            .map_err(|_| transport_error())??;
+        let permit = match tokio::time::timeout_at(until, semaphore.acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Err(anyhow::Error::new(CarrierStreamBusy)),
+        };
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::Open {
@@ -507,9 +514,8 @@ impl Libp2pEndpoint {
             })
             .map_err(|_| transport_error())?;
         let addrs = tokio::time::timeout_at(until, result).await???;
-        let addr = Libp2pPeerAddr { key, addrs };
-        self.remember(addr.clone());
-        Ok(addr)
+        // The owner cache is the only copy. The address book is for tickets.
+        Ok(Libp2pPeerAddr { key, addrs })
     }
 }
 
@@ -957,11 +963,44 @@ impl Owner {
         }
     }
     fn dial_failed(&mut self, conn: ConnectionId) {
+        self.swarm.behaviour_mut().carrier.expected.remove(&conn);
         if let Some(pending) = self.dials.remove(&conn) {
             for reply in pending.replies {
                 let _ = reply.send(Err(transport_error()));
             }
         }
+    }
+    fn begin_authenticated_hold(&mut self, client: &Libp2pClient) -> Result<Libp2pClientGuard> {
+        let authenticated = self.connections.get(&client.conn).is_some_and(|c| {
+            c.key == client.key
+                && c.role == Role::Primary
+                && c.eligible.load(Ordering::Acquire)
+                && Libp2pPeerKey::from_peer_id(c.key.peer_id).is_ok()
+        });
+        if !authenticated {
+            return Err(anyhow::anyhow!(
+                "Carrier hold requires the authenticated peer"
+            ));
+        }
+        let connection = self
+            .connections
+            .get_mut(&client.conn)
+            .expect("authenticated Carrier connection");
+        self.next_stream += 1;
+        let id = self.next_stream;
+        connection.productive.insert(id);
+        connection.idle = None;
+        connection.activity.count.fetch_add(1, Ordering::AcqRel);
+        connection.activity.waker.wake();
+        Ok(Libp2pClientGuard {
+            _hold: ProductiveGuard {
+                active: Arc::new(AtomicBool::new(true)),
+                activity: connection.activity.clone(),
+                tx: self.lifecycle_tx.clone(),
+                conn: client.conn,
+                id,
+            },
+        })
     }
     async fn command(&mut self, command: Command) -> bool {
         self.drain_lifecycle();
@@ -999,6 +1038,9 @@ impl Owner {
                     return true;
                 }
                 self.dial(addr, until, reply);
+            }
+            Command::Hold { client, reply } => {
+                let _ = reply.send(self.begin_authenticated_hold(&client));
             }
             Command::Open {
                 until,
@@ -1265,12 +1307,15 @@ impl Owner {
                 self.dial_failed(connection_id)
             }
             SwarmEvent::Behaviour(BehaviourEvent::Ping(event)) => {
-                let protected = self
+                // A hold keeps the dial from going idle. It is not a stream, so
+                // a failed ping still evicts that connection. An open request
+                // or topic stream is the call in progress.
+                let stream_open = self
                     .connections
                     .get(&event.connection)
-                    .is_some_and(|c| !c.productive.is_empty() || !c.streams.is_empty());
+                    .is_some_and(|c| !c.streams.is_empty());
                 if event.result.is_err() {
-                    if !protected {
+                    if !stream_open {
                         self.fail(event.connection).await;
                     }
                 } else if let Some(c) = self.connections.get_mut(&event.connection) {
@@ -1286,7 +1331,7 @@ impl Owner {
                             .filter(|(_, c)| {
                                 c.key.peer_id == event.peer
                                     && c.role == Role::StandbyRetire
-                                    && now >= c.established
+                                    && c.last_ping.is_some_and(|ping| ping >= c.established)
                             })
                             .map(|(id, _)| *id)
                             .collect();
@@ -1355,7 +1400,7 @@ impl Owner {
                 },
             ))) => {
                 if let Some(guard) = self.new_guard(conn, permit) {
-                    let mut tracked = TrackedStream {
+                    let tracked = TrackedStream {
                         inner: stream,
                         parsed: Arc::new(AtomicBool::new(false)),
                         initial_wait: Some(Box::pin(tokio::time::sleep_until(
@@ -1365,12 +1410,6 @@ impl Owner {
                     };
                     match class {
                         handler::StreamClass::Topic => self.spawn_topic(peer, conn, tracked, false),
-                        handler::StreamClass::Hold => {
-                            tracked.parsed.store(true, Ordering::Release);
-                            tracked.initial_wait = None;
-                            tracked.guard.mark_productive();
-                            self.spawn_hold(conn, tracked);
-                        }
                         handler::StreamClass::Request => self.spawn_request(peer, conn, tracked),
                     }
                 }
@@ -1429,7 +1468,9 @@ impl Owner {
                 .as_ref()
                 .is_some_and(|d| d.server == *rendezvous_node) =>
             {
-                self.discovery.take();
+                if let Some(pending) = self.discovery.take() {
+                    let _ = pending.reply.send(Err(transport_error()));
+                }
             }
             _ => {}
         }
@@ -1538,7 +1579,9 @@ impl Owner {
         self.opens
             .retain(|_, p| now < p.until && !p.reply.is_closed());
         if self.discovery.as_ref().is_some_and(|d| now >= d.until) {
-            self.discovery.take();
+            if let Some(pending) = self.discovery.take() {
+                let _ = pending.reply.send(Err(transport_error()));
+            }
         }
         self.resolve_selected_dials();
         self.open_needed_topics(false).await;
@@ -1596,17 +1639,6 @@ impl Owner {
         let tx = self.lifecycle_tx.clone();
         self.spawn_task(conn, async move {
             topic::run(state, peer, conn, stream, outbound, None, tx).await;
-        });
-    }
-    fn spawn_hold(&mut self, conn: ConnectionId, stream: TrackedStream) {
-        self.spawn_task(conn, async move {
-            let mut read = stream.compat();
-            let mut buf = [0u8; 32];
-            while tokio::io::AsyncReadExt::read(&mut read, &mut buf)
-                .await
-                .unwrap_or(0)
-                > 0
-            {}
         });
     }
     fn spawn_request(&mut self, peer: PeerId, conn: ConnectionId, stream: TrackedStream) {
@@ -1828,9 +1860,19 @@ impl CarrierPeerRoute for Libp2pCarrierProviderInvoker {
     }
     type Guard = Libp2pClientGuard;
     async fn guard_client(client: &Self::Client) -> Result<Self::Guard> {
-        Ok(Libp2pClientGuard {
-            _stream: client.endpoint.hold_stream(client).await?,
-        })
+        let (reply, result) = oneshot::channel();
+        client
+            .endpoint
+            .commands
+            .send(Command::Hold {
+                client: client.clone(),
+                reply,
+            })
+            .map_err(|_| transport_error())?;
+        match tokio::time::timeout(CARRIER_PEER_LINE_WAIT, result).await {
+            Ok(Ok(Ok(guard))) => Ok(guard),
+            _ => Err(transport_error()),
+        }
     }
     async fn transport_failed(client: &Self::Client) -> Result<()> {
         let (reply, result) = oneshot::channel();

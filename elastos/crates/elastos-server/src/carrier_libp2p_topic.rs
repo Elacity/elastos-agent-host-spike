@@ -637,6 +637,103 @@ async fn run_io<S>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GossipJoinExactRequest {
+    op: String,
+    topic: String,
+    peers: Vec<String>,
+}
+
+fn parse_libp2p_gossip_join_exact(
+    request: &serde_json::Value,
+) -> std::result::Result<(String, Vec<Libp2pPeerKey>), serde_json::Value> {
+    let request: GossipJoinExactRequest =
+        serde_json::from_value(request.clone()).map_err(|err| {
+            serde_json::json!({
+                "status": "error",
+                "code": "invalid_request",
+                "message": err.to_string()
+            })
+        })?;
+    if request.op != "gossip_join_exact" || request.topic.is_empty() {
+        return Err(gossip_cursor_error(
+            "invalid_request",
+            "gossip_join_exact requires its exact operation and a non-empty topic",
+        ));
+    }
+    if validate_canonical_gossip_topic(&request.topic).is_err() {
+        return Err(gossip_cursor_error(
+            "invalid_topic",
+            "topic must be canonical and within the topic bound",
+        ));
+    }
+    if request.peers.len() > GOSSIP_JOIN_EXACT_MAX_PEERS {
+        return Err(serde_json::json!({
+            "status": "error",
+            "code": "too_many_peers",
+            "message": format!("peers must contain at most {GOSSIP_JOIN_EXACT_MAX_PEERS} entries")
+        }));
+    }
+    let mut peers = Vec::with_capacity(request.peers.len());
+    for peer in request.peers {
+        let Ok(key) = Libp2pPeerKey::from_did(&peer) else {
+            return Err(gossip_cursor_error(
+                "invalid_peer",
+                "every peer must be a canonical DID",
+            ));
+        };
+        if key.did() != peer {
+            return Err(gossip_cursor_error(
+                "noncanonical_peer",
+                "every peer must use the canonical DID",
+            ));
+        }
+        if peers.contains(&key) {
+            return Err(gossip_cursor_error(
+                "duplicate_peer",
+                "peers must not contain duplicates",
+            ));
+        }
+        peers.push(key);
+    }
+    Ok((request.topic, peers))
+}
+
+async fn admit_joined_topic(
+    state: &mut State,
+    topic: &str,
+) -> std::result::Result<serde_json::Value, ProviderError> {
+    if topic.is_empty() {
+        return Ok(gossip_cursor_error("missing_topic", "topic required"));
+    }
+    if validate_canonical_gossip_topic(topic).is_err() {
+        return Ok(gossip_cursor_error(
+            "invalid_topic",
+            "topic must be canonical",
+        ));
+    }
+    if state.joined.contains(topic) {
+        return Ok(gossip_cursor_error("already_joined", "already joined"));
+    }
+    if state.joined.len() >= MAX_TOPICS {
+        return Ok(gossip_cursor_error(
+            "too_many_topics",
+            "topic limit reached",
+        ));
+    }
+    state.joined.insert(topic.to_string());
+    state
+        .buffers
+        .lock()
+        .await
+        .entry(topic.to_string())
+        .or_default();
+    state.membership();
+    state.refresh_peers().await;
+    Ok(serde_json::json!({"status":"ok","data":{"topic":topic}}))
+}
+
 pub struct Libp2pCarrierGossipProvider {
     pub(super) endpoint: Libp2pEndpoint,
 }
@@ -724,6 +821,22 @@ impl Provider for Libp2pCarrierGossipProvider {
             }
             return Ok(serde_json::json!({"status":"ok"}));
         }
+        if op == "gossip_join_exact" {
+            let (topic, peers) = match parse_libp2p_gossip_join_exact(request) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(error),
+            };
+            for key in peers {
+                if self.endpoint.dial(key.into(), 2).await.is_err() {
+                    return Ok(gossip_cursor_error(
+                        "peer_unavailable",
+                        "gossip_join_exact peer is not dialable",
+                    ));
+                }
+            }
+            let mut state = self.endpoint.state.lock().await;
+            return admit_joined_topic(&mut state, &topic).await;
+        }
         let mut s = self.endpoint.state.lock().await;
         let topic = request["topic"].as_str().unwrap_or_default();
         match op {
@@ -736,31 +849,7 @@ impl Provider for Libp2pCarrierGossipProvider {
                 Ok(serde_json::json!({"status":"ok","data":{"ticket":ticket}}))
             }
             "init" => Ok(serde_json::json!({"status":"ok","data":{"node_id":self.endpoint.did()}})),
-            "gossip_join" | "gossip_join_exact" => {
-                if topic.is_empty() {
-                    return Ok(gossip_cursor_error("missing_topic", "topic required"));
-                }
-                if validate_canonical_gossip_topic(topic).is_err() {
-                    return Ok(gossip_cursor_error(
-                        "invalid_topic",
-                        "topic must be canonical",
-                    ));
-                }
-                if s.joined.contains(topic) {
-                    return Ok(gossip_cursor_error("already_joined", "already joined"));
-                }
-                if s.joined.len() >= MAX_TOPICS {
-                    return Ok(gossip_cursor_error(
-                        "too_many_topics",
-                        "topic limit reached",
-                    ));
-                }
-                s.joined.insert(topic.into());
-                s.buffers.lock().await.entry(topic.into()).or_default();
-                s.membership();
-                s.refresh_peers().await;
-                Ok(serde_json::json!({"status":"ok","data":{"topic":topic}}))
-            }
+            "gossip_join" => admit_joined_topic(&mut s, topic).await,
             "gossip_leave" => {
                 if !s.joined.remove(topic) {
                     return Ok(gossip_cursor_error("not_joined", "not joined"));

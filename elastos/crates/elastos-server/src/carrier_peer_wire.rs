@@ -5,8 +5,8 @@
 use super::{
     acquire_content_reply_slots, carrier_answer_read_error, carrier_provider_invoke_message,
     carrier_provider_invoke_result, peer_route, read_budgeted_reply, read_peer_line,
-    whole_content_reply_bound, CarrierTransportFailure, ProviderInvocation, ProviderTransfer,
-    CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES, CARRIER_PROVIDER_REPLY_MAX_BYTES,
+    whole_content_reply_bound, CarrierStreamBusy, CarrierTransportFailure, ProviderInvocation,
+    ProviderTransfer, CARRIER_BOUNDED_INVOKE_MAX_RESPONSE_BYTES, CARRIER_PROVIDER_REPLY_MAX_BYTES,
     CARRIER_PROVIDER_REPLY_WAIT, CARRIER_REPLY_BUDGET, CARRIER_WHOLE_CONTENT_REPLY_MAX_BYTES,
 };
 use anyhow::{Context, Result};
@@ -20,7 +20,8 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     request: serde_json::Value,
 ) -> Result<serde_json::Value> {
     // Whole-content calls take their reply slot after the connection exists.
-    // The guard stops that wait from being treated as an idle connection.
+    // The guard keeps that wait from looking idle. It does not take a stream
+    // permit: this exchange acquires one permit, in open.
     let _guard = B::guard_client(client)
         .await
         .context(CarrierTransportFailure)?;
@@ -30,7 +31,12 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     } else {
         None
     };
-    let (mut send, recv) = B::open(client).await.context(CarrierTransportFailure)?;
+    // A full local permit set is not a dead connection. Other open failures are.
+    let (mut send, recv) = match B::open(client).await {
+        Ok(stream) => stream,
+        Err(err) if err.downcast_ref::<CarrierStreamBusy>().is_some() => return Err(err),
+        Err(err) => Err(err.context(CarrierTransportFailure))?,
+    };
     let bytes = provider_invoke_line(invocation, request)?;
     send.write_all(&bytes)
         .await
