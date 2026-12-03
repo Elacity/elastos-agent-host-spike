@@ -185,7 +185,10 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
 
 /// Serves a fetched shared capsule on Runtime storage under the Home.
 async fn open_capsule_dir(capsule_dir: PathBuf, addr: &str, browser: bool) -> anyhow::Result<()> {
-    let runtime = crate::create_runtime(crate::default_data_dir().join("storage")).await?;
+    let data_dir = crate::default_data_dir();
+    let _host_lock =
+        elastos_server::host_lock::acquire_host_process_lock(&data_dir, "share", addr)?;
+    let runtime = crate::create_runtime(data_dir.join("storage")).await?;
     crate::serve_web_capsule(runtime, capsule_dir, addr, browser, None).await
 }
 
