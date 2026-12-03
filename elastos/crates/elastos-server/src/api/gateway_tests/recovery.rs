@@ -2496,7 +2496,7 @@ async fn test_full_recovery_repeat_import_honours_v1_completed_outcome() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_owner_recovery_restores_same_home_after_every_passkey_is_lost() {
-    assert_owner_recovery_restores_same_home(false).await;
+    assert_owner_recovery_restores_same_home(false, false).await;
 }
 
 /// The same Kit was already imported on this Home (an earlier recovery or a
@@ -2505,10 +2505,22 @@ async fn test_owner_recovery_restores_same_home_after_every_passkey_is_lost() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_owner_recovery_with_a_kit_imported_here_before_records_its_outcome() {
-    assert_owner_recovery_restores_same_home(true).await;
+    assert_owner_recovery_restores_same_home(true, false).await;
 }
 
-async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
+/// The recovery's auth file is written, then its save fails. The sessions the
+/// written file revoked have ended, so their people's frame shells go even
+/// though the route answers an error.
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_recovery_drops_frame_shells_when_its_save_fails_after_writing() {
+    assert_owner_recovery_restores_same_home(false, true).await;
+}
+
+async fn assert_owner_recovery_restores_same_home(
+    kit_imported_before: bool,
+    fail_after_write: bool,
+) {
     let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -2599,6 +2611,12 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
     let replaced_shell = seed(&owner_principal.principal_id).await;
     let sharer_shell = seed(sharer).await;
     let bystander_shell = seed("person:local:owner-bystander").await;
+    if fail_after_write {
+        crate::auth::inject_recovery_reassignment_test_fault(
+            dir.path(),
+            crate::auth::RecoveryReassignmentTestFault::AfterAuthStateWrite,
+        );
+    }
     let complete = app
         .clone()
         .oneshot(request(
@@ -2611,6 +2629,23 @@ async fn assert_owner_recovery_restores_same_home(kit_imported_before: bool) {
     let body = axum::body::to_bytes(complete.into_body(), 65536)
         .await
         .unwrap();
+    if fail_after_write {
+        assert!(!status.is_success(), "{}", String::from_utf8_lossy(&body));
+        let keys = super::super::gateway_home_system::frame_shell_keys().await;
+        assert!(
+            !keys.contains(&replaced_shell),
+            "the replaced owner's shell"
+        );
+        assert!(
+            !keys.contains(&sharer_shell),
+            "the root-sharing record's shell"
+        );
+        assert!(
+            keys.contains(&bystander_shell),
+            "another person's shell stays"
+        );
+        return;
+    }
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let complete: Value = serde_json::from_slice(&body).unwrap();
     let keys = super::super::gateway_home_system::frame_shell_keys().await;
@@ -3025,6 +3060,61 @@ async fn kit_reassignment_drops_every_ended_persons_frame_shell() {
     assert_eq!(
         response.previous_principal_id.as_deref(),
         Some(importer.principal_id.as_str())
+    );
+    let keys = super::super::gateway_home_system::frame_shell_keys().await;
+    assert!(
+        !keys.contains(&importer_shell),
+        "the importer's former shell"
+    );
+    assert!(!keys.contains(&other_shell), "the replaced account's shell");
+    assert!(
+        !keys.contains(&sharer_shell),
+        "the root-sharing record's shell"
+    );
+    assert!(
+        keys.contains(&bystander_shell),
+        "another person's shell stays"
+    );
+}
+
+/// The reassignment's auth file is written, then its save fails. The sessions
+/// the written file revoked have ended, so every ended person's frame shell
+/// goes even though the import answers an error.
+#[cfg(unix)]
+#[tokio::test]
+async fn kit_reassignment_drops_frame_shells_when_its_save_fails_after_writing() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let importer = passkey_authority(dir.path());
+    crate::auth::store_test_principal_root_protection(dir.path(), &importer.principal_id);
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "kit-reassignment-fault-other",
+    );
+    let other_record =
+        crate::auth::load_principal_for_proof_binding(dir.path(), &other.proof_binding_id).unwrap();
+    let kit = stored_kit(dir.path(), &other.principal_id);
+    let sharer = "person:local:kit-fault-root-sharer";
+    root_sharing_principal(dir.path(), sharer, &other_record.localhost_root);
+    let seed = super::super::gateway_home_system::seed_frame_shell_for_test;
+    let importer_shell = seed(&importer.principal_id).await;
+    let other_shell = seed(&other.principal_id).await;
+    let sharer_shell = seed(sharer).await;
+    let bystander_shell = seed("person:local:kit-fault-bystander").await;
+    crate::auth::inject_recovery_reassignment_test_fault(
+        dir.path(),
+        crate::auth::RecoveryReassignmentTestFault::AfterAuthStateWrite,
+    );
+
+    let error = import_kit_as(&state, &importer, kit, true)
+        .await
+        .expect_err("the save fails after the auth file is written");
+    assert!(
+        error.to_string().contains("injected recovery reassignment"),
+        "{error}"
     );
     let keys = super::super::gateway_home_system::frame_shell_keys().await;
     assert!(

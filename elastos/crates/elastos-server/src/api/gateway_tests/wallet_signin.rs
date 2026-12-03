@@ -2431,6 +2431,138 @@ async fn a_minted_or_cached_frame_shell_goes_when_its_session_is_revoked() {
     );
 }
 
+/// An attach server whose first `held` requests each wait for their own
+/// release. Returns its url, the armed flags and the releases.
+async fn held_attach_server(
+    held: usize,
+) -> (
+    String,
+    Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    Vec<std::sync::Arc<tokio::sync::Notify>>,
+) {
+    let armed: Vec<_> = (0..held)
+        .map(|_| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .collect();
+    let releases: Vec<_> = (0..held)
+        .map(|_| std::sync::Arc::new(tokio::sync::Notify::new()))
+        .collect();
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (flags, holds) = (armed.clone(), releases.clone());
+    let attach = Router::new().route(
+        "/api/auth/attach",
+        post(move || {
+            let (hits, flags, holds) = (hits.clone(), flags.clone(), holds.clone());
+            async move {
+                let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n < holds.len() {
+                    let wait = holds[n].notified();
+                    tokio::pin!(wait);
+                    wait.as_mut().enable();
+                    flags[n].store(true, std::sync::atomic::Ordering::SeqCst);
+                    wait.await;
+                }
+                Json(json!({ "token": format!("shell-{n}") }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, attach).await.unwrap();
+    });
+    (api_url, armed, releases)
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A window that waits on another window's mint in flight is recorded too:
+/// revoking the waiting window's session drops the shared shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_waiter_on_a_mint_in_flight_is_recorded_for_the_commit_hook() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    super::super::gateway_home_system::testing_clear_flights();
+    super::super::gateway_home_system::reset_frame_flight_waits();
+    let (api_url, armed, releases) = held_attach_server(1).await;
+    let shell = super::super::gateway_home_system::testing_frame_shell_for_session;
+    let f = wallet_fixture::fixture();
+    let person = f.actor.principal_id.clone();
+    let (minter, waiter) = (fresh_passkey_session(&f), fresh_passkey_session(&f));
+    let (url, who) = (api_url.clone(), person.clone());
+    let first = tokio::spawn(async move { shell(&url, "recorded-wait", &who, &minter).await });
+    until("the mint did not reach its attach", || {
+        armed[0].load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let (url, who, held) = (api_url.clone(), person.clone(), waiter.clone());
+    let second = tokio::spawn(async move { shell(&url, "recorded-wait", &who, &held).await });
+    until("the second window did not wait on the mint", || {
+        super::super::gateway_home_system::frame_flight_waits() > 0
+    })
+    .await;
+    releases[0].notify_waiters();
+    assert_eq!(first.await.unwrap().as_deref(), Some("shell-0"));
+    assert_eq!(second.await.unwrap().as_deref(), Some("shell-0"));
+    let keys = super::super::gateway_home_system::frame_shell_keys;
+    assert!(keys().await.iter().any(|key| key.ends_with(&person)));
+    crate::auth::revoke_session_grant(f.data.path(), &waiter, now_ts()).unwrap();
+    assert!(
+        !keys().await.iter().any(|key| key.ends_with(&person)),
+        "the waiting window's revoke left the shared shell cached"
+    );
+}
+
+/// A flight that was cleared, then replaced by a new flight for the same
+/// key, must not remove the new one when it finishes: the new flight's waiter
+/// would never wake.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_old_flight_finishing_leaves_a_new_flight_for_the_same_key() {
+    let _frame_shells = super::home_system::FRAME_SHELL_TEST_LOCK.lock().await;
+    super::super::gateway_home_system::testing_clear_flights();
+    super::super::gateway_home_system::reset_frame_flight_waits();
+    let (api_url, armed, releases) = held_attach_server(2).await;
+    let shell = super::super::gateway_home_system::testing_frame_shell_for_session;
+    let person = "person:local:frame-overlap";
+    let url = api_url.clone();
+    let old = tokio::spawn(async move { shell(&url, "overlap", person, "auth:overlap-old").await });
+    until("the old flight did not reach its attach", || {
+        armed[0].load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    super::super::gateway_home_system::testing_clear_flights();
+    let url = api_url.clone();
+    let new = tokio::spawn(async move { shell(&url, "overlap", person, "auth:overlap-new").await });
+    until("the new flight did not reach its attach", || {
+        armed[1].load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let url = api_url.clone();
+    let waiter =
+        tokio::spawn(async move { shell(&url, "overlap", person, "auth:overlap-waiter").await });
+    until("the waiter did not wait on the new flight", || {
+        super::super::gateway_home_system::frame_flight_waits() > 0
+    })
+    .await;
+    releases[0].notify_waiters();
+    assert_eq!(old.await.unwrap().as_deref(), Some("shell-0"));
+    releases[1].notify_waiters();
+    assert_eq!(new.await.unwrap().as_deref(), Some("shell-1"));
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("the new flight's waiter never woke")
+        .unwrap();
+    assert_eq!(waited.as_deref(), Some("shell-1"));
+}
+
 /// A cached shell records each session it is handed to, up to a cap. The
 /// next session takes it out of the cache, so no cached shell is ever held by
 /// a session the commit hook cannot see. Ending any recorded session drops it,
