@@ -601,9 +601,9 @@ async function installedAdapter(options) {
     assert.equal(capEvent.type, 'capability_grant');
     assert.equal(capEvent.capsule_id, run.runtime_binding.capsule_id);
     const resource = capEvent.event?.resource ?? capEvent.resource;
-    const action = capEvent.event?.action ?? capEvent.action;
+    const capAction = capEvent.event?.action ?? capEvent.action;
     assert.equal(resource, RESOURCE);
-    assert.equal(action, 'execute');
+    assert.equal(capAction, 'execute');
     const afterReading = modelTokensSpent(stored(agent.agent_id));
     const after = afterReading.spent;
     const spend = helpers.auditEvents().filter(event => event.event_type === 'agent.record.spend' && event.principal_id === agent.agent_id).at(-1);
@@ -613,7 +613,7 @@ async function installedAdapter(options) {
     r.agents[label] = { ...agent, task_file_sha256: hash((await document('Documents/task.txt')).content),
       runtime_binding: run.runtime_binding, model_grant_id: run.runtime_binding.grant_id,
       capability_audit: { ...capEvent, event_type: capEvent.type, token_id: capEvent.event?.token_id ?? capEvent.token_id,
-        resource, action },
+        resource, action: capAction },
       egress_decision_id: grant.decision_id, egress_grant: grant,
       run: { run_id: run.run_id, status: run.status, output_text: text, output_sha256: hash(text), backend_report: run.events.at(-1).backend_report },
       budget: { ceiling: BOOKING_CEILING, held_before: before, held_after: after, model_tokens_spent_before: before,
