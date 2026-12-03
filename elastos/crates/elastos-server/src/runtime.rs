@@ -11,10 +11,7 @@ use tokio::sync::RwLock;
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
-use elastos_bundle_identity::{
-    checked_bundle_within, checked_bundle_within_reported, Budget, CheckedBundle, LabCid,
-    WalkReport,
-};
+use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
@@ -329,6 +326,31 @@ fn rebuild_verifier(
     verifier
 }
 
+/// A folder start of a component refuses a requirement: that closure is the
+/// by-CID start's and the install's. An admitted launch already walked its
+/// closure, so the loader does not refuse the requirement again.
+pub(crate) fn component_folder_requires_refusal(
+    admitted_launch: bool,
+    manifest: &CapsuleManifest,
+) -> Option<String> {
+    if admitted_launch {
+        return None;
+    }
+    manifest
+        .requires
+        .first()
+        .filter(|_| manifest.is_component_capsule())
+        .map(|requirement| format!("bundle_requirement_unpinned: {}", requirement.name))
+}
+
+type AdmittedStart = (
+    CapsuleManifest,
+    Vec<u8>,
+    Vec<u8>,
+    AgentModelCeiling,
+    Option<AgentLiveRun>,
+);
+
 /// A component folder start outside dev mode, as the folder gate's one walk
 /// read it: the manifest that walk read from `capsule.json`, the CID that
 /// names the bytes, the entrypoint bytes from that same walk, and the data dir
@@ -336,6 +358,9 @@ fn rebuild_verifier(
 /// with no configured Home store.
 struct FolderStart {
     manifest: CapsuleManifest,
+    manifest_bytes: Vec<u8>,
+    #[cfg(unix)]
+    left: Budget,
     cid: LabCid,
     entrypoint: Vec<u8>,
     data_dir: Option<PathBuf>,
@@ -2697,7 +2722,7 @@ impl Runtime {
     /// Configure capsule admission for the Home at `data_dir`.
     ///
     /// An installed signed release always enforces signatures: its publisher
-    /// keys and `trusted_keys` verify signed capsules, and an unsigned capsule
+    /// DID and `trusted_keys` verify signed capsules, and an unsigned capsule
     /// is admitted only when setup installed it from that release by CID. Other
     /// Homes admit unsigned capsules only with `dev_mode = true`, which source
     /// and CI Homes set explicitly. `[[trusted_publishers]]` in that Home's
@@ -4188,12 +4213,18 @@ impl Runtime {
                     ))
                 })?;
         }
-        let (manifest, entrypoint) = admission.into_parts();
+        let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
         self.run_signer(
             path,
             args,
             (Some(actor), None),
-            Some((manifest, entrypoint, model_admission, live_run)),
+            Some((
+                manifest,
+                entrypoint,
+                manifest_bytes,
+                model_admission,
+                live_run,
+            )),
             mode,
             (|_| {}, |_| {}),
         )
@@ -4209,12 +4240,7 @@ impl Runtime {
         path: &Path,
         args: Vec<String>,
         launch: (Option<BridgePrincipal>, Option<&str>),
-        admitted: Option<(
-            CapsuleManifest,
-            Vec<u8>,
-            AgentModelCeiling,
-            Option<AgentLiveRun>,
-        )>,
+        admitted: Option<AdmittedStart>,
         mode: LaunchMode,
         walk_hooks: (
             impl FnOnce(&Path) + Send,
@@ -4232,14 +4258,15 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
-        let (manifest, walked, admitted_model, live_run) = match admitted {
-            Some((manifest, entrypoint, model_admission, live_run)) => (
+        let (manifest, walked, mut manifest_bytes, admitted_model, live_run) = match admitted {
+            Some((manifest, entrypoint, manifest_bytes, model_admission, live_run)) => (
                 Some(manifest),
                 Some(entrypoint),
+                manifest_bytes,
                 Some(model_admission),
                 live_run,
             ),
-            None => (None, None, None, None),
+            None => (None, None, Vec::new(), None, None),
         };
         let mut manifest: CapsuleManifest = match manifest {
             Some(manifest) => {
@@ -4271,6 +4298,7 @@ impl Runtime {
                         ))
                     })?;
                 manifest.validate().map_err(ElastosError::InvalidManifest)?;
+                manifest_bytes = manifest_data;
                 manifest
             }
         };
@@ -4287,6 +4315,7 @@ impl Runtime {
         };
         if let Some(start) = &folder_start {
             manifest = start.manifest.clone();
+            manifest_bytes = start.manifest_bytes.clone();
         }
         if grant_name.is_some_and(|name| manifest.name != name) {
             return Err(ElastosError::InvalidManifest(
@@ -4330,6 +4359,8 @@ impl Runtime {
         // import check and the compiler below all use these same bytes: the
         // walked ones for an admitted launch, and the ones the folder gate's
         // one walk read otherwise outside dev mode.
+        #[cfg(unix)]
+        let folder_left = folder_start.as_ref().map(|start| start.left);
         let (folder_cid, folder_data_dir) = match &folder_start {
             Some(start) => (Some(start.cid), start.data_dir.clone()),
             None => (None, None),
@@ -4356,20 +4387,47 @@ impl Runtime {
 
         // Verify signature if verifier is configured
         let signer = self
-            .verify_capsule_signature(&manifest, path, admitted_bytes.as_deref())
+            .verify_capsule_signature(
+                &manifest,
+                path,
+                admitted_bytes.as_deref(),
+                Some(&manifest_bytes),
+            )
             .await?;
-        // A folder manifest has no dependency CID field. Only the by-CID
-        // entry can verify a signed dependency closure; refuse loose members
-        // before the component provider receives any bytes.
-        if let Some(requirement) = manifest
-            .requires
-            .first()
-            .filter(|_| manifest.is_component_capsule())
+        // A release folder resolves its dependencies against the installed release.
+        // Other folder starts keep the pinned-bundle admission rule.
+        #[cfg(unix)]
+        let closed_release = if let (Some(data), Some(cid), Some(left)) =
+            (folder_data_dir.as_deref(), folder_cid, folder_left)
         {
-            return Err(ElastosError::InvalidManifest(format!(
-                "bundle_requirement_unpinned: {}",
-                requirement.name
-            )));
+            let pins = crate::setup::installed_launch_release_pins(data)
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+            if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+                bundle_admission::judge_release_closure(
+                    &cid.to_string(),
+                    &manifest.name,
+                    &manifest_bytes,
+                    &pins
+                        .trust()
+                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+                    left,
+                    data,
+                    bundle_admission::RequirementRelease::Pins(&pins),
+                )
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let closed_release = false;
+        if let Some(text) =
+            component_folder_requires_refusal(admitted_launch || closed_release, &manifest)
+        {
+            return Err(ElastosError::InvalidManifest(text));
         }
         if let Some(bytes) = &admitted_bytes {
             crate::component::validate_component_imports_for_manifest(bytes, &manifest)
@@ -4483,15 +4541,18 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let bundle = checked_bundle_within(path, bundle_admission::BUNDLE_WALK_BUDGET).map_err(
-            |refusal| {
+        let walked = bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
+            .map_err(|refusal| {
                 ElastosError::InvalidManifest(format!(
                     "Folder {} is not a bundle a folder start accepts: {}",
                     path.display(),
-                    bundle_admission::walk_refusal(refusal)
+                    refusal
                 ))
-            },
-        )?;
+            })?;
+        #[cfg(unix)]
+        let left =
+            bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
+        let bundle = walked.bundle;
         after_walk(&bundle);
         let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
             ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
@@ -4514,6 +4575,9 @@ impl Runtime {
         })?;
         Ok(Some(FolderStart {
             manifest,
+            manifest_bytes: manifest_bytes.to_vec(),
+            #[cfg(unix)]
+            left,
             cid: bundle.cid(),
             entrypoint: entrypoint.to_vec(),
             data_dir,
@@ -4671,9 +4735,8 @@ impl Runtime {
         // already-running residents of a revoked publisher is the tracked KT3
         // follow-up.
         let trust = self.trust_now().await;
-        let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) = self
-            .admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)
-            .await?;
+        let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
+            self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
         // program pins programs. Content pins exactly one bundle, its
         // viewer, which must be a page. A page is reached through the
@@ -4694,14 +4757,6 @@ impl Runtime {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
         };
-        // The bundles it pins, and the ones those pin, in the manifests'
-        // order and depth first: each is held to the checks just made, then
-        // to its requirement's name and to the kind its place allows. The
-        // flag marks the one program a content's page pins: its core.
-        let below = |depth: usize, kind: BundleKind, core: bool, pins: Vec<(String, String)>| {
-            let pins = pins.into_iter().rev();
-            pins.map(move |(name, pin)| (depth + 1, kind, core, name, pin))
-        };
         // For content, what its program may read while it runs: the files
         // this walk has just read, held for the launch. A content whose
         // listing would be too long to serve is refused here, before
@@ -4716,78 +4771,42 @@ impl Runtime {
             BundleKind::Program | BundleKind::Page | BundleKind::Provider => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
+        let root_pin = admitted.cid().to_string();
+        let root_name = admitted.manifest().name.clone();
         let pins = admitted.take_pins();
-        // Every bundle admitted so far, by its CID: the name it carries, the
-        // deepest place a pin has reached it at, and its own pins. The
-        // bundle asked for is kept with its pins like any other: a cycle of
-        // pins back to it cannot be built, and if one were, the measuring
-        // would go round until the depth limit refused it.
-        let root = (admitted.manifest().name.clone(), 1, pins.clone());
-        let mut seen = HashMap::from([(admitted.cid().to_string(), root)]);
-        let mut pending: Vec<_> = below(1, below_root, false, pins).collect();
-        let mut members = 1;
+        let child = (below_root, false);
+        let root_pins = pins
+            .into_iter()
+            .map(|(name, pin)| (name, pin, child))
+            .collect();
         // The page a content pins, by its name: the one the launch is for.
         let mut kept_page = None;
         // What starts: the program asked for or, under content, the core.
         let mut starts = (admitted.kind() == BundleKind::Program).then_some(admitted);
-        while let Some((depth, expected, core, name, pin)) = pending.pop() {
-            let refused = |refusal| BundleRefusal::Requirement {
-                name: name.clone(),
-                refusal: Box::new(refusal),
+        // Depth, cycles and the member cap are the install's judge. This
+        // start only admits each pin and holds it to the kind its place allows.
+        let mut admit_pin = |_, name: &str, pin: &str, (expected, core): (BundleKind, bool)| {
+            let pinned = pin
+                .parse::<LabCid>()
+                .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
+            let (mut member, _) = {
+                self.admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)?
             };
-            // No pin sits below the depth limit, whatever it pins: also a
-            // pin on a bundle this start has already admitted higher up.
-            if depth > bundle_admission::CLOSURE_MAX_DEPTH {
-                return Err(refused(BundleRefusal::ClosureTooDeep));
-            }
-            let Ok(pinned) = pin.parse::<LabCid>() else {
-                return Err(refused(BundleRefusal::CidFormInvalid(pin)));
-            };
-            // A bundle reached a second time, through another pin, was
-            // admitted on its first reach. Its name must be this
-            // requirement's too. It is not walked or counted again. Reached
-            // deeper than before, its own pins sit deeper too: they are
-            // measured again from here, out of memory, so that the depth
-            // limit does not turn on which pin the walk met first. Its kind
-            // needs no second look: content and its page could be reached
-            // again only by a cycle of pins, which then starts nothing, so
-            // what is reached twice is a program under a program, and what
-            // it pins are programs.
-            if let Some((carried, deepest, pins)) = seen.get_mut(&pinned.to_string()) {
-                if *carried != name {
-                    return Err(refused(BundleRefusal::RequirementMismatch(carried.clone())));
-                }
-                if depth > *deepest {
-                    *deepest = depth;
-                    pending.extend(below(depth, BundleKind::Program, false, pins.clone()));
-                }
-                continue;
-            }
-            members += 1;
-            if members > bundle_admission::CLOSURE_MAX_MEMBERS {
-                return Err(refused(BundleRefusal::ClosureTooMany));
-            }
-            let (mut member, _) = self
-                .admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)
-                .await
-                .map_err(refused)?;
             if member.manifest().name != name {
-                return Err(refused(BundleRefusal::RequirementMismatch(
+                return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
-                )));
+                ));
             }
             if member.kind() != expected {
                 let found = member.kind();
-                return Err(refused(match core {
+                return Err(match core {
                     true => BundleRefusal::ViewerCoreInvalid(format!(
                         "the viewer pins {}, not a program",
                         bundle_admission::kind_word(found)
                     )),
                     false => bundle_admission::misplaced(found, Some(expected)),
-                }));
+                });
             }
-            // A page pins exactly one bundle, its program. Whatever a
-            // program pins is a program.
             let pins = member.take_pins();
             let page = member.kind() == BundleKind::Page;
             if page {
@@ -4798,18 +4817,27 @@ impl Runtime {
                 });
             }
             if page && pins.len() != 1 {
-                return Err(refused(BundleRefusal::ViewerCoreInvalid(format!(
+                return Err(BundleRefusal::ViewerCoreInvalid(format!(
                     "the viewer pins {} bundles, not its one program",
                     pins.len()
-                ))));
+                )));
             }
-            let known = (member.manifest().name.clone(), depth, pins.clone());
-            seen.insert(pinned.to_string(), known);
-            pending.extend(below(depth, BundleKind::Program, page, pins));
+            let next = (BundleKind::Program, page);
             if core {
                 starts = Some(member);
             }
-        }
+            Ok(pins
+                .into_iter()
+                .map(|(name, pin)| (name, pin, next))
+                .collect())
+        };
+        bundle_admission::judge_closure(
+            &root_pin,
+            &root_name,
+            root_pins,
+            (BundleKind::Program, false),
+            &mut admit_pin,
+        )?;
         drop(trust);
 
         let Some(starts) = starts else {
@@ -5005,7 +5033,7 @@ impl Runtime {
     /// reader refuses. It keeps the name, the role and the type from it and
     /// decides nothing else by it. The manifest that can start, and the
     /// pins that are followed, come from the judgement after the signature.
-    async fn admit_closure_member(
+    fn admit_closure_member(
         &self,
         data_dir: &Path,
         asked: &LabCid,
@@ -5065,11 +5093,18 @@ impl Runtime {
                 )));
             }
         }
-        // The one walk of the slot. The manifest and the component below
-        // come from this value; the slot is not read again.
-        let mut report = WalkReport::default();
-        let bundle = checked_bundle_within_reported(&slot, *left, &mut report)
-            .map_err(bundle_admission::walk_refusal)?;
+        // The one walk of the slot, shared with install. The manifest and
+        // the component below come from this value; the slot is not read
+        // again. A start walks this folder only and admits each pin itself.
+        let walked = bundle_admission::verify_bundle_closure(
+            &slot,
+            trust,
+            *left,
+            None,
+            bundle_admission::RequirementRelease::UnpinnedRefused,
+        )?;
+        let bundle = walked.bundle;
+        let report = walked.report;
         after_walk(asked);
         let bytes = report.bytes;
         left.max_entries = left.max_entries.saturating_sub(report.entries);
@@ -5683,12 +5718,45 @@ impl Runtime {
         Ok(())
     }
 
+    async fn publisher_keys(&self) -> Vec<ed25519_dalek::VerifyingKey> {
+        let data_dir = {
+            let unsigned = self.unsigned_capsules.read().await;
+            match &*unsigned {
+                UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
+                _ => None,
+            }
+        };
+        let Some(data_dir) = data_dir else {
+            return Vec::new();
+        };
+        let Ok(Some(source)) = crate::setup::installed_release_source(&data_dir) else {
+            return Vec::new();
+        };
+        let Ok(binary) = std::fs::canonicalize(&source.install_path) else {
+            return Vec::new();
+        };
+        let Ok((release, _)) =
+            crate::installed_release::read_signed_release(&data_dir, &binary, &source, false, true)
+        else {
+            return Vec::new();
+        };
+        let Ok(release) = serde_json::from_slice::<serde_json::Value>(&release) else {
+            return Vec::new();
+        };
+        release["signer_did"]
+            .as_str()
+            .and_then(|did| crate::crypto::decode_did_key(did).ok())
+            .into_iter()
+            .collect()
+    }
+
     /// Verify capsule signature if verification is enabled
     async fn verify_capsule_signature(
         &self,
         manifest: &CapsuleManifest,
         path: &Path,
         admitted: Option<&[u8]>,
+        manifest_bytes: Option<&[u8]>,
     ) -> Result<Signer> {
         if manifest.signature.is_none() {
             return match &*self.unsigned_capsules.read().await {
@@ -5727,6 +5795,7 @@ impl Runtime {
 
         #[cfg(test)]
         self.live_run_await("signature").await;
+        let pinned_keys = self.publisher_keys().await;
         let verifier = self.trust_now().await;
 
         if verifier.trusted_key_count() == 0 {
@@ -5749,12 +5818,57 @@ impl Runtime {
             }
         };
 
+        // A pin is part of the signed bytes. Verify that text before the
+        // ordinary manifest, which has the pin taken off, is what we check.
+        let manifest_path = path.join("capsule.json");
+        let read;
+        let bytes = match manifest_bytes {
+            Some(bytes) => bytes,
+            None => {
+                read = tokio::fs::read(&manifest_path).await.map_err(|error| {
+                    ElastosError::InvalidManifest(format!("Failed to read capsule.json: {error}"))
+                })?;
+                &read
+            }
+        };
+        let parsed = crate::bundle_admission::ordinary_manifest(bytes)
+            .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+        if serde_json::to_value(&parsed).ok() != serde_json::to_value(manifest).ok() {
+            return Err(ElastosError::InvalidManifest(
+                "Capsule manifest differs from the admitted bytes".into(),
+            ));
+        }
+        if crate::agent_admission::manifest_has_pins(bytes) {
+            let Some(key) = crate::agent_admission::manifest_signed_by_release(
+                &verifier,
+                bytes,
+                &content_hash,
+                &pinned_keys,
+            ) else {
+                return Err(ElastosError::InvalidManifest(
+                    "Capsule signature verification failed".into(),
+                ));
+            };
+            let did = crate::crypto::encode_did_key(&key)
+                .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
+            return Ok(Signer::Key { did });
+        }
+
         // Verify signature; the matched trusted key names the signer.
         let Some(key) = verifier.verify_capsule(manifest, &content_hash)? else {
             return Err(ElastosError::InvalidManifest(
                 "Capsule signature verification failed".into(),
             ));
         };
+        if matches!(
+            &*self.unsigned_capsules.read().await,
+            UnsignedCapsules::InstalledRelease(_)
+        ) && !pinned_keys.contains(&key)
+        {
+            return Err(ElastosError::InvalidManifest(
+                "Capsule signature verification failed for the installed publisher".into(),
+            ));
+        }
         let did = crate::crypto::encode_did_key(&key)
             .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
 
@@ -7782,7 +7896,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let result = runtime
-                .verify_capsule_signature(&unsigned_manifest(), temp_dir.path(), None)
+                .verify_capsule_signature(&unsigned_manifest(), temp_dir.path(), None, None)
                 .await;
             assert_eq!(result.is_ok(), dev_mode, "{result:?}");
         }
@@ -7881,13 +7995,23 @@ pub(crate) mod tests {
         // The installed signed release is named as such, not as a key or dev.
         assert_eq!(
             runtime
-                .verify_capsule_signature(&manifest, &release_dir, None)
+                .verify_capsule_signature(
+                    &manifest,
+                    &release_dir,
+                    None,
+                    Some(&serde_json::to_vec(&manifest).unwrap())
+                )
                 .await
                 .unwrap(),
             Signer::InstalledRelease
         );
         let error = runtime
-            .verify_capsule_signature(&manifest, &local_dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -7902,7 +8026,12 @@ pub(crate) mod tests {
             kind: elastos_common::AgentKind::Agent,
         });
         let error = runtime
-            .verify_capsule_signature(&declared, &release_dir, None)
+            .verify_capsule_signature(
+                &declared,
+                &release_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         let expected = format!(
@@ -7923,11 +8052,21 @@ pub(crate) mod tests {
         };
         // The fixture release is signed by key 71.
         runtime
-            .verify_capsule_signature(&signed_by(71), &local_dir, None)
+            .verify_capsule_signature(
+                &signed_by(71),
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&signed_by(71)).unwrap()),
+            )
             .await
             .unwrap();
         let error = runtime
-            .verify_capsule_signature(&signed_by(9), &local_dir, None)
+            .verify_capsule_signature(
+                &signed_by(9),
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&signed_by(9)).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("verification failed"), "{error}");
@@ -7935,9 +8074,72 @@ pub(crate) mod tests {
         // A release capsule whose CID receipt no longer matches is refused too.
         std::fs::write(release_dir.join(".elastos-cid"), "bafkreiother").unwrap();
         assert!(runtime
-            .verify_capsule_signature(&manifest, &release_dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &release_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap())
+            )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_signature_manifest_fails_closed() {
+        let (runtime, temp) = test_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let mut manifest = unsigned_manifest();
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(b"entry"))
+            .unwrap();
+        let error = runtime
+            .verify_capsule_signature(&manifest, temp.path(), Some(b"entry"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to read capsule.json"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retired_source_publisher_cannot_sign_a_launch() {
+        let home = crate::installed_release::tests::Fixture::new();
+        let path = home.data.join("sources.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let retired = elastos_runtime::signature::SigningKey::from_bytes(&[9; 32]);
+        config["sources"][0]["publisher_dids"]
+            .as_array_mut()
+            .unwrap()
+            .push(crate::crypto::encode_signing_key_did(&retired).into());
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let (runtime, _temp) = test_runtime().await;
+        runtime
+            .configure_capsule_admission(&home.data, &[], false)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.publisher_keys().await,
+            vec![elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]).verifying_key()]
+        );
+        let mut manifest = unsigned_manifest();
+        elastos_runtime::signature::sign_capsule(&retired, &mut manifest, &hash_content(b"entry"))
+            .unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let error = runtime
+            .verify_capsule_signature(&manifest, &home.data, Some(b"entry"), Some(&bytes))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("installed publisher"), "{error}");
     }
 
     /// A signed capsule names its signer by the matched key's DID; dev_mode's
@@ -7968,7 +8170,12 @@ pub(crate) mod tests {
 
         let expected_did = elastos_identity::encode_did_key(&key.verifying_key()).unwrap();
         let signer = runtime
-            .verify_capsule_signature(&manifest, &dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap();
         assert_eq!(signer, Signer::Key { did: expected_did });
@@ -7983,7 +8190,12 @@ pub(crate) mod tests {
         for capsule in [unsigned_manifest(), manifest] {
             assert_eq!(
                 runtime
-                    .verify_capsule_signature(&capsule, &dir, None)
+                    .verify_capsule_signature(
+                        &capsule,
+                        &dir,
+                        None,
+                        Some(&serde_json::to_vec(&capsule).unwrap())
+                    )
                     .await
                     .unwrap(),
                 Signer::UnsignedDev
@@ -8013,16 +8225,27 @@ pub(crate) mod tests {
         elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(signed))
             .unwrap();
 
-        // The file was replaced after the read: the signed bytes in hand still pass.
+        // Both files changed after admission; the signed bytes in hand still pass.
         std::fs::write(dir.join("main.wasm"), other).unwrap();
+        std::fs::write(dir.join("capsule.json"), b"replaced after admission").unwrap();
         runtime
-            .verify_capsule_signature(&manifest, &dir, Some(signed))
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                Some(signed),
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .expect("the signed bytes that were read pass");
         // The file still holds the signed bytes, but other bytes were read: refused.
         std::fs::write(dir.join("main.wasm"), signed).unwrap();
         let error = runtime
-            .verify_capsule_signature(&manifest, &dir, Some(other))
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                Some(other),
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(

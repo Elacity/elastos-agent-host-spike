@@ -1691,7 +1691,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let closure = body_of("async fn admit_bundle_closure(");
     let resident = body_of("pub(crate) async fn start_resident_by_bundle_observed(");
     let trust_now = body_of("async fn trust_now(");
-    let member = body_of("async fn admit_closure_member(");
+    let member = body_of("fn admit_closure_member(");
     // The first `pub(crate) fn check(` in the file is not the maker. The
     // impl that owns the type is the anchor, and the close matches that
     // function's own indent.
@@ -1701,9 +1701,15 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(start.matches(&walk).count(), 0);
     assert_eq!(closure.matches(&walk).count(), 0);
     assert_eq!(resident.matches(&walk).count(), 0);
-    // The walk, then the moment after it, then the one maker. The CID, the
-    // signature, the manifest and the imports are that maker, in that order.
-    let walked = [walk.as_str(), "after_walk(asked)", "VerifiedBundle::check("];
+    assert_eq!(member.matches(&walk).count(), 0);
+    // The one walk lives in the closure verifier. The member calls it, then
+    // the moment after it, then the one maker. The CID, the signature, the
+    // manifest and the imports are that maker, in that order.
+    let walked = [
+        "verify_bundle_closure(",
+        "after_walk(asked)",
+        "VerifiedBundle::check(",
+    ];
     let walked_at: Vec<usize> = walked
         .iter()
         .map(|text| {
@@ -1784,7 +1790,11 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     // folder gate's two walks name the same constant. What is left starts as
     // that budget and is changed at two places, each of which only takes away
     // from it.
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 4);
+    // Folder admission also subtracts its reported root walk from that budget.
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 5);
+    assert!(
+        production.contains("budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report)")
+    );
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
     assert_eq!(production.matches(handed_over).count(), 1);
