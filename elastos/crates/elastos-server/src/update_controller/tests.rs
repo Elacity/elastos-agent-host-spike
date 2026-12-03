@@ -6131,3 +6131,61 @@ async fn serve_does_not_rename_request_json_while_the_file_move_claim_is_held() 
     let active: UpdateRequest = read_private_json(&active_path).unwrap();
     assert_eq!(active.id, request.id);
 }
+
+#[tokio::test]
+async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let expected = digest(&fs::read(&fixture.binary).unwrap());
+    let marker = fixture.data.join("child-effect");
+    fs::write(
+        &fixture.binary,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let mut controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: String::new(),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        test_readiness: None,
+    };
+    let error = controller
+        .spawn(&"a".repeat(32), true, &expected, "replacement test")
+        .unwrap_err();
+    assert!(error.to_string().contains("digest"), "{error:#}");
+    assert!(controller.child.is_none());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn recovery_exec_refuses_controller_replaced_after_admission() {
+    if !crate::binaries::run_isolated(
+        "update_controller::tests::recovery_exec_refuses_controller_replaced_after_admission",
+    ) {
+        return;
+    }
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let receipt = fixture.directory.join(RECEIPT);
+    let record: Receipt = read_private_json(&receipt).unwrap();
+    validate_retained_receipt(&record).unwrap();
+    let marker = fixture.data.join("controller-effect");
+    fs::write(
+        fixture.controller(),
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let lease = acquire_lease(&fixture.directory).unwrap();
+    let error = exec_controller(&fixture.controller(), &receipt, &lease);
+    assert!(error.to_string().contains("signed receipt"), "{error:#}");
+    assert!(!marker.exists());
+}

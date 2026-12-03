@@ -19,6 +19,7 @@ const EXIT_SETTLE_PERIOD: Duration = Duration::from_millis(500);
 
 pub(crate) struct OwnedChild {
     child: Option<Child>,
+    _executable: Option<crate::setup::verified_executable::VerifiedExecutable>,
     pid: u32,
     parent_lifetime: Option<OwnedFd>,
     status: Option<ExitStatus>,
@@ -26,7 +27,22 @@ pub(crate) struct OwnedChild {
 
 impl OwnedChild {
     /// `command` is a fresh, single-use command for an already verified binary.
+    #[cfg(test)]
     pub(crate) fn spawn(command: &mut Command) -> Result<Self> {
+        Self::spawn_inner(command, None)
+    }
+
+    pub(crate) fn spawn_checked(
+        command: &mut Command,
+        executable: crate::setup::verified_executable::VerifiedExecutable,
+    ) -> Result<Self> {
+        Self::spawn_inner(command, Some(executable))
+    }
+
+    fn spawn_inner(
+        command: &mut Command,
+        executable: Option<crate::setup::verified_executable::VerifiedExecutable>,
+    ) -> Result<Self> {
         let (reader, writer) = parent_pipe().context("create child ownership pipe")?;
         let reader_fd = reader.as_raw_fd();
         let writer_fd = writer.as_raw_fd();
@@ -58,12 +74,17 @@ impl OwnedChild {
                 Ok(())
             });
         }
+        // Attach last: Linux fexecve must follow the ownership pre-exec hook.
+        if let Some(held) = &executable {
+            held.attach_tokio(command, true)?;
+        }
         let child = crate::install_transaction::retry_text_file_busy(|| command.spawn())
             .context("spawn owned update child")?;
         let pid = child.id().expect("newly spawned child has a process ID");
         drop(reader);
         Ok(Self {
             child: Some(child),
+            _executable: executable,
             pid,
             parent_lifetime: Some(writer),
             status: None,
