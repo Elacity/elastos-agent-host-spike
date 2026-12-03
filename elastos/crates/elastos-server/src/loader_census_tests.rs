@@ -501,9 +501,9 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/runtime.rs",
             "run_local_admitted_mode",
-            "folder start",
-            "folder capsule",
-            "CID+DID+closure",
+            "admitted start",
+            "admitted capsule",
+            "DID",
             "P2-2",
             1,
         ),
@@ -1063,6 +1063,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
             ("bundle start", bundle_run.as_str()),
             ("staged folder start", staged_folder.as_str()),
             ("folder start", ".run_signer("),
+            ("admitted start", "admission.into_parts()"),
             ("Home install", "ensure_capsule_component_for_home_launch("),
             ("release capsule", "verify_installed_release_capsule("),
             ("component install", "download_component("),
@@ -1077,6 +1078,11 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
                     continue;
                 }
                 let function = source::enclosing_fn(&code, at);
+                // The admitted start calls run_signer with a context that was
+                // already walked. That call is not a folder start.
+                if function == "run_local_admitted_mode" && label == "folder start" {
+                    continue;
+                }
                 *found
                     .entry((file.clone(), function, label.to_string()))
                     .or_default() += 1;
@@ -1698,7 +1704,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        46,
+        43,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

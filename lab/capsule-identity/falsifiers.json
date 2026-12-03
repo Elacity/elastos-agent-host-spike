@@ -4500,8 +4500,8 @@
       "edits": [
         {
           "file": "../../elastos/crates/elastos-bundle-identity/src/lib.rs",
-          "old": "    let tsize = block.len() as u64 + links.iter().map(|link| link.tsize).sum::<u64>();\n",
-          "new": "    let tsize = links.iter().map(|link| link.tsize).sum::<u64>();\n"
+          "old": "    let block = file_root_block(&links, &sizes);\n    let tsize = block.len() as u64 + links.iter().map(|link| link.tsize).sum::<u64>();\n",
+          "new": "    let block = file_root_block(&links, &sizes);\n    let tsize = links.iter().map(|link| link.tsize).sum::<u64>();\n"
         }
       ],
       "tests": [

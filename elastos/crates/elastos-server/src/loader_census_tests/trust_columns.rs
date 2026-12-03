@@ -538,11 +538,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
             function: "run_local_admitted_mode",
-            call: "folder start",
+            call: "admitted start",
             class: "n/a",
-            trust_root: "folder-cid+publisher-did",
+            trust_root: "publisher-did-signature",
             verified_when: "at-every-start",
-            evidence: [".run_s", "igner("].concat(),
+            evidence: "admission.into_parts()".into(),
             os_path: "",
         },
         TrustColumn {
@@ -1824,7 +1824,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
     assert_eq!(roots.get("content-cid"), Some(&3));
-    assert_eq!(roots.get("publisher-did-signature"), Some(&2));
+    // run_local_admitted_mode consumes an admission and checks the publisher
+    // signature on that start. It does not walk a folder CID or judge closure.
+    assert_eq!(roots.get("publisher-did-signature"), Some(&3));
     assert_eq!(
         roots.get("publisher-did-signature+home-device-approval"),
         Some(&1)
@@ -1843,7 +1845,26 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
-    assert_eq!(roots.get("folder-cid+publisher-did"), Some(&8));
+    assert_eq!(roots.get("folder-cid+publisher-did"), Some(&7));
+    let admitted = columns
+        .iter()
+        .find(|column| column.function == "run_local_admitted_mode")
+        .expect("admitted start row");
+    assert_eq!(
+        (admitted.call, admitted.trust_root, admitted.verified_when),
+        (
+            "admitted start",
+            "publisher-did-signature",
+            "at-every-start"
+        )
+    );
+    let admitted_row = rows()
+        .into_iter()
+        .find(|row| row.function == "run_local_admitted_mode")
+        .expect("admitted start census row");
+    assert_eq!(admitted_row.call, "admitted start");
+    assert_eq!(admitted_row.kind, "admitted capsule");
+    assert_eq!(admitted_row.checks, "DID");
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
     assert_eq!(times.get("at-every-start"), Some(&50));
