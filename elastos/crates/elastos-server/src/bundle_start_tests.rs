@@ -5934,9 +5934,40 @@ int main(void) {
 }
 "#;
 
+    async fn trust(home: &Home, publishers: &[&SigningKey]) {
+        use sha2::{Digest, Sha256};
+        let rows = publishers
+            .iter()
+            .map(|publisher| {
+                let did = crate::crypto::encode_did_key(&publisher.verifying_key()).unwrap();
+                let text = hex::encode(&Sha256::digest(publisher.verifying_key().as_bytes())[..8]);
+                let fingerprint = text
+                    .as_bytes()
+                    .chunks(4)
+                    .map(|s| std::str::from_utf8(s).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                serde_json::json!({"did":did,"fingerprint":fingerprint,"approved_at":1700000000})
+            })
+            .collect::<Vec<_>>();
+        let value: toml::Value =
+            toml::Value::try_from(serde_json::json!({"trusted_publishers":rows})).unwrap();
+        fs::create_dir_all(home.data()).unwrap();
+        fs::write(
+            home.data().join("config.toml"),
+            toml::to_string(&value).unwrap(),
+        )
+        .unwrap();
+        home.runtime
+            .configure_capsule_admission(&home.data(), &[], false)
+            .await
+            .unwrap();
+    }
+
     async fn fixture(executable: bool) -> (Home, String) {
         let publisher = key(144);
         let home = Home::trusting(&[&publisher]).await;
+        trust(&home, &[&publisher]).await;
         let mut manifest = provider_manifest();
         manifest["authority"]["rights"] = serde_json::json!([{
             "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
@@ -6150,9 +6181,13 @@ int main(void) {
     }
 
     async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
+        probe_on(registry, "example").await
+    }
+
+    async fn probe_on(registry: &ProviderRegistry, scheme: &str) -> libc::pid_t {
         let response = registry
             .route(
-                "elastos://example/probe",
+                &format!("elastos://{scheme}/probe"),
                 "fixture",
                 ResourceAction::Read,
                 None,
@@ -6174,6 +6209,205 @@ int main(void) {
             "probe identifies its own child"
         );
         pid.try_into().unwrap()
+    }
+
+    async fn removed_route(registry: &ProviderRegistry, scheme: &str) {
+        assert!(registry
+            .registration_for_uri(&format!("elastos://{scheme}/probe"))
+            .await
+            .is_none());
+        assert!(matches!(
+            registry
+                .route(
+                    &format!("elastos://{scheme}/probe"),
+                    "fixture",
+                    ResourceAction::Read,
+                    None
+                )
+                .await,
+            Err(ProviderError::NoProvider(_))
+        ));
+    }
+
+    fn no_grant(home: &Home, cid: &str) {
+        install::with_store(&home.data(), false, |store| {
+            assert!(!store.grants.contains_key(cid));
+            assert!(!store.pending.contains_key(cid));
+            Ok(((), false))
+        })
+        .unwrap();
+    }
+
+    async fn remove(home: &Home, cid: &str) {
+        crate::api::gateway::provider_lifecycle_for_start_test(
+            &home.data(),
+            "provider-bundles/uninstall",
+            serde_json::json!({"cid":cid}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn uninstall_withdraws_claim_deletes_grant_and_stops_process() {
+        uninstall_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn uninstall_recovers_a_damaged_installed_manifest() {
+        uninstall_case(true).await;
+    }
+
+    async fn uninstall_case(damage: bool) {
+        let (home, cid) = fixture(true).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &cid)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        if damage {
+            fs::remove_file(bundle_slot(&home.data(), &cid.parse().unwrap()).join("capsule.json"))
+                .unwrap();
+        }
+        remove(&home, &cid).await;
+        removed_route(&registry, "example").await;
+        no_grant(&home, &cid);
+        assert!(
+            unsafe { libc::kill(pid, 0) } != 0,
+            "uninstalled process still lives"
+        );
+        let parsed = cid.parse().unwrap();
+        assert!(!bundle_slot(&home.data(), &parsed).exists());
+        assert!(!bundle_signature_path(&home.data(), &parsed).exists());
+        assert!(start(&home.runtime, &registry, &home.data(), &cid)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn second_uninstall_is_a_clean_no_op() {
+        let (home, cid) = fixture(false).await;
+        approve(&home, &cid).await;
+        remove(&home, &cid).await;
+        let store = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&store).unwrap();
+        let modified = fs::metadata(&store).unwrap().modified().unwrap();
+        remove(&home, &cid).await;
+        no_grant(&home, &cid);
+        assert_eq!(fs::read(&store).unwrap(), before);
+        assert_eq!(fs::metadata(&store).unwrap().modified().unwrap(), modified);
+    }
+
+    #[tokio::test]
+    async fn revocation_refuses_a_stopped_install_even_with_a_recreated_grant_and_stale_verifier() {
+        let (home, cid) = fixture(false).await;
+        let a = key(144);
+        let b = key(145);
+        trust(&home, &[&a, &b]).await;
+        approve(&home, &cid).await;
+        let saved = install::with_store(&home.data(), false, |store| {
+            Ok((serde_json::to_value(&store.grants[&cid])?, false))
+        })
+        .unwrap();
+        let did = crate::crypto::encode_did_key(&a.verifying_key()).unwrap();
+        crate::api::gateway::provider_lifecycle_for_start_test(
+            &home.data(),
+            "publisher-trust/revoke",
+            serde_json::json!({"did":did}),
+        )
+        .await;
+        no_grant(&home, &cid);
+        install::with_store(&home.data(), false, |store| {
+            store
+                .grants
+                .insert(cid.clone(), serde_json::from_value(saved)?);
+            Ok(((), true))
+        })
+        .unwrap();
+        home.runtime
+            .configure_capsule_admission(
+                &home.data(),
+                &[hex::encode(a.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid, "bundle_signature_not_accepted").await;
+    }
+
+    #[tokio::test]
+    async fn revocation_stops_every_matching_provider_and_preserves_another_publisher() {
+        let (home, cid) = fixture(true).await;
+        let a = key(144);
+        let b = key(145);
+        trust(&home, &[&a, &b]).await;
+        let parsed = cid.parse().unwrap();
+        let binary = fs::read(bundle_slot(&home.data(), &parsed).join(ENTRYPOINT)).unwrap();
+        let manifest =
+            fs::read_to_string(bundle_slot(&home.data(), &parsed).join("capsule.json")).unwrap();
+        let mut cids = vec![cid];
+        for (scheme, publisher) in [("revokedsecond", &a), ("other", &b), ("stopped", &a)] {
+            let source = home.bundle(scheme, &manifest.replace("example", scheme), &binary);
+            cids.push(home.stage(&source, publisher).await);
+        }
+        let registry = Arc::new(ProviderRegistry::new());
+        for cid in &cids {
+            approve(&home, cid).await;
+        }
+        for cid in &cids[..3] {
+            start(&home.runtime, &registry, &home.data(), cid)
+                .await
+                .unwrap();
+        }
+        let saved = install::with_store(&home.data(), false, |store| {
+            Ok((serde_json::to_value(&store.grants[&cids[0]])?, false))
+        })
+        .unwrap();
+        let first = probe(&registry).await;
+        let second = probe_on(&registry, "revokedsecond").await;
+        let other = probe_on(&registry, "other").await;
+        let did = crate::crypto::encode_did_key(&a.verifying_key()).unwrap();
+        crate::api::gateway::provider_lifecycle_for_start_test(
+            &home.data(),
+            "publisher-trust/revoke",
+            serde_json::json!({"did":did}),
+        )
+        .await;
+        for (index, scheme) in [(0, "example"), (1, "revokedsecond"), (3, "stopped")] {
+            removed_route(&registry, scheme).await;
+            no_grant(&home, &cids[index]);
+            // The same Runtime still holds its old verifier: saved revocation wins.
+            assert!(start(&home.runtime, &registry, &home.data(), &cids[index])
+                .await
+                .is_err());
+        }
+        assert!(unsafe { libc::kill(first, 0) } != 0 && unsafe { libc::kill(second, 0) } != 0);
+        install::with_store(&home.data(), false, |store| {
+            store
+                .grants
+                .insert(cids[0].clone(), serde_json::from_value(saved)?);
+            Ok(((), true))
+        })
+        .unwrap();
+        home.runtime
+            .configure_capsule_admission(
+                &home.data(),
+                &[hex::encode(a.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            start(&home.runtime, &registry, &home.data(), &cids[0])
+                .await
+                .is_err(),
+            "recreated grant bypassed publisher revocation"
+        );
+        assert_eq!(probe_on(&registry, "other").await, other);
+        stop(&home.runtime, &registry, &cids[2]).await.unwrap();
     }
 
     async fn wait_withdrawn(registry: &ProviderRegistry) {
@@ -6303,9 +6537,9 @@ int main(void) {
         let (home, cid) = fixture(false).await;
         let registry = Arc::new(ProviderRegistry::new());
         approve(&home, &cid).await;
-        home.trust(&[]).await;
+        trust(&home, &[]).await;
         refused(&home, &registry, &cid, "bundle_trust_set_empty").await;
-        home.trust(&[&key(161)]).await;
+        trust(&home, &[&key(161)]).await;
         refused(&home, &registry, &cid, "bundle_signature_not_accepted").await;
     }
 
@@ -6313,6 +6547,7 @@ int main(void) {
     async fn provider_start_refuses_a_bundle_without_bound_executable() {
         let publisher = key(162);
         let home = Home::trusting(&[&publisher]).await;
+        trust(&home, &[&publisher]).await;
         let source = home.bundle(
             "no-rights",
             &provider_manifest().to_string(),
@@ -6337,7 +6572,7 @@ int main(void) {
         install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
         probe(&registry).await;
         stop(&home.runtime, &registry, &cid).await.unwrap();
-        home.trust(&[]).await;
+        trust(&home, &[]).await;
         install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
         assert!(!registry.has_provider("example").await);
     }
@@ -6490,6 +6725,7 @@ int main(void) {
     async fn bundled_probe(label: &str, code: &str, publisher_byte: u8) -> (Home, String) {
         let publisher = key(publisher_byte);
         let home = Home::trusting(&[&publisher]).await;
+        trust(&home, &[&publisher]).await;
         let mut manifest = provider_manifest();
         manifest["authority"]["rights"] = serde_json::json!([{
             "id": "bound-executable",

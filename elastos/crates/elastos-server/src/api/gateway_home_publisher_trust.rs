@@ -49,6 +49,28 @@ pub(super) struct DecisionBody {
 pub(super) struct RevokeBody {
     did: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UninstallBody {
+    cid: String,
+}
+
+pub(super) async fn uninstall(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<UninstallBody>,
+) -> Response {
+    // The task owns settlement even when the requesting connection closes.
+    reply(
+        tokio::spawn(async move {
+            gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+            crate::provider_install::uninstall_provider_bundle(&state.data_dir, &input.cid).await?;
+            Ok(json!({"uninstalled": input.cid}))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into())),
+    )
+}
 
 // The registry lock only selects a Home. Each Home owns its decision ordering.
 fn table(data_dir: &Path) -> anyhow::Result<HomeTable> {
@@ -249,22 +271,29 @@ pub(super) async fn revoke(
     headers: HeaderMap,
     Json(input): Json<RevokeBody>,
 ) -> Response {
-    blocking(move || {
-        gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
-        let home = table(&state.data_dir)?;
-        let mut records = home
-            .lock()
-            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
-        write_trust(&state.data_dir, &input.did, false)?;
-        for record in records
-            .values_mut()
-            .filter(|record| record.did == input.did)
-        {
-            record.state = "cancelled".into();
-        }
-        Ok(json!({"revoked": input.did}))
-    })
-    .await
+    reply(
+        tokio::spawn(async move {
+            gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+            crate::provider_install::revoke_publisher(&state.data_dir, &input.did, || {
+                let home = table(&state.data_dir)?;
+                let mut records = home
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+                write_trust(&state.data_dir, &input.did, false)?;
+                for record in records
+                    .values_mut()
+                    .filter(|record| record.did == input.did)
+                {
+                    record.state = "cancelled".into();
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"revoked": input.did}))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into())),
+    )
 }
 fn read_config(data_dir: &Path) -> anyhow::Result<toml::Table> {
     let config = crate::config_file::read(data_dir)?;

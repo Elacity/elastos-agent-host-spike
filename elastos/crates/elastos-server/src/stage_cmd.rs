@@ -78,6 +78,7 @@ async fn stage_bundle_observed(
     signature: &Path,
     after_walk: impl FnOnce(),
 ) -> Result<Staged, BundleRefusal> {
+    let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // The one walk of the source. Everything written below comes from this
     // value; the folder is not read again. Empty folders are named, not stored.
     let mut report = WalkReport::default();
@@ -280,6 +281,33 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    #[tokio::test]
+    async fn staging_excludes_uninstall_until_its_slot_and_approval_are_saved() {
+        use std::future::Future;
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("source");
+        copy_of(&fixture("web-app"), &source);
+        let signature = home.write("offered.sig.json", &signed(CID_A, &publisher));
+        let data = home.data();
+        stage_bundle_observed(&home.runtime, &data, &source, &signature, || {
+            let mut uninstall = Box::pin(crate::provider_install::uninstall_provider_bundle(
+                &data, CID_A,
+            ));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                uninstall.as_mut().poll(&mut context).is_pending(),
+                "uninstall passed an in-flight stage"
+            );
+        })
+        .await
+        .unwrap();
+        crate::provider_install::uninstall_provider_bundle(&data, CID_A)
+            .await
+            .unwrap();
+        assert!(home.store_names().is_empty());
     }
 
     #[tokio::test]
