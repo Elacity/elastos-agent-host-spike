@@ -53,7 +53,7 @@ pub(crate) mod component;
 mod confine_helper_tests;
 #[cfg(test)]
 mod loader_census_tests;
-pub(crate) mod provider_install;
+pub mod provider_install;
 mod release_closure;
 #[cfg(test)]
 mod start_census_tests;

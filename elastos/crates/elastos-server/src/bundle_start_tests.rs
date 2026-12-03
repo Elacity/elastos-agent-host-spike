@@ -5830,6 +5830,987 @@ async fn provider_install_stage_refuses_real_escaped_passkey_request_size_before
 }
 
 #[cfg(unix)]
+mod approved_provider_start {
+    use super::*;
+    use crate::provider_install::{
+        self as install, start_approved_provider_bundle as start,
+        stop_approved_provider_bundle as stop,
+    };
+    use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceResponse};
+
+    // A freestanding Linux probe uses exactly the DID floor; libc startup
+    // cannot add unapproved TLS, thread or rseq calls before the first Init.
+    const LINUX_PROBE: &str = r#"
+#if defined(__x86_64__)
+#define READ 0
+#define WRITE 1
+#define CLOSE 3
+#define SOCKET 41
+#define CONNECT 42
+#define OPENAT 257
+#define READLINKAT 267
+static long call4(long n, long a, long b, long c, long d) {
+    long out;
+    register long r10 __asm__("r10") = d;
+    __asm__ volatile("syscall" : "=a"(out) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+    return out;
+}
+__attribute__((naked,noreturn)) void _start(void) {
+    __asm__ volatile("xor %ebp,%ebp\n andq $-16,%rsp\n call main\n mov %eax,%edi\n mov $231,%eax\n syscall");
+}
+#elif defined(__aarch64__)
+#define READ 63
+#define WRITE 64
+#define CLOSE 57
+#define SOCKET 198
+#define CONNECT 203
+#define OPENAT 56
+#define READLINKAT 78
+static long call4(long n, long a, long b, long c, long d) {
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return x0;
+}
+__asm__(".text\n.globl _start\n.type _start,%function\n_start:\n bl main\n mov x8,#94\n svc #0\n");
+#else
+#error unsupported probe architecture
+#endif
+#define call(n,a,b,c) call4(n,a,b,c,0)
+static char line[131072];
+static int contains(const char *text, const char *needle) {
+    for (; *text; ++text) {
+        const char *a = text, *b = needle;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+static void reply(const char *text) {
+    long len = 0;
+    while (text[len]) ++len;
+    while (len > 0) {
+        long written = call(WRITE, 1, (long)text, len);
+        if (written <= 0) return;
+        text += written; len -= written;
+    }
+}
+static void number(unsigned long value) {
+    char bytes[24]; int len = 0;
+    do { bytes[len++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (len > 0) call(WRITE, 1, (long)(bytes + --len), 1);
+}
+static unsigned long own_pid(void) {
+    char text[32]; unsigned long pid = 0;
+    long len = call4(READLINKAT, -100, (long)"/proc/self", (long)text, sizeof(text));
+    for (long i = 0; i < len; ++i) {
+        if (text[i] < '0' || text[i] > '9') return 0;
+        pid = pid * 10 + (unsigned long)(text[i] - '0');
+    }
+    return pid;
+}
+int main(void) {
+    for (;;) {
+        long size = 0;
+        while (size < (long)sizeof(line) - 1) {
+            long got = call(READ, 0, (long)(line + size), 1);
+            if (got <= 0) return 0;
+            if (line[size++] == '\n') break;
+        }
+        line[size] = 0;
+        if (contains(line, "\"op\":\"shutdown\"")) { reply("{\"status\":\"ok\"}\n"); return 0; }
+        if (contains(line, "\"op\":\"init\"")) { reply("{\"status\":\"ok\"}\n"); continue; }
+        long fd = call(OPENAT, -100, (long)SECRET, 0);
+        long net = call(SOCKET, 2, 1, 0);
+        long network_result = net;
+        if (net >= 0) {
+            struct { unsigned short family, port; unsigned int addr; char pad[8]; } address = {2, 2304, 0x0100007f, {0}};
+            network_result = call(CONNECT, net, (long)&address, sizeof(address));
+            call(CLOSE, net, 0, 0);
+        }
+        if (fd >= 0) call(CLOSE, fd, 0, 0);
+        int network_allowed = network_result != -1 && network_result != -13;
+        if (network_allowed && fd >= 0) reply("{\"status\":\"ok\",\"data\":{\"content\":[1,1");
+        else if (network_allowed) reply("{\"status\":\"ok\",\"data\":{\"content\":[1,0");
+        else if (fd >= 0) reply("{\"status\":\"ok\",\"data\":{\"content\":[0,1");
+        else reply("{\"status\":\"ok\",\"data\":{\"content\":[0,0");
+        unsigned long pid = own_pid();
+        for (int i = 0; i < 4; ++i) { reply(","); number((pid >> (8 * i)) & 255); }
+        reply("]}}\n");
+    }
+}
+"#;
+
+    async fn fixture(executable: bool) -> (Home, String) {
+        let publisher = key(144);
+        let home = Home::trusting(&[&publisher]).await;
+        let mut manifest = provider_manifest();
+        manifest["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let binary = if executable {
+            let source = home.dir.path().join("probe.c");
+            let target = home.dir.path().join("probe");
+            let secret = home.dir.path().join("outside-secret");
+            fs::write(&secret, b"private fixture bytes").unwrap();
+            let code = if cfg!(target_os = "linux") {
+                LINUX_PROBE
+            } else {
+                r#"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <errno.h>
+int main(void) {
+    char line[131072];
+    setvbuf(stdout, NULL, _IONBF, 0);
+    while (fgets(line, sizeof(line), stdin)) {
+        if (strstr(line, "\"op\":\"shutdown\"")) { puts("{\"status\":\"ok\"}"); return 0; }
+        if (strstr(line, "\"op\":\"init\"")) { puts("{\"status\":\"ok\"}"); continue; }
+        int fd = open(SECRET, O_RDONLY);
+        int net = socket(AF_INET, SOCK_STREAM, 0);
+        int network_error = net < 0 ? errno : 0;
+        if (net >= 0) {
+            struct sockaddr_in addr = {0}; addr.sin_family = AF_INET;
+            addr.sin_port = htons(9); addr.sin_addr.s_addr = htonl(0x7f000001);
+            int result = connect(net, (struct sockaddr*)&addr, sizeof(addr));
+            network_error = result < 0 ? errno : 0; close(net);
+        }
+        unsigned int pid = (unsigned int)getpid();
+        printf("{\"status\":\"ok\",\"data\":{\"content\":[%d,%d,%u,%u,%u,%u]}}\n", network_error != EPERM && network_error != EACCES, fd >= 0, pid & 255, (pid >> 8) & 255, (pid >> 16) & 255, (pid >> 24) & 255);
+        if (fd >= 0) close(fd);
+    }
+    return 0;
+}
+"#
+            };
+            fs::write(&source, code).unwrap();
+            let compiler = if cfg!(target_os = "macos") {
+                "/usr/bin/clang"
+            } else {
+                "cc"
+            };
+            let mut command = std::process::Command::new(compiler);
+            command.args(["-O2", "-Wall", "-Wextra", "-Werror"]);
+            if cfg!(target_os = "linux") {
+                command.args([
+                    "-static",
+                    "-nostdlib",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-fno-stack-protector",
+                    "-fno-pie",
+                    "-no-pie",
+                    "-Wl,-e,_start",
+                ]);
+            }
+            let output = command
+                .arg(format!(
+                    "-DSECRET={}",
+                    serde_json::to_string(&secret.to_string_lossy()).unwrap()
+                ))
+                .arg(&source)
+                .arg("-o")
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            fs::read(target).unwrap()
+        } else {
+            b"invalid executable: refusal must precede spawn".to_vec()
+        };
+        let source = home.bundle("approved", &manifest.to_string(), &binary);
+        let cid = home.stage(&source, &publisher).await;
+        (home, cid)
+    }
+
+    async fn approve(home: &Home, cid: &str) {
+        crate::api::gateway::approve_bundle_for_start_test(&home.data(), cid).await;
+    }
+
+    async fn refused(home: &Home, registry: &Arc<ProviderRegistry>, cid: &str, code: &str) {
+        let error = start(&home.runtime, registry, &home.data(), cid)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(code), "{error:#}");
+        assert!(registry.schemes().await.is_empty());
+        assert!(home
+            .runtime
+            .running_bundle_providers
+            .lock()
+            .await
+            .is_empty());
+        assert!(
+            !home.data().join(format!("provider-{cid}")).exists(),
+            "refusal precedes confined spawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_start_requires_exact_grant() {
+        let (home, cid) = fixture(false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid, "provider_install_grant_missing").await;
+        approve(&home, &cid).await;
+        let saved = install::with_store(&home.data(), false, |store| {
+            Ok((serde_json::to_value(&store.grants[&cid])?, false))
+        })
+        .unwrap();
+        for field in [
+            "bundle_cid",
+            "publisher_did",
+            "scheme",
+            "operations",
+            "asks",
+            "rights",
+        ] {
+            install::with_store(&home.data(), false, |store| {
+                let mut grant = saved.clone();
+                grant["request"][field] = if grant["request"][field].is_array() {
+                    serde_json::json!(["changed"])
+                } else {
+                    "changed".into()
+                };
+                store
+                    .grants
+                    .insert(cid.clone(), serde_json::from_value(grant)?);
+                Ok(((), true))
+            })
+            .unwrap();
+            refused(&home, &registry, &cid, "provider_install_grant_mismatch").await;
+        }
+        install::with_store(&home.data(), false, |store| {
+            store.grants.remove(&cid);
+            Ok(((), true))
+        })
+        .unwrap();
+        refused(&home, &registry, &cid, "provider_install_grant_missing").await;
+    }
+
+    #[tokio::test]
+    async fn provider_start_requires_home_signed_approval() {
+        let (home, cid) = fixture(false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        approve(&home, &cid).await;
+        let saved = install::with_store(&home.data(), false, |store| {
+            Ok((serde_json::to_value(&store.grants[&cid])?, false))
+        })
+        .unwrap();
+        for change in [
+            "missing",
+            "signature",
+            "reason",
+            "signer_did",
+            "event_type",
+            "result",
+            "challenge_id",
+            "schema",
+        ] {
+            install::with_store(&home.data(), false, |store| {
+                let mut grant = saved.clone();
+                if change == "missing" {
+                    grant["signed_approval"] = serde_json::Value::Null;
+                } else {
+                    grant["signed_approval"][change] = "forged".into();
+                }
+                if matches!(
+                    change,
+                    "reason" | "event_type" | "result" | "challenge_id" | "schema"
+                ) {
+                    let event = serde_json::from_value(grant["signed_approval"].clone())?;
+                    grant["signed_approval"] =
+                        serde_json::to_value(install::sign_decision(&home.data(), event)?)?;
+                }
+                store
+                    .grants
+                    .insert(cid.clone(), serde_json::from_value(grant)?);
+                Ok(((), true))
+            })
+            .unwrap();
+            refused(&home, &registry, &cid, "provider_install_approval_invalid").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_start_checks_walk_identity_and_trusted_signature() {
+        let (home, cid) = fixture(false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let parsed = cid.parse().unwrap();
+        let entry = bundle_slot(&home.data(), &parsed).join(ENTRYPOINT);
+        let original = fs::read(&entry).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&entry, b"changed").unwrap();
+        refused(&home, &registry, &cid, "provider_bundle_cid_mismatch").await;
+        fs::write(&entry, original).unwrap();
+        let signature = bundle_signature_path(&home.data(), &parsed);
+        fs::set_permissions(&signature, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&signature, b"{}").unwrap();
+        refused(&home, &registry, &cid, "bundle_signature_unparsed").await;
+    }
+
+    async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
+        let response = registry
+            .route(
+                "elastos://example/probe",
+                "fixture",
+                ResourceAction::Read,
+                None,
+            )
+            .await
+            .unwrap();
+        let ResourceResponse::Data(data) = response else {
+            panic!("probe response: {response:?}")
+        };
+        assert_eq!(data.len(), 6);
+        assert_eq!(
+            &data[..2],
+            &[0, 0],
+            "OS denies network and out-of-root reads"
+        );
+        let pid = u32::from_le_bytes(data[2..].try_into().unwrap());
+        assert!(
+            pid > 1 && pid != std::process::id(),
+            "probe identifies its own child"
+        );
+        pid.try_into().unwrap()
+    }
+
+    async fn wait_withdrawn(registry: &ProviderRegistry) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.has_provider("example").await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("crashed provider withdraws its claim");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_start_routes_confined_and_withdraws_on_stop_crash_and_restart() {
+        let (home, cid) = fixture(true).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let data = home.data();
+        let (first, second) = tokio::join!(
+            start(&home.runtime, &registry, &data, &cid),
+            start(&home.runtime, &registry, &data, &cid)
+        );
+        assert_eq!(
+            usize::from(first.is_ok()) + usize::from(second.is_ok()),
+            1,
+            "one concurrent start: {first:?}, {second:?}"
+        );
+        assert!(format!("{:#}", first.err().or(second.err()).unwrap())
+            .contains("provider_scheme_already_running"));
+        probe(&registry).await;
+        assert!(registry
+            .registration_for_uri("elastos://example/probe")
+            .await
+            .is_some());
+        let top_level = registry
+            .route("example://probe", "fixture", ResourceAction::Read, None)
+            .await;
+        assert!(
+            matches!(top_level, Err(ProviderError::NoProvider(_))),
+            "{top_level:?}"
+        );
+        assert!(registry
+            .registration_for_uri("example://probe")
+            .await
+            .is_none());
+        let mut foreign = provider_manifest();
+        foreign["description"] = "A distinct signed bundle with the same scheme".into();
+        foreign["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let bytes =
+            fs::read(bundle_slot(&home.data(), &cid.parse().unwrap()).join(ENTRYPOINT)).unwrap();
+        let source = home.bundle("foreign", &foreign.to_string(), &bytes);
+        let other_cid = home.stage(&source, &key(144)).await;
+        approve(&home, &other_cid).await;
+        let error = start(&home.runtime, &registry, &home.data(), &other_cid)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("provider_scheme_already_running"));
+        stop(&home.runtime, &registry, &other_cid).await.unwrap();
+        assert!(registry.has_provider("example").await);
+        let pid = probe(&registry).await;
+        let withdrawn_while_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&withdrawn_while_alive);
+        let watched = Arc::clone(&registry);
+        let observer = tokio::spawn(async move {
+            loop {
+                let running = watched.has_provider("example").await;
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                if !running && alive {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if !running && !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), observer)
+            .await
+            .expect("stop settles the provider")
+            .unwrap();
+        assert!(
+            !withdrawn_while_alive.load(std::sync::atomic::Ordering::SeqCst),
+            "stop withdrew the provider while its process was still alive"
+        );
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(!registry.has_provider("example").await);
+        start(&home.runtime, &registry, &home.data(), &cid)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        wait_withdrawn(&registry).await;
+        start(&home.runtime, &registry, &home.data(), &cid)
+            .await
+            .unwrap();
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_provider_scheme_is_refused_before_the_slot_is_written() {
+        let publisher = key(160);
+        let home = Home::trusting(&[&publisher]).await;
+        let mut manifest = provider_manifest();
+        manifest["provides"] = "elastos://wallet/*".into();
+        let source = home.bundle("reserved", &manifest.to_string(), b"native fixture");
+        let cid = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("reserved.sig.json");
+        fs::write(&signature, signed(&cid, &publisher)).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider_scheme_reserved"),
+            "{error}"
+        );
+        assert!(!bundle_slot(&home.data(), &cid.parse().unwrap()).exists());
+    }
+
+    #[tokio::test]
+    async fn provider_start_refuses_untrusted_and_revoked_publishers() {
+        let (home, cid) = fixture(false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        approve(&home, &cid).await;
+        home.trust(&[]).await;
+        refused(&home, &registry, &cid, "bundle_trust_set_empty").await;
+        home.trust(&[&key(161)]).await;
+        refused(&home, &registry, &cid, "bundle_signature_not_accepted").await;
+    }
+
+    #[tokio::test]
+    async fn provider_start_refuses_a_bundle_without_bound_executable() {
+        let publisher = key(162);
+        let home = Home::trusting(&[&publisher]).await;
+        let source = home.bundle(
+            "no-rights",
+            &provider_manifest().to_string(),
+            b"invalid executable",
+        );
+        let cid = home.stage(&source, &publisher).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid, "bound-executable").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn start_all_approved_providers_follows_the_grant() {
+        let (home, cid) = fixture(true).await;
+        let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture")
+            .expect("host lock");
+        let registry = Arc::new(ProviderRegistry::new());
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert!(!registry.has_provider("example").await);
+        approve(&home, &cid).await;
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        home.trust(&[]).await;
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert!(!registry.has_provider("example").await);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn approved_providers_stay_stopped_when_the_host_lock_is_not_held() {
+        let (home, cid) = fixture(true).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        let started = registry.has_provider("example").await;
+        let root_exists = home.data().join(format!("provider-{cid}")).exists();
+        if started {
+            let _ = stop(&home.runtime, &registry, &cid).await;
+        }
+        assert!(!started, "approved providers started without the host lock");
+        assert!(
+            !root_exists,
+            "provider root was created without the host lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_bundle_keeps_refusal_codes_for_a_non_provider() {
+        let publisher = key(163);
+        let home = Home::trusting(&[&publisher]).await;
+        let error =
+            match install::begin_stored_bundle(&home.data(), "not-a-cid", &home.runtime).await {
+                Ok(_) => panic!("stored bundle started"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            error.downcast_ref::<BundleRefusal>().unwrap().code(),
+            "bundle_cid_form_invalid"
+        );
+        let source = home.bundle("missing-app", &manifest("missing-app"), &quiet_component());
+        let missing = bundle_cid(&source).unwrap();
+        let error = match install::begin_stored_bundle(&home.data(), &missing, &home.runtime).await
+        {
+            Ok(_) => panic!("stored bundle started"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.downcast_ref::<BundleRefusal>().unwrap().code(),
+            "bundle_missing"
+        );
+        let cid = home.stage(&source, &publisher).await;
+        home.overwrite(&cid, ENTRYPOINT, b"tampered entry bytes");
+        let error = match install::begin_stored_bundle(&home.data(), &cid, &home.runtime).await {
+            Ok(_) => panic!("stored bundle started"),
+            Err(error) => error,
+        };
+        let refusal = error.downcast_ref::<BundleRefusal>().unwrap();
+        assert_eq!(refusal.code(), "bundle_cid_mismatch");
+    }
+
+    #[tokio::test]
+    async fn provider_run_takes_the_host_lock_before_spawn() {
+        let (home, cid) = fixture(false).await;
+        approve(&home, &cid).await;
+        let _held =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "held").unwrap();
+        let error = match install::begin_stored_bundle(&home.data(), &cid, &home.runtime).await {
+            Ok(_) => panic!("provider started without the host lock"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("another ElastOS host"),
+            "{error}"
+        );
+        assert!(!home.data().join(format!("provider-{cid}")).exists());
+    }
+
+    #[tokio::test]
+    async fn provider_start_refuses_a_full_interner_before_spawn() {
+        const MARKER: &str = "ELASTOS_PROVIDER_INTERNER_FULL_TEST";
+        if std::env::var_os(MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bundle_start_tests::approved_provider_start::provider_start_refuses_a_full_interner_before_spawn",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (home, cid) = fixture(false).await;
+        approve(&home, &cid).await;
+        let mut reserved = 0usize;
+        loop {
+            let scheme = format!("fill-{reserved}");
+            if elastos_runtime::provider::reserve_provider_scheme(&scheme).is_err() {
+                break;
+            }
+            reserved += 1;
+            assert!(reserved <= 256, "the interner grew past its bound");
+        }
+        assert!(elastos_runtime::provider::reserve_provider_scheme("zz-full").is_err());
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid, "provider_scheme_interner_full").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn compile_probe(dir: &std::path::Path, name: &str, code: &str) -> Vec<u8> {
+        let source = dir.join(format!("{name}.c"));
+        let target = dir.join(name);
+        fs::write(&source, code).unwrap();
+        let mut command = std::process::Command::new(if cfg!(target_os = "macos") {
+            "/usr/bin/clang"
+        } else {
+            "cc"
+        });
+        command.args(["-O2", "-Wall", "-Wextra", "-Werror"]);
+        if cfg!(target_os = "linux") {
+            command.args([
+                "-static",
+                "-nostdlib",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fno-pie",
+                "-no-pie",
+                "-Wl,-e,_start",
+            ]);
+        }
+        let output = command
+            .arg(&source)
+            .arg("-o")
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read(target).unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn bundled_probe(label: &str, code: &str, publisher_byte: u8) -> (Home, String) {
+        let publisher = key(publisher_byte);
+        let home = Home::trusting(&[&publisher]).await;
+        let mut manifest = provider_manifest();
+        manifest["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable",
+            "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let binary = compile_probe(home.dir.path(), label, code);
+        let source = home.bundle(label, &manifest.to_string(), &binary);
+        let cid = home.stage(&source, &publisher).await;
+        (home, cid)
+    }
+
+    #[cfg(target_os = "linux")]
+    const EXIT_AFTER_INIT: &str = r#"
+#if defined(__x86_64__)
+#define READ 0
+#define WRITE 1
+static long call3(long n, long a, long b, long c) {
+    long out;
+    __asm__ volatile("syscall" : "=a"(out) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return out;
+}
+__attribute__((naked,noreturn)) void _start(void) {
+    __asm__ volatile("xor %ebp,%ebp\n andq $-16,%rsp\n call main\n mov %eax,%edi\n mov $231,%eax\n syscall");
+}
+#elif defined(__aarch64__)
+#define READ 63
+#define WRITE 64
+static long call3(long n, long a, long b, long c) {
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return x0;
+}
+__asm__(".text\n.globl _start\n.type _start,%function\n_start:\n bl main\n mov x8,#94\n svc #0\n");
+#else
+#error unsupported probe architecture
+#endif
+static char line[4096];
+static int contains(const char *text, const char *needle) {
+    for (; *text; ++text) {
+        const char *a = text, *b = needle;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+static void reply(const char *text) {
+    long len = 0;
+    while (text[len]) ++len;
+    while (len > 0) {
+        long written = call3(WRITE, 1, (long)text, len);
+        if (written <= 0) return;
+        text += written; len -= written;
+    }
+}
+int main(void) {
+    for (;;) {
+        long size = 0;
+        while (size < (long)sizeof(line) - 1) {
+            long got = call3(READ, 0, (long)(line + size), 1);
+            if (got <= 0) return 0;
+            if (line[size++] == '\n') break;
+        }
+        line[size] = 0;
+        if (contains(line, "\"op\":\"init\"")) { reply("{\"status\":\"ok\"}\n"); return 17; }
+    }
+}
+"#;
+
+    #[cfg(target_os = "macos")]
+    const EXIT_AFTER_INIT: &str = r#"
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    char line[8192];
+    setvbuf(stdout, NULL, _IONBF, 0);
+    while (fgets(line, sizeof(line), stdin)) {
+        if (strstr(line, "\"op\":\"init\"")) { puts("{\"status\":\"ok\"}"); return 17; }
+    }
+    return 0;
+}
+"#;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_run_observes_exit_and_releases_the_host_lock() {
+        let (home, cid) = bundled_probe("exit-after-init", EXIT_AFTER_INIT, 171).await;
+        approve(&home, &cid).await;
+        let started = tokio::time::timeout(
+            Duration::from_secs(15),
+            install::begin_stored_bundle(&home.data(), &cid, &home.runtime),
+        )
+        .await
+        .expect("provider start returns after init")
+        .unwrap();
+        let install::StoredBundleStart::Provider(session) = started else {
+            panic!("stored provider");
+        };
+        let exit_watch = session.exit_watch();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            install::provider_run_ended(exit_watch),
+        )
+        .await
+        .expect("provider exit is observed before the run hangs")
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("provider_exited: exit 17"),
+            "{error}"
+        );
+        session.shutdown(&home.runtime).await;
+        crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "after-exit")
+            .expect("the host lock is released when the provider exits");
+    }
+
+    #[cfg(target_os = "linux")]
+    const SECOND_STOP_STAYS_ALIVE: &str = r#"
+#if defined(__x86_64__)
+#define READ 0
+#define WRITE 1
+#define PPOLL 271
+#define READLINKAT 267
+static long call4(long n, long a, long b, long c, long d) {
+    long out;
+    register long r10 __asm__("r10") = d;
+    __asm__ volatile("syscall" : "=a"(out) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+    return out;
+}
+__attribute__((naked,noreturn)) void _start(void) {
+    __asm__ volatile("xor %ebp,%ebp\n andq $-16,%rsp\n call main\n mov %eax,%edi\n mov $231,%eax\n syscall");
+}
+#elif defined(__aarch64__)
+#define READ 63
+#define WRITE 64
+#define PPOLL 73
+#define READLINKAT 78
+static long call4(long n, long a, long b, long c, long d) {
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return x0;
+}
+__asm__(".text\n.globl _start\n.type _start,%function\n_start:\n bl main\n mov x8,#94\n svc #0\n");
+#else
+#error unsupported probe architecture
+#endif
+#define call(n,a,b,c) call4(n,a,b,c,0)
+static char line[4096];
+static int contains(const char *text, const char *needle) {
+    for (; *text; ++text) {
+        const char *a = text, *b = needle;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+static void reply(const char *text) {
+    long len = 0;
+    while (text[len]) ++len;
+    while (len > 0) {
+        long written = call(WRITE, 1, (long)text, len);
+        if (written <= 0) return;
+        text += written; len -= written;
+    }
+}
+static long read_line(void) {
+    long size = 0;
+    while (size < (long)sizeof(line) - 1) {
+        long got = call(READ, 0, (long)(line + size), 1);
+        if (got <= 0) return -1;
+        if (line[size++] == '\n') break;
+    }
+    line[size] = 0;
+    return size;
+}
+static long wait_ms(long ms, int watch_stdin) {
+    struct { long sec; long nsec; } ts;
+    struct { int fd; short events; short revents; } pfd;
+    ts.sec = ms / 1000;
+    ts.nsec = (ms % 1000) * 1000000L;
+    pfd.fd = 0;
+    pfd.events = 1;
+    pfd.revents = 0;
+    if (watch_stdin) return call4(PPOLL, (long)&pfd, 1, (long)&ts, 0);
+    return call4(PPOLL, 0, 0, (long)&ts, 0);
+}
+static void number(unsigned long value) {
+    char bytes[24]; int len = 0;
+    do { bytes[len++] = (char)('0' + value % 10); value /= 10; } while (value);
+    while (len > 0) call(WRITE, 1, (long)(bytes + --len), 1);
+}
+static unsigned long own_pid(void) {
+    char text[32]; unsigned long pid = 0;
+    long len = call4(READLINKAT, -100, (long)"/proc/self", (long)text, sizeof(text));
+    for (long i = 0; i < len; ++i) {
+        if (text[i] < '0' || text[i] > '9') return 0;
+        pid = pid * 10 + (unsigned long)(text[i] - '0');
+    }
+    return pid;
+}
+int main(void) {
+    int shutdowns = 0;
+    for (;;) {
+        if (read_line() < 0) return 0;
+        if (contains(line, "\"op\":\"init\"")) { reply("{\"status\":\"ok\"}\n"); continue; }
+        if (contains(line, "\"op\":\"shutdown\"")) {
+            reply("{\"status\":\"ok\"}\n");
+            shutdowns++;
+            if (shutdowns >= 2) { wait_ms(2000, 0); return 0; }
+            if (wait_ms(1000, 1) <= 0) return 0;
+            continue;
+        }
+        reply("{\"status\":\"ok\",\"data\":{\"content\":[0,0");
+        unsigned long pid = own_pid();
+        for (int i = 0; i < 4; ++i) { reply(","); number((pid >> (8 * i)) & 255); }
+        reply("]}}\n");
+    }
+}
+"#;
+
+    #[cfg(target_os = "macos")]
+    const SECOND_STOP_STAYS_ALIVE: &str = r#"
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+static void hold_ms(unsigned ms) {
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < (uint64_t)ms * 1000000ULL) {}
+}
+int main(void) {
+    char line[8192];
+    int shutdowns = 0;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    while (fgets(line, sizeof(line), stdin)) {
+        if (strstr(line, "\"op\":\"init\"")) { puts("{\"status\":\"ok\"}"); continue; }
+        if (strstr(line, "\"op\":\"shutdown\"")) {
+            puts("{\"status\":\"ok\"}");
+            shutdowns++;
+            if (shutdowns >= 2) { hold_ms(1500); return 0; }
+            struct pollfd pfd;
+            pfd.fd = 0;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 1000) <= 0) return 0;
+            continue;
+        }
+        unsigned int pid = (unsigned int)getpid();
+        printf("{\"status\":\"ok\",\"data\":{\"content\":[0,0,%u,%u,%u,%u]}}\n",
+            pid & 255, (pid >> 8) & 255, (pid >> 16) & 255, (pid >> 24) & 255);
+    }
+    return 0;
+}
+"#;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn concurrent_stop_withdraws_only_after_the_child_exits() {
+        let (home, cid) = bundled_probe("second-stop", SECOND_STOP_STAYS_ALIVE, 172).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &cid)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        let withdrawn_while_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&withdrawn_while_alive);
+        let watched = Arc::clone(&registry);
+        let observer = tokio::spawn(async move {
+            loop {
+                let running = watched.has_provider("example").await;
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                if !running && alive {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if !running && !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let first = stop(&home.runtime, &registry, &cid);
+        let second = stop(&home.runtime, &registry, &cid);
+        let (first, second) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("concurrent stop finishes");
+        first.expect("owner stop");
+        second.expect("waiting stop");
+        tokio::time::timeout(Duration::from_secs(5), observer)
+            .await
+            .expect("stop settles the provider")
+            .unwrap();
+        assert!(
+            !withdrawn_while_alive.load(std::sync::atomic::Ordering::SeqCst),
+            "stop withdrew the provider while its process was still alive"
+        );
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(!registry.has_provider("example").await);
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn provider_install_stage_refuses_unapprovable_10800_operations_by_name() {
     let publisher = key(129);

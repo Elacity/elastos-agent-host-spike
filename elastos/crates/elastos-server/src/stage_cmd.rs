@@ -767,8 +767,9 @@ mod tests {
         // the server budget. Agent admission makes one (the launch folder).
         // An install makes one, of the folder it wrote, for its record. The
         // folder gate reuses the closure walk for the loaded folder and
-        // walks the by-CID slot it accepts.
-        assert_eq!(walks, 8, "the walks the server makes");
+        // walks the by-CID slot it accepts. And the approved provider start
+        // walks the signed bundle once before it confines the executable.
+        assert_eq!(walks, 9, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
         // The same budget binds all seventeen calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
