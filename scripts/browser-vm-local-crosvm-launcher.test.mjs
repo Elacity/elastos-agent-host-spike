@@ -321,6 +321,8 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
       mtime: [stat.mtimeNs / 1000000000n, stat.mtimeNs % 1000000000n],
       ctime: [stat.ctimeNs / 1000000000n, stat.ctimeNs % 1000000000n] };
   };
+  const bootFiles = { kernel: path.join(root, "vmlinux"), initrd: path.join(root, "initrd") };
+  const bootBytes = { kernel: "admitted kernel", initrd: "admitted initrd" };
   let boots = 0;
   let swapAtSpawn = false;
   const context = vm.createContext({ fs, path, crypto, Buffer, os, process: { platform: process.platform, arch: process.arch, env: { ELASTOS_BROWSER_VM_CROSVM_PIVOT_ROOT: root } },
@@ -330,6 +332,10 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
       if (swapAtSpawn) {
         fs.renameSync(disk, `${disk}.old`);
         fs.writeFileSync(disk, "replacement at spawn");
+        for (const file of Object.values(bootFiles)) {
+          fs.renameSync(file, `${file}.old`);
+          fs.writeFileSync(file, "replacement at spawn");
+        }
       }
       const block = args[args.indexOf("--block") + 1];
       const match = /^path=\/proc\/self\/fd\/(\d+),root=true$/.exec(block);
@@ -340,6 +346,15 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stdout, bytes, "boot consumed replacement rootfs bytes");
       assert.ok(match, "boot reopened a named rootfs path");
+      for (const [role, arg] of [["kernel", args.at(-1)], ["initrd", args[args.indexOf("--initrd") + 1]]]) {
+        const fd = /^\/proc\/self\/fd\/(\d+)$/.exec(arg);
+        assert.ok(fd, `boot reopened a named ${role} path`);
+        const result = spawnSync(process.execPath, ["-e", `process.stdout.write(require('fs').readFileSync(${Number(fd[1])}))`],
+          { stdio: ["ignore", "pipe", "pipe", ...options.stdio.slice(3)], encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout, bootBytes[role], `boot consumed replacement ${role} bytes`);
+        assert.equal(fs.fstatSync(options.stdio[Number(fd[1])]).nlink, 0);
+      }
       assert.equal(fs.fstatSync(options.stdio.at(-1)).nlink, 0, "boot disk has a writable directory entry");
       return { once() {} };
     },
@@ -352,15 +367,41 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
     fs.writeFileSync(seed, bytes);
     fs.writeFileSync(disk, bytes);
     const identity = fileIdentity(seed);
-    return { link: identity, target: { ...identity, len: bytes.length },
+    const bootIdentity = {};
+    for (const [role, file] of Object.entries(bootFiles)) {
+      fs.writeFileSync(file, bootBytes[role]);
+      const identity = fileIdentity(file);
+      bootIdentity[role] = { link: identity, target: { ...identity, len: bootBytes[role].length },
+        sha256: crypto.createHash("sha256").update(bootBytes[role]).digest("hex") };
+    }
+    return { link: identity, target: { ...identity, len: bytes.length }, ...bootIdentity,
       sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
   };
   const lockFd = fs.openSync(root, "r");
   t.after(() => fs.closeSync(lockFd));
-  const boot = (verifiedRootfs) => startCrosvm({ crosvm: "fixture", kernel: "kernel", initrd: "initrd",
+  const boot = (verifiedRootfs) => startCrosvm({ crosvm: "fixture", kernel: bootFiles.kernel, initrd: bootFiles.initrd,
     rootfs: disk, seed, verifiedRootfs, sessionDir: root, profile: { profileKey: "fixture", diskPath: "profile", lockFd },
     iceConfig: {}, launch: {}, network: {}, vcpus: "1" });
   // Each refused attempt reaches the production start function, before spawn.
+  for (const role of ["kernel", "initrd"]) {
+    const admitted = admit();
+    fs.renameSync(bootFiles[role], `${bootFiles[role]}.old`);
+    fs.writeFileSync(bootFiles[role], bootBytes[role]);
+    assert.throws(() => boot(admitted), /changed after Runtime admission/);
+    assert.equal(boots, 0, `${role} replacement reached VM start`);
+    const modified = admit();
+    fs.writeFileSync(bootFiles[role], "X".repeat(bootBytes[role].length));
+    assert.throws(() => boot(modified), /changed after Runtime admission/);
+    assert.equal(boots, 0);
+    const wrongDigest = admit();
+    wrongDigest[role].sha256 = "0".repeat(64);
+    assert.throws(() => boot(wrongDigest), /differs from Runtime checked bytes/);
+    assert.equal(boots, 0);
+    const missing = admit();
+    delete missing[role];
+    assert.throws(() => boot(missing), /digest and size/);
+    assert.equal(boots, 0);
+  }
   let admitted = admit();
   fs.renameSync(seed, `${seed}.old`);
   fs.writeFileSync(seed, bytes); // Even an identical replacement lost admission.
@@ -382,6 +423,12 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
   fs.symlinkSync(seed, alias);
   seed = alias;
   admitted.link = fileIdentity(seed, true);
+  for (const role of ["kernel", "initrd"]) {
+    const alias = `${bootFiles[role]}-link`;
+    fs.symlinkSync(bootFiles[role], alias);
+    bootFiles[role] = alias;
+    admitted[role].link = fileIdentity(alias, true);
+  }
   // Match the Runtime wire format, including exact decimal identity strings.
   admitted = JSON.parse(JSON.stringify(admitted, (_key, value) => typeof value === "bigint" ? value.toString() : value));
   boot(admitted);
@@ -391,6 +438,9 @@ test("actual crosvm handoff refuses rootfs replacement after Runtime image admis
   assert.equal(boots, 3);
   assert.equal(fs.readFileSync(disk, "utf8"), "replacement at spawn");
   assert.equal(fs.existsSync(`${disk}.checked`), false);
+  for (const role of ["rootfs", "kernel", "initrd"]) {
+    assert.equal(fs.existsSync(path.join(root, `${role}.checked`)), false);
+  }
 });
 
 test("Linux anonymous disk flags use each architecture's directory bit", () => {
@@ -421,11 +471,17 @@ test("main boots a Runtime open envelope with exact identities and reclaims its 
     launch_request: { schema: "elastos.browser.engine.launch-request/v1", adapter: "local", stream_id: "main-test",
       engine: "chromium_microvm", display_mode: "webrtc_remote_display", network_mode: "runtime_net_only",
       direct_network: false, wallet_injection: false, relay_ipc: { kind: "unix_socket", path: "/fixture/relay" },
-      verified_rootfs: { link: identity, target: identity, sha256: crypto.createHash("sha256").update(bytes).digest("hex") } } }));
+      verified_rootfs: { link: identity, target: identity, sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+        kernel: { link: identity, target: identity, sha256: crypto.createHash("sha256").update(bytes).digest("hex") },
+        initrd: { link: identity, target: identity, sha256: crypto.createHash("sha256").update(bytes).digest("hex") } } } }));
   let boots = 0;
   let prepared;
   const context = vm.createContext({ path, crypto, Buffer, os,
     fs: { ...fs,
+      fstatSync(fd, options) {
+        const value = fs.fstatSync(fd, options);
+        return value.ino === stat.ino ? Object.assign(value, exact) : value;
+      },
       statSync(file, options) {
         if (file === "/fixture/relay") return { isSocket: () => true };
         const value = fs.statSync(file, options);
@@ -435,7 +491,7 @@ test("main boots a Runtime open envelope with exact identities and reclaims its 
         const value = fs.lstatSync(file, options);
         return file === seed ? Object.assign(value, exact) : value;
       } },
-    process: { platform: process.platform, arch: process.arch, env: { ELASTOS_BROWSER_VM_ROOTFS: seed }, stdout: { write() {} } },
+    process: { platform: process.platform, arch: process.arch, env: { ELASTOS_BROWSER_VM_ROOTFS: seed, ELASTOS_BROWSER_VM_KERNEL: seed, ELASTOS_BROWSER_VM_INITRD: seed }, stdout: { write() {} } },
     fileURLToPath: () => "/fixture/launcher.mjs", ROOT_ENV: "ROOT", cleanupFns: [],
     readOpenRequest: () => request, defaultDataDir: () => root, defaultVmRoot: () => root,
     sessionSuffix: () => "session", requireFile() {}, requireLinuxNetwork() {},

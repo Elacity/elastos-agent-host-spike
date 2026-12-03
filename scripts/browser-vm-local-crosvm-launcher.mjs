@@ -891,9 +891,9 @@ export function linuxTmpfileFlag(arch = process.arch, constants = fs.constants) 
 
 // As with the capsule VM handoff, boot an unnamed checked copy through a
 // held descriptor. Runtime's admitted digest owns boot-byte authority.
-function spawnWithCheckedRootfs(crosvm, args, options, rootfs, seed, verified) {
+function withCheckedBootFile(rootfs, seed, verified, role, copyDir, consume) {
   if (!/^[0-9a-f]{64}$/.test(verified?.sha256 || "") || !Number.isSafeInteger(verified?.target?.len) || verified.target.len <= 0) {
-    throw new Error("Browser launch requires Runtime verified_rootfs digest and size");
+    throw new Error(`Browser launch requires Runtime verified_${role} digest and size`);
   }
   // POSIX timestamps use floor seconds and a nonnegative nanosecond part.
   const splitNanoseconds = (ns) => {
@@ -913,27 +913,27 @@ function spawnWithCheckedRootfs(crosvm, args, options, rootfs, seed, verified) {
   const checkSeed = () => {
     if (!matches(fs.lstatSync(seed, { bigint: true }), verified.link)
       || !matches(fs.statSync(seed, { bigint: true }), verified.target)) {
-      throw new Error("Browser rootfs seed changed after Runtime admission; retry Browser open");
+      throw new Error(`Browser ${role} seed changed after Runtime admission; retry Browser open`);
     }
   };
   checkSeed();
-  const space = fs.statfsSync(path.dirname(rootfs), { bigint: true });
+  const space = fs.statfsSync(copyDir, { bigint: true });
   if (space.bavail * space.bsize < BigInt(verified.target.len) + 2n * 1024n ** 3n) {
-    throw new Error("Browser checked rootfs requires image bytes plus 2 GiB free space");
+    throw new Error(`Browser checked ${role} requires image bytes plus 2 GiB free space`);
   }
-  const input = fs.openSync(rootfs, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const input = fs.openSync(role === "rootfs" ? rootfs : fs.realpathSync(rootfs), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   let disk;
   try {
     const selected = fs.fstatSync(input, { bigint: true });
     if (!selected.isFile() || selected.size !== BigInt(verified.target.len)) {
-      throw new Error("Browser launch rootfs differs from admitted size");
+      throw new Error(`Browser launch ${role} differs from admitted size`);
     }
     if (process.platform === "linux") {
       // Platform O_TMPFILE plus O_EXCL keeps it unnamed.
       // As in RootfsManager, an unsupported filesystem fails closed.
-      disk = fs.openSync(path.dirname(rootfs), linuxTmpfileFlag() | fs.constants.O_RDWR | fs.constants.O_EXCL, 0o600);
+      disk = fs.openSync(copyDir, linuxTmpfileFlag() | fs.constants.O_RDWR | fs.constants.O_EXCL, 0o600);
     } else {
-      const privatePath = `${rootfs}.checked`;
+      const privatePath = path.join(copyDir, `${role}.checked`);
       disk = fs.openSync(privatePath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
       fs.unlinkSync(privatePath);
     }
@@ -943,29 +943,40 @@ function spawnWithCheckedRootfs(crosvm, args, options, rootfs, seed, verified) {
     while (copied <= verified.target.len) {
       const count = fs.readSync(input, buffer, 0, Math.min(buffer.length, verified.target.len + 1 - copied), copied);
       if (!count) break;
-      if (copied + count > verified.target.len) throw new Error("Browser launch rootfs exceeds admitted size");
+      if (copied + count > verified.target.len) throw new Error(`Browser launch ${role} exceeds admitted size`);
       digest.update(buffer.subarray(0, count));
       let written = 0;
       while (written < count) {
         const stored = fs.writeSync(disk, buffer, written, count - written, copied + written);
-        if (stored === 0) throw new Error("Browser checked rootfs copy stopped before completion");
+        if (stored === 0) throw new Error(`Browser checked ${role} copy stopped before completion`);
         written += stored;
       }
       copied += count;
     }
     if (copied !== verified.target.len || digest.digest("hex") !== verified.sha256
       || !matches(fs.fstatSync(input, { bigint: true }), identity(selected))
-      || !matches(fs.lstatSync(rootfs, { bigint: true }), identity(selected))) {
-      throw new Error("Browser launch rootfs changed or differs from Runtime checked bytes");
+      || !matches((role === "rootfs" ? fs.lstatSync : fs.statSync)(rootfs, { bigint: true }), identity(selected))) {
+      throw new Error(`Browser launch ${role} changed or differs from Runtime checked bytes`);
     }
     checkSeed();
-    const bootArgs = [...args];
-    bootArgs[bootArgs.indexOf("--block") + 1] = `path=/proc/self/fd/${options.stdio.length},root=true`;
-    return spawnTracked(crosvm, bootArgs, { ...options, stdio: [...options.stdio, disk] });
+    return consume(disk);
   } finally {
     fs.closeSync(input);
     if (disk !== undefined) fs.closeSync(disk);
   }
+}
+
+function spawnWithCheckedRootfs(crosvm, args, options, rootfs, seed, verified, kernel, initrd, sessionDir) {
+  return withCheckedBootFile(kernel, kernel, verified?.kernel, "kernel", sessionDir, kernelFd =>
+    withCheckedBootFile(initrd, initrd, verified?.initrd, "initrd", sessionDir, initrdFd =>
+      withCheckedBootFile(rootfs, seed, verified, "rootfs", sessionDir, disk => {
+        const base = options.stdio.length;
+        const bootArgs = [...args];
+        bootArgs[bootArgs.indexOf("--block") + 1] = `path=/proc/self/fd/${base + 2},root=true`;
+        bootArgs[bootArgs.indexOf("--initrd") + 1] = `/proc/self/fd/${base + 1}`;
+        bootArgs[bootArgs.length - 1] = `/proc/self/fd/${base}`;
+        return spawnTracked(crosvm, bootArgs, { ...options, stdio: [...options.stdio, kernelFd, initrdFd, disk] });
+      })));
 }
 
 function startCrosvm({ crosvm, kernel, initrd, rootfs, seed, verifiedRootfs, sessionDir, network, launch, profile, iceConfig, vcpus }) {
@@ -1025,7 +1036,7 @@ function startCrosvm({ crosvm, kernel, initrd, rootfs, seed, verifiedRootfs, ses
   try {
     child = spawnWithCheckedRootfs(crosvm, args, {
       stdio: ["ignore", crosvmFd, crosvmFd, profile.lockFd],
-    }, rootfs, seed, verifiedRootfs);
+    }, rootfs, seed, verifiedRootfs, kernel, initrd, sessionDir);
   } catch (error) {
     fs.closeSync(crosvmFd);
     throw error;

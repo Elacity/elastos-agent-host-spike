@@ -1507,6 +1507,8 @@ pub(super) mod tests {
                 symlink(&paths[3], &initrd).unwrap();
                 let identity =
                     verified_boot_paths_in(&cache, &paths[1], &kernel, &initrd, platform).unwrap();
+                assert_eq!(identity.kernel.as_ref().unwrap().sha256, sha(b"kernel"));
+                assert_eq!(identity.initrd.as_ref().unwrap().sha256, sha(b"initrd"));
                 identity.kernel.as_ref().unwrap().check(&kernel).unwrap();
                 identity.initrd.as_ref().unwrap().check(&initrd).unwrap();
                 let other = directory.join("forged-kernel");
