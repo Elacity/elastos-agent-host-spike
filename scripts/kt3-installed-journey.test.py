@@ -41,15 +41,22 @@ class OwnershipTests(unittest.TestCase):
         self.tree.closed = False
         self.tree.pids, self.tree.groups = {91001}, {91001}
         self.tree.cleanup_notes = []
+        self.tree.start_times = {}
         self.tree.child = Mock(pid=91001)
+        self.tree.session_id = self.tree.child.pid
         uid = os.geteuid()
-        # macOS has no usable session identifier. Parent links establish the
-        # separate provider group; the same-group provider can be reparented.
-        self.rows = {91001: (os.getpid(), 91001, uid, 'S'),
-                     91002: (1, 91001, uid, 'S'),
-                     91003: (91001, 91003, uid, 'S'),
-                     91004: (91003, 91004, uid, 'S'),
-                     92001: (1, 92001, uid, 'S')}
+        # Each row includes the portable ps start time; getsid supplies the
+        # session independently on both macOS and Linux.
+        self.rows = {91001: (os.getpid(), 91001, uid, 'S', 'Thu Dec  3 10:00:00 2026'),
+                     91002: (1, 91001, uid, 'S', 'Thu Dec  3 10:00:00 2026'),
+                     91003: (91001, 91003, uid, 'S', 'Thu Dec  3 10:00:00 2026'),
+                     91004: (91003, 91004, uid, 'S', 'Thu Dec  3 10:00:00 2026'),
+                     92001: (1, 92001, uid, 'S', 'Thu Dec  3 10:00:00 2026')}
+        self.sessions = dict.fromkeys(self.rows, 91001)
+        self.sessions[92001] = 92001
+        session_patch = patch.object(os, 'getsid', side_effect=lambda pid: self.sessions.get(pid, pid))
+        session_patch.start()
+        self.addCleanup(session_patch.stop)
         self.ns.update(process_table=lambda: dict(self.rows), trees=[self.tree],
                        gateway=self.tree, receipt={})
 
@@ -58,7 +65,7 @@ class OwnershipTests(unittest.TestCase):
         for pid, row in list(self.rows.items()):
             if row[1] == group:
                 if pid == self.tree.child.pid:
-                    self.rows[pid] = (*row[:3], 'Z')
+                    self.rows[pid] = (*row[:3], 'Z', row[4])
                 else:
                     del self.rows[pid]
 
@@ -68,13 +75,13 @@ class OwnershipTests(unittest.TestCase):
             if pid in (91003, 91004):
                 self.rows[pid] = (1, *row[1:])
         row = self.rows[91001]
-        self.rows[91001] = (*row[:3], 'Z')
+        self.rows[91001] = (*row[:3], 'Z', row[4])
         with patch.object(os, 'killpg', side_effect=self.kill) as kill:
             self.ns['stop_home']()
         self.assertEqual({call.args[0] for call in kill.call_args_list}, {91001, 91003, 91004})
         self.tree.child.wait.assert_called_once_with(timeout=1)
         self.assertTrue(self.tree.closed)
-        self.assertEqual(self.rows[92001][-1], 'S')
+        self.assertEqual(self.rows[92001][3], 'S')
         self.assertIn('direct children reaped', self.ns['receipt']['cleanup'])
 
     def test_coords_and_argv_supply_no_ownership(self):
@@ -86,16 +93,16 @@ class OwnershipTests(unittest.TestCase):
 
     def test_process_table_uses_macos_portable_fields(self):
         ns = production()
-        with patch.object(subprocess, 'check_output', return_value=' 91001 42 91001 501 Z\n') as ps:
-            self.assertEqual(ns['process_table'](), {91001: (42, 91001, 501, 'Z')})
+        with patch.object(subprocess, 'check_output', return_value=' 91001 42 91001 501 Z Thu Dec  3 10:00:00 2026\n') as ps:
+            self.assertEqual(ns['process_table'](), {91001: (42, 91001, 501, 'Z', 'Thu Dec 3 10:00:00 2026')})
         self.assertEqual(ps.call_args.args[0],
-                         ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,stat='])
+                         ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,stat=,lstart='])
 
     def test_self_exit_before_observation_keeps_same_group_children(self):
         del self.rows[91003]
         del self.rows[91004]
         row = self.rows[91001]
-        self.rows[91001] = (*row[:3], 'Z')
+        self.rows[91001] = (*row[:3], 'Z', row[4])
         with patch.object(os, 'killpg', side_effect=self.kill) as kill:
             self.tree.stop()
         self.assertEqual({call.args[0] for call in kill.call_args_list}, {91001})
@@ -106,8 +113,91 @@ class OwnershipTests(unittest.TestCase):
         del self.rows[91003]
         del self.rows[91004]
         self.tree.observe()
-        self.rows[93001] = (1, 91003, os.geteuid(), 'S')
+        self.rows[93001] = (1, 91003, os.geteuid(), 'S', 'Thu Dec  3 10:00:01 2026')
         self.assertNotIn(93001, self.tree.observe())
+
+    def test_self_exit_before_observation_keeps_separate_group_children(self):
+        for pid, row in list(self.rows.items()):
+            if pid in (91003, 91004):
+                self.rows[pid] = (1, *row[1:])
+        row = self.rows[91001]
+        self.rows[91001] = (*row[:3], 'Z', row[4])
+        with patch.object(os, 'killpg', side_effect=self.kill) as kill:
+            self.tree.stop()
+        self.assertEqual({call.args[0] for call in kill.call_args_list}, {91001, 91003, 91004})
+        self.tree.child.wait.assert_called_once_with(timeout=1)
+        self.assertTrue(self.tree.closed)
+
+    def test_zombie_leader_session_lookup_esrch_is_never_required(self):
+        self.check_zombie_leader_session(ProcessLookupError(errno.ESRCH, 'No such process'))
+
+    def test_zombie_leader_changed_session_is_never_required(self):
+        self.check_zombie_leader_session(0)
+
+    def check_zombie_leader_session(self, leader_session):
+        row = self.rows[91001]
+        self.rows[91001] = (*row[:3], 'Z', row[4])
+        for pid in (91003, 91004):
+            self.rows[pid] = (1, *self.rows[pid][1:])
+        def getsid(pid):
+            if pid == self.tree.child.pid:
+                if isinstance(leader_session, Exception):
+                    raise leader_session
+                return leader_session
+            return self.sessions.get(pid, pid)
+        with patch.object(os, 'getsid', side_effect=getsid) as session, \
+             patch.object(os, 'killpg', side_effect=self.kill) as kill:
+            self.assertFalse(self.tree.running())
+            self.tree.stop()
+        self.assertNotIn(91001, [call.args[0] for call in session.call_args_list])
+        self.assertEqual({call.args[0] for call in kill.call_args_list}, {91001, 91003, 91004})
+        self.tree.child.wait.assert_called_once_with(timeout=1)
+        self.assertTrue(self.tree.closed)
+
+    def test_reused_pid_in_another_session_is_never_signalled(self):
+        self.tree.observe()
+        row = self.rows[91003]
+        self.rows[91003] = (1, 93001, *row[2:])
+        self.sessions[91003] = 93001
+        with patch.object(os, 'killpg', side_effect=self.kill) as kill:
+            self.tree.stop()
+        self.assertNotIn(93001, {call.args[0] for call in kill.call_args_list})
+        self.assertNotIn(91003, self.tree.pids)
+        self.assertEqual(self.rows[91003][3], 'S')
+        self.assertTrue(self.tree.closed)
+
+    def test_changed_start_time_fails_closed_without_signalling(self):
+        self.tree.observe()
+        row = self.rows[91003]
+        self.rows[91003] = (*row[:4], 'Thu Dec  3 10:00:01 2026')
+        with patch.object(os, 'killpg') as kill:
+            with self.assertRaisesRegex(RuntimeError, 'Process start time changed'):
+                self.tree.stop()
+        self.assertNotIn(91003, self.tree.pids)
+        kill.assert_not_called()
+        self.tree.child.wait.assert_not_called()
+        self.assertFalse(self.tree.closed)
+
+    def test_runner_group_is_never_signalled(self):
+        self.tree.observe()
+        row = self.rows[91004]
+        self.rows[91004] = (1, os.getpgrp(), *row[2:])
+        with patch.object(os, 'killpg') as kill:
+            with self.assertRaisesRegex(AssertionError, 'journey process group'):
+                self.tree.stop()
+        kill.assert_not_called()
+        self.tree.child.wait.assert_not_called()
+
+    def test_runner_group_is_checked_immediately_before_signalling(self):
+        members = {91001: self.rows[91001]}
+        # The runner's group can change after observe() checked its snapshot.
+        with patch.object(self.tree, 'observe', return_value=members), \
+             patch.object(os, 'getpgrp', return_value=91001), \
+             patch.object(os, 'killpg') as kill:
+            with self.assertRaisesRegex(AssertionError, 'journey process group'):
+                self.tree.stop()
+        kill.assert_not_called()
+        self.tree.child.wait.assert_not_called()
 
     def test_changed_leader_group_fails_closed(self):
         row = self.rows[91001]
@@ -148,9 +238,9 @@ class OwnershipTests(unittest.TestCase):
         del self.rows[91003]
         del self.rows[91004]
         row = self.rows[91001]
-        self.rows[91001] = (*row[:3], 'Z')
+        self.rows[91001] = (*row[:3], 'Z', row[4])
         row = self.rows[91002]
-        self.rows[91002] = (*row[:3], 'Z')
+        self.rows[91002] = (*row[:3], 'Z', row[4])
         with patch.object(os, 'waitpid', side_effect=ChildProcessError), \
              patch.object(time, 'monotonic', side_effect=range(0, 100, 10)):
             with self.assertRaisesRegex(RuntimeError, 'unreaped descendant PIDs: 91002'):
@@ -201,9 +291,25 @@ class OwnershipTests(unittest.TestCase):
                 self.assertEqual(ns['trees'][0].groups, {91001})
             return set()
         with patch.object(signal, 'pthread_sigmask', side_effect=mask), \
-             patch.object(subprocess, 'Popen', return_value=child):
+             patch.object(subprocess, 'Popen', return_value=child) as spawn, \
+             patch.object(os, 'getsid', return_value=child.pid) as session:
             tree = ns['ProcessTree'](['fixture-command'])
         self.assertEqual(ns['trees'], [tree])
+        self.assertTrue(spawn.call_args.kwargs['start_new_session'])
+        self.assertEqual(tree.session_id, child.pid)
+        session.assert_called_once_with(child.pid)
+
+    def test_spawn_session_mismatch_fails_before_observation(self):
+        ns = production()
+        child = Mock(pid=91001)
+        with patch.object(signal, 'pthread_sigmask', return_value=set()), \
+             patch.object(subprocess, 'Popen', return_value=child), \
+             patch.object(os, 'getsid', return_value=92001), \
+             patch.dict(ns, process_table=Mock()) as patched:
+            with self.assertRaisesRegex(AssertionError, 'expected session'):
+                ns['ProcessTree'](['fixture-command'])
+            patched['process_table'].assert_not_called()
+        self.assertEqual(ns['trees'][0].child, child)
 
 
 class LiveProcessTests(unittest.TestCase):
@@ -211,6 +317,50 @@ class LiveProcessTests(unittest.TestCase):
         for separate_group in (False, True):
             with self.subTest(separate_group=separate_group):
                 self.check_tree(separate_group)
+
+    def test_unobserved_self_exit_with_separate_group_child(self):
+        ns = production()
+        try:
+            ns['process_table']()
+        except (OSError, subprocess.CalledProcessError) as error:
+            self.fail(f'Live process proof requires ps permission: {error}')
+        # The parent waits for its child's PID using a pipe, then exits before
+        # the runner observes any members.
+        # The runner makes its first observe() call inside stop().
+        provider = """import os, time
+os.setpgid(0, 0)
+print(os.getpid(), flush=True)
+os.close(1)
+time.sleep(120)
+"""
+        gateway = """import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdout=subprocess.PIPE, text=True)
+print(child.stdout.readline().strip(), flush=True)
+sys.exit(7)
+"""
+        with tempfile.TemporaryFile(mode='w+') as output:
+            tree = ns['ProcessTree']([sys.executable, '-c', gateway, provider], stdout=output)
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    rows = ns['process_table']()
+                    if 'Z' in rows[tree.child.pid][3]:
+                        break
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                output.seek(0)
+                provider_pid = int(output.read().strip())
+                self.assertEqual(tree.pids, {tree.child.pid})
+                self.assertEqual(rows[provider_pid][1], provider_pid)
+                self.assertEqual(os.getsid(provider_pid), tree.child.pid)
+                tree.stop()
+            finally:
+                tree.stop()
+            self.assertEqual(tree.child.returncode, 7)
+            rows = ns['process_table']()
+            self.assertNotIn(tree.child.pid, rows)
+            self.assertNotIn(provider_pid, rows)
+            self.assertTrue(tree.closed)
 
     def check_tree(self, separate_group):
         ns = production()

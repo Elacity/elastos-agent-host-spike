@@ -23,22 +23,24 @@ def process_table():
     # ps is a leaf command. Popen's context handles its direct child on failure;
     # do not signal a numeric process group after communicate() has reaped it.
     out = subprocess.check_output(
-        ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,stat='],
+        ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,stat=,lstart='],
         text=True, env=dict(env, LC_ALL='C'))
-    return {int(p[0]): (int(p[1]), int(p[2]), int(p[3]), p[4])
-            for row in out.splitlines() if len(p := row.split()) == 5}
+    return {int(p[0]): (int(p[1]), int(p[2]), int(p[3]), p[4], ' '.join(p[5:]))
+            for row in out.splitlines() if len(p := row.split()) == 10}
 
 class ProcessTree:
-    """Track the child we spawn, its groups, and observed descendants.
+    """Track the child we spawn and every same-user process in its session.
 
     Keep the direct child unreaped until cleanup so its PID and initial group
-    remain pinned. Only spawn records, parent links, and owned groups establish
-    ownership; argv and Home coordinates carry no ownership authority.
+    remain pinned. Session membership establishes ownership, including children
+    reparented before observation. Recorded start times detect PID reuse; argv
+    and Home coordinates carry no ownership authority.
     """
     def __init__(self, args, **kw):
         self.closed = False
         self.pids = set()
         self.groups = set()
+        self.start_times = {}
         self.cleanup_notes = []
         # Deliver pending signals only after the child has an ownership record.
         blocked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
@@ -46,11 +48,14 @@ class ProcessTree:
             self.child = subprocess.Popen(
                 args, start_new_session=True,
                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, blocked), **kw)
-            # start_new_session creates this group before Popen returns. Record
-            # it directly, including when the child exits before the first ps.
+            # start_new_session creates this session and group before Popen
+            # returns. Keep the session ID even after the leader becomes a
+            # zombie: Darwin may then reject getsid() on the leader itself.
+            self.session_id = self.child.pid
             self.pids.add(self.child.pid)
             self.groups.add(self.child.pid)
             trees.append(self)
+            assert os.getsid(self.child.pid) == self.session_id, 'Spawn did not create the expected session'
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
 
@@ -60,24 +65,29 @@ class ProcessTree:
         leader = rows.get(self.child.pid)
         assert leader is not None and leader[2] == os.geteuid(), 'Lost direct child ownership'
         assert leader[1] == self.child.pid, 'Spawn did not create the expected process group'
-        # Forget absent descendants before following parent links. The direct
-        # child stays present until wait(); an absent PID supplies no authority.
-        self.pids.intersection_update(rows)
-        # Retain groups only while a recorded member anchors their ownership.
-        self.groups.intersection_update({rows[pid][1] for pid in self.pids})
-        members = {pid: rows[pid] for pid in self.pids}
-        while True:
-            found = {pid: row for pid, row in rows.items()
-                     if row[0] in members or row[1] in self.groups}
-            if found.keys() <= members.keys():
-                break
-            members.update(found)
-            self.groups.update(row[1] for row in found.values())
-        assert all(row[2] == os.geteuid() for row in members.values()), 'Process owner changed'
+        members = {}
+        for pid, row in rows.items():
+            if row[2] != os.geteuid():
+                continue
+            try:
+                # The unreaped direct child's identity is pinned by Popen;
+                # its checked row remains authoritative after it exits.
+                if pid != self.child.pid and os.getsid(pid) != self.session_id:
+                    continue
+            except ProcessLookupError:
+                continue
+            if pid in self.start_times and self.start_times[pid] != row[4]:
+                self.pids.discard(pid)
+                # A changed identity still in this session prevents a success
+                # receipt, but supplies no authority to signal its new group.
+                raise RuntimeError(f'Process start time changed in owned session: {pid}')
+            self.start_times[pid] = row[4]
+            members[pid] = row
+        assert self.child.pid in members, 'Lost direct child session ownership'
         assert os.getpid() not in members, 'Cleanup overlaps the journey runner'
+        self.pids = set(members)
+        self.groups = {row[1] for row in members.values()}
         assert os.getpgrp() not in self.groups, 'Cleanup overlaps the journey process group'
-        self.pids.update(members)
-        self.groups.update(row[1] for row in members.values())
         return members
 
     def running(self):
@@ -110,7 +120,9 @@ class ProcessTree:
                     self.child.wait(timeout=1)
                     self.closed = True
                     return
-                for group in sorted({row[1] for row in alive.values()}):
+                groups = {row[1] for row in alive.values()}
+                assert os.getpgrp() not in groups, 'Cleanup overlaps the journey process group'
+                for group in sorted(groups):
                     try:
                         os.killpg(group, sig)
                     except ProcessLookupError:
