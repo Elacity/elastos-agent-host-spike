@@ -877,16 +877,6 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/setup.rs",
-            function: "extract_from_tarball",
-            call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::", "new(\"tar\")"].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/setup.rs",
             function: "prepare_selected_component_prerequisites",
             call: "component install",
             class: "n/a",
@@ -1803,7 +1793,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         })
         .count();
     // Counts combine both branches: base + (ours - base) + (theirs - base).
-    // Rows: 106 + (107 - 106) + (107 - 106) = 108; n/a: 58.
+    // Rows: 107 + (108 - 107) + (106 - 107) = 107; n/a: 58.
     // At-every-start: 43 on Unix, 38 on Windows.
     // The fence rows stay: spawn_allow_listed_provider and restart_once are
     // class n/a, trust root release-signature, verified at-every-start, and
@@ -1822,10 +1812,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     // "release-signature or source Home dev-pinned image" stays one row
     // and is not added into this number.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
-    assert_eq!(columns.len(), 108);
+    // Archive extraction now uses the Rust tar reader; its host-process row is gone.
+    // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
+    assert_eq!(columns.len(), 107);
     assert_eq!(classes.get("n/a"), Some(&58));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&37));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
@@ -1837,12 +1829,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&49));
+        assert_eq!(roots.get("none"), Some(&48));
         assert_eq!(roots.get("release-signature"), Some(&31));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&54));
+        assert_eq!(roots.get("none"), Some(&53));
         assert_eq!(roots.get("release-signature"), Some(&26));
     }
     assert_eq!(
@@ -1860,8 +1852,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&49));
-    assert_eq!(to_gate, 32);
+    assert_eq!(times.get("never"), Some(&48));
+    assert_eq!(to_gate, 31);
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
 }
 
