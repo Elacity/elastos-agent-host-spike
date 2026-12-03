@@ -719,7 +719,13 @@ fn closed_list_rejects_bad_rows() {
     assert!(closed_list_row_error(&table_columns(dated), dated).is_none());
 }
 
-/// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
+/// OPEN (P2-10): manifest/action reconciliation is outside P2-3. P2-3 freezes
+/// the WIT and mapped inventories separately in
+/// `layer_1_interfaces_and_operations_closed`, `layer_2_operations_closed` and
+/// `closed_inventory_has_zero_open_rows`; it does not require manifest parity.
+/// This check owns both directions of drift: zero declared-only pairs and
+/// 68 mapped-only pairs remain pinned until P2-10 reconciles provider admission
+/// (see `third_party_operation_open`). The mapped-only gap remains open.
 /// The manifest scan walks the repository (see `manifests`); today it finds
 /// 19 first-party provider manifests, including
 /// `elastos/capsules/localhost-provider/capsule.json` with its seven

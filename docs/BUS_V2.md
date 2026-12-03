@@ -35,8 +35,12 @@ continues to test source and import admission. A list entry does not prove dispa
 or installed behavior. Existing count and dispatch-gap checks remain useful limits.
 
 Classes: `file` means a WebSpace file operation; `carrier` means an agreed
-Carrier-by-DID operation; `internal` names a shipped local host-service owner and
-why the service is not a network path. `legacy` records the existing Bus v1 generic
+Carrier-by-DID operation; `internal` names the Runtime host-service owner of an
+import. Downstream transport remains owned by Runtime. `providers.invoke` routes
+accepted reads through the Runtime resource bridge, which can dispatch to
+providers after the v2 read and refusal gates. Runtime owns that
+route; the provider edge-adapter boundary remains OPEN. The other internal rows
+state their local purpose. `legacy` records the existing Bus v1 generic
 provider compatibility surface as inventoried on **3 December 2026**, via
 `elastos/wit/elastos-bus-v1.wit` providers.invoke and
 `elastos/crates/elastos-server/src/provider_resource.rs`. The generic mapping is
@@ -56,7 +60,7 @@ surface keeps its existing behavior, including peer topic calls.
 | wit | internal | Runtime metadata; returns launch facts, not a transport | runtime | - | info |
 | wit | internal | Identity context; returns caller facts, not a transport | identity | - | context |
 | wit | internal | Capability owner; grants authority locally, not a transport | capabilities | - | request |
-| wit | internal | Runtime dispatch; invoke applies the v2 read and refusal gates | providers | - | invoke |
+| wit | internal | Runtime resource bridge to provider dispatch after v2 read and refusal gates; edge-adapter boundary OPEN | providers | - | invoke |
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
@@ -106,3 +110,22 @@ surface keeps its existing behavior, including peer topic calls.
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime tunnel lifecycle | tunnel | Admin | start stop status ping |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Read | capsules capsule self plan |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Write | submit_agent_plan revoke |
+
+## Credentials removal compatibility
+
+The credentials-removal change removes `credentials.presented` from the runtime
+WIT while keeping the package version `elastos:bus@2.0.0`. Admission pins the exact
+runtime WIT with `wit_world_sha256`. After this removal, a pre-existing v2 capsule
+that imports credentials is refused by that hash pin and needs to be rebuilt
+against the narrowed runtime WIT.
+
+The proof WIT at `examples/bus2-proof/wit/bus2.wit` keeps a test-only credential
+extension for its isolated proof host. With the removal integrated,
+`scripts/check-elastos-bus-wit.mjs` strips the credential record, interface and
+world import from the proof WIT before comparing it with the runtime WIT. This
+extension supplies test credentials. Product launch admission supplies actor
+identity and authority bounds.
+
+Before the credentials-removal change is integrated, runtime and proof WIT both
+import credentials and the checker requires byte-for-byte equality. The hash-pin
+compatibility rule and extension stripping above apply to the narrowed contract.
