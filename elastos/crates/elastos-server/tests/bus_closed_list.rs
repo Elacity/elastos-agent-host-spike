@@ -1,8 +1,6 @@
-//! Count the two current capsule call layers. These rows record the source
-//! contract; they do not freeze the Bus or approve a provider. The last row
-//! counts the mapped pairs the capability resource builder cannot build
-//! today, so the layer 2 total reads as authorization surface, not as
-//! dispatch surface.
+//! Freeze both capsule call layers against docs/BUS_V2.md. Legacy and open
+//! entries preserve existing behavior; they grant no new Bus v2 scope.
+//! The independent no_tcpip_tripwire.rs keeps the no-TCP/IP boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -184,9 +182,12 @@ fn match_arms<'a>(body: &'a [Token], scrutinee: &str) -> Vec<(&'a [Token], &'a [
 }
 
 fn mapped_pairs() -> BTreeMap<String, BTreeSet<String>> {
-    let source = source_tokens("provider_resource.rs");
+    mapped_pairs_from(&source_tokens("provider_resource.rs"))
+}
+
+fn mapped_pairs_from(source: &[Token]) -> BTreeMap<String, BTreeSet<String>> {
     let map_name = ["provider", "operation", "action"].join("_");
-    let body = function_body(&source, &map_name);
+    let body = function_body(source, &map_name);
     let mut result = BTreeMap::new();
     for (pattern, action) in match_arms(body, "scheme") {
         let schemes = quoted(pattern);
@@ -206,8 +207,8 @@ fn mapped_pairs() -> BTreeMap<String, BTreeSet<String>> {
             .map(|part| part[0].value.as_str());
         let localhost_helper = ["localhost", "op", "required", "action"].join("_");
         let mut ops = match helper {
-            Some(name) if name == localhost_helper => localhost_operations(&source),
-            Some(name) => quoted(function_body(&source, name)),
+            Some(name) if name == localhost_helper => localhost_operations(source),
+            Some(name) => quoted(function_body(source, name)),
             None => quoted(action),
         };
         ops.extend(quoted(action));
@@ -324,87 +325,144 @@ fn print_table(table: &BTreeMap<String, BTreeSet<String>>) {
     );
 }
 
-/// Layer 1 is the fixed interface layer a capsule imports. Exact names have
-/// their existing admission tests; this row counts world imports and entries.
+/// Each row names every operation, its action, class and owner/reason.
+fn closed_list(layer: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let contract = include_str!("../../../../docs/BUS_V2.md");
+    let mut result = BTreeMap::<String, BTreeSet<String>>::new();
+    for row in contract.lines().filter(|line| line.starts_with('|')) {
+        let columns: Vec<_> = row.split('|').map(str::trim).collect();
+        if columns.get(1) != Some(&layer) {
+            continue;
+        }
+        assert_eq!(columns.len(), 8, "invalid closed-list row: {row}");
+        assert!(matches!(
+            columns[2],
+            "file" | "carrier" | "internal" | "legacy" | "open"
+        ));
+        assert!(!columns[3].is_empty(), "missing owner/reason: {row}");
+        for op in columns[6].split_whitespace() {
+            assert!(
+                result
+                    .entry(columns[4].to_owned())
+                    .or_default()
+                    .insert(op.to_owned()),
+                "duplicate operation: {row}"
+            );
+            if layer == "mapped" {
+                let action =
+                    elastos_server::provider_resource::provider_operation_action(columns[4], op);
+                assert_eq!(
+                    action.map(|value| format!("{value:?}")),
+                    Some(columns[5].to_owned()),
+                    "action drift: {}/{op}",
+                    columns[4]
+                );
+            }
+        }
+    }
+    assert!(!result.is_empty(), "empty closed list: {layer}");
+    result
+}
+
+fn check_closed(actual: &BTreeMap<String, BTreeSet<String>>, layer: &str) -> bool {
+    *actual == closed_list(layer)
+}
+
 #[test]
-fn layer_1_interface_counts() {
+fn layer_1_interfaces_and_operations_closed() {
     let wit = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit-bus-v2/elastos-bus-v2.wit"),
     )
     .unwrap();
-    let world_head = ["world product", "-capsule-v2 {"].concat();
     let world = wit
-        .split(&world_head)
+        .split("world product-capsule-v2 {")
         .nth(1)
         .unwrap()
         .split('}')
         .next()
         .unwrap();
-    let world_count = world.split("import ").skip(1).count();
+    let imports: BTreeSet<_> = world
+        .split("import ")
+        .skip(1)
+        .map(|part| part.split(';').next().unwrap().trim().to_owned())
+        .collect();
+    let expected = closed_list("wit");
+    assert_eq!(imports, expected.keys().cloned().collect());
+    let input = tokens(&wit);
+    let mut actual = BTreeMap::new();
+    for (index, part) in input.windows(3).enumerate() {
+        if part[0].value != "interface" || !imports.contains(&part[1].value) {
+            continue;
+        }
+        let body = enclosed(&input, index + 2, "{", "}");
+        let mut functions = BTreeSet::new();
+        for (i, token) in body.iter().enumerate() {
+            if token.value == ":"
+                && body
+                    .get(i + 1)
+                    .is_some_and(|t| t.value == "func" || t.value == "async")
+            {
+                let start = (0..i)
+                    .rev()
+                    .find(|j| matches!(body[*j].value.as_str(), ";" | "}" | "{"))
+                    .map_or(0, |j| j + 1);
+                assert!(functions.insert(
+                    body[start..i]
+                        .iter()
+                        .map(|t| t.value.as_str())
+                        .collect::<String>()
+                ));
+            }
+        }
+        assert!(actual.insert(part[1].value.clone(), functions).is_none());
+    }
+    assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");
     let source = source_tokens("component.rs");
-    let list_name = ["ALLOWED", "BUS", "V2", "IMPORTS"].join("_");
     let start = source
         .iter()
-        .position(|token| token.value == list_name)
+        .position(|t| t.value == "ALLOWED_BUS_V2_IMPORTS")
         .unwrap();
-    let equals = (start..source.len())
-        .find(|i| source[*i].value == "=")
-        .unwrap();
-    let open = (equals..source.len())
+    let open = (start..source.len())
         .find(|i| source[*i].value == "[")
         .unwrap();
-    let admitted_count = quoted(enclosed(&source, open, "[", "]")).len();
-    println!("layer 1: world imports {world_count}, admission entries {admitted_count}");
-    assert_eq!(world_count, 8);
-    assert_eq!(admitted_count, 9);
+    // Skip the type's [&str] group and read the initializer.
+    let open = (open + 1..source.len())
+        .find(|i| source[*i].value == "[")
+        .unwrap();
+    let mut admitted: BTreeSet<_> = imports
+        .iter()
+        .map(|name| format!("elastos:bus/{name}@2.0.0"))
+        .collect();
+    admitted.insert("elastos:bus/types@2.0.0".to_owned());
+    assert_eq!(quoted(enclosed(&source, open, "[", "]")), admitted);
 }
 
-/// Layer 2 counts Runtime-owned operation groups reached through typed invoke.
-/// The pairs come from the action map and its helpers at test run time.
 #[test]
-fn layer_2_runtime_owned_counts() {
+fn layer_2_operations_closed() {
     let table = mapped_pairs();
     print_table(&table);
-    let gap = not_dispatchable(&table);
-    println!(
-        "mapped but not dispatchable today: {} of {} pairs (counted in mapped_but_not_dispatchable_today)",
-        gap.values().map(BTreeSet::len).sum::<usize>(),
-        pairs(&table).len()
+    assert!(
+        check_closed(&table, "mapped"),
+        "mapped operation drift: {table:?}"
     );
-    let expected: BTreeMap<&str, usize> = [
-        ("availability", 2),
-        ("block-graph", 3),
-        ("browser-engine", 10),
-        ("chain", 19),
-        ("content", 6),
-        ("decrypt", 9),
-        ("did", 14),
-        ("drm", 9),
-        ("exit", 6),
-        ("inspect", 6),
-        ("ipfs", 12),
-        ("key", 9),
-        ("launch", 3),
-        ("localhost", 9),
-        ("model", 5),
-        ("net", 5),
-        ("object", 26),
-        ("operator-drive-adapter", 4),
-        ("peer", 10),
-        ("rights", 9),
-        ("tunnel", 4),
-        ("wallet", 1),
-        ("webspace", 9),
-    ]
-    .into();
-    assert_eq!(
-        table
-            .iter()
-            .map(|(s, o)| (s.as_str(), o.len()))
-            .collect::<BTreeMap<_, _>>(),
-        expected
+}
+
+#[test]
+fn extra_mapped_operation_fails_closed_list() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider_resource.rs");
+    let source = fs::read_to_string(path).unwrap();
+    let changed = source.replacen(
+        "\"status\" => Some(Action::Read)",
+        "\"outside_contract\" | \"status\" => Some(Action::Read)",
+        1,
     );
-    assert_eq!(pairs(&table).len(), 190);
+    assert_ne!(changed, source);
+    let table = mapped_pairs_from(&tokens(&changed));
+    assert!(table["availability"].contains("outside_contract"));
+    assert!(!check_closed(&table, "mapped"));
+    let mut missing = mapped_pairs();
+    missing.get_mut("availability").unwrap().remove("status");
+    assert!(!check_closed(&missing, "mapped"));
 }
 
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
