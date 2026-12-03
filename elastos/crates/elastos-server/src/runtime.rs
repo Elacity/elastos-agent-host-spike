@@ -290,7 +290,9 @@ struct FolderStart {
 }
 
 /// Admit every checked folder type by its one walk and this Home's install
-/// record or verified by-CID slot. Dev Homes keep their explicit unsigned mode.
+/// record or verified by-CID slot. Dev Homes keep their explicit unsigned
+/// mode. A caller that names a CID still gets the walk: that mode relaxes
+/// the signature, not the CID the caller asked for.
 fn admit_folder_start(
     unsigned: &UnsignedCapsules,
     verifier: &SignatureVerifier,
@@ -299,8 +301,15 @@ fn admit_folder_start(
     before_walk: impl FnOnce(&Path),
     after_walk: impl FnOnce(&CheckedBundle),
 ) -> Result<Option<FolderStart>> {
+    // An unnamed local folder on a dev Home is the unsigned start. `elastos
+    // serve --cid` and `elastos share open` name a CID and fetch by sub-path,
+    // so that name is checked below even when signatures are relaxed.
+    let dev_allowed = matches!(unsigned, UnsignedCapsules::Allowed);
+    if dev_allowed && expected_cid.is_none() {
+        return Ok(None);
+    }
     let data_dir = match unsigned {
-        UnsignedCapsules::Allowed => return Ok(None),
+        UnsignedCapsules::Allowed => None,
         UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
         UnsignedCapsules::Refused(dir) => dir.clone(),
     };
@@ -353,6 +362,11 @@ fn admit_folder_start(
                 manifest.name
             )));
         }
+    }
+    // A dev Home that named a CID has matched it. The signature check stays
+    // the unsigned one: this start still carries no folder record.
+    if dev_allowed {
+        return Ok(None);
     }
     let recorded = data_dir
         .as_deref()
@@ -8461,6 +8475,48 @@ pub(crate) mod tests {
             .expect("dev mode starts a signed folder with no record");
         let did = elastos_identity::encode_did_key(&key.verifying_key()).unwrap();
         assert_eq!(signer, Signer::Key { did });
+    }
+
+    /// A dev-mode source Home admits a fetched folder only when the walk's
+    /// CID is the one the caller asked for. The signature stays the unsigned
+    /// dev-mode check: the folder has no install record and no by-CID slot.
+    #[tokio::test]
+    async fn a_dev_mode_home_admits_a_fetched_folder_only_for_its_own_cid() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "dev_mode = true\n").unwrap();
+        let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(home.path());
+        assert!(config.dev_mode, "the Home is a dev-mode source Home");
+        let folder = home.path().join("fetched");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "fetched-folder",
+                "version": "0.1.0",
+                "role": "content",
+                "type": "data",
+                "entrypoint": "payload.bin"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(folder.join("payload.bin"), b"fetched bytes").unwrap();
+        let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+        let other = format!("{cid}x");
+
+        let refused = Runtime::admit_home_folder_cid(home.path(), &folder, Some(&other))
+            .await
+            .expect_err("a different CID is refused");
+        let refused = refused.to_string();
+        assert!(refused.contains("differs from requested"), "{refused}");
+        assert!(refused.contains(&cid), "{refused}");
+        assert!(refused.contains(&other), "{refused}");
+
+        let admitted = Runtime::admit_home_folder_cid(home.path(), &folder, Some(&cid))
+            .await
+            .expect("the walked CID is admitted");
+        assert_eq!(admitted.name, "fetched-folder");
     }
 
     /// A folder whose bytes changed after its install does not recompute to
