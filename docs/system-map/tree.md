@@ -35,7 +35,8 @@ index so the two do not drift into competing topology descriptions.
 | `elastos/crates/elastos-crosvm` | Linux KVM microVM adapter |
 | `elastos/crates/elastos-vz` | macOS Virtualization.framework adapter |
 | `elastos/crates/elastos-guest` | Capsule-side Runtime and Bus SDK |
-| `elastos/wit/elastos-bus-v1.wit` | Component Bus ABI |
+| `elastos/wit/elastos-bus-v1.wit` | Bus v1 component ABI |
+| `elastos/wit-bus-v2/elastos-bus-v2.wit` | Draft Bus v2 resident ABI |
 
 ## Home and product surfaces
 
@@ -63,7 +64,7 @@ each effect.
 | Provider registry | `elastos/crates/elastos-runtime/src/provider/registry.rs` |
 | Runtime invoke | `elastos/crates/elastos-runtime/src/invoke/` |
 | Supervisor | `elastos/crates/elastos-server/src/supervisor.rs` |
-| Capsule Bus | `elastos/wit/elastos-bus-v1.wit`, `elastos/crates/elastos-guest/src/bus.rs` |
+| Capsule Bus | `elastos/wit/elastos-bus-v1.wit`, `elastos/wit-bus-v2/elastos-bus-v2.wit`, `elastos/crates/elastos-guest/src/bus.rs` |
 | Carrier | `elastos/crates/elastos-server/src/carrier.rs` |
 | Provider packages | `capsules/*-provider` and provider entries in `components.json` |
 

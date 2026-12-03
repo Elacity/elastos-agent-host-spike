@@ -408,11 +408,15 @@ policy and validate every requested effect.
 
 ## Runtime interface
 
-The Component capsule contract is the checked `elastos:bus@v1` WIT surface, not
-a conceptual API in this document. Web projections, MicroVMs, and other
-substrates use documented, capsule-scoped Runtime adapters. Every ingress
-surface enters Runtime's authority and routing boundary. Runtime-owned
-operations terminate there; provider-backed effects use the provider registry.
+The Bus v1 component contract is the checked `elastos:bus@v1` WIT surface, not
+a conceptual API in this document. The draft resident contract is
+[`elastos-bus-v2.wit`](../elastos/wit-bus-v2/elastos-bus-v2.wit)
+(`elastos:bus@2.0.0`). [Capsule authoring](CAPSULE_AUTHORING.md#write-a-bus-v2-capsule)
+writes that capsule, and [Bus v1 removal](BUS_V1_REMOVAL.md) holds the draft
+removal date. Web projections, MicroVMs, and other substrates use documented,
+capsule-scoped Runtime adapters. Every ingress surface enters Runtime's
+authority and routing boundary. Runtime-owned operations terminate there;
+provider-backed effects use the provider registry.
 
 Orchestration surfaces can request lifecycle actions and present grant review.
 Ordinary capsules can invoke only the resources covered by their scoped

@@ -110,9 +110,14 @@ combinations belong to [Capsule authoring](CAPSULE_AUTHORING.md).
 
 ## Capsule kernel contract
 
-A Component capsule receives the `elastos:bus@v1` capsule-kernel surface. It is
+A Bus v1 component receives the `elastos:bus@v1` capsule-kernel surface. It is
 the in-capsule ABI used to request effects without exposing host topology. The
-host Runtime core and any general-purpose OS remain separate layers.
+host Runtime core and any general-purpose OS remain separate layers. The draft
+resident contract is `elastos:bus@2.0.0` in
+[`elastos-bus-v2.wit`](../elastos/wit-bus-v2/elastos-bus-v2.wit).
+[Capsule authoring](CAPSULE_AUTHORING.md#write-a-bus-v2-capsule) is how to write
+one. [Bus v1 removal](BUS_V1_REMOVAL.md) holds the draft date for retiring
+`elastos:bus@v1`. This tree admits both contracts.
 
 The imported surface is limited to:
 
