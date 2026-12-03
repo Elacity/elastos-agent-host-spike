@@ -658,3 +658,60 @@ async fn provider_update_unreadable_bundle_keeps_full_card_and_denial() {
     })
     .unwrap();
 }
+
+/// Exercise removal through the same authenticated Home routes as the owner.
+pub(crate) async fn provider_lifecycle_for_start_test(
+    data: &std::path::Path,
+    action: &str,
+    body: Value,
+) {
+    let owner = passkey_authority(data);
+    let request = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri(format!("/api/home/{action}"))
+        .header("x-elastos-home-token", owner.home_token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = gateway_router(test_state(data))
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[tokio::test]
+async fn uninstall_requires_the_home_owner_and_is_idempotent() {
+    let home = Home::new();
+    home.plant();
+    let request = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri("/api/home/provider-bundles/uninstall")
+        .header("x-elastos-home-token", &home.token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"cid":TEST_CIDV1}).to_string()))
+        .unwrap();
+    assert_eq!(
+        home.app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(install::pending(home.dir.path()).unwrap().len(), 1);
+    for _ in 0..2 {
+        provider_lifecycle_for_start_test(
+            home.dir.path(),
+            "provider-bundles/uninstall",
+            json!({"cid":TEST_CIDV1}),
+        )
+        .await;
+        assert!(install::pending(home.dir.path()).unwrap().is_empty());
+    }
+}

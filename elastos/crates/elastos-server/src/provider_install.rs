@@ -857,8 +857,162 @@ use std::sync::{
 use tokio::sync::Mutex;
 
 pub(crate) type RunningBundleProviders = Arc<Mutex<BTreeMap<String, RunningBundleProvider>>>;
+type ProviderHost = (
+    Weak<Mutex<BTreeMap<String, RunningBundleProvider>>>,
+    Weak<ProviderRegistry>,
+);
+// A Home serializes starts and removals. Weak handles also cover a dedicated
+// provider Runtime without keeping that Runtime or its processes alive.
+fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
+    type Homes = std::sync::Mutex<BTreeMap<std::path::PathBuf, Arc<Mutex<Vec<ProviderHost>>>>>;
+    static HOMES: std::sync::OnceLock<Homes> = std::sync::OnceLock::new();
+    HOMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(crate::auth_state_files::home_key(data))
+        .or_default()
+        .clone()
+}
+
+type ProviderLifecycle = (
+    // Tuple fields drop in order: release the file before waking a mutex waiter.
+    Option<crate::host_lock::FileLock>,
+    tokio::sync::OwnedMutexGuard<Vec<ProviderHost>>,
+);
+pub(crate) async fn lock_lifecycle(data: &Path) -> anyhow::Result<ProviderLifecycle> {
+    let hosts = lifecycle(data).lock_owned().await;
+    // CLI staging and the serving Home share this lock. A busy caller retries
+    // before it changes any admission, approval, slot or process state.
+    #[cfg(unix)]
+    let file = {
+        std::fs::create_dir_all(data)?;
+        Some(crate::host_lock::FileLock::try_exclusive(
+            custody::open_regular_lock_file(
+                &data.join(".provider-bundle.lock"),
+                "provider lifecycle",
+            )?,
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = None;
+    Ok((file, hosts))
+}
+
+async fn stop_hosts(hosts: &[ProviderHost], cids: &[String]) -> anyhow::Result<()> {
+    let mut failure = None;
+    for (running, registry) in hosts {
+        if let (Some(running), Some(registry)) = (running.upgrade(), registry.upgrade()) {
+            for cid in cids {
+                if let Err(error) = stop_running_provider(&running, &registry, cid).await {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Remove an installed provider, including its approval and signed slot.
+pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result<()> {
+    let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
+    let cid = parsed.to_string();
+    let held = lock_lifecycle(data).await?;
+    let hosts = &held.1;
+    with_store(data, false, |store| {
+        let grant = store.grants.remove(&cid).is_some();
+        let pending = store.pending.remove(&cid).is_some();
+        Ok(((), grant || pending))
+    })?;
+    stop_hosts(hosts, std::slice::from_ref(&cid)).await?;
+    remove_bundle_slot(data, &parsed)
+}
+
+fn remove_bundle_slot(data: &Path, cid: &elastos_bundle_identity::LabCid) -> anyhow::Result<()> {
+    let results = [
+        std::fs::remove_dir_all(crate::bundle_admission::bundle_slot(data, cid)),
+        std::fs::remove_file(crate::bundle_admission::bundle_signature_path(data, cid)),
+    ];
+    for result in results {
+        if let Err(error) = result {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete this publisher's approvals before changing trust, then settle every
+/// matching live provider even if saving the trust change fails.
+pub(crate) async fn revoke_publisher(
+    data: &Path,
+    did: &str,
+    persist: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let held = lock_lifecycle(data).await?;
+    let hosts = &held.1;
+    let mut cids = with_store(data, false, |store| {
+        let cids = store
+            .grants
+            .iter()
+            .filter(|(_, g)| g.request.publisher_did == did)
+            .map(|(cid, _)| cid.clone())
+            .chain(
+                store
+                    .pending
+                    .iter()
+                    .filter(|(_, r)| r.publisher_did == did)
+                    .map(|(cid, _)| cid.clone()),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        for cid in &cids {
+            store.grants.remove(cid);
+        }
+        let before = store.pending.len();
+        store
+            .pending
+            .retain(|_, request| request.publisher_did != did);
+        let changed = !cids.is_empty() || before != store.pending.len();
+        Ok((cids, changed))
+    })?;
+    // Retain retry ownership after the saved grants have been removed.
+    for (running, _) in hosts.iter() {
+        if let Some(running) = running.upgrade() {
+            for entry in running
+                .lock()
+                .await
+                .values()
+                .filter(|entry| entry.publisher_did == did)
+            {
+                if !cids.contains(&entry.cid) {
+                    cids.push(entry.cid.clone());
+                }
+            }
+        }
+    }
+    let saved = persist();
+    let stopped = stop_hosts(hosts, &cids).await;
+    let mut removed = Ok(());
+    if stopped.is_ok() {
+        for cid in &cids {
+            if let Err(error) = cid
+                .parse()
+                .map_err(anyhow::Error::from)
+                .and_then(|cid| remove_bundle_slot(data, &cid))
+            {
+                removed = Err(error);
+            }
+        }
+    }
+    saved.and(stopped).and(removed)
+}
+
 pub(crate) struct RunningBundleProvider {
     cid: String,
+    publisher_did: String,
     launch_id: u64,
     owner: ClaimOwner,
     bridge: Arc<ProviderBridge>,
@@ -1002,6 +1156,17 @@ pub async fn start_approved_provider_bundle(
     use elastos_bundle_identity::{checked_bundle_within, LabCid};
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
+    let mut held = lock_lifecycle(data_dir).await?;
+    let hosts = &mut held.1;
+    let config: elastos_runtime::bootstrap::ConfigFile =
+        toml::Value::Table(crate::config_file::read(data_dir)?).try_into()?;
+    runtime
+        .configure_capsule_admission(
+            data_dir,
+            &config.trusted_keys.unwrap_or_default(),
+            config.dev_mode.unwrap_or(false),
+        )
+        .await?;
     let cid: LabCid = cid.parse()?;
     let slot = bundle_admission::bundle_slot(data_dir, &cid);
     let walked = checked_bundle_within(&slot, BUNDLE_WALK_BUDGET)?;
@@ -1108,6 +1273,7 @@ pub async fn start_approved_provider_bundle(
         scheme,
         RunningBundleProvider {
             cid,
+            publisher_did: accepted.signer_did,
             launch_id,
             owner,
             bridge,
@@ -1116,6 +1282,17 @@ pub async fn start_approved_provider_bundle(
         },
     );
     drop(running);
+    hosts.retain(|(running, registry)| running.strong_count() > 0 && registry.strong_count() > 0);
+    let host = (
+        Arc::downgrade(&runtime.running_bundle_providers),
+        Arc::downgrade(registry),
+    );
+    if !hosts
+        .iter()
+        .any(|(running, registry)| running.ptr_eq(&host.0) && registry.ptr_eq(&host.1))
+    {
+        hosts.push(host);
+    }
     if let Some(predecessor) = predecessor {
         let _ = predecessor.bridge.shutdown().await;
         if let Some(watcher) = predecessor.watcher {
@@ -1132,8 +1309,16 @@ pub async fn stop_approved_provider_bundle(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> anyhow::Result<()> {
+    stop_running_provider(&runtime.running_bundle_providers, registry, cid).await
+}
+
+async fn stop_running_provider(
+    providers: &RunningBundleProviders,
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> anyhow::Result<()> {
     let claimed = {
-        let running = runtime.running_bundle_providers.lock().await;
+        let running = providers.lock().await;
         running.iter().find_map(|(scheme, entry)| {
             (entry.cid == cid).then(|| {
                 (
@@ -1152,7 +1337,7 @@ pub async fn stop_approved_provider_bundle(
     // next caller takes the gate and finishes the provider.
     let _guard = stop.gate.lock().await;
     let current = {
-        let running = runtime.running_bundle_providers.lock().await;
+        let running = providers.lock().await;
         running
             .get(&scheme)
             .is_some_and(|entry| entry.launch_id == launch_id)
@@ -1169,9 +1354,9 @@ pub async fn stop_approved_provider_bundle(
     }
     let exit_watch = bridge.clone_exit_watch().await;
     let result = bridge.shutdown().await;
-    let _status = watch_exit_status(exit_watch).await;
+    let status = watch_exit_status(exit_watch).await;
     let watcher = {
-        let mut running = runtime.running_bundle_providers.lock().await;
+        let mut running = providers.lock().await;
         match running.get_mut(&scheme) {
             Some(entry) if entry.launch_id == launch_id => entry.watcher.take(),
             _ => None,
@@ -1180,14 +1365,14 @@ pub async fn stop_approved_provider_bundle(
     if let Some(watcher) = watcher {
         let _ = watcher.await;
     }
-    withdraw(
-        &runtime.running_bundle_providers,
-        registry,
-        &scheme,
-        launch_id,
-    )
-    .await;
-    result.map_err(Into::into)
+    withdraw(providers, registry, &scheme, launch_id).await;
+    if status.is_none() {
+        return result.map_err(Into::into);
+    }
+    if let Err(error) = result {
+        tracing::warn!(%cid, ?status, %error, "Provider stopped and reaped after an unclean shutdown; removal can continue");
+    }
+    Ok(())
 }
 
 /// Stop every approved bundle provider this Runtime started, then let the
@@ -1487,6 +1672,81 @@ pub fn approved_providers_present(data: &Path) -> bool {
 mod lifecycle_tests {
     use super::*;
     use elastos_runtime::provider::{Provider, ProviderError};
+    #[tokio::test]
+    async fn lifecycle_file_lock_excludes_a_separate_staging_process() {
+        const CHILD: &str = "ELASTOS_TEST_PROVIDER_LIFECYCLE_HOME";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let error = match lock_lifecycle(Path::new(&path)).await {
+                Ok(_) => panic!("competing process took the lifecycle lock"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_lifecycle(dir.path()).await.unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "provider_install::lifecycle_tests::lifecycle_file_lock_excludes_a_separate_staging_process", "--nocapture"])
+            .env(CHILD, dir.path()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop(held);
+        assert!(lock_lifecycle(dir.path()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_releases_file_before_waking_mutex_waiter() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        struct ProbeWake {
+            path: std::path::PathBuf,
+            woke: AtomicBool,
+            file_was_free: AtomicBool,
+        }
+        impl Wake for ProbeWake {
+            fn wake(self: Arc<Self>) {
+                // Runs synchronously inside the mutex guard's drop, before the
+                // enclosing tuple can drop its next field. No scheduling race.
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.path)
+                    .unwrap();
+                self.file_was_free
+                    .store(file.try_lock().is_ok(), Ordering::SeqCst);
+                self.woke.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_lifecycle(dir.path()).await.unwrap();
+        let probe = Arc::new(ProbeWake {
+            path: dir.path().join(".provider-bundle.lock"),
+            woke: AtomicBool::new(false),
+            file_was_free: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut context = Context::from_waker(&waker);
+        let mut next = Box::pin(lock_lifecycle(dir.path()));
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        drop(held);
+        assert!(probe.woke.load(Ordering::SeqCst));
+        assert!(
+            probe.file_was_free.load(Ordering::SeqCst),
+            "mutex waiter woke while the lifecycle file was still locked"
+        );
+        assert!(next.await.is_ok());
+    }
+
     struct Probe;
     #[async_trait::async_trait]
     impl Provider for Probe {
@@ -1518,6 +1778,7 @@ mod lifecycle_tests {
             "example".into(),
             RunningBundleProvider {
                 cid: "fixture".into(),
+                publisher_did: "fixture".into(),
                 launch_id: 2,
                 owner,
                 bridge: Arc::new(ProviderBridge::from_io(
@@ -1649,6 +1910,35 @@ mod lifecycle_tests {
 mod stop_gate_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn alternate_home_paths_share_live_hosts_and_serialize_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let spelling = alias.join("data/.");
+        let before_creation = lifecycle(&spelling);
+        let running: RunningBundleProviders = Arc::default();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut held = lock_lifecycle(&data).await.unwrap();
+        let hosts = &mut held.1;
+        hosts.push((Arc::downgrade(&running), Arc::downgrade(&registry)));
+        assert!(Arc::ptr_eq(&before_creation, &lifecycle(&data)));
+        assert!(Arc::ptr_eq(&before_creation, &lifecycle(&spelling)));
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            lock_lifecycle(&spelling)
+        )
+        .await
+        .is_err());
+        drop(held);
+        let held = lock_lifecycle(&spelling).await.unwrap();
+        let hosts = &held.1;
+        assert_eq!(hosts.len(), 1);
+        assert!(Arc::ptr_eq(&hosts[0].0.upgrade().unwrap(), &running));
+    }
+
     #[tokio::test]
     async fn cancelled_owner_stop_lets_the_next_caller_finish() {
         let (runtime, _home) = crate::runtime::tests::test_runtime().await;
@@ -1661,6 +1951,7 @@ mod stop_gate_tests {
             "example".into(),
             RunningBundleProvider {
                 cid: cid.clone(),
+                publisher_did: "fixture".into(),
                 launch_id: 7,
                 owner: ClaimOwner::Capsule {
                     name: cid.clone(),
