@@ -6085,21 +6085,7 @@ mod tests {
             HeaderValue::from_str(token).unwrap(),
         );
         headers.insert("host", HeaderValue::from_static("localhost:61180"));
-        let payload: serde_json::Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token)
-                .expect("decode test launch token"),
-        )
-        .expect("parse test launch token");
-        let payload = if let Some(encoded) = payload
-            .get("payload_b64")
-            .and_then(serde_json::Value::as_str)
-        {
-            let bytes = URL_SAFE_NO_PAD.decode(encoded).expect("decode v1 payload");
-            serde_json::from_slice::<serde_json::Value>(&bytes).expect("parse v1 payload")
-        } else {
-            payload["payload"].clone()
-        };
+        let payload = super::super::gateway::decode_home_launch_token_payload_for_test(token);
         let actor = payload["launch_context"]["executable_actor"]
             .as_str()
             .expect("test launch token actor");
