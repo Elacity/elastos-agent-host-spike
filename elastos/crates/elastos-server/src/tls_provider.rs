@@ -17,6 +17,15 @@
 //! `ServerConfig::builder_with_provider`, and `use_preconfigured_tls` on async
 //! and blocking `reqwest` client builders), so product code never relies on the
 //! global default.
+//!
+//! Residual `ring` path: `iroh-mdns-address-lookup` (via `iroh` default
+//! features) and `distributed-topic-tracker` still enable `iroh/tls-ring` in
+//! the resolved feature graph, so the DNS-over-HTTPS resolver path (hickory via
+//! `iroh-dns/tls-ring`, pulled in by `iroh-mdns-address-lookup`) still uses
+//! `ring` without ML-KEM, while [`process_provider`] on `Endpoint::builder`
+//! overrides QUIC and `iroh-relay` TLS. Follow-up: switch when `iroh` exposes a
+//! `ring`-free DNS feature. Until then, `elastos/Cargo.lock` is checked by test
+//! so only the allowlisted packages may depend on `ring`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -243,6 +252,7 @@ mod tests {
         ClientConfig, ClientConnection, DigitallySignedStruct, NamedGroup, ProtocolVersion,
         ServerConfig, ServerConnection,
     };
+    use sha2::Digest;
 
     use super::{
         hybrid_kx_enabled, install_process_provider, kx_names, process_provider, provider_for,
@@ -567,27 +577,83 @@ mod tests {
 
     #[test]
     fn hybrid_handshake_negotiates_x25519mlkem768() {
-        let group = handshake(provider_for(true), provider_for(true));
-        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        let outcome = handshake_with_details(provider_for(true), provider_for(true));
+        let expected = vec![NamedGroup::X25519MLKEM768];
+        assert_eq!(outcome.negotiated_group, NamedGroup::X25519MLKEM768);
+        assert_eq!(outcome.client_started, expected);
+        assert_eq!(outcome.server_completed, expected);
+        assert_eq!(outcome.client_hello_count, 1);
+        assert!(!outcome.saw_hello_retry_request);
+        assert!(outcome.initial_client_flight_bytes > 1200);
     }
 
     #[test]
     fn x25519_client_falls_back_with_hybrid_server() {
         let mut client = provider_for(true);
         client.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
-        let group = handshake(client, provider_for(true));
-        assert_eq!(group, NamedGroup::X25519);
+        let outcome = handshake_with_details(client, provider_for(true));
+        assert_eq!(outcome.negotiated_group, NamedGroup::X25519);
+        assert_eq!(outcome.client_hello_count, 1);
+        assert!(!outcome.saw_hello_retry_request);
+    }
+
+    #[test]
+    fn tls13_hello_retry_request_completes_when_server_requires_secp256r1() {
+        // Hybrid client sends X25519MLKEM768 and X25519 shares in ClientHello1,
+        // so a classical server offering X25519 completes without a retry.
+        let direct = handshake_with_details(provider_for(true), provider_for(false));
+        let hybrid_only = vec![NamedGroup::X25519MLKEM768];
+        assert_eq!(direct.negotiated_group, NamedGroup::X25519);
+        assert_eq!(direct.client_started, hybrid_only);
+        assert_eq!(direct.server_completed, vec![NamedGroup::X25519]);
+        assert_eq!(direct.client_hello_count, 1);
+        assert!(!direct.saw_hello_retry_request);
+
+        // Restricting the server to SECP256R1 rejects both initial shares and
+        // forces a real HelloRetryRequest before completing on SECP256R1.
+        let mut server = provider_for(false);
+        server.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+        let retried = handshake_with_details(provider_for(true), server);
+        let expected_started = vec![NamedGroup::X25519MLKEM768, NamedGroup::secp256r1];
+        let p256_only = vec![NamedGroup::secp256r1];
+        assert_eq!(retried.negotiated_group, NamedGroup::secp256r1);
+        assert_eq!(retried.client_started, expected_started);
+        assert_eq!(retried.server_completed, p256_only);
+        assert_eq!(retried.client_hello_count, 2);
+        assert!(retried.saw_hello_retry_request);
+    }
+
+    #[derive(Clone, Default)]
+    struct KxLog {
+        started: Arc<Mutex<Vec<NamedGroup>>>,
+        completed: Arc<Mutex<Vec<NamedGroup>>>,
+    }
+
+    impl KxLog {
+        fn started_groups(&self) -> Vec<NamedGroup> {
+            self.started.lock().expect("kx lock").clone()
+        }
+
+        fn completed_groups(&self) -> Vec<NamedGroup> {
+            self.completed.lock().expect("kx lock").clone()
+        }
     }
 
     #[derive(Debug)]
     struct RecordingKxGroup {
         inner: &'static dyn SupportedKxGroup,
+        started: Arc<Mutex<Vec<NamedGroup>>>,
         completed: Arc<Mutex<Vec<NamedGroup>>>,
     }
 
     impl SupportedKxGroup for RecordingKxGroup {
         fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
-            self.inner.start()
+            let active = self.inner.start()?;
+            self.started
+                .lock()
+                .expect("recording kx lock")
+                .push(self.inner.name());
+            Ok(active)
         }
 
         fn start_and_complete(
@@ -619,9 +685,8 @@ mod tests {
         }
     }
 
-    fn recording_provider(hybrid: bool) -> (Arc<CryptoProvider>, Arc<Mutex<Vec<NamedGroup>>>) {
-        let completed = Arc::new(Mutex::new(Vec::new()));
-        let mut provider = provider_for(hybrid);
+    fn wrap_recording_provider(mut provider: CryptoProvider) -> (CryptoProvider, KxLog) {
+        let log = KxLog::default();
         provider.kx_groups = provider
             .kx_groups
             .into_iter()
@@ -629,12 +694,18 @@ mod tests {
                 let wrapped: &'static dyn SupportedKxGroup =
                     Box::leak(Box::new(RecordingKxGroup {
                         inner,
-                        completed: Arc::clone(&completed),
+                        started: Arc::clone(&log.started),
+                        completed: Arc::clone(&log.completed),
                     }));
                 wrapped
             })
             .collect();
-        (Arc::new(provider), completed)
+        (provider, log)
+    }
+
+    fn recording_provider(hybrid: bool) -> (Arc<CryptoProvider>, Arc<Mutex<Vec<NamedGroup>>>) {
+        let (provider, log) = wrap_recording_provider(provider_for(hybrid));
+        (Arc::new(provider), log.completed)
     }
 
     async fn bind_loopback_endpoint(
@@ -653,14 +724,21 @@ mod tests {
             .expect("bind loopback iroh endpoint")
     }
 
-    async fn quic_loopback_negotiated_group(
-        client_hybrid: bool,
-        server_hybrid: bool,
-    ) -> NamedGroup {
+    struct QuicHandshakeOutcome {
+        client_started: Vec<NamedGroup>,
+        server_group: NamedGroup,
+    }
+
+    async fn quic_loopback_handshake(
+        client_provider: CryptoProvider,
+        server_provider: CryptoProvider,
+    ) -> QuicHandshakeOutcome {
         const ALPN: &[u8] = b"elastos/pqc-tls-test/1";
         tokio::time::timeout(Duration::from_secs(10), async move {
-            let (server_provider, recorded) = recording_provider(server_hybrid);
-            let client_provider = Arc::new(provider_for(client_hybrid));
+            let (client_provider, client_kx) = wrap_recording_provider(client_provider);
+            let (server_provider, server_kx) = wrap_recording_provider(server_provider);
+            let server_provider = Arc::new(server_provider);
+            let client_provider = Arc::new(client_provider);
 
             let server = bind_loopback_endpoint(server_provider, vec![ALPN.to_vec()]).await;
             let client = bind_loopback_endpoint(client_provider, vec![]).await;
@@ -706,13 +784,21 @@ mod tests {
             client.close().await;
             server.close().await;
 
-            let groups = recorded.lock().expect("recording kx lock").clone();
+            let groups = server_kx.completed_groups();
             assert_eq!(
                 groups.len(),
                 1,
                 "expected exactly one server key exchange completion, got {groups:?}"
             );
-            groups[0]
+            let client_started = client_kx.started_groups();
+            assert!(
+                !client_started.is_empty(),
+                "expected client key exchange to record at least one started group"
+            );
+            QuicHandshakeOutcome {
+                client_started,
+                server_group: groups[0],
+            }
         })
         .await
         .expect("loopback iroh QUIC handshake timed out")
@@ -720,19 +806,53 @@ mod tests {
 
     #[tokio::test]
     async fn quic_handshake_negotiates_x25519mlkem768() {
-        let group = quic_loopback_negotiated_group(true, true).await;
+        let hybrid_group = provider_for(true).kx_groups[0];
+        let hybrid_kx = hybrid_group.start().expect("start hybrid kx");
+        assert_eq!(hybrid_kx.group(), NamedGroup::X25519MLKEM768);
+        let share_bytes = hybrid_kx.pub_key().len();
+        assert!(
+            share_bytes > 1200,
+            "X25519MLKEM768 key share ({share_bytes} B) must exceed the 1200 B QUIC Initial MTU"
+        );
+
+        let client = provider_for(true);
+        let server = provider_for(true);
+        let outcome = quic_loopback_handshake(client, server).await;
+        let group = outcome.server_group;
+        println!("iroh_quic hybrid group={group:?}");
+        let expected = vec![NamedGroup::X25519MLKEM768];
+        assert_eq!(outcome.client_started, expected);
         assert_eq!(group, NamedGroup::X25519MLKEM768);
     }
 
     #[tokio::test]
     async fn quic_handshake_falls_back_when_peer_uses_classical_kill_switch() {
-        // Hybrid client to classical server exercises HelloRetryRequest fallback.
-        let hrr_group = quic_loopback_negotiated_group(true, false).await;
-        assert_eq!(hrr_group, NamedGroup::X25519);
+        // Hybrid client sends both X25519MLKEM768 and X25519 key shares in its
+        // initial ClientHello, so a classical server selects X25519 directly.
+        let h2c = quic_loopback_handshake(provider_for(true), provider_for(false)).await;
+        let h2c_group = h2c.server_group;
+        println!("iroh_quic hybrid_to_classical group={h2c_group:?}");
+        assert_eq!(h2c.client_started, vec![NamedGroup::X25519MLKEM768]);
+        assert_eq!(h2c_group, NamedGroup::X25519);
 
-        // Classical client to hybrid server negotiates classical directly.
-        let direct_group = quic_loopback_negotiated_group(false, true).await;
-        assert_eq!(direct_group, NamedGroup::X25519);
+        // Classical client to hybrid server also negotiates X25519 directly.
+        let c2h = quic_loopback_handshake(provider_for(false), provider_for(true)).await;
+        let c2h_group = c2h.server_group;
+        println!("iroh_quic classical_to_hybrid group={c2h_group:?}");
+        assert_eq!(c2h.client_started, vec![NamedGroup::X25519]);
+        assert_eq!(c2h_group, NamedGroup::X25519);
+    }
+
+    #[tokio::test]
+    async fn quic_handshake_completes_hello_retry_request_when_server_requires_secp256r1() {
+        let mut server = provider_for(false);
+        server.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+        let hrr = quic_loopback_handshake(provider_for(true), server).await;
+        let hrr_group = hrr.server_group;
+        println!("iroh_quic hello_retry_request group={hrr_group:?}");
+        let expected_started = vec![NamedGroup::X25519MLKEM768, NamedGroup::secp256r1];
+        assert_eq!(hrr.client_started, expected_started);
+        assert_eq!(hrr_group, NamedGroup::secp256r1);
     }
 
     #[tokio::test]
@@ -1070,6 +1190,150 @@ fn bad_wrapped_with_later_provider() {
         );
     }
 
+    #[derive(serde::Deserialize)]
+    struct CargoLock {
+        package: Vec<CargoLockPackage>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CargoLockPackage {
+        name: String,
+        version: String,
+        #[serde(default)]
+        dependencies: Vec<String>,
+    }
+
+    fn ring_dependents_in_lockfile(lock_toml: &str) -> (Vec<String>, Vec<String>) {
+        let lock: CargoLock = toml::from_str(lock_toml).expect("parse Cargo.lock");
+        let mut ring_versions = Vec::new();
+        let mut dependents = Vec::new();
+        for pkg in lock.package {
+            if pkg.name == "ring" {
+                ring_versions.push(pkg.version);
+                continue;
+            }
+            let uses_ring = pkg
+                .dependencies
+                .iter()
+                .any(|dep| dep.split_whitespace().next() == Some("ring"));
+            if uses_ring {
+                dependents.push(pkg.name);
+            }
+        }
+        ring_versions.sort();
+        dependents.sort();
+        (ring_versions, dependents)
+    }
+
+    #[test]
+    fn workspace_cargo_lock_limits_ring_to_documented_allowlist() {
+        // Explicit allowlist of packages in elastos/Cargo.lock that still depend
+        // on ring today. Any new crate (or duplicate crate version) pulling in
+        // ring fails this test until reviewed or switched to aws-lc-rs.
+        const ALLOWED_RING_DEPENDENTS: &[&str] = &[
+            // DNS-over-HTTPS / DNS crypto in hickory, enabled via
+            // iroh-dns/tls-ring (pulled in by iroh-mdns-address-lookup and
+            // distributed-topic-tracker); switch when iroh exposes a ring-free
+            // DNS feature.
+            "hickory-proto",
+            // QUIC protocol crate under iroh; iroh/tls-ring enables rustls-ring
+            // alongside rustls-aws-lc-rs while product Endpoint::builder calls
+            // pass process_provider() explicitly.
+            "noq-proto",
+            // Transitive dependency of reqwest 0.12 -> quinn; HTTP/3 is off and
+            // product reqwest clients pass reqwest_client_config() explicitly.
+            "quinn-proto",
+            // Local X.509 CA and leaf certificate generation in elastos-tls and
+            // test fixtures (certificate signing, not a TLS handshake provider).
+            "rcgen",
+            // Workspace TLS crate; ring feature is unified by reqwest 0.12, ureq
+            // (shell), and iroh/tls-ring while elastos-server installs and
+            // passes the aws-lc-rs provider explicitly.
+            "rustls",
+            // Certificate verification under rustls; ring feature is unified by
+            // the same crates alongside aws-lc-rs.
+            "rustls-webpki",
+            // Transitive dependency of iroh-relay; iroh/tls-ring enables ring
+            // alongside aws-lc-rs while relay client TLS uses the endpoint's
+            // explicit CryptoProvider.
+            "tokio-websockets",
+            // X.509 certificate parser pulled in by rcgen in elastos-tls.
+            "x509-parser",
+        ];
+
+        let lock_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates directory")
+            .parent()
+            .expect("elastos workspace directory")
+            .join("Cargo.lock");
+        let lock_toml = std::fs::read_to_string(&lock_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", lock_path.display()));
+        let (ring_versions, dependents) = ring_dependents_in_lockfile(&lock_toml);
+        let lock_display = lock_path.display();
+        assert_eq!(
+            ring_versions.len(),
+            1,
+            "expected a single ring package in {lock_display}, got {ring_versions:?}"
+        );
+        let expected: Vec<String> = ALLOWED_RING_DEPENDENTS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            dependents, expected,
+            "unexpected ring dependents in {lock_display}"
+        );
+    }
+
+    #[test]
+    fn cargo_lock_ring_allowlist_catches_new_dependents_and_versioned_edges() {
+        let sample = r#"
+version = 4
+
+[[package]]
+name = "ring"
+version = "0.17.14"
+
+[[package]]
+name = "ring"
+version = "0.16.20"
+
+[[package]]
+name = "allowed-one"
+version = "1.0.0"
+dependencies = [
+ "ring 0.17.14",
+]
+
+[[package]]
+name = "allowed-two"
+version = "1.0.0"
+dependencies = [
+ "ring 0.16.20 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "not-ring"
+version = "1.0.0"
+dependencies = [
+ "keyring",
+ "ring-like 0.1.0",
+]
+
+[[package]]
+name = "rogue-user"
+version = "0.1.0"
+dependencies = [
+ "ring",
+]
+"#;
+        let (versions, dependents) = ring_dependents_in_lockfile(sample);
+        let expected = vec!["allowed-one", "allowed-two", "rogue-user"];
+        assert_eq!(versions, vec!["0.16.20", "0.17.14"]);
+        assert_eq!(dependents, expected);
+    }
+
     #[derive(Debug)]
     struct AcceptServerSignature {
         algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
@@ -1110,7 +1374,27 @@ fn bad_wrapped_with_later_provider() {
         }
     }
 
-    fn handshake(client_provider: CryptoProvider, server_provider: CryptoProvider) -> NamedGroup {
+    struct TlsHandshakeOutcome {
+        negotiated_group: NamedGroup,
+        client_started: Vec<NamedGroup>,
+        server_completed: Vec<NamedGroup>,
+        client_hello_count: usize,
+        initial_client_flight_bytes: usize,
+        saw_hello_retry_request: bool,
+    }
+
+    struct WireHandshakeStats {
+        client_hello_count: usize,
+        initial_client_flight_bytes: usize,
+        saw_hello_retry_request: bool,
+    }
+
+    fn handshake_with_details(
+        client_provider: CryptoProvider,
+        server_provider: CryptoProvider,
+    ) -> TlsHandshakeOutcome {
+        let (client_provider, client_kx) = wrap_recording_provider(client_provider);
+        let (server_provider, server_kx) = wrap_recording_provider(server_provider);
         let (certificate, private) = localhost_identity();
         let server_algorithms = server_provider.signature_verification_algorithms;
         let server = ServerConfig::builder_with_provider(Arc::new(server_provider))
@@ -1130,7 +1414,7 @@ fn bad_wrapped_with_later_provider() {
         let name = ServerName::try_from("localhost").expect("localhost");
         let mut client = ClientConnection::new(Arc::new(client), name).expect("client connection");
         let mut server = ServerConnection::new(Arc::new(server)).expect("server connection");
-        complete_handshake(&mut client, &mut server);
+        let wire = complete_handshake(&mut client, &mut server);
         client
             .writer()
             .write_all(b"ping")
@@ -1156,7 +1440,14 @@ fn bad_wrapped_with_later_provider() {
             client.protocol_version(),
             Some(rustls::ProtocolVersion::TLSv1_3)
         );
-        client_group
+        TlsHandshakeOutcome {
+            negotiated_group: client_group,
+            client_started: client_kx.started_groups(),
+            server_completed: server_kx.completed_groups(),
+            client_hello_count: wire.client_hello_count,
+            initial_client_flight_bytes: wire.initial_client_flight_bytes,
+            saw_hello_retry_request: wire.saw_hello_retry_request,
+        }
     }
 
     fn localhost_identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
@@ -1168,23 +1459,78 @@ fn bad_wrapped_with_later_provider() {
         (cert.der().clone(), private)
     }
 
-    fn complete_handshake(client: &mut ClientConnection, server: &mut ServerConnection) {
+    fn complete_handshake(
+        client: &mut ClientConnection,
+        server: &mut ServerConnection,
+    ) -> WireHandshakeStats {
+        let hrr_random = sha2::Sha256::digest(b"HelloRetryRequest");
+        assert_eq!(&hrr_random[..4], &[0xcf, 0x21, 0xad, 0x74]);
+        let mut client_hello_count = 0usize;
+        let mut initial_client_flight_bytes = 0usize;
+        let mut saw_hello_retry_request = false;
         for _ in 0..8 {
             let from_client = drain_client(client);
             let from_server = drain_server(server);
             if from_client.is_empty() && from_server.is_empty() {
                 assert!(!client.is_handshaking(), "client handshake stalled");
                 assert!(!server.is_handshaking(), "server handshake stalled");
-                return;
+                return WireHandshakeStats {
+                    client_hello_count,
+                    initial_client_flight_bytes,
+                    saw_hello_retry_request,
+                };
             }
             if !from_client.is_empty() {
+                if initial_client_flight_bytes == 0 {
+                    initial_client_flight_bytes = from_client.len();
+                }
+                client_hello_count += count_plaintext_client_hellos(&from_client);
                 push_server(server, &from_client);
             }
             if !from_server.is_empty() {
+                if contains_hello_retry_request(&from_server, hrr_random.as_slice()) {
+                    saw_hello_retry_request = true;
+                }
                 push_client(client, &from_server);
             }
         }
         panic!("tls handshake did not finish");
+    }
+
+    fn count_plaintext_client_hellos(bytes: &[u8]) -> usize {
+        let mut count = 0usize;
+        let mut rest = bytes;
+        while rest.len() >= 5 {
+            let content_type = rest[0];
+            let record_len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+            let Some(fragment) = rest.get(5..5 + record_len) else {
+                break;
+            };
+            if content_type == 0x16 && fragment.first() == Some(&0x01) {
+                count += 1;
+            }
+            rest = &rest[5 + record_len..];
+        }
+        count
+    }
+
+    fn contains_hello_retry_request(bytes: &[u8], hrr_random: &[u8]) -> bool {
+        let mut rest = bytes;
+        while rest.len() >= 5 {
+            let content_type = rest[0];
+            let record_len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+            let Some(fragment) = rest.get(5..5 + record_len) else {
+                break;
+            };
+            if content_type == 0x16
+                && fragment.first() == Some(&0x02)
+                && fragment.get(6..38) == Some(hrr_random)
+            {
+                return true;
+            }
+            rest = &rest[5 + record_len..];
+        }
+        false
     }
 
     fn drain_client(conn: &mut ClientConnection) -> Vec<u8> {

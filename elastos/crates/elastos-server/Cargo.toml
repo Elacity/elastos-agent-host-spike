@@ -111,7 +111,11 @@ libc = "0.2"
 
 # Built-in Carrier transport (P2P for updates, gossip messaging, DHT discovery).
 # These versions form one coordinated generation and must move together.
-# The default feature set, with tls-aws-lc-rs in place of tls-ring.
+# Enables tls-aws-lc-rs here; product Endpoint::builder calls pass our aws-lc-rs
+# provider explicitly (QUIC and relay TLS). iroh-mdns-address-lookup (via iroh
+# defaults) and distributed-topic-tracker still enable iroh/tls-ring, so the
+# DNS-over-HTTPS resolver path (hickory via iroh-dns/tls-ring) still uses ring;
+# switch when iroh exposes a ring-free DNS feature (see crate::tls_provider).
 iroh = { version = "=1.0.3", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
 iroh-gossip = "=0.101.0"
 iroh-mdns-address-lookup = "=0.4.0"
