@@ -5826,6 +5826,9 @@ mod approved_provider_start {
     use elastos_bundle_identity::checked_bundle_within as walk;
     use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceResponse};
 
+    // Serialize confined provider starts so parallel tests do not starve the init timeout.
+    static PROVIDER_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     // A freestanding Linux probe uses exactly the DID floor; libc startup
     // cannot add unapproved TLS, thread or rseq calls before the first Init.
     const LINUX_PROBE: &str = r#"
@@ -6180,6 +6183,7 @@ int main(void) {
 
     #[tokio::test]
     async fn provider_update_same_asks_transfers_signed_grant_without_card() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, old) = fixture(false).await;
         approve(&home, &old).await;
         let new = update(&home, &old, "example", false).await;
@@ -6302,6 +6306,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_pending_restart_keeps_old_serving_through_owner_decision() {
+        let _turn = PROVIDER_START.lock().await;
         for approved in [false, true] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6366,6 +6371,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_delta_keeps_old_serving_until_owner_approval() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
@@ -6416,6 +6422,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refused_successor_keeps_old_claims_serving() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
@@ -6451,6 +6458,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refusal_keeps_old_bytes_and_process() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -6478,6 +6486,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_same_asks_swaps_without_card() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
@@ -6586,6 +6595,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_worker_same_scheme_refusal_preserves_process_and_grant() {
+        let _turn = PROVIDER_START.lock().await;
         for same_asks in [true, false] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6653,6 +6663,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_worker_approval_and_same_asks_switch_then_drop() {
+        let _turn = PROVIDER_START.lock().await;
         for same_asks in [true, false] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6846,6 +6857,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_start_routes_confined_and_withdraws_on_stop_crash_and_restart() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -6985,6 +6997,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn start_all_approved_providers_follows_the_grant() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
         let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture")
             .expect("host lock");
@@ -7003,6 +7016,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn approved_providers_stay_stopped_when_the_host_lock_is_not_held() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -7236,6 +7250,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_run_observes_exit_and_releases_the_host_lock() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = bundled_probe("exit-after-init", EXIT_AFTER_INIT, 171).await;
         approve(&home, &cid).await;
         let started = tokio::time::timeout(
@@ -7413,6 +7428,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn concurrent_stop_withdraws_only_after_the_child_exits() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = bundled_probe("second-stop", SECOND_STOP_STAYS_ALIVE, 172).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
