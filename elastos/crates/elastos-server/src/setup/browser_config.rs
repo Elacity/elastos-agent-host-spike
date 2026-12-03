@@ -698,13 +698,7 @@ fn checked_node(
     data: &Path,
     node: &Path,
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
-    let admitted = super::verify_installed_component_start(data, "node", node)?;
-    elastos_runtime::provider::CheckedExecutable::pinned(
-        &fs::canonicalize(node)?,
-        admitted.signed_checksum()?,
-    )
-    .map(|checked| checked.with_home_data_dir(data))
-    .map_err(anyhow::Error::msg)
+    super::checked_installed_component_start(data, "node", node)
 }
 
 #[cfg(windows)]
@@ -2062,6 +2056,7 @@ mod tests {
             } else {
                 assert_eq!(migrated, bytes, "{selection}");
                 assert!(!data.join("config/exit-provider.json").exists());
+                assert!(!data.join("runtime-turn/turn-credentials.env").exists());
             }
         }
     }

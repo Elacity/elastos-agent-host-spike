@@ -1301,6 +1301,19 @@ fn prepare_installed_component(
     path: &Path,
     manifest: &[u8],
 ) -> anyhow::Result<verified_executable::VerifiedExecutable> {
+    let (path, checksum) = installed_component_pin(data_dir, name, path, manifest)?;
+    verified_executable::VerifiedExecutable::prepare(&path, &checksum)
+        .context("Installed component binary verification failed")
+}
+
+/// Resolve the release-owned path and digest without making an executable copy.
+/// The caller holds and verifies these bytes when it prepares the process.
+fn installed_component_pin(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+    manifest: &[u8],
+) -> anyhow::Result<(PathBuf, String)> {
     let entry = installed_component_entry(data_dir, name, path, Some(manifest))
         .context("Installed component manifest verification failed")?;
     let checksum = if entry.platform_info.extract_path.is_some() {
@@ -1339,8 +1352,28 @@ fn prepare_installed_component(
     } else {
         path
     };
-    verified_executable::VerifiedExecutable::prepare(path, checksum)
-        .context("Installed component binary verification failed")
+    Ok((path.to_path_buf(), checksum.to_owned()))
+}
+
+#[cfg(unix)]
+fn checked_installed_component_start(
+    data_dir: &Path,
+    name: &str,
+    path: &Path,
+) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
+    let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
+    let runtime = fs::canonicalize(&source.install_path)?;
+    let (_, manifest) =
+        crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
+    let (path, checksum) = installed_component_pin(data_dir, name, path, &manifest)?;
+    anyhow::ensure!(
+        file_matches_checksum(&path, &checksum)?,
+        "installed executable differs from signed release digest"
+    );
+    let checked = elastos_runtime::provider::CheckedExecutable::pinned(&path, &checksum)
+        .map_err(anyhow::Error::msg)?
+        .with_home_data_dir(data_dir);
+    Ok(checked)
 }
 
 fn verify_installed_component_with_entry(
@@ -2497,7 +2530,7 @@ fn write_cache_metadata(
                 executable_checksum,
             )
             .map_err(anyhow::Error::msg)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "linux"))]
             let checked = checked.with_home_data_dir(dest);
             probe_arm64_model_engine(&checked)?;
         }
@@ -13848,6 +13881,71 @@ pub(crate) mod tests {
 #[cfg(all(test, unix))]
 mod checked_bytes_swap_tests {
     use super::*;
+
+    fn arm64_metadata_digest_check(executable_checksum: Option<&str>, expected: Option<&str>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("libexec/llama.cpp/fixture/linux-arm64");
+        fs::create_dir_all(&dest).unwrap();
+        let executable = dest.join("llama-server");
+        crate::test_support::write_from_child(&executable, b"#!/bin/sh\nexit 0\n", 0o700);
+        let mut info = serde_json::json!({
+            "release_path": "llama-fixture.tar.gz",
+            "checksum": format!("sha256:{}", "a".repeat(64)),
+            "binary_path": "llama-server",
+            "install_path": "libexec/llama.cpp/fixture/linux-arm64"
+        });
+        if let Some(checksum) = executable_checksum {
+            info["executable_checksum"] = checksum.into();
+        }
+        let manifest: ComponentsManifest = serde_json::from_value(serde_json::json!({
+            "external": {"llama-server": {
+                "version": "fixture", "platforms": {"linux-arm64": info}
+            }},
+            "profiles": {}
+        }))
+        .unwrap();
+        let info = &manifest.external["llama-server"].platforms["linux-arm64"];
+        let result =
+            write_cache_metadata(&manifest, Some(info), "linux-arm64", "llama-server", &dest);
+        // Restore the sealed fixture directories so TempDir can remove them.
+        use std::os::unix::fs::PermissionsExt;
+        for path in dest.join("provider-copies").ancestors() {
+            if path.starts_with(temp.path()) && path.is_dir() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        if let Some(expected) = expected {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert!(!dest.join(".elastos-engine.json").exists());
+        } else {
+            result.unwrap();
+            assert!(dest.join(".elastos-engine.json").is_file());
+        }
+    }
+
+    #[test]
+    fn arm64_cache_metadata_refuses_missing_executable_checksum() {
+        arm64_metadata_digest_check(None, Some("signed executable digest is missing"));
+    }
+
+    #[test]
+    fn arm64_cache_metadata_refuses_mismatched_executable_checksum() {
+        arm64_metadata_digest_check(
+            Some(&format!("sha256:{}", "b".repeat(64))),
+            Some("differs from verified release checksum"),
+        );
+    }
+
+    // Other hosts verify the digest without executing the ARM64 engine probe.
+    // On macOS this also exercises the required private executable copy.
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn arm64_cache_metadata_accepts_matching_executable_checksum() {
+        use sha2::Digest;
+        let checksum = format!("sha256:{:x}", sha2::Sha256::digest(b"#!/bin/sh\nexit 0\n"));
+        arm64_metadata_digest_check(Some(&checksum), None);
+    }
 
     #[test]
     fn swapped_program_refuses_before_spawn() {
