@@ -74,6 +74,26 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
             os_path: "",
         },
+        TrustColumn {
+            file: "elastos-server/src/api/gateway_home_terminal.rs",
+            function: "attach_home_terminal_shell_identity",
+            call: "libc::fexecve",
+            class: "other",
+            trust_root: "OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["libc::", "fexecve("].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/api/gateway_home_terminal.rs",
+            function: "attach_home_terminal_shell_identity",
+            call: "libc::execve",
+            class: "other",
+            trust_root: "OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["libc::", "execve("].concat(),
+            os_path: "",
+        },
         // Installed-component start (slice 2): the held descriptor matched the
         // signed release digest in VerifiedExecutable::prepare.
         TrustColumn {
@@ -1812,10 +1832,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // and is not added into this number.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    assert_eq!(columns.len(), 106);
+    assert_eq!(columns.len(), 108);
     assert_eq!(classes.get("n/a"), Some(&56));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
@@ -1836,15 +1856,16 @@ fn trust_column_counts_and_chokepoint_queue() {
         Some(&1)
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
     assert_eq!(
         roots.get("release-signature or OS-owned /etc/shells class"),
         Some(&2)
     );
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&43));
+    assert_eq!(times.get("at-every-start"), Some(&45));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&38));
+        assert_eq!(times.get("at-every-start"), Some(&40));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
@@ -2020,6 +2041,10 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
             "elastos-server/src/chat_cmd.rs",
             "return_to_home_if_requested",
         ),
+        (
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "start_home_terminal_session",
+        ),
         ("elastos-server/src/home_cmd.rs", "run_action"),
         ("elastos-server/src/home_cmd.rs", "run_capsule_action"),
         (
@@ -2035,8 +2060,18 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
                 .map(|(at, _)| at)
                 .unwrap_or_else(|| panic!("{file}::{function} lost {needle}"))
         };
+        if function == "start_home_terminal_session" {
+            assert!(at(door) < at(".prepare()"));
+            assert!(at(".prepare()") < at(".attach_tokio("));
+            assert!(at(".attach_tokio(") < at("command.spawn()"));
+        }
         assert!(
-            at(door) < at(&exec),
+            at(door)
+                < at(if function == "start_home_terminal_session" {
+                    ".exec_path()"
+                } else {
+                    &exec
+                }),
             "{file}::{function} execs before the release door"
         );
     }

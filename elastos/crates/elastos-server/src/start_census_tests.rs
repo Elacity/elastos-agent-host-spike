@@ -194,6 +194,20 @@ fn places() -> Vec<Place> {
             "chain path allow-list; same checked binary and inputs",
         ),
         place(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::fexecve".to_string(),
+            1,
+            "P2-8 row 3: OS-owned shell held open through exec",
+        ),
+        place(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::execve".to_string(),
+            1,
+            "P2-8 row 3: OS-owned shell held open through exec",
+        ),
+        place(
             "elastos-server/src/setup/verified_executable.rs",
             "attach_std",
             "libc::fexecve".to_string(),

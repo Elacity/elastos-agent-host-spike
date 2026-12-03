@@ -313,7 +313,8 @@ enum HomeTerminalStartError {
     PolicyRefused,
     GuestRefused,
     Capacity(HomeTerminalCapacityError),
-    ExecutableRefused,
+    #[cfg(unix)]
+    ExecutableRefused(anyhow::Error),
     Runtime(anyhow::Error),
 }
 
@@ -542,10 +543,15 @@ pub(super) async fn home_cli_terminal_start(
         Err(HomeTerminalStartError::PolicyRefused) => home_terminal_policy_refusal(),
         Err(HomeTerminalStartError::GuestRefused) => home_terminal_guest_refusal(),
         Err(HomeTerminalStartError::Capacity(err)) => home_terminal_capacity_response(err),
-        Err(HomeTerminalStartError::ExecutableRefused) => (
-            StatusCode::FORBIDDEN,
-            "Terminal start refused: use the admitted Runtime or an absolute shell in /etc/shells with root-owned, protected file and parent directories. The checked shell must stay unchanged until execution.",
-        ).into_response(),
+        #[cfg(unix)]
+        Err(HomeTerminalStartError::ExecutableRefused(error)) => {
+            tracing::warn!(%error, "Home terminal executable refused");
+            (
+                StatusCode::FORBIDDEN,
+                format!("Terminal start refused: {error}"),
+            )
+                .into_response()
+        }
         Err(HomeTerminalStartError::Runtime(err)) => home_error_response(err),
     }
 }
@@ -828,7 +834,7 @@ async fn start_home_terminal_session(
         Some(
             crate::binaries::checked_running_runtime(data_dir, FsPath::new(&command_spec.program))
                 .and_then(|runtime| runtime.prepare())
-                .map_err(|_| HomeTerminalStartError::ExecutableRefused)?,
+                .map_err(HomeTerminalStartError::ExecutableRefused)?,
         )
     };
     let program = runtime
@@ -872,7 +878,7 @@ async fn start_home_terminal_session(
         runtime.attach_tokio(&mut command, false)?;
     } else {
         attach_home_terminal_shell(program, &mut command)
-            .map_err(|_| HomeTerminalStartError::ExecutableRefused)?;
+            .map_err(HomeTerminalStartError::ExecutableRefused)?;
     }
 
     // Session planning and cleanup can yield. Check again at the process gate,
@@ -883,16 +889,18 @@ async fn start_home_terminal_session(
     if !acts_for_host(data_dir, context.proof_binding_id()) {
         return Err(HomeTerminalStartError::GuestRefused);
     }
-    let child = command
-        .spawn()
-        .with_context(|| format!("failed to start terminal process {}", command_spec.label))
-        .map_err(|error| {
-            if command_spec.os_shell {
-                HomeTerminalStartError::ExecutableRefused
-            } else {
-                HomeTerminalStartError::Runtime(error)
-            }
-        })?;
+    let child = command.spawn().map_err(|error| {
+        if command_spec.os_shell && error.raw_os_error() == Some(libc::ESTALE) {
+            HomeTerminalStartError::ExecutableRefused(anyhow::anyhow!(
+                "checked terminal shell changed before execution"
+            ))
+        } else {
+            HomeTerminalStartError::Runtime(anyhow::Error::new(error).context(format!(
+                "failed to start terminal process {}",
+                command_spec.label
+            )))
+        }
+    })?;
     let child_pid = child.id();
     let (events, _receiver) = broadcast::channel(256);
     let session = Arc::new(HomeTerminalSession {
@@ -1136,91 +1144,188 @@ fn home_terminal_command() -> anyhow::Result<HomeTerminalCommand> {
 
 // The CTO admits OS-owned shells independently of packaged release signatures.
 #[cfg(unix)]
-fn checked_home_terminal_shell(program: &FsPath) -> anyhow::Result<(PathBuf, std::fs::Metadata)> {
+fn checked_home_terminal_shell(program: &FsPath) -> anyhow::Result<(PathBuf, File)> {
     let shells = std::fs::read_to_string("/etc/shells")?;
     checked_home_terminal_shell_from_list(program, &shells)
+}
+
+#[cfg(unix)]
+fn shell_owner_protected(uid: u32, mode: u32, symlink: bool) -> bool {
+    uid == 0 && (symlink || mode & 0o022 == 0)
+}
+
+#[cfg(unix)]
+fn shell_metadata_allowed(
+    uid: u32,
+    mode: u32,
+    is_file: bool,
+    is_dir: bool,
+    directory: bool,
+) -> bool {
+    shell_owner_protected(uid, mode, false) && if directory { is_dir } else { is_file }
+}
+
+// Resolve each link through the same protected-parent walk, including intermediate
+// targets. A root-owned alias cannot grant trust to a path through /tmp.
+#[cfg(unix)]
+fn resolve_home_terminal_shell(
+    path: &FsPath,
+    directory: bool,
+    depth: usize,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        depth < 64,
+        "terminal shell symlink resolution limit exceeded"
+    );
+    let resolved = match path.parent() {
+        Some(parent) => resolve_home_terminal_shell(parent, true, depth + 1)?.join(
+            path.file_name()
+                .context("terminal shell path must use normal components")?,
+        ),
+        None => path.to_path_buf(),
+    };
+    let metadata = std::fs::symlink_metadata(&resolved)?;
+    if metadata.file_type().is_symlink() {
+        anyhow::ensure!(
+            shell_owner_protected(metadata.uid(), metadata.mode(), true),
+            "terminal shell link must be root-owned"
+        );
+        let target = std::fs::read_link(&resolved)?;
+        return resolve_home_terminal_shell(
+            &resolved.parent().context("shell link parent")?.join(target),
+            directory,
+            depth + 1,
+        );
+    }
+    anyhow::ensure!(shell_metadata_allowed(metadata.uid(), metadata.mode(), metadata.is_file(),
+        metadata.is_dir(), directory), "terminal shell and parents must be root-owned and protected with regular file and directory types");
+    Ok(resolved)
 }
 
 #[cfg(unix)]
 fn checked_home_terminal_shell_from_list(
     program: &FsPath,
     shells: &str,
-) -> anyhow::Result<(PathBuf, std::fs::Metadata)> {
-    use std::os::unix::fs::MetadataExt;
+) -> anyhow::Result<(PathBuf, File)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     anyhow::ensure!(
         program.is_absolute(),
         "terminal shell path must be absolute"
     );
+    let real = resolve_home_terminal_shell(program, false, 0)?;
     anyhow::ensure!(
-        shells
-            .lines()
-            .any(|line| line.trim() == program.as_os_str()),
-        "terminal shell must be listed in /etc/shells"
+        shells.lines().any(|line| {
+            let entry = line.trim();
+            entry == program.as_os_str() || entry == real.as_os_str()
+        }),
+        "selected or resolved terminal shell must be listed in /etc/shells"
     );
-    let real = std::fs::canonicalize(program)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&real)?;
+    let metadata = file.metadata()?;
     anyhow::ensure!(
-        shells.lines().any(|line| line.trim() == real.as_os_str()),
-        "resolved terminal shell must be listed in /etc/shells"
+        shell_metadata_allowed(
+            metadata.uid(),
+            metadata.mode(),
+            metadata.is_file(),
+            metadata.is_dir(),
+            false
+        ),
+        "opened terminal shell must be root-owned and protected regular file"
     );
-    // Check both walks: a protected target cannot excuse a writable alias parent.
-    for path in [program, real.as_path()] {
-        for (index, entry) in path.ancestors().enumerate() {
-            let link = std::fs::symlink_metadata(entry)?;
-            let metadata = std::fs::metadata(entry)?;
-            anyhow::ensure!(
-                link.uid() == 0
-                    && (link.file_type().is_symlink() || link.mode() & 0o022 == 0)
-                    && metadata.uid() == 0
-                    && metadata.mode() & 0o022 == 0,
-                "terminal shell and parents must be root-owned and protected"
-            );
-            anyhow::ensure!(
-                if index == 0 {
-                    metadata.is_file()
-                } else {
-                    metadata.is_dir()
-                },
-                "terminal shell must be a regular file with directory parents"
-            );
-        }
-    }
-    let metadata = std::fs::metadata(&real)?;
-    Ok((real, metadata))
+    Ok((real, file))
 }
 
 #[cfg(unix)]
 fn attach_home_terminal_shell(program: &FsPath, command: &mut Command) -> anyhow::Result<()> {
-    let (_, checked) = checked_home_terminal_shell(program)?;
-    attach_home_terminal_shell_identity(program, checked, command);
-    Ok(())
+    let (real, file) = checked_home_terminal_shell(program)?;
+    attach_home_terminal_shell_identity(&real, file, command)
 }
 
 #[cfg(unix)]
 fn attach_home_terminal_shell_identity(
-    program: &FsPath,
-    checked: std::fs::Metadata,
+    real: &FsPath,
+    file: File,
     command: &mut Command,
-) {
-    use std::os::unix::fs::MetadataExt;
-    let program = program.to_path_buf();
-    // Recheck at the exec boundary, including nanoseconds, before std executes
-    // the selected path. A replacement is refused before it can have an effect.
+) -> anyhow::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let mut checked: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut checked) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let real = CString::new(real.as_os_str().as_bytes())?;
+    let cmd = command.as_std();
+    let argv: Vec<CString> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|arg| CString::new(arg.as_bytes()))
+        .collect::<Result<_, _>>()?;
+    let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            env.insert(key.to_os_string(), value.to_os_string());
+        } else {
+            env.remove(key);
+        }
+    }
+    let env: Vec<CString> = env
+        .into_iter()
+        .map(|(key, value)| {
+            let mut bytes = key.as_bytes().to_vec();
+            bytes.push(b'=');
+            bytes.extend_from_slice(value.as_bytes());
+            CString::new(bytes)
+        })
+        .collect::<Result<_, _>>()?;
+    let argv_ptrs: Vec<usize> = argv
+        .iter()
+        .map(|s| s.as_ptr() as usize)
+        .chain([0])
+        .collect();
+    let env_ptrs: Vec<usize> = env.iter().map(|s| s.as_ptr() as usize).chain([0]).collect();
     unsafe {
         command.pre_exec(move || {
-            let metadata = std::fs::metadata(&program)?;
-            if metadata.uid() != checked.uid()
-                || metadata.mode() != checked.mode()
-                || metadata.dev() != checked.dev()
-                || metadata.ino() != checked.ino()
-                || metadata.size() != checked.size()
-                || metadata.mtime() != checked.mtime()
-                || metadata.mtime_nsec() != checked.mtime_nsec()
+            let fd = file.as_raw_fd();
+            let mut held: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut held) != 0
+                || held.st_dev != checked.st_dev
+                || held.st_ino != checked.st_ino
+                || held.st_size != checked.st_size
             {
-                return Err(io::Error::other("terminal shell changed before execution"));
+                return Err(io::Error::from_raw_os_error(libc::ESTALE));
             }
-            Ok(())
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut named: libc::stat = std::mem::zeroed();
+                if libc::lstat(real.as_ptr(), &mut named) != 0
+                    || named.st_dev != held.st_dev
+                    || named.st_ino != held.st_ino
+                    || named.st_size != held.st_size
+                {
+                    return Err(io::Error::from_raw_os_error(libc::ESTALE));
+                }
+                libc::execve(
+                    real.as_ptr(),
+                    argv_ptrs.as_ptr().cast(),
+                    env_ptrs.as_ptr().cast(),
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // A script interpreter reopens this held descriptor after exec.
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::fexecve(fd, argv_ptrs.as_ptr().cast(), env_ptrs.as_ptr().cast());
+            }
+            let _keep_alive = (&file, &argv, &env, &real);
+            Err(io::Error::last_os_error())
         });
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -3015,6 +3120,79 @@ mod tests {
         test_cleanup_terminal_artifacts(&session_id).await;
     }
 
+    #[test]
+    fn terminal_os_shell_predicates_are_independent() {
+        assert!(shell_owner_protected(0, 0o777, true));
+        assert!(!shell_owner_protected(1000, 0o777, true));
+        assert!(shell_metadata_allowed(0, 0o755, true, false, false));
+        assert!(shell_metadata_allowed(0, 0o755, false, true, true));
+        for mode in [0o775, 0o757] {
+            assert!(!shell_metadata_allowed(0, mode, true, false, false));
+            assert!(!shell_metadata_allowed(0, mode, false, true, true));
+        }
+        assert!(!shell_metadata_allowed(1000, 0o755, true, false, false));
+        assert!(!shell_metadata_allowed(0, 0o755, false, true, false));
+        assert!(!shell_metadata_allowed(0, 0o755, true, false, true));
+        assert!(resolve_home_terminal_shell(FsPath::new("/bin/sh"), false, 64).is_err());
+        // /tmp is root-owned: this refusal isolates parent write permissions
+        // from the fixture user's ownership on both macOS and Linux.
+        assert!(resolve_home_terminal_shell(FsPath::new("/tmp"), true, 0).is_err());
+        let real = std::fs::canonicalize("/bin/sh").unwrap();
+        for listed in ["/bin/sh".to_string(), real.display().to_string()] {
+            checked_home_terminal_shell_from_list(FsPath::new("/bin/sh"), &listed).unwrap();
+        }
+        assert!(checked_home_terminal_shell_from_list(FsPath::new("/bin/sh"), "").is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_product_start_refuses_substituted_runtime_and_shell() {
+        use super::super::gateway_tests::home_system::{EnvRestore, HOME_GATEWAY_TEST_ENV_LOCK};
+        let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+        let fixture = tempfile::tempdir().unwrap();
+        let marker = fixture.path().join("executed");
+        let substitute = fixture.path().join("shell");
+        std::fs::write(
+            &substitute,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&substitute, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            fixture.path().join("config.toml"),
+            "developer_mode = true\n",
+        )
+        .unwrap();
+        let _args = EnvRestore::set(HOME_TERMINAL_ARGS_ENV, "[]".to_string());
+        for shell in [false, true] {
+            let _program =
+                EnvRestore::set(HOME_TERMINAL_PROGRAM_ENV, substitute.display().to_string());
+            if !shell {
+                std::env::remove_var(HOME_TERMINAL_PROGRAM_ENV);
+            }
+            let spec = home_terminal_command().unwrap();
+            assert_eq!(spec.os_shell, shell);
+            let result = start_home_terminal_session(
+                test_home_terminal_context("terminal-substitute", "substitute-session", "grant"),
+                HomeTerminalSize {
+                    cols: 100,
+                    rows: 32,
+                },
+                None,
+                fixture.path(),
+            )
+            .await;
+            if let Ok(session) = &result {
+                close_home_terminal_session(&session.session_id, "test cleanup").await;
+            }
+            assert!(matches!(
+                result,
+                Err(HomeTerminalStartError::ExecutableRefused(_))
+            ));
+            assert!(!marker.exists(), "substitute shell never runs");
+        }
+    }
+
     #[tokio::test]
     async fn terminal_os_shell_admits_system_sh() {
         let mut command = Command::new("/bin/sh");
@@ -3061,14 +3239,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_os_shell_changed_held_size_refuses_before_marker() {
+        use std::io::Write;
+        let fixture = tempfile::tempdir().unwrap();
+        let selected = fixture.path().join("shell");
+        let marker = fixture.path().join("executed");
+        std::fs::copy("/bin/sh", &selected).unwrap();
+        let mut command = Command::new(&selected);
+        command.args(["-c", &format!("touch '{}'", marker.display())]);
+        attach_home_terminal_shell_identity(
+            &selected,
+            File::open(&selected).unwrap(),
+            &mut command,
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&selected)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        assert_eq!(
+            command.status().await.unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
     async fn terminal_os_shell_identity_swap_refuses_before_marker() {
         let fixture = tempfile::tempdir().unwrap();
         let selected = fixture.path().join("shell");
         let marker = fixture.path().join("executed");
         std::fs::copy("/bin/sh", &selected).unwrap();
-        let checked = std::fs::metadata(&selected).unwrap();
+        let checked = File::open(&selected).unwrap();
         let mut command = Command::new(&selected);
-        attach_home_terminal_shell_identity(&selected, checked, &mut command);
+        command.args(["-c", "exit 0"]);
+        attach_home_terminal_shell_identity(&selected, checked, &mut command).unwrap();
         let replacement = fixture.path().join("replacement");
         std::fs::write(
             &replacement,
@@ -3081,10 +3288,11 @@ mod tests {
         )
         .unwrap();
         std::fs::rename(replacement, &selected).unwrap();
-        assert!(
-            command.status().await.is_err(),
-            "identity swap refused at exec"
-        );
+        let result = command.status().await;
+        #[cfg(target_os = "linux")]
+        assert!(result.unwrap().success(), "held original shell runs");
+        #[cfg(not(target_os = "linux"))]
+        assert!(result.is_err(), "identity swap refused at exec");
         assert!(!marker.exists(), "replacement shell never ran");
     }
 
