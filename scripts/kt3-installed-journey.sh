@@ -3,12 +3,9 @@
 # Usage: KT3_ISOLATED_HOME=1 ./scripts/kt3-installed-journey.sh /stable/bin/elastos warm|cold
 # ELASTOS_SOURCE selects the matching checkout; Windows is unproven.
 set -euo pipefail
-cleanup() { trap '' INT TERM; if [[ -n "${runner:-}" ]]; then kill -TERM "$runner" 2>/dev/null || true; wait "$runner" || true; fi; }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-python3 - "$@" <<'PY' &
-import fcntl, getpass, hashlib, json, os, platform, secrets, shutil, signal, stat, subprocess, sys, time
+# Python owns signal handling and child reaping for the lifetime of the journey.
+exec python3 - "$@" <<'PY'
+import fcntl, getpass, hashlib, json, os, platform, secrets, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import suppress
 from urllib.error import HTTPError, URLError
@@ -22,34 +19,122 @@ mode = sys.argv[2]
 assert mode in ('warm', 'cold'), 'Choose warm (--offline) or cold (empty Cargo cache, network enabled)'
 source = Path(os.environ['ELASTOS_SOURCE']).resolve(strict=True)
 env = dict(os.environ, CARGO_NET_OFFLINE=str(mode == 'warm').lower())
+def process_table():
+    # ps is a leaf command. Popen's context handles its direct child on failure;
+    # do not signal a numeric process group after communicate() has reaped it.
+    out = subprocess.check_output(
+        ['ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,sess=,stat='],
+        text=True, env=dict(env, LC_ALL='C'))
+    return {int(p[0]): (int(p[1]), int(p[2]), int(p[3]), p[4], p[5])
+            for row in out.splitlines() if len(p := row.split()) == 6}
+
+class ProcessTree:
+    """Own a session created at spawn, with its leader held until cleanup.
+
+    The unreaped direct child pins the session identity even after self-exit.
+    Runtime's process_group(0) children remain in this session. Coordinates and
+    argv are data, and carry no process ownership authority.
+    """
+    def __init__(self, args, **kw):
+        self.session = None
+        self.closed = False
+        # Deliver pending signals only after the child has an ownership record.
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            # Restore the child's signal mask before exec. The runner has one
+            # thread, so preexec_fn cannot inherit another thread's held lock.
+            self.child = subprocess.Popen(
+                args, start_new_session=True,
+                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, blocked), **kw)
+            trees.append(self)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+    def observe(self):
+        assert not self.closed, 'Session leader has already been reaped'
+        rows = process_table()
+        leader = rows.get(self.child.pid)
+        # Neither poll(), wait(), nor communicate() may reap the session leader
+        # before the final empty-session check. Its PID cannot then be reused.
+        assert leader is not None and leader[2] == os.geteuid(), 'Lost session leader ownership'
+        assert leader[1] == self.child.pid, 'Spawn did not create the expected process group'
+        if self.session is None:
+            self.session = leader[3]  # Darwin sess is an opaque session ID.
+        assert leader[3] == self.session, 'Session identity changed'
+        members = {pid: row for pid, row in rows.items() if row[3] == self.session}
+        assert all(row[2] == os.geteuid() for row in members.values()), 'Session owner changed'
+        assert os.getpid() not in members, 'Cleanup session overlaps the journey runner'
+        return members
+
+    def running(self):
+        return 'Z' not in self.observe()[self.child.pid][4]
+
+    def stop(self):
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            self._stop()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+    def _stop(self):
+        if self.closed:
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            deadline = time.monotonic() + 5
+            while True:
+                members = self.observe()
+                alive = {pid: row for pid, row in members.items() if 'Z' not in row[4]}
+                zombies = {pid for pid, row in members.items()
+                           if pid != self.child.pid and 'Z' in row[4]}
+                for pid in zombies:
+                    # Reap direct/adopted children when the kernel permits it.
+                    # Reparented descendants belong to the system reaper; keep
+                    # the leader pinned until those rows disappear as well.
+                    with suppress(ChildProcessError):
+                        os.waitpid(pid, os.WNOHANG)
+                if not alive and not zombies:
+                    self.child.wait(timeout=1)
+                    self.closed = True
+                    return
+                for group in sorted({row[1] for row in alive.values()}):
+                    with suppress(ProcessLookupError):
+                        os.killpg(group, sig)
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(.05)
+        raise RuntimeError('Cleanup timed out; surviving PIDs: ' + ', '.join(map(str, sorted(alive)))
+                           + '; unreaped descendant PIDs: ' + ', '.join(map(str, sorted(zombies))))
+
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+trees = []
+def handle_signal(signum, _frame):
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    sys.exit(128 + signum)
+for sig in STOP_SIGNALS:
+    signal.signal(sig, handle_signal)
 def run(*args, **kw):
     kw.setdefault('env', env)
-    with subprocess.Popen([str(a) for a in args], text=True,
-                          stdout=subprocess.PIPE, start_new_session=True, **kw) as child:
+    # A file avoids waiting on a pipe held by an orphan after command self-exit.
+    with tempfile.TemporaryFile(mode='w+') as output:
+        first = len(trees)
         try:
-            output, _ = child.communicate()
-            if child.returncode:
-                raise subprocess.CalledProcessError(child.returncode, args)
-            return output
+            tree = ProcessTree([str(a) for a in args], stdout=output, **kw)
+            while tree.running():
+                time.sleep(.05)
         finally:
-            with suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-def process_table():
-    table = {}
-    out = run('ps', '-axwwo', 'pid=,ppid=,pgid=,uid=,lstart=,args=', env=dict(env, LC_ALL='C'))
-    for row in out.splitlines():
-        parts = row.split(None, 9)
-        if len(parts) < 9:
-            continue
-        pid, parent, group, uid = map(int, parts[:4])
-        table[pid] = (parent, group, uid, ' '.join(parts[4:9]), parts[9] if len(parts) > 9 else '')
-    return table
+            for started in reversed(trees[first:]):
+                started.stop()
+        if tree.child.returncode:
+            raise subprocess.CalledProcessError(tree.child.returncode, args)
+        output.seek(0)
+        return output.read()
 me = os.geteuid()
+self_proc = process_table().get(os.getpid())
+assert self_proc is not None and self_proc[2] == me, 'Process table check failed before starting Home'
 snapshot = json.loads(run(binary, 'home', '--status', '--json'))
 data = Path(snapshot['data_dir']).resolve()
 assert data.is_dir() and (data / 'components.json').is_file(), 'Install the signed release first'
-self_proc = process_table().get(os.getpid())
-assert self_proc is not None and self_proc[2] == me, 'Process table check failed before starting Home'
 assert not snapshot['runtime']['running'], 'Stop the isolated Home before this test'
 coords_path = data / 'home-runtime-coords.json'
 assert not os.path.lexists(coords_path), 'Remove stale home-runtime-coords.json before this test'
@@ -99,13 +184,12 @@ def http(path, body=None, expected=200):
     return content
 def start_home():
     global gateway
-    log = (work / 'home.log').open('w')
-    gateway = subprocess.Popen([str(binary), 'gateway', '--addr', HOME_URL.removeprefix('http://')],
-                               env=env, stdout=log, stderr=log, start_new_session=True)
-    log.close()
+    with (work / 'home.log').open('w') as log:
+        gateway = ProcessTree([str(binary), 'gateway', '--addr', HOME_URL.removeprefix('http://')],
+                              env=env, stdout=log, stderr=log)
     remember_home_processes()
     for _ in range(600):
-        assert gateway.poll() is None, 'Home exited; inspect the private home.log'
+        assert gateway.running(), 'Home exited; inspect the private home.log'
         try:
             http('/')  # Home readiness: HTTP 200.
             return
@@ -140,90 +224,29 @@ def frame():
             return
         time.sleep(.1)
     raise RuntimeError('Expected Bus v2 frame missing')
-owned, gateway_started = {}, None
 def remember_home_processes():
-    global gateway_started
-    if gateway is None:
+    if gateway is None or gateway.closed:
         return set(), set()
-    rows = process_table()
-    if gateway_started is None and gateway.returncode is None:
-        info = rows.get(gateway.pid)
-        if info is not None and info[2] == me:
-            gateway_started = info[3]
-            owned[gateway.pid] = gateway_started
-    for pid in list(owned):
-        info = rows.get(pid)
-        if info is None or info[2] != me or info[3] != owned[pid]:
-            del owned[pid]
-    with suppress(OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        st = os.lstat(coords_path)
-        if stat.S_ISREG(st.st_mode) and st.st_uid == me:
-            coords = json.loads(coords_path.read_text())
-            runtime_pid = int(coords['pid'])
-            info = rows.get(runtime_pid)
-            if info is not None and runtime_pid > 0:
-                parent, group, uid, started, args = info
-                api_addr = str(coords.get('api_url', '')).removeprefix('http://').rstrip('/')
-                tokens = args.split()
-                is_this_home = (
-                    uid == me
-                    and group == runtime_pid
-                    and group != os.getpgrp()
-                    and (
-                        runtime_pid in owned
-                        or parent in owned
-                        or (
-                            coords.get('runtime_kind') == 'managed-home'
-                            and bool(api_addr)
-                            and 'serve' in tokens
-                            and '--addr' in tokens
-                            and api_addr in tokens
-                        )
-                    )
-                )
-                if is_this_home:
-                    owned.setdefault(runtime_pid, started)
-    live_groups = {rows[pid][1] for pid in owned}
-    while True:
-        previous = len(owned), len(live_groups)
-        for pid, (parent, group, uid, started, _) in rows.items():
-            if uid == me and pid not in owned and (parent in owned or group in live_groups):
-                owned[pid] = started
-                live_groups.add(group)
-        if previous == (len(owned), len(live_groups)):
-            break
-    assert os.getpgrp() not in live_groups, 'Home cleanup group overlaps the journey runner'
-    safe_groups = {
-        group for group in live_groups
-        if all(r[2] == me for r in rows.values() if r[1] == group)
-    }
-    return set(owned), safe_groups
+    members = gateway.observe()
+    alive = {pid: row for pid, row in members.items() if 'Z' not in row[4]}
+    return set(alive), {row[1] for row in alive.values()}
 def stop_home():
-    if gateway is None:
-        return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        deadline = time.monotonic() + 5
-        sent_groups = set()
-        while True:
-            gateway.poll()  # Reap the direct child before checking for exit.
-            alive, active_groups = remember_home_processes()
-            if not alive:
-                gateway.wait(timeout=1)
-                receipt['cleanup'] = 'All observed Home processes exited'
-                return
-            for group in sorted(active_groups - sent_groups):
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(group, sig)
-                sent_groups.add(group)
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(.1)
-    raise RuntimeError('Home cleanup timed out; surviving PIDs: ' + ', '.join(map(str, sorted(alive))))
+    failures = []
+    # Also stop a command interrupted during init, build, signing or staging.
+    for tree in reversed(trees):
+        try:
+            tree.stop()
+        except BaseException as error:
+            failures.append(str(error))
+    if failures:
+        receipt['cleanup'] = '; '.join(failures)
+        raise RuntimeError(receipt['cleanup'])
+    receipt['cleanup'] = 'All started sessions exited; direct children reaped'
 cleaned_up = False
 def cleanup_and_receipt():
     global cleaned_up
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
     if cleaned_up:
         return
     cleaned_up = True
@@ -236,12 +259,6 @@ def cleanup_and_receipt():
         receipt['seconds'] = time.time()-receipt['started_at']
         (work / 'receipt.json').write_text(json.dumps(receipt, indent=2)+'\n')
         print(f"Private receipt: {work / 'receipt.json'}; retain for review, then remove this test run.", flush=True)
-def handle_signal(signum, _frame):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    sys.exit(128 + signum)
-signal.signal(signal.SIGTERM, handle_signal)
-signal.signal(signal.SIGINT, handle_signal)
 try:
     try:
         step('start_home', start_home)
@@ -258,8 +275,8 @@ try:
         body = dict(cid=staged['cid'])
         launched = json.loads(step('launch', lambda: http('/api/apps/home/launch/resident', body)))
         coords = json.loads(coords_path.read_text())
-        assert coords['pid'] != gateway.pid and coords['pid'] > 0
-        receipt.update(gateway_pid=gateway.pid, runtime_pid=coords['pid'])
+        assert coords['pid'] != gateway.child.pid and coords['pid'] > 0
+        receipt.update(gateway_pid=gateway.child.pid, runtime_pid=coords['pid'])
         step('http_frame_only', frame)
         receipt['cid'], receipt['app_id'] = staged['cid'], launched['id']
         step('revoke', lambda: http('/api/home/publisher-trust/revoke', dict(did=signed['signer_did'])))
@@ -273,6 +290,3 @@ try:
 finally:
     cleanup_and_receipt()
 PY
-runner=$!
-wait "$runner"
-runner=
