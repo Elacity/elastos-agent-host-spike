@@ -3692,14 +3692,27 @@ JSON
             .unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
+            let other = temp.path().join("forged-seed");
+            fs::write(&other, b"different target").unwrap();
             fs::remove_file(&alias).unwrap();
-            symlink(&paths[1], &alias).unwrap();
+            symlink(other, &alias).unwrap();
             assert!(identity
                 .check(&alias)
                 .unwrap_err()
                 .contains("changed after Runtime admission"));
-            // The unchanged target can be admitted through the new link.
+            assert!(verified_seed_identity_in(&cache, &alias, platform).is_err());
+            fs::remove_file(&alias).unwrap();
+            fs::write(&alias, b"working-image").unwrap();
+            assert!(identity
+                .check(&alias)
+                .unwrap_err()
+                .contains("changed after Runtime admission"));
+            assert!(verified_seed_identity_in(&cache, &alias, platform).is_err());
+            // The unchanged target can be admitted through a restored link.
+            fs::remove_file(&alias).unwrap();
+            symlink(&paths[1], &alias).unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
+            identity.check(&alias).unwrap();
             fs::write(&paths[1], b"changed-image").unwrap();
             assert!(identity.check(&alias).is_err());
             assert!(verified_seed_identity_in(&cache, &alias, platform).is_err());
