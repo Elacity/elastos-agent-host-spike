@@ -3613,7 +3613,7 @@ JSON
             );
             let old_receipt = fs::read(&paths[0]).unwrap();
             let mut receipt: Value = serde_json::from_slice(&old_receipt).unwrap();
-            receipt["target_platform"] = json!("linux-amd64");
+            receipt["target_platform"] = json!("linux-x86_64");
             fs::write(&paths[0], serde_json::to_vec(&receipt).unwrap()).unwrap();
             assert!(check("release-two").is_err());
             assert!(cache.lock().unwrap().is_empty());
@@ -3639,7 +3639,9 @@ JSON
             };
             check().unwrap();
             let before = fs::metadata(&paths[1]).unwrap();
-            fs::write(&paths[1], b"changed-image").unwrap();
+            let replacement = temp.path().join("changed-image");
+            fs::write(&replacement, b"changed-image").unwrap();
+            fs::rename(&replacement, &paths[1]).unwrap();
             fs::File::open(&paths[1])
                 .unwrap()
                 .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
@@ -3666,7 +3668,7 @@ JSON
         let cache = Mutex::new(VecDeque::new());
         let result = verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || {
             let digests = verify_payload_paths(&paths, "darwin-arm64")?;
-            fs::write(&paths[1], b"changed-image")?;
+            fs::write(&paths[1], b"changed-image-bytes")?;
             Ok(digests)
         });
         assert!(result
@@ -3713,7 +3715,7 @@ JSON
             symlink(&paths[1], &alias).unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
-            fs::write(&paths[1], b"changed-image").unwrap();
+            fs::write(&paths[1], b"changed-image-bytes").unwrap();
             assert!(identity.check(&alias).is_err());
             assert!(verified_seed_identity_in(&cache, &alias, platform).is_err());
             assert!(
