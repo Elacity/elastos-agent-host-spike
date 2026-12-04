@@ -901,17 +901,32 @@ async fn close_release(
         },
     )
     .await?;
+    let pins = match release {
+        RequirementRelease::Pins(pins) => Some(pins),
+        RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
+    };
     let published = state
         .into_inner()
         .1
-        .publish()
-        .map_err(|error| release_refusal(root_name, &error))?;
-    if let RequirementRelease::Pins(pins) = release {
+        .publish(pins)
+        .map_err(|error| publish_refusal(root_name, &error))?;
+    if let Some(pins) = pins {
         for row in &published {
             recorded_folder_cid_matches(pins, destination, row)?;
         }
     }
     Ok(())
+}
+
+fn publish_refusal(name: &str, error: &anyhow::Error) -> BundleRefusal {
+    let detail = format!("{error:#}");
+    if detail.contains("bundle_cid_mismatch") {
+        return BundleRefusal::Walk {
+            code: "bundle_cid_mismatch",
+            detail,
+        };
+    }
+    release_refusal(name, error)
 }
 
 /// The installed folder's bundle CID is the signed record's. A folder past
@@ -924,7 +939,17 @@ fn recorded_folder_cid_matches(
     let Some(install) = row.info().install_path.as_deref() else {
         return Ok(());
     };
-    let folder = store.join(install);
+    staged_folder_matches_record(pins, &store.join(install), row)
+}
+
+/// `folder` is the staged tree, before it is swapped into the data directory
+/// and before its install CID is recorded. A folder past the walk's byte
+/// budget is named by the archive CID, the same rule launch uses.
+pub(crate) fn staged_folder_matches_record(
+    pins: &crate::capsule_record::ReleasePins,
+    folder: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+) -> Result<(), BundleRefusal> {
     if !folder.join(MANIFEST_FILE).is_file() {
         return Ok(());
     }
@@ -933,7 +958,7 @@ fn recorded_folder_cid_matches(
         .map_err(|error| release_refusal(row.name(), &error))?
         .bundle_cid
         .clone();
-    let computed = match crate::stage_cmd::bundle_cid(&folder) {
+    let computed = match crate::stage_cmd::bundle_cid(folder) {
         Ok(actual) => actual,
         Err(BundleRefusal::WalkOverTotalBytes { .. })
             if row.info().size.is_some()

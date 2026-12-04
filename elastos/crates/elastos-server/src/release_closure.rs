@@ -144,16 +144,29 @@ impl<'a> Session<'a> {
         Ok(bytes)
     }
 
-    pub(crate) fn publish(self) -> anyhow::Result<Vec<AdmittedRow>> {
+    pub(crate) fn publish(
+        self,
+        pins: Option<&crate::capsule_record::ReleasePins>,
+    ) -> anyhow::Result<Vec<AdmittedRow>> {
         #[cfg(unix)]
         {
+            // Receipts and the signed folder CID are checked on every staged
+            // tree before any swap or install-CID record. A refusal leaves the
+            // data directory unchanged.
+            let mut ready = Vec::new();
+            for (row, bytes, temp, folder) in self.pending.into_iter().rev() {
+                let pins = pins.or(row.pins.as_deref());
+                crate::setup::write_recorded_receipts(&row, &folder, pins)?;
+                if let Some(pins) = pins {
+                    crate::bundle_admission::staged_folder_matches_record(pins, &folder, &row)
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                }
+                ready.push((row, bytes, temp, folder));
+            }
             let mut published = Vec::new();
-            for (row, bytes, _temp, folder) in self.pending.into_iter().rev() {
+            for (row, bytes, _temp, folder) in ready {
                 let dest = self.data.join(row.info().install_path.as_ref().unwrap());
-                // Receipts are part of the signed bundle CID. They are written
-                // into the staged tree so the swap publishes them with the files.
                 // The archive follows the swap: if it is missing, repair fetches it.
-                crate::setup::write_recorded_receipts(&row, &folder)?;
                 crate::setup::atomic_copy_dir(&folder, &dest)?;
                 crate::setup::atomic_write_file(&archive_path(self.data, &row)?, &bytes)?;
                 if crate::setup::installed_release_source(self.data)?.is_some() {
@@ -165,6 +178,7 @@ impl<'a> Session<'a> {
         }
         #[cfg(not(unix))]
         {
+            let _ = pins;
             anyhow::ensure!(
                 self.pending.is_empty(),
                 "release dependency publication requires Unix custody"

@@ -287,6 +287,15 @@ impl AdmittedRow {
         &self.info
     }
 
+    /// The row the staged check walks. Callers pass the install path they
+    /// resolved, including one inherited from the component or its metadata.
+    #[cfg(unix)]
+    pub(crate) fn with_install_path(&self, install_path: &str) -> Self {
+        let mut row = self.clone();
+        row.info.install_path = Some(install_path.to_owned());
+        row
+    }
+
     /// Archive closure checks use the signer admitted with this row, even while
     /// its update owns a pending journal. Installed readers keep their own gate.
     #[cfg(unix)]
@@ -597,6 +606,10 @@ impl ReleasePins {
             .context("The release has no signed capsule record")
     }
 
+    pub(crate) fn component(&self, name: &str) -> Option<&crate::setup::Component> {
+        self.manifest.external.get(name)
+    }
+
     /// A copy whose one record names a different bundle CID. Tests use it to
     /// show launch compares that field.
     #[cfg(test)]
@@ -701,6 +714,10 @@ pub(crate) enum ReleasePins {}
 #[cfg(not(unix))]
 impl ReleasePins {
     pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
+        match *self {}
+    }
+
+    pub(crate) fn record(&self, _: &AdmittedRow) -> Result<&CapsuleRecord> {
         match *self {}
     }
 }

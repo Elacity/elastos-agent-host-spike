@@ -3305,17 +3305,21 @@ pub(crate) fn write_install_cid(
 
 /// Receipts the signed bundle CID hashes, written on the staged tree before
 /// it is swapped into place. A crash before the swap leaves the installed
-/// folder unchanged. `home-cli` also gets the executable receipt setup and
-/// the signer both hash.
+/// folder unchanged. A `capsule_metadata` row gets the companion executable
+/// receipt the signer hashes, and `home-cli` then gets `bin/home-cli`.
 #[cfg(unix)]
 pub(crate) fn write_recorded_receipts(
     row: &crate::capsule_record::AdmittedRow,
     dest: &Path,
+    pins: Option<&crate::capsule_record::ReleasePins>,
 ) -> anyhow::Result<()> {
     if !dest.is_dir() {
         return Ok(());
     }
     write_platform_cache_metadata(row.info(), dest)?;
+    if let Some(pins) = pins {
+        write_metadata_executable_receipt(pins, row, dest)?;
+    }
     if row.name() != "home-cli" {
         return Ok(());
     }
@@ -3328,6 +3332,70 @@ pub(crate) fn write_recorded_receipts(
         dest.join(CACHED_EXECUTABLE_SHA_FILE),
         format!("{}\n", bare_sha256(&compute_sha256_checksum(&executable)?)),
     )?;
+    Ok(())
+}
+
+/// The signer hashes one `.elastos-executable-sha256` into a metadata folder
+/// when a component platform has no `binary_path`, the same checksum, and an
+/// extract path under the metadata extract path. One distinct hash is written.
+/// Several distinct hashes are a refusal, the same rule the signer uses.
+#[cfg(unix)]
+fn write_metadata_executable_receipt(
+    pins: &crate::capsule_record::ReleasePins,
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    let Some(component) = pins.component(row.name()) else {
+        return Ok(());
+    };
+    let Some(metadata) = component.capsule_metadata.as_ref() else {
+        return Ok(());
+    };
+    let info = row.info();
+    let metadata_row = metadata.platforms.values().any(|platform| {
+        platform.release_path == info.release_path
+            && platform.extract_path == info.extract_path
+            && platform.checksum == info.checksum
+            && platform.cid == info.cid
+    });
+    if !metadata_row {
+        return Ok(());
+    }
+    let prefix = format!("{}/", info.extract_path.as_deref().unwrap_or(""));
+    let checksum = info.checksum.as_deref().unwrap_or("");
+    let mut hashes = std::collections::BTreeSet::new();
+    for binary in component.platforms.values() {
+        if binary.binary_path.is_some() || binary.checksum.as_deref() != Some(checksum) {
+            continue;
+        }
+        let Some(path) = binary.extract_path.as_deref() else {
+            continue;
+        };
+        if !path.starts_with(&prefix) {
+            continue;
+        }
+        let relative = Path::new(&path[prefix.len()..]);
+        anyhow::ensure!(
+            !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "archive executable path is not inside the metadata folder"
+        );
+        let executable = dest.join(relative);
+        anyhow::ensure!(
+            fs::symlink_metadata(&executable)?.file_type().is_file(),
+            "archive executable {} is not a regular file",
+            executable.display()
+        );
+        hashes.insert(bare_sha256(&compute_sha256_checksum(&executable)?).to_owned());
+    }
+    if hashes.len() > 1 {
+        anyhow::bail!("metadata executable receipts differ across platforms");
+    }
+    if let Some(hash) = hashes.iter().next() {
+        fs::write(dest.join(CACHED_EXECUTABLE_SHA_FILE), format!("{hash}\n"))?;
+    }
     Ok(())
 }
 
@@ -5113,7 +5181,7 @@ async fn verify_kept_closures_before_refresh(
                 let row = records.next.row(name, info)?;
                 stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
                 write_cache_metadata(new, Some(info), platform, name, &dest)?;
-                judge_staged_capsule(stage.path(), name, &row, records).await?;
+                judge_staged_capsule(stage.path(), name, &row, install_path, records).await?;
             }
         }
         if !item.metadata {
@@ -5130,7 +5198,7 @@ async fn verify_kept_closures_before_refresh(
         write_platform_cache_metadata(info, &dest)?;
         write_archive_executable_receipt(component, platform, info, &dest)?;
         refuse_stale_capsule_metadata(name, component, &dest)?;
-        judge_staged_capsule(stage.path(), name, &row, records).await?;
+        judge_staged_capsule(stage.path(), name, &row, path, records).await?;
     }
     verify_kept_release_closures(data_dir, stage.path(), new, plan, records).await
 }
@@ -5272,7 +5340,10 @@ pub(crate) async fn stage_update_support(
             } else {
                 write_cache_metadata(&new, Some(asset), platform, name, &dest)?;
             }
-            judge_staged_capsule(stage.path(), name, &row, records).await?;
+            let install_path = relative
+                .to_str()
+                .context("support install path is not Unicode")?;
+            judge_staged_capsule(stage.path(), name, &row, install_path, records).await?;
             paths.insert(relative, dest.clone());
             if !metadata && asset.binary_path.is_some() {
                 // Bundle aliases point to the final owned installation, not staging.
@@ -6101,19 +6172,18 @@ async fn judge_staged_capsule(
     stage: &Path,
     name: &str,
     row: &crate::capsule_record::AdmittedRow,
+    install_path: &str,
     records: &crate::capsule_record::UpdateRecords,
 ) -> anyhow::Result<()> {
     let Some(pins) = records.next.pins.as_deref() else {
         return Ok(());
     };
-    let Some(install) = row.info().install_path.as_deref() else {
-        return Ok(());
-    };
-    if !stage.join(install).join("capsule.json").is_file() {
+    if !stage.join(install_path).join("capsule.json").is_file() {
         return Ok(());
     }
+    let row = row.with_install_path(install_path);
     let trust = pins.trust()?;
-    judge_installed_closure(stage, name, row, pins, &trust)
+    judge_installed_closure(stage, name, &row, pins, &trust)
         .await
         .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
@@ -6207,7 +6277,7 @@ async fn judge_installed_closure(
                 "capsule '{name}' closure cannot be verified; open Home to repair signed archives"
             )
         })?;
-    session.publish()?;
+    session.publish(None)?;
     crate::bundle_admission::judge_release_closure(
         row.info()
             .checksum
@@ -6524,8 +6594,12 @@ async fn extract_release_tarball(
         // folder and the signed bundle CID appear together. The archive cache
         // is written after the swap: a crash there is a missing archive, which
         // repair replaces.
-        if row.pins.is_some() {
-            write_recorded_receipts(row, &extracted)?;
+        if let Some(pins) = row.pins.as_deref() {
+            write_recorded_receipts(row, &extracted, Some(pins))?;
+            // The staged folder is refused before any swap into `dest` and
+            // before the caller records an install CID.
+            crate::bundle_admission::staged_folder_matches_record(pins, &extracted, row)
+                .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
         }
         if legacy && extracted.join("capsule.json").try_exists()? {
             let (legacy_pins, records_absent) = if row.pins.is_none() && fetch.is_none() {
