@@ -132,10 +132,10 @@ def installed(data, platform, helper):
                     path.chmod(prior_mode)
         finally:
             folder.chmod(mode)
-        if module.folder_past_walk_budget(folder):
+        value = subprocess.run([str(helper), str(folder)], capture_output=True, text=True, check=False, timeout=60)
+        if value.returncode == 2:
             info["bundle_cid"] = info["cid"]
         else:
-            value = subprocess.run([str(helper), str(folder)], capture_output=True, text=True, check=False, timeout=60)
             assert value.returncode == 0, value.stderr
             info["bundle_cid"] = value.stdout.strip()
         cache = data / "capsules/.archives" / info["checksum"][7:]

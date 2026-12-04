@@ -614,14 +614,20 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
             # file is extracted. Metadata and padding consume the same byte cap.
             with gzip.GzipFile(fileobj=io.BytesIO(archive)) as compressed:
                 unpacked = compressed.read(MAX_FILE + 1)
+            if not capsule and len(unpacked) > MAX_FILE:
+                return None
             require(len(unpacked) <= MAX_FILE, "bundle archive unpacked bytes limit: " + name)
             with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as source:
                 members = []
                 total = 0
                 for member in source:
+                    if not capsule and len(members) >= MAX_ARCHIVE_MEMBERS:
+                        return None
                     require(len(members) < MAX_ARCHIVE_MEMBERS,
                             "bundle archive member limit: " + name)
                     total += member.size
+                    if not capsule and total > MAX_FILE:
+                        return None
                     require(total <= MAX_FILE,
                             "bundle archive unpacked bytes limit: " + name)
                     members.append(member)

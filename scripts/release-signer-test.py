@@ -1890,6 +1890,37 @@ class CapsuleRecordTests(unittest.TestCase):
                         S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
                                                 "capsules/tool", "tool", {}, {}, True)
 
+    def test_host_archive_bounds_bind_archive_identity_without_extraction(self):
+        for limit, archive in [
+            ("MAX_FILE", self.gzip_tar([("pkg/huge", b"x" * 20_000, "file")])),
+            ("MAX_ARCHIVE_MEMBERS", self.gzip_tar([("pkg/a", b"x", "file"), ("pkg/b", b"y", "file")])),
+        ]:
+            row = {"release_path": "tool.tar.gz", "extract_path": "pkg", "cid": S.raw_cid(archive),
+                   "checksum": "sha256:" + S.sha256(archive), "size": len(archive)}
+            manifest = {"external": {"tool": {"install_path": "tools/tool", "platforms": {"*": row}}}}
+            # Keep the compressed archive within the read bound so this reaches
+            # the unpacked-byte check rather than the earlier compressed cap.
+            cap = len(archive) if limit == "MAX_FILE" else 1
+            with self.subTest(limit=limit), mock.patch.object(S, limit, cap):
+                with mock.patch.object(S.shutil, "copyfileobj", side_effect=AssertionError("extracted")), \
+                     mock.patch.object(S.subprocess, "run", side_effect=AssertionError("helper ran")):
+                    bound = S.bind_bundle_cids(manifest, lambda _: archive)
+                    self.assertEqual(bound["external"]["tool"]["platforms"]["*"]["bundle_cid"], row["cid"])
+
+    def test_declared_member_bytes_are_bounded_before_extraction(self):
+        archive = self.gzip_tar([("pkg/a", b"x", "file")])
+        # An inconsistent header total exercises the second byte check without
+        # allocating a large archive or weakening the decompression bound.
+        with mock.patch.object(S, "MAX_FILE", 20_000), \
+             mock.patch.object(S.tarfile, "open") as opened, \
+             mock.patch.object(S.subprocess, "run", side_effect=AssertionError("helper ran")):
+            opened.return_value.__enter__.return_value.__iter__.side_effect = lambda: iter([SimpleNamespace(size=20_001)])
+            self.assertIsNone(S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                     "tools/tool", "tool", {}, {}, False))
+            with self.assertRaisesRegex(ValueError, "archive unpacked bytes limit: tool"):
+                S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                        "capsules/tool", "tool", {}, {}, True)
+
     def test_metadata_executable_path_is_validated_before_read(self):
         archive = self.gzip_tar([("pkg/tool", b"binary", "file"), ("pkg/capsule.json", b"{}", "file")])
         info = {"extract_path": "pkg", "cid": S.raw_cid(archive), "checksum": "sha256:" + S.sha256(archive)}

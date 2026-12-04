@@ -7,6 +7,7 @@ import subprocess
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 
 def load(name, file):
@@ -21,6 +22,31 @@ crypto = load("crypto", "install-bootstrap-test.py")
 
 
 class FixtureRecordsTests(unittest.TestCase):
+    def test_installed_uses_helper_exit_status_for_folder_identity(self):
+        for status in (0, 2, 1, 3):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as temporary:
+                data = Path(temporary)
+                folder = data / "capsules/tool"
+                folder.mkdir(parents=True)
+                (folder / "capsule.json").write_text('{"name":"tool"}')
+                manifest = {"external": {"tool": {"install_path": "capsules/tool", "platforms": {
+                    "*": {"release_path": "tool.tar.gz"}}}}}
+                (data / "components.json").write_text(json.dumps(manifest))
+                result = subprocess.CompletedProcess([], status, "folder-cid\n", "tree refused")
+                with mock.patch.object(fixture.subprocess, "run", return_value=result) as run:
+                    if status in (0, 2):
+                        frozen = fixture.installed(data, "linux-amd64", Path("/helper"))
+                        row = frozen["external"]["tool"]["platforms"]["*"]
+                        self.assertEqual(row["bundle_cid"], "folder-cid" if status == 0 else row["cid"])
+                        self.assertTrue((data / "capsules/.archives" / row["checksum"][7:]).is_file())
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "tree refused"):
+                            fixture.installed(data, "linux-amd64", Path("/helper"))
+                        self.assertEqual(json.loads((data / "components.json").read_text()), manifest)
+                        self.assertFalse((data / "capsules/.archives").exists())
+                    run.assert_called_once_with(["/helper", str(folder)], capture_output=True,
+                                                text=True, check=False, timeout=60)
+
     def test_installed_source_capsules_become_signed_cached_release_members(self):
         helper = Path(os.environ["ELASTOS_REAL_BUNDLE_CID_BIN"]).resolve()
         self.assertTrue(helper.is_file())
