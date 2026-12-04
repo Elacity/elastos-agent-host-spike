@@ -764,13 +764,17 @@ impl ComponentProvider {
         principal: Option<&str>,
         nodes: Vec<crate::providers::bus2_ui::Block>,
     ) {
-        self.frames.lock().expect("frames").insert(
+        let mut frames = self.frames.lock().expect("frames");
+        let revision = frames.get(id).map_or(1, |stored| {
+            stored.revision.checked_add(1).expect("revision")
+        });
+        frames.insert(
             id.to_string(),
             StoredFrame {
-                revision: 0,
+                revision,
                 pressed: HashSet::new(),
                 principal: principal.map(str::to_string),
-                frame: crate::providers::bus2_ui::Frame { revision: 0, nodes },
+                frame: crate::providers::bus2_ui::Frame { revision, nodes },
             },
         );
     }

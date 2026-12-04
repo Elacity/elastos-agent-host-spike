@@ -1442,6 +1442,65 @@ pub(super) async fn home_v2_frame(
     Json(serde_json::json!({ "nodes": nodes })).into_response()
 }
 
+/// Home submits a press as its verified principal through an attach shell.
+/// Only a refused session is retried: a lost answer can follow a consumed press.
+pub(super) async fn home_v2_press(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    let context = match require_home_token_context(&state.data_dir, &headers) {
+        Ok(context) => context,
+        Err(err) => return (StatusCode::FORBIDDEN, err.to_string()).into_response(),
+    };
+    if home_frame_guest(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    }
+    let request = match crate::api::routes::read_press_request(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if request.app.is_empty() || request.app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    let Some(coords) = frame_coords(&state.data_dir) else {
+        return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+    };
+    for attempt in 0..2 {
+        let Some((client, shell)) =
+            frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+        else {
+            return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+        };
+        let Ok(response) = client
+            .post(format!(
+                "{}/api/residents/press",
+                coords.api_url.trim_end_matches('/')
+            ))
+            .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .json(&request)
+            .send()
+            .await
+        else {
+            return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+        };
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            drop_frame_shell(
+                &coords.api_url,
+                &coords.attach_secret,
+                context.principal_id(),
+            )
+            .await;
+            if attempt == 0 {
+                continue;
+            }
+        }
+        return (status, frame_bytes(response).await).into_response();
+    }
+    (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response()
+}
+
 /// A token with no proof binding is the device owner. The launch-token
 /// verifier admits `proof_binding_id == None` only for schema
 /// `elastos.home.launch-token/v4`, and only as the device principal for

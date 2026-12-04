@@ -403,6 +403,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_SYSTEM,
+            "home_v2_press",
+            "require_home_token_context",
+            1,
+            "home-own: /api/apps/home/press admits the owner Home token before reading the body; /api/residents/press uses the bound attach-shell principal on the managed Runtime",
+        ),
+        row(
+            HOME_SYSTEM,
             "home_runtime_ensure",
             "require_home_token",
             1,
