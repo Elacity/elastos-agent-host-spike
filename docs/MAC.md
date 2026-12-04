@@ -82,6 +82,22 @@ Use `http://localhost:61180/apps/home/`; do not switch the visible origin to
 
 ## Browser VM Artifacts
 
+Browser guest-file overlays use debugfs from e2fsprogs. Run
+`brew install e2fsprogs` before source setup. Setup saves the selected absolute
+executable path in the Browser adapter configuration, as described below.
+
+Browser setup resolves debugfs once and saves its absolute path as
+`ELASTOS_DEBUGFS_BIN` in `config/browser-engine-adapter.json`. Setup first checks
+`<data>/bin/debugfs`, then these fixed OS locations, in order:
+`/opt/homebrew/opt/e2fsprogs/sbin/debugfs`,
+`/usr/local/opt/e2fsprogs/sbin/debugfs`, `/usr/sbin/debugfs`, `/sbin/debugfs`.
+Setup uses these paths directly. Install e2fsprogs with `brew install e2fsprogs`
+and run setup again if all locations are absent. Source setup uses the same
+locations and also accepts an explicit absolute executable `ELASTOS_DEBUGFS_BIN`.
+Runtime uses the saved path for each launch. Existing local Home configurations
+receive the saved path when you run `elastos setup`. After an upgrade, run
+`elastos setup` before opening Browser if the configuration needs this path.
+
 The Browser capsule is VM-backed on Mac. A clean Browser setup needs these
 artifacts in the source-home data dir before Browser VM proof can be claimed:
 
