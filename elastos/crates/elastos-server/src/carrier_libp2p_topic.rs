@@ -197,6 +197,8 @@ pub(super) struct State {
     selected: HashMap<PeerId, u64>,
     primary: HashMap<PeerId, ConnectionId>,
     opening: HashMap<PeerId, u64>,
+    /// Connected peers whose last topic set was disjoint in this local membership.
+    disjoint: HashSet<PeerId>,
     connections: HashMap<ConnectionId, (PeerId, Role)>,
     next_generation: u64,
     ready: Arc<Notify>,
@@ -216,6 +218,7 @@ impl State {
         self.sessions.clear();
         self.selected.clear();
         self.opening.clear();
+        self.disjoint.clear();
         self.connections.clear();
         self.primary.clear();
         self.ready.notify_waiters();
@@ -232,7 +235,11 @@ impl State {
         })
     }
     pub fn remove_connection(&mut self, conn: ConnectionId) {
-        self.connections.remove(&conn);
+        if let Some((peer, _)) = self.connections.remove(&conn) {
+            if !self.connections.values().any(|(p, _)| *p == peer) {
+                self.disjoint.remove(&peer);
+            }
+        }
         self.pending.retain(|_, (id, cancel)| {
             if *id == conn {
                 let _ = cancel.send(true);
@@ -315,6 +322,7 @@ impl State {
     }
     pub fn begin_open(&mut self, peer: PeerId) -> Option<u64> {
         if self.joined.is_empty()
+            || self.disjoint.contains(&peer)
             || self.selected.contains_key(&peer)
             || self.opening.contains_key(&peer)
             || self.pending.keys().any(|(p, _)| *p == peer)
@@ -331,21 +339,36 @@ impl State {
         }
     }
     pub fn membership(&mut self) {
+        // Membership changes permit one fresh probe for peers without a session.
+        self.disjoint.clear();
         let Ok(frame) = frame_bytes(FrameOut::Topics {
             topics: &self.joined,
         }) else {
             self.clear();
             return;
         };
-        self.sessions.retain(|_, s| {
+        self.sessions.retain(|(peer, _), s| {
             if s.active && s.tx.try_send(frame.clone()).is_err() {
                 return false;
             }
-            s.productive(!s.remote.is_disjoint(&self.joined));
+            let shared = !s.remote.is_disjoint(&self.joined);
+            if !shared {
+                self.disjoint.insert(*peer);
+            }
+            s.productive(shared);
             true
         });
         self.selected
             .retain(|peer, g| self.sessions.contains_key(&(*peer, *g)));
+    }
+    fn observe_topics(&mut self, peer: PeerId, remote: &HashSet<String>) -> bool {
+        let shared = !remote.is_disjoint(&self.joined);
+        if shared {
+            self.disjoint.remove(&peer);
+        } else {
+            self.disjoint.insert(peer);
+        }
+        shared
     }
     pub async fn refresh_peers(&self) {
         *self.peers.lock().await = self
@@ -526,7 +549,7 @@ async fn run_io<S>(
                     return Ok(());
                 }
             }
-            let shared = !remote.is_disjoint(&s.joined);
+            let shared = s.observe_topics(peer, &remote);
             let mut session = Session {
                 conn,
                 outbound,
@@ -563,13 +586,13 @@ async fn run_io<S>(
                 tokio::select! {
                     frame = &mut frame => break frame?,
                     _ = changed.notified() => {},
-                    _ = tokio::time::sleep_until(deadline), if idle.is_some() => anyhow::bail!("Carrier unshared topic deadline"),
+                    _ = tokio::time::sleep_until(deadline), if idle.is_some() => return Ok(()),
                 }
             };
             let mut s = state.lock().await;
             match received {
                 Frame::Topics(remote) => {
-                    let shared = !remote.is_disjoint(&s.joined);
+                    let shared = s.observe_topics(peer, &remote);
                     if let Some(session) = s.sessions.get_mut(&(peer, generation)) {
                         session.remote = remote;
                         session.productive(shared);
@@ -1189,6 +1212,108 @@ mod tests {
         assert!(!state.topic_connection_live(new));
     }
 
+    async fn finish_disjoint_stream(starts_shared: bool) -> (State, Vec<Lifecycle>) {
+        let mut seed = [39; 32];
+        let peer = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let conn = ConnectionId::new_unchecked(39);
+        let state = Arc::new(Mutex::new(State::new(peer)));
+        let opening = {
+            let mut s = state.lock().await;
+            s.joined.insert("local".into());
+            s.membership();
+            s.promote(peer, conn);
+            s.begin_open(peer).unwrap()
+        };
+        let (local_io, mut remote_io) = tokio::io::duplex(4096);
+        let remote = HashSet::from([if starts_shared { "local" } else { "remote" }.into()]);
+        remote_io
+            .write_all(
+                &frame_bytes(FrameOut::Hello {
+                    v: 1,
+                    topics: &remote,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        if starts_shared {
+            remote_io
+                .write_all(
+                    &frame_bytes(FrameOut::Topics {
+                        topics: &HashSet::from(["remote".into()]),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let (lifecycle, mut events) = mpsc::unbounded_channel();
+        let parsed = Arc::new(AtomicBool::new(false));
+        tokio::time::timeout(
+            CARRIER_PEER_LINE_WAIT * 2,
+            run_io(
+                state.clone(),
+                RunMeta {
+                    peer,
+                    conn,
+                    id: 39,
+                    parsed: parsed.clone(),
+                    activity: Arc::new(Activity::default()),
+                    productive: Arc::new(AtomicBool::new(false)),
+                    outbound: true,
+                    opening: Some(opening),
+                },
+                local_io,
+                lifecycle,
+            ),
+        )
+        .await
+        .expect("the unshared topic stream closes on its idle deadline");
+        assert!(parsed.load(Ordering::Acquire));
+        let mut observed = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            observed.push(event);
+        }
+        let state = Arc::try_unwrap(state).ok().unwrap().into_inner();
+        (state, observed)
+    }
+    #[tokio::test(start_paused = true)]
+    async fn disjoint_topic_deadline_keeps_primary_valid() {
+        for starts_shared in [false, true] {
+            let (state, events) = finish_disjoint_stream(starts_shared).await;
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !matches!(event, Lifecycle::Invalid(_))),
+                "disjoint topics keep the primary valid"
+            );
+            assert!(state.sessions.is_empty());
+            assert!(state.pending.is_empty());
+            assert!(state.topic_connection_live(ConnectionId::new_unchecked(39)));
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn disjoint_topic_probe_retries_only_after_local_membership_changes() {
+        for starts_shared in [false, true] {
+            let (mut s, _) = finish_disjoint_stream(starts_shared).await;
+            let peer = s.local.unwrap();
+            for _ in 0..8 {
+                assert!(
+                    s.begin_open(peer).is_none(),
+                    "maintenance must stop probing disjoint peers"
+                );
+            }
+            s.joined.insert("remote".into());
+            s.membership();
+            assert!(
+                s.begin_open(peer).is_some(),
+                "new local membership permits a fresh probe"
+            );
+        }
+    }
     #[tokio::test]
     async fn losing_or_peer_closed_topic_stream_does_not_invalidate_connection() {
         let mut local_seed = [35; 32];

@@ -117,6 +117,9 @@ where
             .as_mut()
             .is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
         {
+            if !self.reported {
+                return self.report_setup_timeout();
+            }
             self.resume = None;
             self.forward_held();
         }
@@ -130,15 +133,7 @@ where
         if self.reported {
             return Poll::Pending;
         }
-        self.reported = true;
-        Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(
-            ping::Failure::Other {
-                error: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Carrier ping stream open deadline",
-                )),
-            },
-        )))
+        self.report_setup_timeout()
     }
     fn on_connection_event(
         &mut self,
@@ -160,6 +155,20 @@ impl<H> BoundedPingHandler<H>
 where
     H: ConnectionHandler<ToBehaviour = std::result::Result<Duration, ping::Failure>>,
 {
+    fn report_setup_timeout(
+        &mut self,
+    ) -> Poll<ConnectionHandlerEvent<H::OutboundProtocol, H::OutboundOpenInfo, H::ToBehaviour>>
+    {
+        self.reported = true;
+        Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(
+            ping::Failure::Other {
+                error: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Carrier ping stream open deadline",
+                )),
+            },
+        )))
+    }
     fn forward_held(&mut self) {
         match std::mem::replace(&mut self.outbound, Outbound::Idle) {
             Outbound::HeldNegotiated(negotiated) => {
@@ -168,7 +177,8 @@ where
                     .on_connection_event(ConnectionEvent::FullyNegotiatedOutbound(negotiated));
             }
             Outbound::HeldFailed(error) => {
-                self.recovering = matches!(error.error, StreamUpgradeError::Timeout);
+                self.recovering =
+                    self.reported && matches!(error.error, StreamUpgradeError::Timeout);
                 self.inner
                     .on_connection_event(ConnectionEvent::DialUpgradeError(error));
             }
@@ -338,8 +348,11 @@ mod tests {
         swarm::{handler::DialUpgradeError, StreamProtocol},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
     struct Inner {
         open: bool,
+        successes: usize,
+        failure: bool,
         forwarded: Arc<AtomicUsize>,
     }
     impl ConnectionHandler for Inner {
@@ -360,6 +373,15 @@ mod tests {
             &mut self,
             _: &mut TaskContext<'_>,
         ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, (), Self::ToBehaviour>> {
+            if self.successes > 0 {
+                self.successes -= 1;
+                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Ok(Duration::ZERO)));
+            }
+            if std::mem::take(&mut self.failure) {
+                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(
+                    ping::Failure::Timeout,
+                )));
+            }
             if std::mem::take(&mut self.open) {
                 Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
                     protocol: self.listen_protocol(),
@@ -375,6 +397,7 @@ mod tests {
             if matches!(event, ConnectionEvent::DialUpgradeError(_)) {
                 self.forwarded.fetch_add(1, Ordering::SeqCst);
                 self.open = true;
+                self.failure = true;
             }
         }
     }
@@ -462,12 +485,68 @@ mod tests {
         panic!("ping handler did not become pending");
     }
     #[tokio::test(start_paused = true)]
+    async fn unreported_setup_timeout_survives_delayed_or_busy_poll() {
+        for busy in [false, true] {
+            let mut handler = BoundedPingHandler::new(Inner {
+                open: true,
+                ..Inner::default()
+            });
+            let mut cx = TaskContext::from_waker(noop_waker_ref());
+            assert!(matches!(
+                handler.poll(&mut cx),
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
+            ));
+            handler.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                info: (),
+                error: StreamUpgradeError::Timeout,
+            }));
+            if busy {
+                handler.inner.successes = 8;
+                for _ in 0..8 {
+                    assert!(matches!(
+                        handler.poll(&mut cx),
+                        Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Ok(_)))
+                    ));
+                }
+            }
+            assert!(!handler.reported);
+            tokio::time::advance(PING_INTERVAL).await;
+            if busy {
+                handler.inner.successes = 2;
+            }
+            assert!(
+                matches!(
+                    handler.poll(&mut cx),
+                    Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(_)))
+                ),
+                "the setup error survives an expired resume timer"
+            );
+            if busy {
+                for _ in 0..2 {
+                    assert!(
+                        matches!(
+                            handler.poll(&mut cx),
+                            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Ok(_)))
+                        ),
+                        "inbound results remain available after the failure report"
+                    );
+                }
+            }
+            let mut requests = 0;
+            let mut errors = 1;
+            drive_ping(&mut handler, &mut requests, &mut errors);
+            assert_eq!(errors, 1, "the forwarded timeout adds no duplicate error");
+            assert_eq!(requests, 1, "the completed open retries once");
+        }
+    }
+    #[tokio::test(start_paused = true)]
     async fn setup_deadline_and_swarm_timeout_race_report_once_with_zero_retries() {
         for swarm_first in [true, false] {
             let forwarded = Arc::new(AtomicUsize::new(0));
             let mut handler = BoundedPingHandler::new(Inner {
                 open: true,
                 forwarded: forwarded.clone(),
+                ..Inner::default()
             });
             let event = poll_fn(|cx| handler.poll(cx)).await;
             let ConnectionHandlerEvent::OutboundSubstreamRequest { protocol } = event else {
@@ -501,6 +580,7 @@ mod tests {
         let mut handler = BoundedPingHandler::new(Inner {
             open: true,
             forwarded: forwarded.clone(),
+            ..Inner::default()
         });
         let requested = poll_fn(|cx| handler.poll(cx)).await;
         assert!(matches!(
