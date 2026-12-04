@@ -51,6 +51,14 @@ fn own_command_checks() -> &'static str {
     }
 }
 
+fn home_renderer_checks(windows: bool) -> &'static str {
+    if windows {
+        "resolve_home_cli_renderer_program opens the renderer and reads a 64-byte header; Windows OS match refuses before signed admission"
+    } else {
+        "checksum"
+    }
+}
+
 fn provider_checks(windows: bool) -> &'static str {
     if windows {
         "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
@@ -321,7 +329,7 @@ fn rows() -> Vec<Row> {
             "run_home_cli_renderer",
             "command",
             "host process",
-            own_command_checks(),
+            home_renderer_checks(cfg!(windows)),
             "P2-8",
             1,
         ),

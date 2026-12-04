@@ -28,6 +28,14 @@ fn own_command_verified_when() -> &'static str {
     }
 }
 
+fn home_renderer_verified_when(windows: bool) -> &'static str {
+    if windows {
+        "Home CLI renderer is an invalid native executable; Windows refuses after header read, before signed admission"
+    } else {
+        "at-every-start"
+    }
+}
+
 fn own_command_trust_root() -> &'static str {
     #[cfg(windows)]
     {
@@ -63,6 +71,10 @@ fn managed_runtime_trust_root() -> &'static str {
 }
 
 fn columns() -> Vec<TrustColumn> {
+    columns_for(cfg!(windows))
+}
+
+fn columns_for(windows: bool) -> Vec<TrustColumn> {
     vec![
         TrustColumn {
             file: "elastos-server/src/provider_install.rs",
@@ -278,14 +290,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_installed_ipfs_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -314,7 +321,7 @@ fn columns() -> Vec<TrustColumn> {
             call: "command",
             class: "release-component",
             trust_root: own_command_trust_root(),
-            verified_when: own_command_verified_when(),
+            verified_when: home_renderer_verified_when(cfg!(windows)),
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
             os_path: "",
         },
@@ -323,14 +330,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_content_registry_with_local_ipfs_backend",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -338,14 +340,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_operator_ipfs_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -353,14 +350,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -430,14 +422,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_inactive_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -445,14 +432,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protect_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -460,14 +442,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protected_content_decrypt_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -769,14 +746,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_availability_provider_plane",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
@@ -822,14 +794,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_ipfs_provider_plane_with_role",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -837,14 +804,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "setup_server_infrastructure_impl",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1065,14 +1027,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_site_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1080,14 +1037,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1185,14 +1137,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_webspace_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
-            trust_root: super::signed_start_root(cfg!(windows)),
-            verified_when: super::provider_verified_when(cfg!(windows)),
-            evidence: [
-                "ProviderBr",
-                "idge::spawn; ",
-                provider_evidence(cfg!(windows)),
-            ]
-            .concat(),
+            trust_root: super::signed_start_root(windows),
+            verified_when: super::provider_verified_when(windows),
+            evidence: ["ProviderBr", "idge::spawn; ", provider_evidence(windows)].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1480,7 +1427,7 @@ fn assert_legacy_launchers_unreachable(sources: &BTreeMap<String, String>) {
     );
 }
 
-fn assert_caller_paths(sources: &BTreeMap<String, String>) {
+fn assert_caller_paths(sources: &BTreeMap<String, String>, windows: bool) {
     let paths = caller_paths();
     for row in paths
         .iter()
@@ -1504,14 +1451,16 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
             row.0,
             row.1
         );
-        let column = columns()
+        let column = columns_for(windows)
             .into_iter()
             .find(|column| (column.file, column.function) == row)
             .unwrap();
         assert_eq!(
             column.trust_root,
-            if column.call == "ProviderBridge::spawn" {
-                super::signed_start_root(cfg!(windows))
+            // register_chain_provider_plane is cfg(unix); its census entry
+            // records signed admission even when these tests run on Windows.
+            if column.call == "ProviderBridge::spawn" && row.1 != "register_chain_provider_plane" {
+                super::signed_start_root(windows)
             } else {
                 "release-signature"
             }
@@ -1606,17 +1555,38 @@ fn corrected_claims_for(windows: bool) -> Vec<CorrectedClaim> {
         ));
     }
     claims.extend([
-        ("os_entry.rs", "macos_sandbox_command", "command",
+        (
+            "os_entry.rs",
+            "macos_sandbox_command",
+            "command",
             "macOS by-path load, host-limited (no fd-exec); no hash check at load",
-            "none", "macOS by-path load; host-limited (no fd-exec); no hash check at load"),
-        ("os_entry.rs", "macos_launch", "spawn()",
+            "none",
+            "macOS by-path load; host-limited (no fd-exec); no hash check at load",
+        ),
+        (
+            "os_entry.rs",
+            "macos_launch",
+            "spawn()",
             "macOS by-path load, host-limited (no fd-exec); no hash check at load",
-            "none", "macOS by-path load; host-limited (no fd-exec); no hash check at load"),
-        ("home_cmd.rs", "run_home_cli_renderer", "command",
-            if windows { "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home" } else { "checksum" },
+            "none",
+            "macOS by-path load; host-limited (no fd-exec); no hash check at load",
+        ),
+        (
+            "home_cmd.rs",
+            "run_home_cli_renderer",
+            "command",
+            super::home_renderer_checks(windows),
             super::signed_start_root(windows),
-            if windows { "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home" } else { "at-every-start" }),
-        ("serve_cmd.rs", "shell_capsule_command", "command", "none", "none", "never"),
+            home_renderer_verified_when(windows),
+        ),
+        (
+            "serve_cmd.rs",
+            "shell_capsule_command",
+            "command",
+            "none",
+            "none",
+            "never",
+        ),
     ]);
     claims
 }
@@ -1946,7 +1916,7 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         );
     }
 
-    assert_caller_paths(&sources);
+    assert_caller_paths(&sources, cfg!(windows));
 
     // Count each expression in the functions with several loader sites. A
     // matching expression elsewhere in the same function cannot stand in for
@@ -2073,18 +2043,33 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
 
 #[test]
 fn new_unchecked_production_caller_turns_caller_path_red() {
-    let mut sources = source::production_sources();
-    let file = "elastos-server/src/server_infra.rs";
-    sources.get_mut(file).unwrap().push_str(
-        "\nfn planted_caller(registry: &std::sync::Arc<elastos_runtime::provider::ProviderRegistry>, path: &std::path::Path) { let _ = elastos_server::protected_content_runtime::register_protect_provider(registry, path); }\n",
-    );
-    assert!(std::panic::catch_unwind(|| assert_caller_paths(&sources)).is_err());
+    let clean = source::production_sources();
+    for windows in [false, true] {
+        assert_caller_paths(&clean, windows);
+        let mut sources = clean.clone();
+        let file = "elastos-server/src/server_infra.rs";
+        sources.get_mut(file).unwrap().push_str(
+            "\nfn planted_caller(registry: &std::sync::Arc<elastos_runtime::provider::ProviderRegistry>, path: &std::path::Path) { let _ = elastos_server::protected_content_runtime::register_protect_provider(registry, path); }\n",
+        );
+        let panic = std::panic::catch_unwind(|| assert_caller_paths(&sources, windows))
+            .expect_err("planted production caller must fail");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .expect("caller assertion panic message");
+        assert!(message.contains("production callers changed for elastos-server/src/protected_content_runtime.rs::register_protect_provider"), "unexpected panic: {message}");
+        assert!(
+            message.contains("planted_caller"),
+            "plant missing: {message}"
+        );
+    }
 }
 
 #[test]
 fn commented_out_callee_admission_turns_caller_path_red() {
     let mut sources = source::production_sources();
-    assert_caller_paths(&sources);
+    assert_caller_paths(&sources, cfg!(windows));
     let text = sources
         .get_mut("elastos-server/src/protected_content_runtime.rs")
         .unwrap();
@@ -2099,7 +2084,7 @@ fn commented_out_callee_admission_turns_caller_path_red() {
         at..at + needle.len(),
         &format!("/* {needle} */ unchecked_provider(binary_path)"),
     );
-    assert!(std::panic::catch_unwind(|| assert_caller_paths(&sources)).is_err());
+    assert!(std::panic::catch_unwind(|| assert_caller_paths(&sources, cfg!(windows))).is_err());
 }
 
 #[test]

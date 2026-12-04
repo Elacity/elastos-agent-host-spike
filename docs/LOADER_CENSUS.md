@@ -8,7 +8,7 @@ The complete inventory and counts are in `loader_census_tests.rs` and
 to those tables and reject a planted stale claim for every corrected row.
 
 Each ProviderBridge row below covers the provider executable only. The bridge
-accepts a `CheckedExecutable`. On Unix, its `verify_at_spawn` checks SHA-256
+accepts a `CheckedExecutable`. On Linux and macOS, its `verify_at_spawn` checks SHA-256
 against the pin obtained from the installed release signature, rather than trusting a
 checksum in the data directory alone. Admission failure stays a refused
 executable. P2-2 S6 owns pins for helper binaries, including cloudflared passed
@@ -20,7 +20,7 @@ is host-limited: macOS has no fd-exec. The os_entry rows record the
 local operation, so their trust root is `none` and they claim no hash check at
 load. The caller owns prior admission.
 
-The following matrix records Unix behavior.
+The following matrix records Linux and macOS behavior.
 
 | Site | Call | Local checks and scope | Trust root | Verified when |
 | --- | --- | --- | --- | --- |
@@ -42,9 +42,11 @@ The following matrix records Unix behavior.
 | `home_cmd.rs::run_home_cli_renderer` | `command` | checksum | release-signature | at-every-start |
 | `serve_cmd.rs::shell_capsule_command` | `command` | none | none | never |
 
-Windows refuses these starts before it opens or hashes the executable. These
-rows replace the corresponding Unix claims on Windows. Helper pins remain
-with P2-2 S6.
+Windows refuses provider starts before it opens or hashes the executable. The
+Home CLI resolver checks that the renderer is a regular file, opens it and reads
+a 64-byte header, then refuses it because the Windows OS match returns false.
+It returns before signed admission. These rows replace the corresponding Linux
+and macOS claims on Windows. Helper pins remain with P2-2 S6.
 
 | Site | Call | Local checks and scope | Trust root | Verified when |
 | --- | --- | --- | --- | --- |
@@ -61,11 +63,11 @@ with P2-2 S6.
 | `site_cmd.rs::get_site_bridge` | `ProviderBridge::spawn` | CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6 | none | verified native providers are unsupported on Windows; refused before file open or digest check |
 | `site_cmd.rs::get_tunnel_bridge` | `ProviderBridge::spawn` | CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6 | none | verified native providers are unsupported on Windows; refused before file open or digest check |
 | `webspace_cmd.rs::spawn_webspace_bridge` | `ProviderBridge::spawn` | CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6 | none | verified native providers are unsupported on Windows; refused before file open or digest check |
-| `home_cmd.rs::run_home_cli_renderer` | `command` | installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home | none | installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home |
+| `home_cmd.rs::run_home_cli_renderer` | `command` | resolve_home_cli_renderer_program opens the renderer and reads a 64-byte header; Windows OS match refuses before signed admission | none | Home CLI renderer is an invalid native executable; Windows refuses after header read, before signed admission |
 
 ~~`carrier.rs::start_carrier_node_with_network` / `Router::spawn`~~: in-process router; removed from the executable-loader census.
 
-On Unix, the Home CLI renderer admits the signed installed component and
+On Linux and macOS, the Home CLI renderer admits the signed installed component and
 attaches the prepared executable before it starts. The shell command builder constructs a
 command from its argument; its callers own signed admission. The handoff tests
 keep those caller checks bound to their source.
