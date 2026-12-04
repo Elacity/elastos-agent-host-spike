@@ -24,7 +24,7 @@ impl super::HomeGrants {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .contains(&token_id);
-        let handle = {
+        let (handle, pipe) = {
             let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
             if self.full.load(Ordering::Acquire) {
                 return Err(GrantDeny::Full);
@@ -68,35 +68,35 @@ impl super::HomeGrants {
             if !record_ok(&record) {
                 return Err(GrantDeny::Refused);
             }
+            let pipe = encode_message(&Message {
+                op: Op::Event,
+                activation: req.activation.clone(),
+                generation: req.generation,
+                seq: book.next_seq,
+                call: None,
+                index: None,
+                total: None,
+                chunk: None,
+                stream: None,
+                credit: None,
+                media: None,
+                document: None,
+                handle: Some(handle.clone()),
+                resource: Some(req.resource.clone()),
+                action: Some(req.action.clone()),
+                code: None,
+                error: None,
+                end: None,
+            })
+            .map_err(|_| GrantDeny::Refused)?;
             book.by_token
                 .entry(token_id)
                 .or_default()
                 .push(handle.clone());
             book.by_handle.insert(handle.clone(), record);
-            handle
+            book.next_seq += 1;
+            (handle, pipe)
         };
-        let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-        let pipe = encode_message(&Message {
-            op: Op::Event,
-            activation: req.activation,
-            generation: req.generation,
-            seq,
-            call: None,
-            index: None,
-            total: None,
-            chunk: None,
-            stream: None,
-            credit: None,
-            media: None,
-            document: None,
-            handle: Some(handle.clone()),
-            resource: Some(req.resource),
-            action: Some(req.action),
-            code: None,
-            error: None,
-            end: None,
-        })
-        .map_err(|_| GrantDeny::Refused)?;
         Ok(HiddenGrant { handle, pipe })
     }
 }

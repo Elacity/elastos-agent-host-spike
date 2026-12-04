@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use elastos_runtime::capability::token::TokenId;
 use elastos_runtime::capability::{
@@ -283,15 +283,25 @@ async fn m1_a_revoke_before_install() {
     assert!(grants.wait_after_mint().await);
     let generation_before = grants.generation("act-a");
     grants
-        .revoke_token("act-a", *token.id(), async { Ok(()) }, EventOutcome::Sent)
+        .revoke_token(
+            "act-a",
+            *token.id(),
+            async { Err("unsaved".to_string()) },
+            EventOutcome::Sent,
+        )
         .await
-        .unwrap();
+        .unwrap_err();
     let bumped = grants.generation("act-a");
     assert!(bumped > generation_before);
     grants
-        .revoke_token("act-a", *token.id(), async { Ok(()) }, EventOutcome::Sent)
+        .revoke_token(
+            "act-a",
+            *token.id(),
+            async { Err("unsaved".to_string()) },
+            EventOutcome::Sent,
+        )
         .await
-        .unwrap();
+        .unwrap_err();
     assert_eq!(grants.generation("act-a"), bumped);
     grants.release_after_mint();
     assert!(matches!(pending.await.unwrap(), Err(GrantDeny::Refused)));
@@ -666,8 +676,8 @@ async fn m1_b_revoke_after_install_holds_the_gate() {
 
 #[cfg(unix)]
 fn plan_ids(home: &std::path::Path, capsule: &str, session: &str) -> (String, String, String) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let owner = "person:owner";
@@ -1194,7 +1204,7 @@ async fn r2_h1_revoke_all_sweeps_unlisted_and_waiting_grants() {
     };
     assert!(grants.wait_after_mint().await);
     runtime.revoke_all("test");
-    grants.revoke_all_books().await;
+    grants.revoke_all_books(&runtime).await;
     grants.release_after_mint();
     assert!(matches!(pending.await.unwrap(), Err(GrantDeny::Refused)));
     assert!(!grants.lists("unlisted-launch", token.id()));
@@ -1382,15 +1392,15 @@ async fn r2_m3_tombstones_stop_at_cap_and_close_grants() {
         .await
         .unwrap();
     for _ in 0..=super::grants::MAX_TOMBS {
-        grants
+        assert!(grants
             .revoke_token(
                 "tomb-cap",
                 TokenId::new(),
-                async { Ok(()) },
+                async { Err("unsaved".to_string()) },
                 EventOutcome::Sent,
             )
             .await
-            .unwrap();
+            .is_err());
     }
     assert!(!grants.lists("tomb-cap", token.id()));
     assert!(matches!(
@@ -1443,4 +1453,289 @@ async fn r2_m5_saturation_ends_grants_before_persistence() {
     assert!(pending.await.unwrap().is_err());
     assert!(!live_before_save);
     assert_eq!(count_before_save, 0);
+}
+
+#[tokio::test]
+async fn r3_m2_failed_encoding_installs_nothing() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    let generation = grants.capture("encode-failure");
+    let resource = format!("elastos://notes/{}", "x".repeat(MAX_ENCODED_FRAME + 1));
+    let token = runtime.grant(
+        "encode-failure",
+        ResourceId::new(&resource),
+        Action::Read,
+        TokenConstraints::default(),
+        None,
+    );
+    let mut req = request("encode-failure", token.clone(), generation);
+    req.resource = token.resource().to_string();
+    assert!(matches!(
+        grants.complete(req, &runtime).await,
+        Err(GrantDeny::Refused)
+    ));
+    assert_eq!(grants.handle_count("encode-failure"), 0);
+    assert!(!grants.lists("encode-failure", token.id()));
+    let hidden = grants
+        .complete(
+            request(
+                "encode-failure",
+                mint(&runtime, "encode-failure", None),
+                generation,
+            ),
+            &runtime,
+        )
+        .await
+        .unwrap();
+    let event = super::codec::decode_body(&hidden.pipe[4..]).unwrap();
+    assert_eq!(event.seq, 1, "failed publication consumes no sequence");
+}
+
+#[tokio::test]
+async fn r3_m4_settled_revocations_release_capacity() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    grants.bind_worker("settled").unwrap();
+    for _ in 0..super::grants::MAX_TOMBS + 2 {
+        let token = mint(&runtime, "settled", None);
+        let generation = grants.capture("settled");
+        grants
+            .complete(request("settled", token.clone(), generation), &runtime)
+            .await
+            .unwrap();
+        grants
+            .revoke_token(
+                "settled",
+                *token.id(),
+                async {
+                    runtime
+                        .revoke(*token.id(), "test settlement")
+                        .await
+                        .map_err(|err| err.to_string())
+                },
+                EventOutcome::Sent,
+            )
+            .await
+            .unwrap();
+        assert!(!grants.tombstoned(token.id()));
+        assert!(!grants.lists("settled", token.id()));
+        assert!(matches!(
+            grants
+                .complete(
+                    request("settled", token, grants.capture("settled")),
+                    &runtime
+                )
+                .await,
+            Err(GrantDeny::Refused)
+        ));
+    }
+    grants.bind_worker("next-worker").unwrap();
+    let generation = grants.capture("next-worker");
+    grants
+        .complete(
+            request(
+                "next-worker",
+                mint(&runtime, "next-worker", None),
+                generation,
+            ),
+            &runtime,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn r3_low_grant_events_have_per_activation_sequence() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    for (activation, seq) in [("seq-a", 1), ("seq-b", 1), ("seq-a", 2)] {
+        let generation = grants.capture(activation);
+        let hidden = grants
+            .complete(
+                request(activation, mint(&runtime, activation, None), generation),
+                &runtime,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            super::codec::decode_body(&hidden.pipe[4..]).unwrap().seq,
+            seq
+        );
+    }
+}
+
+#[test]
+fn r3_low_finished_reply_rejects_duplicate_end_and_late_chunk() {
+    let mut session = Session::new("reply-end", 1);
+    let mut begin = blank(Op::ReplyBegin, "reply-end", 1, 1);
+    begin.total = Some(1);
+    session.bind(&begin).unwrap();
+    let mut chunk = blank(Op::ReplyChunk, "reply-end", 1, 2);
+    chunk.chunk = Some(vec![42]);
+    session.bind(&chunk).unwrap();
+    let mut end = blank(Op::ReplyEnd, "reply-end", 1, 3);
+    end.total = Some(1);
+    session.bind(&end).unwrap();
+    end.seq = 4;
+    assert_eq!(session.bind(&end), Err(CodecError::Total));
+    chunk.seq = 4;
+    chunk.chunk = Some(Vec::new());
+    assert_eq!(session.bind(&chunk), Err(CodecError::Total));
+    begin.seq = 4;
+    session.bind(&begin).unwrap();
+    chunk.seq = 5;
+    chunk.chunk = Some(vec![43]);
+    session.bind(&chunk).unwrap();
+    end.seq = 6;
+    session.bind(&end).unwrap();
+}
+
+#[test]
+fn r3_low_chunk_op_limit_applies_before_json_build_without_chunk_field() {
+    for op in ["load", "reply-chunk", "stream-chunk"] {
+        let body = format!(
+            r#"{{"v":1,"op":"{op}","activation":"{}","generation":1,"seq":1}}"#,
+            "x".repeat(MAX_CHUNK_FRAME)
+        );
+        let mut built = false;
+        assert_eq!(
+            decode_with(body.as_bytes(), |_| built = true),
+            Err(CodecError::Oversize)
+        );
+        assert!(!built);
+    }
+}
+
+#[test]
+fn r3_low_partial_and_bad_length_reset_decoder_before_allocation() {
+    let now = Instant::now();
+    for prefix in [&[0][..], &[0, 0, 0, 2, 42][..]] {
+        let mut decoder = FrameDecoder::new();
+        assert!(decoder.push(prefix, now).unwrap().0.is_none());
+        assert_eq!(
+            decoder.push(
+                &[],
+                now + super::codec::PARTIAL_DEADLINE + Duration::from_millis(1)
+            ),
+            Err(CodecError::Partial)
+        );
+        assert_eq!(
+            decoder.push(&[0, 0, 0, 1, 7], now).unwrap().0,
+            Some(vec![7])
+        );
+    }
+    let mut decoder = FrameDecoder::new();
+    let mut allocated = false;
+    assert_eq!(
+        decoder.push_with(&[0; 4], now, |_| {
+            allocated = true;
+            Vec::new()
+        }),
+        Err(CodecError::BadLength)
+    );
+    assert!(!allocated);
+    assert_eq!(
+        decoder.push(&[0, 0, 0, 1, 9], now).unwrap().0,
+        Some(vec![9])
+    );
+}
+
+#[tokio::test]
+async fn r3_m4_settled_bulk_revocations_release_capacity() {
+    let grants = HomeGrants::new();
+    let runtime = manager();
+    grants.bind_worker("bulk-settled").unwrap();
+    for _ in 0..super::grants::MAX_TOMBS + 2 {
+        let mut tokens = Vec::new();
+        for _ in 0..super::grants::MAX_TOMBS + 1 {
+            let token = mint(&runtime, "bulk-settled", None);
+            let generation = grants.capture("bulk-settled");
+            grants
+                .complete(request("bulk-settled", token.clone(), generation), &runtime)
+                .await
+                .unwrap();
+            tokens.push(token);
+        }
+        runtime.revoke_all("test epoch settlement");
+        grants.revoke_all_books(&runtime).await;
+        assert_eq!(grants.handle_count("bulk-settled"), 0);
+        for token in tokens {
+            assert!(!grants.tombstoned(token.id()));
+            assert!(!grants.lists("bulk-settled", token.id()));
+            assert!(matches!(
+                grants
+                    .complete(
+                        request("bulk-settled", token, grants.capture("bulk-settled")),
+                        &runtime
+                    )
+                    .await,
+                Err(GrantDeny::Refused)
+            ));
+        }
+    }
+    let generation = grants.capture("bulk-settled");
+    grants
+        .complete(
+            request(
+                "bulk-settled",
+                mint(&runtime, "bulk-settled", None),
+                generation,
+            ),
+            &runtime,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn r3_m4_settled_revoke_refuses_inflight_approval() {
+    let grants = Arc::new(HomeGrants::new());
+    let runtime = manager();
+    let token = mint(&runtime, "settled-inflight", None);
+    let generation = grants.capture("settled-inflight");
+    grants.arm_after_mint();
+    let pending = {
+        let grants = Arc::clone(&grants);
+        let runtime = Arc::clone(&runtime);
+        let token = token.clone();
+        tokio::spawn(async move {
+            grants
+                .complete(request("settled-inflight", token, generation), &runtime)
+                .await
+        })
+    };
+    assert!(grants.wait_after_mint().await);
+    grants
+        .revoke_token(
+            "settled-inflight",
+            *token.id(),
+            async {
+                runtime
+                    .revoke(*token.id(), "test persisted revoke")
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+            EventOutcome::Sent,
+        )
+        .await
+        .unwrap();
+    assert!(!grants.tombstoned(token.id()));
+    assert!(!runtime.can_still_validate(&token).await);
+    grants.release_after_mint();
+    assert!(matches!(pending.await.unwrap(), Err(GrantDeny::Refused)));
+    assert_eq!(grants.handle_count("settled-inflight"), 0);
+    assert!(!grants.lists("settled-inflight", token.id()));
+    assert!(matches!(
+        grants
+            .complete(
+                request(
+                    "settled-inflight",
+                    token,
+                    grants.capture("settled-inflight")
+                ),
+                &runtime
+            )
+            .await,
+        Err(GrantDeny::Refused)
+    ));
 }

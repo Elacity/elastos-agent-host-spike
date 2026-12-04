@@ -36,7 +36,8 @@ pub fn decode_with(bytes: &[u8], mut build: impl FnMut(&[u8])) -> Result<Message
             return Err(CodecError::Unknown(key.clone()));
         }
     }
-    if fields.iter().any(|(key, _)| key == "chunk") && bytes.len() > MAX_CHUNK_FRAME {
+    let op = Op::parse(&op).ok_or(CodecError::Op)?;
+    if op.is_chunk() && bytes.len() > MAX_CHUNK_FRAME {
         return Err(CodecError::Oversize);
     }
     build(bytes);

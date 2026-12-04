@@ -87,6 +87,7 @@ struct StreamMark {
 
 struct Book {
     generation: u64,
+    next_seq: u64,
     closed: bool,
     ended: bool,
     by_handle: HashMap<String, Record>,
@@ -99,6 +100,7 @@ impl Book {
     fn open(generation: u64) -> Self {
         Self {
             generation,
+            next_seq: 1,
             closed: false,
             ended: false,
             by_handle: HashMap::new(),
@@ -111,7 +113,10 @@ impl Book {
 
 pub(super) const MAX_BOOKS: usize = 256;
 pub(super) const MAX_HANDLES: usize = 256;
+#[cfg(not(test))]
 pub(super) const MAX_TOMBS: usize = 4096;
+#[cfg(test)]
+pub(super) const MAX_TOMBS: usize = 4;
 
 pub struct HomeGrants {
     books: Mutex<HashMap<String, Book>>,
@@ -132,7 +137,6 @@ pub struct HomeGrants {
     arrived_between: AtomicBool,
     #[cfg(test)]
     arrived_save: AtomicBool,
-    seq: AtomicU64,
 }
 
 impl HomeGrants {
@@ -156,7 +160,6 @@ impl HomeGrants {
             arrived_between: AtomicBool::new(false),
             #[cfg(test)]
             arrived_save: AtomicBool::new(false),
-            seq: AtomicU64::new(1),
         }
     }
 

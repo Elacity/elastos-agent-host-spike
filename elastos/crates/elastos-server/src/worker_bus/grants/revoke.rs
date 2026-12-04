@@ -23,7 +23,16 @@ impl super::HomeGrants {
         }
         #[cfg(test)]
         self.pause(&self.before_save, &self.arrived_save).await;
-        save.await
+        let saved = save.await;
+        if saved.is_ok() {
+            // The gate excludes publication until the store owns the refusal.
+            // Failed or cancelled saves keep their Home tombstone.
+            self.global_tombs
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&token_id);
+        }
+        saved
     }
 
     fn remember_revoke(&self, activation: &str, token_id: TokenId) {
@@ -69,12 +78,30 @@ impl super::HomeGrants {
         self.clear_books(Some(activation));
     }
 
-    pub async fn revoke_all_books(&self) {
+    pub async fn revoke_all_books(&self, manager: &elastos_runtime::capability::CapabilityManager) {
         let _held = self.gate.lock().await;
-        self.clear_books(None);
+        let epoch = manager.current_epoch();
+        let settled = self
+            .books
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .flat_map(|book| book.by_handle.values())
+            .filter(|record| record.token.constraints().epoch() < epoch)
+            .map(|record| *record.token.id())
+            .collect();
+        self.clear_books_except(None, &settled);
     }
 
     fn clear_books(&self, activation: Option<&str>) {
+        self.clear_books_except(activation, &std::collections::HashSet::new());
+    }
+
+    fn clear_books_except(
+        &self,
+        activation: Option<&str>,
+        settled: &std::collections::HashSet<TokenId>,
+    ) {
         let mut tombs = self
             .global_tombs
             .lock()
@@ -85,6 +112,10 @@ impl super::HomeGrants {
                 continue;
             }
             for id in book.by_token.keys() {
+                if settled.contains(id) {
+                    tombs.remove(id);
+                    continue;
+                }
                 if tombs.len() >= super::MAX_TOMBS && !tombs.contains(id) {
                     self.full.store(true, Ordering::Release);
                     break;

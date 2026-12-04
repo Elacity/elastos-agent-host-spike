@@ -1794,7 +1794,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         .count();
     // Counts combine both branches: base + (ours - base) + (theirs - base).
     // Rows: 107 + (108 - 107) + (106 - 107) = 107; n/a: 58.
-    // At-every-start: 43 on Unix, 38 on Windows.
+    // At-every-start: 46 on Unix, 41 on Windows.
     // The fence rows stay: spawn_allow_listed_provider and restart_once are
     // class n/a, trust root release-signature, verified at-every-start, and
     // register_chain_provider_plane stays on that same pair.

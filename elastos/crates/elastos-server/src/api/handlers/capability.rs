@@ -879,7 +879,9 @@ pub async fn revoke_all_capabilities(
 ) -> Json<RevokeAllOutput> {
     let held = state.pending_store.list_requests().await;
     let new_epoch = state.capability_manager.revoke_all(&input.reason);
-    crate::worker_bus::authority().revoke_all_books().await;
+    crate::worker_bus::authority()
+        .revoke_all_books(&state.capability_manager)
+        .await;
 
     // Mark all granted requests as revoked
     state.pending_store.revoke_all_granted().await;

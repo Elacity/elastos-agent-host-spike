@@ -125,6 +125,8 @@ impl Session {
         if message.total != Some(total as u64) || self.reply.len() != total {
             return Err(CodecError::Total);
         }
+        self.reply = Vec::new();
+        self.reply_total = None;
         Ok(())
     }
 }

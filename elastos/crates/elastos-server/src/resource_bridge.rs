@@ -4218,19 +4218,17 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
             let reason = request["reason"].as_str().unwrap_or("").to_string();
 
             if let Some(ctx) = ctx {
-                let grant_generation =
-                    if crate::worker_bus::authority().worker_bound(&ctx.capsule_id) {
-                        crate::worker_bus::authority().capture(&ctx.capsule_id)
-                    } else {
-                        0
-                    };
-                if crate::worker_bus::authority().worker_bound(&ctx.capsule_id)
-                    && grant_generation == 0
-                {
+                let worker_bound = crate::worker_bus::authority().worker_bound(&ctx.capsule_id);
+                let grant_generation = if worker_bound {
+                    crate::worker_bus::authority().generation(&ctx.capsule_id)
+                } else {
+                    0
+                };
+                if worker_bound && grant_generation == 0 {
                     return Ok(bridge_error_envelope(
                         id,
-                        "grant_book_full",
-                        "Home's worker grant book is full",
+                        "revoked",
+                        "the activation has ended",
                     ));
                 }
 
@@ -5515,11 +5513,24 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(stale["code"], "revoked");
+        let stopped_token = ctx.capability_manager.grant(
+            &capsule,
+            elastos_runtime::capability::ResourceId::new("elastos://notes/page"),
+            elastos_runtime::capability::Action::Read,
+            elastos_runtime::capability::TokenConstraints::default(),
+            None,
+        );
+        let stopped_encoded = stopped_token.to_base64().unwrap();
+        assert!(
+            ctx.capability_manager
+                .can_still_validate(&stopped_token)
+                .await
+        );
         let stop = Arc::new(ActivationStopFlag::default());
         stop.requested.store(true, Ordering::Release);
         let stopped = publish_capability_token(
             &capsule,
-            &encoded,
+            &stopped_encoded,
             &ctx.capability_manager,
             &capsule,
             book.capture(&capsule),
@@ -5529,6 +5540,52 @@ pub(crate) mod tests {
         assert_eq!(stopped["code"], "revoked");
         assert!(!book.lists(&capsule, token.id()));
         assert!(!book.lists(&capsule, approved_late.id()));
+        assert!(!book.lists(&capsule, stopped_token.id()));
+        assert!(
+            !ctx.capability_manager
+                .can_still_validate(&stopped_token)
+                .await
+        );
+        book.remove_activation(&capsule).await;
+    }
+
+    #[tokio::test]
+    async fn r3_h1_removed_worker_refuses_and_destroys_unpublished_token() {
+        let _fixture = crate::worker_bus::test_authority_guard().await;
+        let ctx = bridge_context();
+        let capsule = format!("removed-worker-{}", rand::random::<u64>());
+        let book = crate::worker_bus::authority();
+        book.bind_worker(&capsule).unwrap();
+        let generation = book.capture(&capsule);
+        book.remove_activation(&capsule).await;
+        for rebound in [false, true] {
+            if rebound {
+                book.bind_worker(&capsule).unwrap();
+            }
+            let token = ctx.capability_manager.grant(
+                &capsule,
+                elastos_runtime::capability::ResourceId::new("elastos://notes/page"),
+                elastos_runtime::capability::Action::Read,
+                elastos_runtime::capability::TokenConstraints::default(),
+                None,
+            );
+            let encoded = token.to_base64().unwrap();
+            assert!(ctx.capability_manager.can_still_validate(&token).await);
+            let line = publish_capability_token(
+                &capsule,
+                &encoded,
+                &ctx.capability_manager,
+                &capsule,
+                generation,
+                None,
+            )
+            .await;
+            assert_eq!(line["code"], "revoked");
+            assert!(line.get("token").is_none());
+            assert!(!line.to_string().contains(&encoded));
+            assert!(!ctx.capability_manager.can_still_validate(&token).await);
+            assert_eq!(book.handle_count(&capsule), 0);
+        }
         book.remove_activation(&capsule).await;
     }
 

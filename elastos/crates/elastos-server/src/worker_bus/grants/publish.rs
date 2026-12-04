@@ -23,7 +23,7 @@ pub async fn worker_capability_line(
     generation: u64,
     stop: Option<std::sync::Arc<crate::resource_bridge::ActivationStopFlag>>,
 ) -> Option<serde_json::Value> {
-    if !authority().worker_bound(capsule_id) {
+    if generation == 0 && !authority().worker_bound(capsule_id) {
         return None;
     }
     let Ok(token) = CapabilityToken::from_base64(token_b64) else {
@@ -46,16 +46,24 @@ pub async fn worker_capability_line(
         stop,
         cancelled: std::sync::Arc::new(AtomicBool::new(false)),
     };
+    let token_id = *request.token.id();
     match authority().complete(request, manager).await {
         Ok(hidden) => Some(serde_json::json!({
             "type": "capability_handle",
             "handle": hidden.handle,
         })),
-        Err(denial) => Some(serde_json::json!({
-            "type": "error",
-            "code": if denial == GrantDeny::Full { "grant_book_full" } else { "revoked" },
-            "message": if denial == GrantDeny::Full { "Home's worker grant book is full" } else { "the grant was revoked" },
-        })),
+        Err(denial) => {
+            // A minted grant that Home could not publish belongs to this ended
+            // request. Destroy its authority before returning the refusal.
+            if let Err(error) = manager.revoke(token_id, "worker grant unpublished").await {
+                tracing::error!(%error, "worker grant revocation persistence failed");
+            }
+            Some(serde_json::json!({
+                "type": "error",
+                "code": if denial == GrantDeny::Full { "grant_book_full" } else { "revoked" },
+                "message": if denial == GrantDeny::Full { "Home's worker grant book is full" } else { "the grant was revoked" },
+            }))
+        }
     }
 }
 
