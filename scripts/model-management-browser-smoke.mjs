@@ -221,7 +221,7 @@ try {
       assert.equal(await frame.locator(".modal-description").innerText(), "Language model for Assistant.");
       assert.equal(await frame.locator(".modal-footer .trust-chip").innerText(), "Catalog signature verified");
       // The controller renders Status and footer actions after its Runtime read; counts below read after that render.
-      await frame.locator("[data-model-management] li", { hasText: "Download size: 1.02 KB" }).waitFor();
+      await frame.locator("[data-model-management] li", { hasText: "Download size: 1.0 KB" }).waitFor();
       assert.equal(await frame.locator("[data-model-management] .model-hint").count(), 0, "compact detail carries no cache or memory hints");
       assert.equal(await frame.locator('[data-model-control="refresh"]').count(), 0, "Refresh shows only after a failed read");
       assert.equal(await frame.locator('.modal-footer-actions [data-model-control="use"]').count(), 1, "Get sits next to Close");

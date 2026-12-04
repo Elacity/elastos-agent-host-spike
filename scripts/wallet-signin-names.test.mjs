@@ -35,7 +35,10 @@ test('the rc.1 Undo witness keeps its pinned production implementation',async()=
   const {createHash}=await import('node:crypto');
   const source=await readFile(new URL('../elastos/crates/elastos-server/tests/fixtures/wallet_signin_rc1.rs',import.meta.url),'utf8');
   const production=source.split('\n').slice(3).join('\n');
-  assert.equal(createHash('sha256').update(production).digest('hex'),'ac90eb6babc378822d2f073fcc7efd1e495b6a4a336a8e20f56e606ca3c9662a');
+  // Upstream pins the whole rc.1 file (ac90eb6b...). This fork has no #[allow], so the
+  // v2.0.2 sync dropped only the items Undo does not reach and named the unread
+  // step_up_token field _step_up_token (same serde name); kept lines are byte-identical.
+  assert.equal(createHash('sha256').update(production).digest('hex'),'f31383cc1e85f698344e3223299e60054a3ee801650ad929a52c2dc4e2dfa87f');
 });
 
 test('reading a remembered sign-in choice only reads its single stored key',()=>{

@@ -73,7 +73,7 @@ product_ui() {
   node scripts/public-copy-entropy-check.mjs
   node scripts/run-node-tests.mjs scripts/lib/community-recovery-copy.test.mjs
   node scripts/library-product-behavior-smoke.mjs
-  node --test scripts/gba-launch-page.test.mjs
+  node scripts/run-node-tests.mjs scripts/gba-launch-page.test.mjs
 }
 
 audit() {
@@ -97,7 +97,7 @@ trusted() {
 
 bus_wit() {
   node scripts/check-elastos-bus-wit.mjs
-  node --test scripts/check-elastos-bus-wit.test.mjs
+  node scripts/run-node-tests.mjs scripts/check-elastos-bus-wit.test.mjs
 }
 
 release() {

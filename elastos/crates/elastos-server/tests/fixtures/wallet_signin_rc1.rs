@@ -1,7 +1,6 @@
-//! Frozen production implementation from 2.0.2-rc.1 source
-//! 7c1e32366dce2eab2d209a7e5949784b4080302a, src/auth/wallet_signin.rs.
-//! Only its test module, and the items the Undo sign-in test does not reach,
-//! are omitted (no `allow(dead_code)`). Kept verbatim to exercise real Undo sign-in.
+//! Frozen production implementation from 2.0.2-rc.1 source 7c1e32366dce2eab2d209a7e5949784b4080302a, src/auth/wallet_signin.rs.
+//! Omitted (no `allow(dead_code)`): its test module and the items the Undo sign-in test does not reach.
+//! The unread `step_up_token` field is `_step_up_token` with the same serde name. The rest is kept verbatim to exercise real Undo sign-in.
 //! Additive wallet authority. The legacy auth file remains the passkey/account owner.
 use super::*;
 use elastos_runtime::auth::{bitcoin, wallet_signin::*};
