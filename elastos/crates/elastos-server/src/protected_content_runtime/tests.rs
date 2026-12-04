@@ -15,10 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use base64::Engine as _;
-#[cfg(feature = "product-bundle")]
-use custody_provider::{
-    parse_and_verify_provisioning_output, ProvisionedCustodyProviderPublicKeys,
-};
 use ed25519_dalek::{Signer as _, SigningKey};
 use elastos_protected_content_custody::provision_custody_envelope;
 use elastos_protected_content_rights::{
@@ -113,13 +109,13 @@ use elastos_protected_content_contracts::{
     X_WING_DRAFT06_CIPHERTEXT_BYTES,
 };
 use elastos_protected_content_provider_contracts::{
-    CencFmp4MediaIdentityV1, CustodyProviderRequestV1, CustodyProviderResponseV1,
-    DecryptProviderRequestV1, DecryptProviderResponseStatusV1, DecryptProviderResponseV1,
-    ProtectProviderRequestV1, ProtectProviderResponseStatusV1, ProtectProviderResponseV1,
-    ProtectionSessionNodeV1, ProviderFailureCodeV1, RightsProviderRequestV1,
-    RightsProviderResponseV1, ValidatedClearFmp4MediaSessionLayoutV1,
-    ValidatedCustodyProviderRequestV1, ValidatedDecryptProviderRequestV1,
-    ValidatedRightsProviderRequestV1, ViewerMediaPartSelectorV1,
+    parse_and_verify_provisioning_output, CencFmp4MediaIdentityV1, CustodyProviderRequestV1,
+    CustodyProviderResponseV1, DecryptProviderRequestV1, DecryptProviderResponseStatusV1,
+    DecryptProviderResponseV1, ProtectProviderRequestV1, ProtectProviderResponseStatusV1,
+    ProtectProviderResponseV1, ProtectionSessionNodeV1, ProviderFailureCodeV1,
+    ProvisionedCustodyProviderPublicKeys, RightsProviderRequestV1, RightsProviderResponseV1,
+    ValidatedClearFmp4MediaSessionLayoutV1, ValidatedCustodyProviderRequestV1,
+    ValidatedDecryptProviderRequestV1, ValidatedRightsProviderRequestV1, ViewerMediaPartSelectorV1,
     CUSTODY_PROVIDER_REQUEST_SCHEMA_V1, CUSTODY_PROVIDER_RESPONSE_SCHEMA_V1,
     DECRYPT_PROVIDER_REQUEST_SCHEMA_V1, DECRYPT_PROVIDER_RESPONSE_SCHEMA_V1,
     MAX_PROVIDER_OPAQUE_HANDLE_BYTES_V1, PROTECT_PROVIDER_REQUEST_SCHEMA_V1,
@@ -740,7 +736,6 @@ async fn invoke_typed_protect_provider(
 }
 
 #[cfg(unix)]
-#[cfg(feature = "product-bundle")]
 fn provision_custody_node_public_receipt(
     binary: &Path,
     state_root: &Path,
@@ -3456,7 +3451,6 @@ fn assert_exact_runtime_decrypt_invocation(
 }
 
 #[cfg(unix)]
-#[cfg(feature = "product-bundle")]
 struct ProcessCustodyNodeFixture {
     registry: Arc<ProviderRegistry>,
     adapter: RuntimeCustodyRegistryAdapter,
@@ -3465,7 +3459,6 @@ struct ProcessCustodyNodeFixture {
 }
 
 #[cfg(unix)]
-#[cfg(feature = "product-bundle")]
 fn provisioned_process_custody_node_for_issuer(
     binary: &Path,
     temp_root: &Path,
@@ -3492,7 +3485,6 @@ fn provisioned_process_custody_node_for_issuer(
 }
 
 #[cfg(unix)]
-#[cfg(feature = "product-bundle")]
 fn provision_custody_node_public_receipt_for_issuer(
     binary: &Path,
     state_root: &Path,
@@ -3521,7 +3513,6 @@ fn provision_custody_node_public_receipt_for_issuer(
 }
 
 #[cfg(unix)]
-#[cfg(feature = "product-bundle")]
 fn provisioned_process_custody_node(
     binary: &Path,
     temp_root: &Path,
@@ -3548,7 +3539,6 @@ fn provisioned_process_custody_node(
 }
 
 #[cfg(unix)]
-#[cfg(feature = "product-bundle")]
 async fn provision_selected_node_share(
     fixture: &ProcessCustodyNodeFixture,
     envelope: &CustodyEnvelopeV1,
@@ -6673,7 +6663,6 @@ async fn runtime_custody_registry_adapter_invokes_selected_custody_endpoint_for_
 
 #[cfg(unix)]
 #[tokio::test]
-#[cfg(feature = "product-bundle")]
 async fn runtime_custody_registry_adapter_process_happy_path_uses_public_provision_receipt() {
     let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let temp = tempfile::tempdir().unwrap();
@@ -6827,7 +6816,6 @@ async fn runtime_custody_registry_adapter_process_happy_path_uses_public_provisi
 
 #[cfg(unix)]
 #[tokio::test]
-#[cfg(feature = "product-bundle")]
 async fn runtime_release_coordinator_process_two_of_three_success_stops_before_third_node() {
     let binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
     let temp = tempfile::tempdir().unwrap();
@@ -7195,7 +7183,6 @@ async fn runtime_release_coordinator_process_two_of_three_success_stops_before_t
 
 #[cfg(unix)]
 #[tokio::test]
-#[cfg(feature = "product-bundle")]
 async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_recipient_and_closes_cleanly(
 ) {
     let custody_binary = required_test_binary_path(TEST_CUSTODY_PROVIDER_BIN_ENV);
@@ -13381,7 +13368,6 @@ pub(crate) fn runtime_custody_gateway_media_output_for_test() -> (Vec<u8>, Vec<V
 }
 
 #[cfg(unix)]
-#[cfg(feature = "product-bundle")]
 pub(crate) async fn register_runtime_custody_process_providers_for_test_registry(
     data_dir: &Path,
     registry: &Arc<ProviderRegistry>,
