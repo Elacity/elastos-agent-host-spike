@@ -173,6 +173,44 @@ fn columns() -> Vec<TrustColumn> {
             evidence: [".spa", "wn()"].concat(),
             os_path: "",
         },
+        // macos_start verifies spec.executable via verify_at_spawn, checks the
+        // storage root, renders the admitted Seatbelt plan, and re-execs a
+        // private pinned copy of the running elastos binary as the watcher.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/child_macos.rs",
+            function: "macos_start",
+            call: "command",
+            class: "n/a",
+            trust_root: "running-runtime-sha256",
+            verified_when: "at-every-start",
+            evidence: ["Command::new", "(&watch_binary)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-runtime/src/provider/child_macos.rs",
+            function: "macos_start",
+            call: "spawn()",
+            class: "n/a",
+            trust_root: "running-runtime-sha256",
+            verified_when: "at-every-start",
+            evidence: "let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?".into(),
+            os_path: "",
+        },
+        // The re-execed elastos watcher installs its own Seatbelt profile and
+        // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
+        // CheckedExecutable copy built by macos_start. watch itself does not
+        // verify the executable bytes. The inherited engine argv binds the checked
+        // child copy to the admitted profile prepared by macos_start.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/child_macos.rs",
+            function: "watch",
+            call: "command",
+            class: "n/a",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
+            os_path: "",
+        },
         TrustColumn {
             file: "elastos-server/src/agent_admission.rs",
             function: "verify_agent_host",
@@ -1839,8 +1877,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    assert_eq!(columns.len(), 106);
-    assert_eq!(classes.get("n/a"), Some(&57));
+    // The macOS generic child watcher adds three confined-provider rows: two in
+    // macos_start (running-runtime-sha256, at-every-start) and the child in
+    // watch (release-signature, at-every-start through macos_start).
+    assert_eq!(columns.len(), 109);
+    assert_eq!(classes.get("n/a"), Some(&60));
     assert_eq!(classes.get("os-tool"), Some(&2));
     assert_eq!(classes.get("other"), Some(&34));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -1855,23 +1896,24 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&39));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("release-signature"), Some(&42));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&44));
-        assert_eq!(roots.get("release-signature"), Some(&36));
+        assert_eq!(roots.get("release-signature"), Some(&37));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("running-runtime-sha256"), Some(&2));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&51));
+    assert_eq!(times.get("at-every-start"), Some(&54));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&46));
+        assert_eq!(times.get("at-every-start"), Some(&49));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }

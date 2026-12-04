@@ -190,6 +190,6 @@ pub fn build_landlock(
     Ok(rules)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(elastos_unsupported_os_check)))]
 #[path = "tests/engine_plan.rs"]
 mod tests;
