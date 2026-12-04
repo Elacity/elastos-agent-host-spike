@@ -10326,6 +10326,7 @@ async fn test_runtime_custody_import_rejects_manifest_and_package_mismatch() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
@@ -10811,6 +10812,7 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
 /// object for `TEST_CIDV1`, so P's control read of mint A runs before mint B is
 /// published. Q's own open of B produces Q's viewer handle.
 #[cfg(unix)]
+#[cfg(feature = "product-bundle")]
 mod route_17_two_person_purchases {
     use super::*;
 
@@ -12049,6 +12051,7 @@ mod route_17_two_person_purchases {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg(feature = "product-bundle")]
 async fn test_runtime_custody_two_runtime_portable_listing_gateway_journey() {
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     reset_mock_chain_raw_requests();
