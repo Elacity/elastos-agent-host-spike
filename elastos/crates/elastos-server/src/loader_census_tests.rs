@@ -57,37 +57,33 @@ fn home_renderer_checks(windows: bool) -> &'static str {
 }
 
 fn provider_checks(windows: bool, function: &str) -> &'static str {
-    if windows && provider_hashes_before_refusal(function) {
-        match function {
-            "get_tunnel_bridge" | "get_site_bridge" => "verify_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6",
-            "setup_server_infrastructure_impl" => "installed component verification or local verify_provider_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6",
-            _ => "verify_installed_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6",
-        }
-    } else if windows {
-        "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
-    } else {
-        "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6"
+    if !windows {
+        return "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6";
+    }
+    match function {
+        "register_inactive_custody_provider" | "register_protected_content_decrypt_provider" =>
+            "require_isolated_provider refuses: provider process isolation is unsupported on Windows; helper pins owed by P2-2 S6",
+        "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
+            "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6",
+        "get_tunnel_bridge" | "get_site_bridge" =>
+            "verify_component_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
+        "setup_server_infrastructure_impl" =>
+            "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; local verify_provider_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
+        _ =>
+            "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6",
     }
 }
 
-fn provider_hashes_before_refusal(function: &str) -> bool {
-    !matches!(
-        function,
-        "register_inactive_custody_provider"
-            | "register_protect_provider"
-            | "register_protected_content_decrypt_provider"
-            | "register_availability_provider_plane"
-            | "register_ipfs_provider_plane_with_role"
-    )
-}
-
 fn provider_verified_when(windows: bool, function: &str) -> &'static str {
-    if windows && provider_hashes_before_refusal(function) {
-        "Windows spawn refuses after caller file open and component-manifest digest check, before signed admission"
-    } else if windows {
-        "verified native providers are unsupported on Windows; refused before file open or digest check"
-    } else {
-        "at-every-start"
+    if !windows {
+        return "at-every-start";
+    }
+    match function {
+        "register_inactive_custody_provider" | "register_protected_content_decrypt_provider" =>
+            "Windows isolation guard refuses before signed admission or ProviderBridge::spawn",
+        "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
+            "signed admission is attempted while the spawn argument is built, before ProviderBridge::spawn; verify_at_spawn refuses without opening the provider file",
+        _ => "Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
     }
 }
 
@@ -1080,10 +1076,19 @@ fn rows_for(windows: bool) -> Vec<Row> {
 
 /// Router::spawn starts an in-process task. Erase only that method call;
 /// process starts in its arguments or enclosing function remain visible.
-fn without_in_process_router(text: &str) -> String {
+fn without_in_process_router(file: &str, text: &str) -> String {
+    if file != "elastos-server/src/carrier.rs" {
+        return text.to_owned();
+    }
     let code = source::code_only(text);
     let mut result = text.as_bytes().to_vec();
     for (at, _) in code.match_indices("Router::builder(") {
+        if at == 0
+            || code.as_bytes()[at - 1].is_ascii_alphanumeric()
+            || code.as_bytes()[at - 1] == b'_'
+        {
+            continue;
+        }
         let mut cursor = at + "Router::builder".len();
         let mut method = "builder";
         loop {
@@ -1146,7 +1151,7 @@ fn without_in_process_router(text: &str) -> String {
 fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String), usize> {
     let mut found = BTreeMap::new();
     for (file, text) in sources {
-        let loader_text = without_in_process_router(text);
+        let loader_text = without_in_process_router(file, text);
         for site in source::sites(file, &loader_text) {
             if site.label == "register_capsule" {
                 continue;
@@ -1258,6 +1263,23 @@ fn router_argument_block_keeps_real_os_spawn_visible() {
         let text = format!("fn planted() {{ let mut cmd = make_command(); let b = {router} }}");
         assert_eq!(
             found(&BTreeMap::from([(file.clone(), text)])).get(&key),
+            Some(&1)
+        );
+    }
+}
+
+#[test]
+fn router_exclusion_is_local_and_has_an_identifier_boundary() {
+    for (file, router) in [
+        ("elastos-server/src/other.rs", "Router"),
+        ("elastos-server/src/carrier.rs", "OtherRouter"),
+        ("elastos-server/src/carrier.rs", "_Router"),
+        ("elastos-server/src/carrier.rs", "a1Router"),
+    ] {
+        let text = format!("fn planted() {{ {router}::builder(ep).spawn(); }}");
+        let key = (file.to_owned(), "planted".to_owned(), "spawn()".to_owned());
+        assert_eq!(
+            found(&BTreeMap::from([(file.to_owned(), text)])).get(&key),
             Some(&1)
         );
     }
@@ -1897,9 +1919,10 @@ fn allowed_checks(checks: &str) -> bool {
                 | "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
 
                 | "resolve_home_cli_renderer_program opens the renderer and reads a 64-byte header; Windows OS match refuses before signed admission"
-                | "verify_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6"
-                | "installed component verification or local verify_provider_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6"
-                | "verify_installed_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6"
+                | "require_isolated_provider refuses: provider process isolation is unsupported on Windows; helper pins owed by P2-2 S6"
+                | "verify_component_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
+                | "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; local verify_provider_binary reaches installed_component_entry: no platform entry for Windows; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
+                | "resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum; refuses before provider file open or ProviderBridge::spawn; helper pins owed by P2-2 S6"
                 | "none"
                 | "admitted rights+checked directory+bound executable"
                 | "signed bundle+exact signed install grant+bound executable"

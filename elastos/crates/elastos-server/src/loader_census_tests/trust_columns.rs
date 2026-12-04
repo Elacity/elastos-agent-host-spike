@@ -1592,10 +1592,6 @@ fn provider_evidence(windows: bool, function: &str) -> &'static str {
     }
 }
 
-fn corrected_claims() -> Vec<CorrectedClaim> {
-    corrected_claims_for(cfg!(windows))
-}
-
 fn corrected_claims_for(windows: bool) -> Vec<CorrectedClaim> {
     let mut claims = vec![];
     for (file, function) in [
@@ -1685,12 +1681,51 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
         assert_eq!(column.trust_root, root, "root for {file}::{function}");
         assert_eq!(column.verified_when, when, "timing for {file}::{function}");
         if call == "ProviderBridge::spawn" {
-            assert!(
-                column
-                    .evidence
-                    .contains(provider_evidence(windows, function)),
-                "checked provider scope for {file}::{function}"
-            );
+            // Independent literals: the producer helpers cannot validate themselves.
+            let phrases: &[&str] = if !windows {
+                &[
+                    "CheckedExecutable / verify_at_spawn checks signed release SHA-256",
+                    "helper pins owed by P2-2 S6",
+                ]
+            } else {
+                match function {
+                    "register_inactive_custody_provider" | "register_protected_content_decrypt_provider" =>
+                        &["require_isolated_provider refuses: provider process isolation is unsupported on Windows", "helper pins owed by P2-2 S6"],
+                    "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
+                        &["CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check", "helper pins owed by P2-2 S6"],
+                    "get_tunnel_bridge" | "get_site_bridge" =>
+                        &["verify_component_binary reaches installed_component_entry: no platform entry for Windows", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                    "setup_server_infrastructure_impl" =>
+                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "local verify_provider_binary reaches installed_component_entry: no platform entry for Windows", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                    _ =>
+                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                }
+            };
+            if windows {
+                let expected_when = match function {
+                    "register_inactive_custody_provider" | "register_protected_content_decrypt_provider" =>
+                        "Windows isolation guard refuses before signed admission or ProviderBridge::spawn",
+                    "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
+                        "signed admission is attempted while the spawn argument is built, before ProviderBridge::spawn; verify_at_spawn refuses without opening the provider file",
+                    _ => "Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
+                };
+                assert_eq!(
+                    column.verified_when, expected_when,
+                    "Windows first-refusal timing for {file}::{function}"
+                );
+            }
+            for phrase in phrases {
+                assert!(
+                    column.evidence.contains(phrase),
+                    "checked provider scope for {file}::{function}: {phrase}"
+                );
+                if windows {
+                    assert!(
+                        row.checks.contains(phrase),
+                        "Windows first gate for {file}::{function}: {phrase}"
+                    );
+                }
+            }
         }
         if function == "shell_capsule_command" {
             assert!(
@@ -1766,98 +1801,110 @@ fn census_document_rejects_each_planted_old_row() {
 
 #[test]
 fn corrected_rows_reject_each_planted_old_claim() {
-    let listed = rows();
-    let overlay = columns();
-    assert_corrected_claims(&listed, &overlay);
-    let mut plants = 0;
-    for (file, function, call, _, _, _) in corrected_claims() {
-        let index = listed
-            .iter()
-            .position(|row| {
-                row.file.ends_with(file) && row.function == function && row.call == call
-            })
-            .unwrap();
-        let ci = overlay
-            .iter()
-            .position(|row| {
-                row.file == listed[index].file && row.function == function && row.call == call
-            })
-            .unwrap();
-        let mut wrong = listed.clone();
-        wrong[index].checks = if function == "shell_capsule_command" {
-            "checksum"
-        } else if function == "run_home_cli_renderer" || function == "macos_sandbox_command" {
-            "none"
-        } else if function == "macos_launch" {
-            "checked storage+Seatbelt profile"
-        } else {
-            "checksum"
-        };
-        assert!(
-            std::panic::catch_unwind(|| assert_corrected_claims(&wrong, &overlay)).is_err(),
-            "old checks accepted: {file}::{function}"
-        );
-        plants += 1;
-        for field in ["root", "timing", "scope"] {
-            if field == "scope"
-                && call != "ProviderBridge::spawn"
-                && function != "shell_capsule_command"
-            {
-                continue;
-            }
-            let mut wrong = overlay.clone();
-            match field {
-                "root" => {
-                    wrong[ci].trust_root = if overlay[ci].trust_root == "none" {
-                        "release-signature"
-                    } else {
-                        "components-json-in-data-dir"
-                    }
-                }
-                "timing" => {
-                    wrong[ci].verified_when = if overlay[ci].verified_when == "at-every-start" {
-                        "never"
-                    } else {
-                        "at-every-start"
-                    }
-                }
-                _ => {
-                    wrong[ci].evidence = if function == "shell_capsule_command" {
-                        ["Command::new", "(shell_path)"].concat()
-                    } else {
-                        ["ProviderBr", "idge::spawn"].concat()
-                    }
-                }
-            }
+    for windows in [false, true] {
+        let listed = super::rows_for(windows);
+        let overlay = columns_for(windows);
+        assert_corrected_claims_for(&listed, &overlay, windows);
+        let mut plants = 0;
+        for (file, function, call, _, _, _) in corrected_claims_for(windows) {
+            let index = listed
+                .iter()
+                .position(|row| {
+                    row.file.ends_with(file) && row.function == function && row.call == call
+                })
+                .unwrap();
+            let ci = overlay
+                .iter()
+                .position(|row| {
+                    row.file == listed[index].file && row.function == function && row.call == call
+                })
+                .unwrap();
+            let mut wrong = listed.clone();
+            wrong[index].checks = if function == "shell_capsule_command" {
+                "checksum"
+            } else if function == "run_home_cli_renderer" || function == "macos_sandbox_command" {
+                "none"
+            } else if function == "macos_launch" {
+                "checked storage+Seatbelt profile"
+            } else {
+                "checksum"
+            };
             assert!(
-                std::panic::catch_unwind(|| assert_corrected_claims(&listed, &wrong)).is_err(),
-                "old {field} accepted: {file}::{function}"
+                std::panic::catch_unwind(|| assert_corrected_claims_for(&wrong, &overlay, windows))
+                    .is_err(),
+                "old checks accepted: {file}::{function}"
             );
             plants += 1;
+            for field in ["root", "timing", "scope"] {
+                if field == "scope"
+                    && call != "ProviderBridge::spawn"
+                    && function != "shell_capsule_command"
+                {
+                    continue;
+                }
+                let mut wrong = overlay.clone();
+                match field {
+                    "root" => {
+                        wrong[ci].trust_root = if overlay[ci].trust_root == "none" {
+                            "release-signature"
+                        } else {
+                            "components-json-in-data-dir"
+                        }
+                    }
+                    "timing" => {
+                        wrong[ci].verified_when = if overlay[ci].verified_when == "at-every-start" {
+                            "never"
+                        } else {
+                            "at-every-start"
+                        }
+                    }
+                    _ => {
+                        wrong[ci].evidence = if function == "shell_capsule_command" {
+                            ["Command::new", "(shell_path)"].concat()
+                        } else {
+                            ["ProviderBr", "idge::spawn"].concat()
+                        }
+                    }
+                }
+                assert!(
+                    std::panic::catch_unwind(|| assert_corrected_claims_for(
+                        &listed, &wrong, windows
+                    ))
+                    .is_err(),
+                    "old {field} accepted: {file}::{function}"
+                );
+                plants += 1;
+            }
         }
+        let mut wrong = listed.clone();
+        wrong.push(super::row(
+            "elastos-server/src/carrier.rs",
+            "start_carrier_node_with_network",
+            "spawn()",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ));
+        assert!(std::panic::catch_unwind(|| assert_corrected_claims_for(
+            &wrong, &overlay, windows
+        ))
+        .is_err());
+        let mut wrong = overlay.clone();
+        let mut carrier = overlay[0].clone();
+        carrier.file = "elastos-server/src/carrier.rs";
+        carrier.function = "start_carrier_node_with_network";
+        wrong.push(carrier);
+        assert!(
+            std::panic::catch_unwind(|| assert_corrected_claims_for(&listed, &wrong, windows))
+                .is_err()
+        );
+        println!(
+            "windows={windows} corrected claims={} rejected metadata plants={}",
+            corrected_claims_for(windows).len(),
+            plants + 2
+        );
     }
-    let mut wrong = listed.clone();
-    wrong.push(super::row(
-        "elastos-server/src/carrier.rs",
-        "start_carrier_node_with_network",
-        "spawn()",
-        "host process",
-        "none",
-        "P2-8",
-        1,
-    ));
-    assert!(std::panic::catch_unwind(|| assert_corrected_claims(&wrong, &overlay)).is_err());
-    let mut wrong = overlay.clone();
-    let mut carrier = overlay[0].clone();
-    carrier.file = "elastos-server/src/carrier.rs";
-    carrier.function = "start_carrier_node_with_network";
-    wrong.push(carrier);
-    assert!(std::panic::catch_unwind(|| assert_corrected_claims(&listed, &wrong)).is_err());
-    println!(
-        "corrected claims={} rejected metadata plants={}",
-        corrected_claims().len(),
-        plants + 2
-    );
 }
 
 #[test]
@@ -2234,8 +2281,8 @@ fn assert_trust_column_counts(windows: bool) {
         Some(&1)
     );
     // Windows refuses 3 own commands, 2 managed starts, 13 provider rows,
-    // and 1 renderer before signed admission. Count each timing below, including
-    // the split between provider callers that hash and those that refuse first.
+    // and 1 renderer without a successful signed admission. Count the isolation,
+    // platform-lookup and verify_at_spawn refusal timings separately.
     let refused_signed_starts = if windows { 19 } else { 0 };
     assert_eq!(roots.get("none"), Some(&(44 + refused_signed_starts)));
     assert_eq!(
@@ -2260,7 +2307,13 @@ fn assert_trust_column_counts(windows: bool) {
                 true,
                 "register_protect_provider"
             )),
-            Some(&5)
+            Some(&3)
+        );
+        assert_eq!(
+            times.get(
+                "Windows isolation guard refuses before signed admission or ProviderBridge::spawn"
+            ),
+            Some(&2)
         );
         assert_eq!(
             times.get(super::provider_verified_when(true, "get_tunnel_bridge")),
@@ -2465,8 +2518,170 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
     }
 }
 
+/// Each edge is read from production code, independently of the row strings.
+/// The final edges pin the refusal and its order before provider byte verification.
+fn windows_provider_binds() -> Vec<(&'static str, &'static str, String)> {
+    let mut binds = vec![];
+    let mut bind = |file, function, needle: &str| binds.push((file, function, needle.to_owned()));
+    let protected = "elastos-server/src/protected_content_runtime.rs";
+    for (function, role) in [
+        ("register_inactive_custody_provider", "custody"),
+        ("register_protected_content_decrypt_provider", "decrypt"),
+    ] {
+        bind(
+            protected,
+            function,
+            &format!("#[cfg(windows)]\n    require_isolated_provider(\"{role}\")?;"),
+        );
+    }
+    bind(
+        protected,
+        "require_isolated_provider",
+        "format!(\"{provider} provider process isolation is unsupported on Windows\")",
+    );
+    for (file, function, needle) in [
+        (protected, "register_protect_provider", "&checked_native_provider(binary_path)"),
+        ("elastos-server/src/server_infra.rs", "register_availability_provider_plane", "&checked_native_provider_with_data_dir(data_dir, binary_path)"),
+        ("elastos-server/src/server_infra.rs", "register_ipfs_provider_plane_with_role", "&checked_native_provider_with_data_dir(data_dir, binary_path)"),
+        ("elastos-server/src/gateway_cmd.rs", "register_installed_ipfs_provider", "resolve_verified_native_provider_binary_with_data_dir("),
+        ("elastos-server/src/main.rs", "get_content_registry_with_local_ipfs_backend", "verified_ipfs_provider_binary()?"),
+        ("elastos-server/src/main.rs", "get_operator_ipfs_bridge", "verified_ipfs_provider_binary()?"),
+        ("elastos-server/src/main.rs", "verified_ipfs_provider_binary", "resolve_verified_native_provider_binary(\"ipfs-provider\")?"),
+        ("elastos-server/src/main.rs", "get_tunnel_bridge", "verify_component_binary(\"tunnel-provider\", &binary)?"),
+        ("elastos-server/src/webspace_cmd.rs", "spawn_webspace_bridge", "resolve_webspace_provider_binary()?"),
+        ("elastos-server/src/webspace_cmd.rs", "resolve_webspace_provider_binary", "resolve_verified_native_provider_binary(\"webspace-provider\")?"),
+        ("elastos-server/src/site_cmd.rs", "get_site_bridge", "get_site_binary()?"),
+        ("elastos-server/src/site_cmd.rs", "get_tunnel_bridge", "get_tunnel_binary()?"),
+        ("elastos-server/src/site_cmd.rs", "get_site_binary", "crate::resolve_verified_provider_binary("),
+        ("elastos-server/src/site_cmd.rs", "get_tunnel_binary", "crate::resolve_verified_provider_binary("),
+        ("elastos-server/src/server_infra.rs", "setup_server_infrastructure_impl", "binaries::resolve_verified_native_provider_binary(\"content-block-graph-provider\")"),
+        ("elastos-server/src/server_infra.rs", "setup_server_infrastructure_impl", "crate::setup::verify_installed_component_binary(&data_dir, name, path)?"),
+        ("elastos-server/src/server_infra.rs", "setup_server_infrastructure_impl", "if let Err(e) = verify_provider_binary(\"drm-provider\", &path)"),
+        ("elastos-server/src/binaries.rs", "resolve_verified_provider_binary", "verify_component_binary(name, &path)?"),
+        ("elastos-server/src/binaries.rs", "verify_component_binary", "verify_component_binary_with_data_dir(&data_dir, name, path)"),
+        ("elastos-server/src/binaries.rs", "verify_component_binary_with_data_dir", "setup::verify_installed_component_binary(data_dir, name, path)?"),
+        ("elastos-server/src/binaries.rs", "resolve_verified_native_provider_binary", "resolve_verified_native_provider_binary_with_data_dir(&data_dir, name)?"),
+        ("elastos-server/src/binaries.rs", "resolve_verified_native_provider_binary_with_data_dir", "resolve_verified_native_provider_binary_with_bin_dir(data_dir, name, bin_dir.as_deref())"),
+        ("elastos-server/src/binaries.rs", "resolve_verified_native_provider_binary_with_bin_dir", "resolve_verified_native_row_with_bin_dir(data_dir, name, bin_dir)?"),
+        ("elastos-server/src/binaries.rs", "resolve_verified_native_row_with_bin_dir", "setup::resolve_platform_info(component, &setup::detect_platform())"),
+        ("elastos-server/src/binaries.rs", "resolve_verified_native_row_with_bin_dir", "anyhow::anyhow!(\n                \"component '{}' is missing the current platform checksum\""),
+        ("elastos-server/src/setup.rs", "installed_component_entry", "resolve_platform_info(&component, &platform)"),
+        ("elastos-server/src/setup.rs", "installed_component_entry", "anyhow::anyhow!(\n                \"cannot verify installed component '{}' at {}: no platform entry for {}\""),
+        ("elastos-server/src/binaries.rs", "checked_native_provider_with_data_dir", "setup::verify_installed_component_start(data_dir, name, path)"),
+        ("elastos-server/src/binaries.rs", "checked_native_provider_with_data_dir", "CheckedExecutable::refused("),
+        ("elastos-server/src/setup.rs", "source_home_dev_mode", "#[cfg(windows)]\n    {"),
+        ("elastos-server/src/installed_release.rs", "open_regular", "std::io::ErrorKind::Unsupported"),
+        ("elastos-runtime/src/provider/bridge_windows.rs", "spawn", "Err(refuse_checked(binary_path))"),
+        ("elastos-runtime/src/provider/bridge_windows.rs", "refuse_checked", "binary_path.verify_at_spawn()"),
+        ("elastos-runtime/src/provider/checked_executable_windows.rs", "verify_at_spawn", "Err(WINDOWS_CHECKED_PROVIDER.to_owned())"),
+    ] {
+        bind(file, function, needle);
+    }
+    binds
+}
+
+fn assert_windows_provider_sources(sources: &BTreeMap<String, String>) {
+    for (file, function, needle) in windows_provider_binds() {
+        let text = &sources[file];
+        let code = source::code_only(text);
+        assert!(
+            text.match_indices(&needle).any(|(at, _)| {
+                source::enclosing_fn(&code, at) == function
+                    && !code[at..at + needle.len()].trim().is_empty()
+            }),
+            "Windows first refusal changed: {file}::{function}: {needle}"
+        );
+    }
+    // The resolver and installed component lookup each return before byte checks.
+    for (file, function, first, later) in [
+        (
+            "elastos-server/src/binaries.rs",
+            "resolve_verified_native_row_with_bin_dir",
+            "missing the current platform checksum",
+            "setup::verify_installed_component_binary(",
+        ),
+        (
+            "elastos-server/src/setup.rs",
+            "verify_installed_component_binary",
+            "installed_component_entry(",
+            "verify_installed_component_bytes(",
+        ),
+        (
+            "elastos-server/src/protected_content_runtime.rs",
+            "register_inactive_custody_provider",
+            "require_isolated_provider(",
+            "checked_native_provider_with_data_dir(",
+        ),
+        (
+            "elastos-server/src/protected_content_runtime.rs",
+            "register_protected_content_decrypt_provider",
+            "require_isolated_provider(",
+            "checked_native_provider(",
+        ),
+    ] {
+        let text = &sources[file];
+        let code = source::code_only(text);
+        let at = |needle| {
+            text.match_indices(needle)
+                .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+                .unwrap()
+                .0
+        };
+        assert!(
+            at(first) < at(later),
+            "Windows refusal order changed: {file}::{function}"
+        );
+    }
+    let index = super::function_index(sources);
+    let body = &index["verify_at_spawn"]
+        .iter()
+        .find(|(file, _)| file == "elastos-runtime/src/provider/checked_executable_windows.rs")
+        .unwrap()
+        .1;
+    for operation in [
+        "File::open",
+        "OpenOptions",
+        "fs::read",
+        "file_matches_checksum",
+        "Sha256",
+    ] {
+        assert!(
+            !body.contains(operation),
+            "Windows verify_at_spawn opens or hashes: {operation}"
+        );
+    }
+}
+
+#[test]
+fn windows_first_refusal_source_binds_reject_each_removed_gate() {
+    let clean = source::production_sources();
+    assert_windows_provider_sources(&clean);
+    for (file, function, needle) in windows_provider_binds() {
+        let mut sources = clean.clone();
+        let text = sources.get_mut(file).unwrap();
+        let code = source::code_only(text);
+        let at = text
+            .match_indices(&needle)
+            .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+            .unwrap()
+            .0;
+        // A comment retains the old words but removes the executable guard/call.
+        text.replace_range(at..at + needle.len(), &format!("/* {needle} */"));
+        let panic = std::panic::catch_unwind(|| assert_windows_provider_sources(&sources))
+            .expect_err("removed Windows gate must fail");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains(&format!(
+                "Windows first refusal changed: {file}::{function}:"
+            )),
+            "unexpected panic: {message}"
+        );
+    }
+}
+
 #[test]
 fn windows_rows_and_counts_are_measured_on_every_host() {
+    assert_windows_provider_sources(&source::production_sources());
     let listed = super::rows_for(true);
     let columns = columns_for(true);
     for row in &listed {
@@ -2485,9 +2700,10 @@ fn windows_rows_and_counts_are_measured_on_every_host() {
             .count(),
         1
     );
-    // Measure each Windows checks category, including the three caller hash paths.
+    // Count the source-bound first-refusal categories.
     for (function, expected) in [
-        ("register_protect_provider", 5),
+        ("register_inactive_custody_provider", 2),
+        ("register_protect_provider", 3),
         ("get_operator_ipfs_bridge", 4),
         ("get_site_bridge", 3),
         ("setup_server_infrastructure_impl", 1),
