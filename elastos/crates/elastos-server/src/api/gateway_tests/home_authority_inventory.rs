@@ -108,6 +108,7 @@ fn wrapper_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
     BTreeMap::from([
         ("require_auth_home_or_system_context", (true, "")),
         ("require_capsule_catalog_token", (true, "")),
+        ("require_authenticated_interface_caller", (true, "")),
         ("require_home_active_shell_wallet_authority", (true, "")),
         ("require_home_active_shell_token_context", (true, "")),
         ("require_home_active_shell_update_token_context", (true, "")),
@@ -296,6 +297,9 @@ fn rows() -> Vec<AuthorityRow> {
             1,
             "delegates:wallet via replacement shell token and verified actor binding",
         ),
+        row(CATALOG, "require_authenticated_interface_caller", "require_home_launch_token_for_any_app_context", 1, "home-own"),
+        row(CATALOG, "capsule_interface_ask", "require_authenticated_interface_caller", 1, "home-own"),
+        row(CATALOG, "capsule_interface_invoke", "require_authenticated_interface_caller", 1, "home-own"),
         row(
             CATALOG,
             "capsule_interface_ask",

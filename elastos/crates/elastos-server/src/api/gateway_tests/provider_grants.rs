@@ -717,7 +717,11 @@ async fn ask_outside_manifest_ceiling_refused_without_card() {
         after["notifications"]["unread_count"].as_u64().unwrap(),
         before_unread
     );
-    assert!(!home.dir.path().join("provider-grants.json").exists());
+    assert!(!home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json")
+        .exists());
 }
 
 #[tokio::test]
@@ -872,7 +876,11 @@ async fn ask_outside_global_ceiling_refused_without_card() {
         after["notifications"]["unread_count"].as_u64().unwrap(),
         before_unread
     );
-    assert!(!home.dir.path().join("provider-grants.json").exists());
+    assert!(!home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json")
+        .exists());
 }
 
 #[tokio::test]
@@ -913,6 +921,17 @@ async fn denied_and_revoked_grants_refuse_invoke() {
             .state,
         ProviderGrantStatus::Refused { .. }
     ));
+
+    for id in [&denied_id, "pgrant-missing"] {
+        let (status, body) = home
+            .inbox_action(&format!("provider-grant-revoke:{id}"), None)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("provider_grant_inactive"),
+            "{body}"
+        );
+    }
 
     let (denied_invoke_status, denied_invoke_body) = home
         .invoke(
@@ -1009,6 +1028,14 @@ async fn denied_and_revoked_grants_refuse_invoke() {
         .await;
     assert_eq!(revoke_status, StatusCode::OK);
 
+    let (again_status, again_body) = home
+        .inbox_action(&format!("provider-grant-revoke:{granted_id}"), None)
+        .await;
+    assert_eq!(again_status, StatusCode::CONFLICT, "{again_body}");
+    assert!(
+        again_body.to_string().contains("provider_grant_inactive"),
+        "{again_body}"
+    );
     let after_revoke_summary = home.inbox_summary().await;
     assert!(!after_revoke_summary["notifications"]["entries"]
         .as_array()
@@ -1022,7 +1049,12 @@ async fn denied_and_revoked_grants_refuse_invoke() {
         .expect("persisted grant record");
     assert!(matches!(reread.state, ProviderGrantStatus::Revoked { .. }));
     let raw_disk: Value = serde_json::from_slice(
-        &std::fs::read(home.dir.path().join("provider-grants.json")).unwrap(),
+        &std::fs::read(
+            home.dir
+                .path()
+                .join("ElastOS/System/Auth/provider-grants.json"),
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(raw_disk["records"][0]["state"]["status"], "revoked");
@@ -1668,7 +1700,11 @@ async fn app_own_read_method_cannot_reach_swap_and_route_pins_provider_method() 
         after["notifications"]["unread_count"].as_u64().unwrap(),
         before_unread
     );
-    assert!(!home.dir.path().join("provider-grants.json").exists());
+    assert!(!home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json")
+        .exists());
 
     // Even if grant records on disk name an app method, a non-provider method id, or downgraded
     // approval, both interface invoke and `/api/provider/:scheme/:op` fail closed.
@@ -1765,9 +1801,12 @@ async fn app_own_read_method_cannot_reach_swap_and_route_pins_provider_method() 
             }
         ]
     });
-    std::fs::write(
-        home.dir.path().join("provider-grants.json"),
-        serde_json::to_vec_pretty(&forged_store).unwrap(),
+    crate::auth_state_files::write_secret_json_atomic(
+        &home
+            .dir
+            .path()
+            .join("ElastOS/System/Auth/provider-grants.json"),
+        &forged_store,
     )
     .unwrap();
 
@@ -2383,4 +2422,133 @@ async fn unauthenticated_bundle_provider_ask_and_invoke_do_not_walk() {
         String::from_utf8_lossy(&route_missing.1),
         "Gateway request requires an admitted host and caller"
     );
+}
+
+#[tokio::test]
+async fn provider_grants_custody_rejects_loose_and_symlink_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([{"resource": format!("elastos://{SWAP_SCHEME}/quote"), "actions": ["read"]}]),
+    );
+    let (status, _) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Custody fixture",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-grants.json");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let held = crate::host_lock::FileLock::exclusive(
+        crate::auth_state_files::open_regular_lock_file(
+            &path.with_extension("json.lock"),
+            "provider grants fixture",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let data = home.dir.path().to_path_buf();
+    let principal = home.owner.principal_id.clone();
+    let reader = std::thread::spawn(move || {
+        tx.send(grants::pending_cards(&data, &principal).map(|cards| cards.len()))
+            .unwrap();
+    });
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(held);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    reader.join().unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        grants::pending_cards(home.dir.path(), &home.owner.principal_id)
+            .unwrap_err()
+            .to_string()
+            .contains("custody")
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &path).unwrap();
+    assert!(grants::pending_cards(home.dir.path(), &home.owner.principal_id).is_err());
+}
+
+#[tokio::test]
+async fn provider_grants_each_decision_has_a_signed_audit_event() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([{"resource": format!("elastos://{SWAP_SCHEME}/quote"), "actions": ["read"]}]),
+    );
+    for approve in [false, true] {
+        let (status, body) = home
+            .ask(
+                &token,
+                SWAP_PROVIDER,
+                SWAP_INTERFACE,
+                "quote",
+                "Audit fixture",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let id = body["request_id"].as_str().unwrap();
+        let decision = if approve { "approve" } else { "deny" };
+        let (status, body) = home
+            .inbox_action(&format!("provider-grant-{decision}:{id}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if approve {
+            let (status, body) = home
+                .inbox_action(&format!("provider-grant-revoke:{id}"), None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+    let (_, did) = elastos_identity::load_existing_did(home.dir.path()).unwrap();
+    let audit = crate::auth::load_auth_state(home.dir.path()).unwrap().audit;
+    for (decision, count) in [("ask", 2), ("approve", 1), ("deny", 1), ("revoke", 1)] {
+        let events: Vec<_> = audit
+            .iter()
+            .filter(|event| event.event_type == format!("provider.grant.{decision}"))
+            .collect();
+        assert_eq!(events.len(), count, "missing {decision} audit");
+        for event in events {
+            assert_eq!(event.signer_did.as_deref(), Some(did.as_str()));
+            assert_eq!(
+                event.principal_id.as_deref(),
+                Some(home.owner.principal_id.as_str())
+            );
+            assert_eq!(event.capsule_id.as_deref(), Some(APP_A));
+            assert!(event.challenge_id.as_ref().unwrap().starts_with("pgrant-"));
+            let mut unsigned = event.clone();
+            unsigned.signature = None;
+            crate::crypto::verify_domain_separated_signature(
+                &did,
+                "elastos.audit.event.v1",
+                &serde_json::to_vec(&unsigned).unwrap(),
+                event.signature.as_deref().unwrap(),
+            )
+            .unwrap();
+        }
+    }
 }

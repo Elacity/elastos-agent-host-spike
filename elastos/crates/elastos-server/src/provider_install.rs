@@ -198,7 +198,7 @@ fn note_stored_provider_bundle_walk() {
 }
 
 /// Counts [`stored_provider_with_manifest_bytes`] calls on this task.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn observe_stored_provider_bundle_walks<T>(
     future: impl std::future::Future<Output = T>,
 ) -> (usize, T) {
@@ -1218,6 +1218,61 @@ fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
         .entry(crate::auth_state_files::home_key(data))
         .or_default()
         .clone()
+}
+
+// The registry owner is stable across an atomic replacement. Its served bundle
+// identity belongs to the active runtime entry, including after settlement.
+pub(crate) async fn running_bundle_cid(
+    data: &Path,
+    registry: &ProviderRegistry,
+    scheme: &str,
+    owner: &ClaimOwner,
+) -> Option<String> {
+    let hosts = lifecycle(data).lock_owned().await;
+    for (running, registered) in hosts.iter() {
+        let (Some(running), Some(registered)) = (running.upgrade(), registered.upgrade()) else {
+            continue;
+        };
+        if !std::ptr::eq(registered.as_ref(), registry) {
+            continue;
+        }
+        let entries = running.lock().await;
+        if let Some(entry) = entries.get(scheme).filter(|entry| &entry.owner == owner) {
+            return Some(entry.cid.clone());
+        }
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn running_bundle_fixture(
+    data: &Path,
+    registry: &Arc<ProviderRegistry>,
+    owner: ClaimOwner,
+    scheme: &str,
+    cid: &str,
+) -> RunningBundleProviders {
+    let running: RunningBundleProviders = Default::default();
+    running.lock().await.insert(
+        scheme.into(),
+        RunningBundleProvider {
+            cid: cid.into(),
+            publisher_did: "fixture".into(),
+            launch_id: 2,
+            owner,
+            bridge: Arc::new(ProviderBridge::from_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+            )),
+            watcher: None,
+            stop: BundleStop::new(),
+        },
+    );
+    lifecycle(data)
+        .lock_owned()
+        .await
+        .push((Arc::downgrade(&running), Arc::downgrade(registry)));
+    running
 }
 
 type ProviderLifecycle = (

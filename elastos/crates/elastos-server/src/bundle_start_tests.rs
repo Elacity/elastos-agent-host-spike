@@ -8314,32 +8314,14 @@ int main(void) {
         let (home, cid_a) = fixture(true).await;
         approve(&home, &cid_a).await;
 
-        let cid_a2 = update(&home, &cid_a, "example", true).await;
-        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
-        assert_eq!(card["title"], "Update example");
-        approve(&home, &cid_a2).await;
-
-        install::with_store(&home.data(), false, |store| {
-            assert!(store.grants.contains_key(&cid_a));
-            assert!(store.grants.contains_key(&cid_a2));
-            assert_eq!(store.replacements.get(&cid_a2), Some(&cid_a));
-            Ok(((), false))
-        })
-        .unwrap();
-        let install::SchemeGrantLookup::Unique(grant) =
-            install::grant_for_scheme(&home.data(), "example").unwrap()
-        else {
-            panic!("approved update pair must count as one claim");
-        };
-        assert_eq!(grant.request.bundle_cid, cid_a2);
-        assert_eq!(grant.request.operations, ["get", "put"]);
-
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "grant-update")
+                .unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &cid_a2)
+        start(&home.runtime, &registry, &home.data(), &cid_a)
             .await
             .unwrap();
-        let pid = probe(&registry).await;
-
+        let old_pid = probe(&registry).await;
         let app_name = "update-claim-app";
         let components_path = home.data().join("components.json");
         let mut components = fs::read(&components_path)
@@ -8368,7 +8350,7 @@ int main(void) {
                 "role": "app",
                 "type": "wasm",
                 "entrypoint": format!("{app_name}.wasm"),
-                "asks": [{"resource": "elastos://example/put", "actions": ["read", "write"]}]
+                "asks": [{"resource": "elastos://example/*", "actions": ["read", "write"]}]
             }))
             .unwrap(),
         )
@@ -8413,6 +8395,83 @@ int main(void) {
             cache_dir: home.data().join("cache"),
             data_dir: home.data(),
         });
+        grant_provider_method(
+            &app,
+            &owner_token,
+            &inbox_token,
+            "example-provider",
+            ("provider.example.v1", "get"),
+            "Grant before the live update",
+        )
+        .await;
+        let cid_a2 = update(&home, &cid_a, "example", true).await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update example");
+        approve(&home, &cid_a2).await;
+
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&cid_a));
+            assert!(store.grants.contains_key(&cid_a2));
+            assert_eq!(store.replacements.get(&cid_a2), Some(&cid_a));
+            Ok(((), false))
+        })
+        .unwrap();
+        let install::SchemeGrantLookup::Unique(grant) =
+            install::grant_for_scheme(&home.data(), "example").unwrap()
+        else {
+            panic!("approved update pair must count as one claim");
+        };
+        assert_eq!(grant.request.bundle_cid, cid_a2);
+        assert_eq!(grant.request.operations, ["get", "put"]);
+
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        let pid = probe(&registry).await;
+        assert_ne!(old_pid, pid);
+        install::with_store(&home.data(), false, |store| {
+            assert!(!store.grants.contains_key(&cid_a));
+            assert!(!store.replacements.contains_key(&cid_a2));
+            Ok(((), false))
+        })
+        .unwrap();
+
+        for uri in [
+            "/api/capsules/interfaces/invoke",
+            "/api/provider/example/get",
+        ] {
+            let body = if uri.contains("interfaces") {
+                serde_json::json!({"capsule": "example-provider", "interface": "provider.example.v1", "method": "get", "request_id": "stale-get", "input": {}})
+            } else {
+                serde_json::json!({})
+            };
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", "localhost")
+                        .header("origin", "null")
+                        .header("x-elastos-home-token", &owner_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["code"], "grant_not_granted", "{body}");
+            assert!(
+                body.to_string().contains("Ask the provider again"),
+                "{body}"
+            );
+        }
+
         let pre_response = app
             .clone()
             .oneshot(
@@ -8446,6 +8505,36 @@ int main(void) {
             "Call put on the approved updated example provider",
         )
         .await;
+
+        let invoke = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules/interfaces/invoke")
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", &owner_token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "capsule": "example-provider", "interface": "provider.example.v1",
+                            "method": "put", "request_id": "updated-put", "input": {"key": "hello"}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            invoke.status(),
+            StatusCode::OK,
+            "{:?}",
+            axum::body::to_bytes(invoke.into_body(), usize::MAX)
+                .await
+                .unwrap()
+        );
 
         let response = app
             .oneshot(

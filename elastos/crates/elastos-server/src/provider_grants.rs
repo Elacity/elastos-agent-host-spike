@@ -1,8 +1,10 @@
 //! Launch-identity provider method asks, Inbox decisions, revocations, and invoke checks.
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 use anyhow::Context as _;
@@ -18,6 +20,7 @@ use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
 use crate::auth_state_files as custody;
 use crate::provider_claims::{self, ClaimOwner};
 
@@ -26,13 +29,17 @@ pub(crate) const APPROVE_PREFIX: &str = "provider-grant-approve:";
 pub(crate) const DENY_PREFIX: &str = "provider-grant-deny:";
 pub(crate) const REVOKE_PREFIX: &str = "provider-grant-revoke:";
 
-const RECORD_FILE: &str = "provider-grants.json";
+#[cfg(unix)]
+const RECORD_FILE: &str = "ElastOS/System/Auth/provider-grants.json";
+#[cfg(unix)]
 const STORE_SCHEMA: &str = "elastos.provider-grants/v1";
 pub(crate) const GRANT_TTL_SECS: u64 = 1800;
+#[cfg(unix)]
 const MAX_STORE_BYTES: usize = 256 * 1024;
 const MAX_RECORDS: usize = 128;
 const MAX_REASON_CHARS: usize = 280;
 
+#[cfg(unix)]
 static STORE_LOCKS: custody::HomeMutexes = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +96,7 @@ struct ProviderGrantStore {
 }
 
 impl ProviderGrantStore {
+    #[cfg(unix)]
     fn empty() -> Self {
         Self {
             schema: STORE_SCHEMA.to_string(),
@@ -147,7 +155,18 @@ struct InstalledProviderSurface {
 }
 
 impl InstalledProviderSurface {
-    fn matches_claim_owner(&self, owner: &ClaimOwner) -> bool {
+    async fn matches_claim_owner(
+        &self,
+        data: &Path,
+        registry: &ProviderRegistry,
+        scheme: &str,
+        owner: &ClaimOwner,
+    ) -> bool {
+        if let Some(cid) =
+            crate::provider_install::running_bundle_cid(data, registry, scheme, owner).await
+        {
+            return self.allowed_bundle_cids.contains(&cid);
+        }
         let ClaimOwner::Capsule { name, instance } = owner else {
             return false;
         };
@@ -167,6 +186,7 @@ fn new_request_id() -> String {
     format!("pgrant-{}", hex::encode(bytes))
 }
 
+#[cfg(unix)]
 fn read_store_unlocked(data_dir: &Path) -> anyhow::Result<ProviderGrantStore> {
     let path = data_dir.join(RECORD_FILE);
     let mut options = std::fs::OpenOptions::new();
@@ -187,6 +207,12 @@ fn read_store_unlocked(data_dir: &Path) -> anyhow::Result<ProviderGrantStore> {
         file.metadata()?.is_file(),
         "provider grants state must be a regular file"
     );
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == 0o600,
+        "provider grants state requires owner custody and mode 0600"
+    );
     let mut bytes = Vec::new();
     file.take((MAX_STORE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -202,6 +228,7 @@ fn read_store_unlocked(data_dir: &Path) -> anyhow::Result<ProviderGrantStore> {
     Ok(store)
 }
 
+#[cfg(unix)]
 fn with_store<T>(
     data_dir: &Path,
     mutate: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<(T, bool)>,
@@ -209,6 +236,16 @@ fn with_store<T>(
     let _guard = custody::home_mutex(&STORE_LOCKS, data_dir)
         .lock()
         .map_err(|_| anyhow::anyhow!("provider grants lock failed"))?;
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join(RECORD_FILE);
+    custody::ensure_regular_auth_parent(
+        data_dir,
+        path.parent().context("provider grants parent missing")?,
+    )?;
+    let _file = crate::host_lock::FileLock::exclusive(custody::open_regular_lock_file(
+        &path.with_extension("json.lock"),
+        "provider grants",
+    )?)?;
     let mut store = read_store_unlocked(data_dir)?;
     let (result, changed) = mutate(&mut store)?;
     if changed {
@@ -221,9 +258,56 @@ fn with_store<T>(
             bytes.len() <= MAX_STORE_BYTES,
             "provider grants store exceeds its byte bound"
         );
-        crate::auth::atomic_write(&data_dir.join(RECORD_FILE), &bytes)?;
+        custody::write_secret_bytes_atomic(&path, &bytes)?;
     }
     Ok(result)
+}
+
+#[cfg(not(unix))]
+fn with_store<T>(
+    _: &Path,
+    _: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<(T, bool)>,
+) -> anyhow::Result<T> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "provider grant custody is unsupported",
+    )
+    .into())
+}
+
+fn audit_decision(data: &Path, record: &ProviderGrantRecord, decision: &str) -> anyhow::Result<()> {
+    let (actor, proof) = match &record.state {
+        ProviderGrantStatus::Granted {
+            by_principal_id,
+            proof_binding_id,
+            ..
+        } => (by_principal_id.clone(), proof_binding_id.clone()),
+        ProviderGrantStatus::Refused {
+            by_principal_id, ..
+        }
+        | ProviderGrantStatus::Revoked {
+            by_principal_id, ..
+        } => (by_principal_id.clone(), None),
+        ProviderGrantStatus::Requested { .. } => (record.principal_id.clone(), None),
+    };
+    crate::auth::append_audit_event(
+        data,
+        elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(),
+            event_id: format!("audit:{}", new_request_id()),
+            event_type: format!("provider.grant.{decision}"),
+            principal_id: Some(actor),
+            proof_binding_id: proof,
+            session_id: None,
+            challenge_id: Some(record.request_id.clone()),
+            capsule_id: Some(record.executable_actor.clone()),
+            result: decision.into(),
+            reason: serde_json::to_string(&step_up_request_value(record))?,
+            occurred_at: crate::auth::now_ts(),
+            signer_did: None,
+            signature: None,
+        },
+    )
 }
 
 fn sanitize_reason(raw: &str) -> Result<String, ProviderGrantRefusal> {
@@ -837,7 +921,10 @@ pub(crate) async fn request_grant(
             "scheme {normalized_scheme} has no live capsule claim owner"
         )));
     };
-    if !surface.matches_claim_owner(&owner) {
+    if !surface
+        .matches_claim_owner(input.data_dir, registry, &normalized_scheme, &owner)
+        .await
+    {
         return Err(ProviderGrantRefusal::OutOfCeiling(format!(
             "scheme {normalized_scheme} is not owned by installed provider capsule {}",
             surface.provider_name
@@ -934,6 +1021,7 @@ pub(crate) async fn request_grant(
         if store.records.len() >= MAX_RECORDS {
             return Ok((RequestStoreOutcome::Full, false));
         }
+        audit_decision(input.data_dir, &record, "ask")?;
         store.records.push(record.clone());
         Ok((RequestStoreOutcome::Stored(record.clone()), true))
     })
@@ -950,6 +1038,8 @@ pub(crate) async fn request_grant(
                 && existing.state_proof_binding_id().is_none())
                 && validate_grant_approver(input.data_dir, &existing).is_ok();
             if approver_valid {
+                audit_decision(input.data_dir, &existing, "ask")
+                    .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
                 return Ok(existing);
             }
             with_store(input.data_dir, |store| {
@@ -966,6 +1056,7 @@ pub(crate) async fn request_grant(
                 if store.records.len() >= MAX_RECORDS {
                     return Ok((None, false));
                 }
+                audit_decision(input.data_dir, &record, "ask")?;
                 store.records.push(record.clone());
                 Ok((Some(record.clone()), true))
             })
@@ -1299,7 +1390,7 @@ async fn authorize_dispatch(
         .collect::<Vec<_>>();
     if valid_records.is_empty() {
         return Err(ProviderGrantAuthError::NotGranted(format!(
-            "no active provider grant covers {missing_label} for {executable_actor}"
+            "no active provider grant covers {missing_label} for {executable_actor}. Ask the provider again to review its current methods."
         )));
     }
 
@@ -1318,9 +1409,12 @@ async fn authorize_dispatch(
         .ok_or_else(|| {
             ProviderGrantAuthError::NotGranted(format!("scheme {scheme} has no live claim owner"))
         })?;
-    if !surface.matches_claim_owner(&owner) {
+    if !surface
+        .matches_claim_owner(data_dir, registry, &scheme, &owner)
+        .await
+    {
         return Err(ProviderGrantAuthError::NotGranted(
-            "live claim owner does not match the installed provider capsule".to_string(),
+            "live claim owner does not match the installed provider capsule. Ask the provider again.".to_string(),
         ));
     }
     let live_claim_owner = owner
@@ -1346,7 +1440,7 @@ async fn authorize_dispatch(
     }
 
     Err(ProviderGrantAuthError::NotGranted(
-        "provider claim changed or is no longer active".to_string(),
+        "provider claim changed or is no longer active. Ask the provider again.".to_string(),
     ))
 }
 
@@ -1538,6 +1632,11 @@ pub(crate) fn decide_pending_grant(
                 at: now,
             };
         }
+        audit_decision(
+            data_dir,
+            &store.records[index],
+            if approve { "approve" } else { "deny" },
+        )?;
         Ok((store.records[index].clone(), true))
     })
 }
@@ -1553,7 +1652,7 @@ pub(crate) fn revoke_grant(
             .records
             .iter()
             .position(|record| record.request_id == request_id)
-            .context("provider grant is no longer active")?;
+            .context("provider_grant_inactive: This grant has ended. Ask the provider again.")?;
         anyhow::ensure!(
             store.records[index].principal_id == principal_id,
             "{request_id} belongs to a different principal"
@@ -1561,19 +1660,20 @@ pub(crate) fn revoke_grant(
         anyhow::ensure!(
             matches!(
                 store.records[index].state,
-                ProviderGrantStatus::Granted { .. }
+                ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
             ),
-            "provider grant is no longer active"
+            "provider_grant_inactive: This grant has ended. Ask the provider again."
         );
         store.records[index].state = ProviderGrantStatus::Revoked {
             by_principal_id: principal_id.to_string(),
             at: now,
         };
+        audit_decision(data_dir, &store.records[index], "revoke")?;
         Ok((store.records[index].clone(), true))
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn read_grant(
     data_dir: &Path,
     request_id: &str,
@@ -1588,4 +1688,77 @@ pub(crate) fn read_grant(
             false,
         ))
     })
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn provider_grants_refuse_unsupported_custody_before_read_or_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = with_store::<()>(dir.path(), |_| {
+        panic!("unsupported custody evaluated a grant decision")
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn settled_bundle_grant_matches_served_cid_with_predecessor_registry_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = std::sync::Arc::new(ProviderRegistry::new());
+    let owner = ClaimOwner::Capsule {
+        name: "predecessor-cid".into(),
+        instance: "1".into(),
+    };
+    let surface = InstalledProviderSurface {
+        provider_name: "example-provider".into(),
+        allowed_bundle_cids: vec!["successor-cid".into()],
+        authority: serde_json::from_value(
+            serde_json::json!({"reason": "Fixture", "capabilities": [{
+            "resource": "elastos://example/*", "actions": ["read"], "operations": ["get"]
+        }], "audit_events": ["example.read"]}),
+        )
+        .unwrap(),
+        interfaces: Vec::new(),
+        manifest_sha256: "fixture".into(),
+        requires_install_grant: true,
+    };
+    assert!(
+        !surface
+            .matches_claim_owner(dir.path(), &registry, "example", &owner)
+            .await
+    );
+    let running = crate::provider_install::running_bundle_fixture(
+        dir.path(),
+        &registry,
+        owner.clone(),
+        "example",
+        "successor-cid",
+    )
+    .await;
+    assert!(
+        surface
+            .matches_claim_owner(dir.path(), &registry, "example", &owner)
+            .await
+    );
+    assert!(
+        !surface
+            .matches_claim_owner(dir.path(), &ProviderRegistry::new(), "example", &owner)
+            .await
+    );
+    assert!(
+        !surface
+            .matches_claim_owner(dir.path(), &registry, "another-scheme", &owner)
+            .await
+    );
+    drop(running);
+    assert!(
+        !surface
+            .matches_claim_owner(dir.path(), &registry, "example", &owner)
+            .await
+    );
 }
