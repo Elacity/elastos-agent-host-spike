@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import {readSigninChoice} from "../capsules/home/browser/wallet-signin-options.mjs";
 import { ownerRecoveryCommand } from "../capsules/home/browser/owner-recovery-command.js";
+import { createPublisherTrustPrompt, publisherTrustPost } from "../capsules/home/browser/home-publisher-trust.js";
 import { resolve } from "node:path";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { windowTestOptions } from "./lib/walletconnect-window-resources.mjs";
@@ -74,7 +75,7 @@ function fixture({ guest = false, purpose = "create", terminalLoss = false, owne
     };
     let opened = null;
     const context = vm.createContext({
-      ownerRecoveryCommand, createHomeWalletSignin, readSigninChoice:()=>readSigninChoice(signinStorage), location: { origin: "https://home.test", hostname: "home.test" },
+      ownerRecoveryCommand, createPublisherTrustPrompt, publisherTrustPost, createHomeWalletSignin, readSigninChoice:()=>readSigninChoice(signinStorage), location: { origin: "https://home.test", hostname: "home.test" },
       document: { querySelector: element, querySelectorAll: () => [], getElementById: id => element("#" + id), body: element("body") },
       window: { PublicKeyCredential: {}, location: { protocol: "https:" }, sessionStorage: storage, atob, btoa,
         addEventListener() {}, clearTimeout() {}, setTimeout() {}, setInterval() { return 1; }, clearInterval() {} },
@@ -576,7 +577,7 @@ const section = (text, start, end) => {
     async refreshHomeSession() { calls.push("refresh:" + currentAccount); return { principal_id: currentAccount }; },
     async refreshShellSummary() { return { signed_in: true }; }, homeSummarySignedIn: () => true,
     async fetchJson(path) { assert.equal(path, "/api/apps/home/runtime/ensure"); calls.push("ensure"); },
-    hideHomeUnlock() { calls.push("hide"); }, startShellTimers() {},
+    hideHomeUnlock() { calls.push("hide"); }, startShellTimers() {}, startHomeCliMintWatch() {},
     enterHostAuthGate() {}, currentSignedProfileDisplayName: () => "", hideHostBootMask() {},
     showHomeUnlock(callback) { unlock = callback; calls.push("unlock"); },
     profileReadinessActionTarget() { calls.push("readiness"); return "people"; },
