@@ -81,6 +81,7 @@ pub(crate) fn require_home_runtime(data_dir: &Path, sign_in_store: &Path) -> any
 #[derive(Debug)]
 pub(crate) struct AdmissionContext {
     actor: String,
+    bundle_cid: String,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
     manifest_bytes: Vec<u8>,
@@ -94,6 +95,10 @@ impl AdmissionContext {
     /// authority: the seal is that only `admit_launch` builds this type.
     pub(crate) fn actor(&self) -> &str {
         &self.actor
+    }
+
+    pub(crate) fn bundle_cid(&self) -> &str {
+        &self.bundle_cid
     }
 
     /// The model-token ceiling recorded from the signed manifest.
@@ -119,6 +124,7 @@ impl AdmissionContext {
         );
         Self {
             actor: actor.to_string(),
+            bundle_cid: "test-cid".to_string(),
             manifest: serde_json::from_str(&manifest).expect("test manifest"),
             manifest_bytes: manifest.into_bytes(),
             entrypoint: Vec::new(),
@@ -281,6 +287,7 @@ pub(crate) fn admit_launch(
     let model_token_ceiling = manifest.resources.model_token_ceiling();
     Ok(Some(AdmissionContext {
         actor: agent_id.to_string(),
+        bundle_cid,
         manifest,
         entrypoint,
         manifest_bytes,
@@ -887,12 +894,14 @@ pub(crate) mod tests {
 
     impl AdmissionContext {
         fn pinned_for_test(
+            bundle_cid: String,
             manifest: CapsuleManifest,
             entrypoint: Vec<u8>,
             manifest_bytes: Vec<u8>,
         ) -> Self {
             Self {
                 actor: "agent".to_string(),
+                bundle_cid,
                 manifest_bytes,
                 manifest,
                 entrypoint,
@@ -958,6 +967,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let admission = AdmissionContext::pinned_for_test(
+            walked.bundle_cid,
             walked.manifest,
             walked.entrypoint,
             walked.manifest_bytes,

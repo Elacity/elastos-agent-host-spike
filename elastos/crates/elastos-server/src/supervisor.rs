@@ -1212,12 +1212,17 @@ impl Supervisor {
             name: name.to_string(),
             instance: handle.to_string(),
         };
+        let service_path = binary_path.clone();
+        let service_data = self.data_dir.clone();
+        let service_name = name.to_string();
         // Register provider route using CarrierServiceProvider
         let provider_route = self
             .register_provider_route(&claim_owner, provides.as_deref(), |scheme| {
                 Arc::new(CarrierServiceProvider::new(
                     scheme,
-                    binary_path.display().to_string(),
+                    service_path,
+                    service_data,
+                    service_name,
                     env_vars,
                     config,
                 ))
