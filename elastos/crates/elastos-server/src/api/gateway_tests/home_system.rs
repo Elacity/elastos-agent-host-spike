@@ -10335,7 +10335,7 @@ async fn test_home_launch_validates_shell_targets() {
                 .header("x-elastos-home-token", shell_home.clone())
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"target":"documents","query":{"doc":"did:key:z6ExampleDoc","view":"read"}}"#,
+                        r#"{"target":"archive-manager","query":{"doc":"did:key:z6ExampleDoc","view":"read"}}"#,
                     ))
                     .unwrap(),
             )
@@ -10347,7 +10347,7 @@ async fn test_home_launch_validates_shell_targets() {
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let route = payload["route"].as_str().unwrap_or_default();
-    assert_isolated_launch_route(route, "documents");
+    assert_isolated_launch_route(route, "archive-manager");
     assert!(route.contains("doc=did%3Akey%3Az6ExampleDoc"), "{route}");
     assert!(route.contains("view=read"), "{route}");
 
@@ -10364,7 +10364,7 @@ async fn test_home_launch_validates_shell_targets() {
                 .header("x-elastos-home-token", shell_home.clone())
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"target":"documents","query":{"cid":"bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","uri":"elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","view":"read"}}"#,
+                        r#"{"target":"archive-manager","query":{"cid":"bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","uri":"elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","view":"read"}}"#,
                     ))
                     .unwrap(),
             )
@@ -10376,7 +10376,7 @@ async fn test_home_launch_validates_shell_targets() {
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let route = payload["route"].as_str().unwrap_or_default();
-    assert_isolated_launch_route(route, "documents");
+    assert_isolated_launch_route(route, "archive-manager");
     assert!(
         route.contains("cid=bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"),
         "{route}"
@@ -17281,63 +17281,6 @@ fn an_unresolvable_principal_root_is_not_a_contact() {
     );
 }
 
-/// Library's current Documents web projection accepts Downloads selections
-/// through Home launch, without starting a resident or reading the file body.
-#[cfg(unix)]
-#[tokio::test]
-async fn document_launch_home_projection_opens_downloads_note() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = test_state(dir.path());
-    let owner = passkey_authority(dir.path());
-    let root = crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id)
-        .localhost_root;
-    let uri = format!("{root}/Downloads/note.md");
-    let path = elastos_common::localhost::rooted_localhost_fs_path(
-        dir.path(),
-        uri.strip_prefix("localhost://").unwrap(),
-    )
-    .unwrap();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, b"legacy Downloads note").unwrap();
-    let app = gateway_router(state);
-    let token = owner_cli_home_launch_grant(dir.path(), &owner);
-    let opens = crate::auth::principal_root_object_opens(dir.path());
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/apps/home/launch")
-                .header("x-elastos-home-token", token)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({"target":"documents", "query":{"uri":uri}}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let route = url::Url::parse("http://localhost")
-        .unwrap()
-        .join(body["route"].as_str().unwrap())
-        .unwrap();
-    assert!(
-        route
-            .query_pairs()
-            .any(|(key, value)| key == "uri" && value == uri),
-        "{body}"
-    );
-    assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
-    assert_eq!(std::fs::read(path).unwrap(), b"legacy Downloads note");
-}
-
 /// A signed-in owner launches through Home, HTTP launch_capsule, Runtime and
 /// ComponentProvider. The guest reports the actual events stream after a marker.
 #[cfg(unix)]
@@ -17431,13 +17374,12 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
 
     let bytes = wat::parse_str(source).unwrap();
     let folder = dir.path().join("capsules/documents");
-    std::fs::create_dir_all(folder.join("browser")).unwrap();
-    std::fs::write(folder.join("browser/index.html"), "Documents test").unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
     let mut manifest: elastos_common::CapsuleManifest =
         serde_json::from_str(&crate::runtime::tests::component_manifest_json("documents")).unwrap();
     manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
     manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
-    manifest.projections = vec![elastos_common::CapsuleProjection::Web];
+    manifest.projections.clear();
     let key = SigningKey::from_bytes(&[81; 32]);
     sign_capsule(&key, &mut manifest, &hash_content(&bytes)).unwrap();
     std::fs::write(
@@ -17684,7 +17626,20 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             .unwrap();
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["launch_status"], "launched", "{body}");
-            body["capsule_id"].as_str().unwrap().to_string()
+            assert_eq!(body["attach_kind"], "component");
+            assert_eq!(body["capsule_id"], "documents");
+            assert_eq!(body["route"], "");
+            runtime
+                .list_capsules()
+                .await
+                .into_iter()
+                .find(|capsule| {
+                    capsule.name == "documents"
+                        && capsule.principal.as_deref() == Some(owner.principal_id.as_str())
+                        && matches!(capsule.status.as_str(), "starting" | "running")
+                })
+                .unwrap()
+                .id
         } else {
             let router = server.clone();
             let approved = selected.filter(|uri| !uri.trim().is_empty()).map(|uri| {

@@ -198,15 +198,29 @@ pub(super) async fn home_launch(
     )
     .map_err(gateway_internal_error)?
     .expires_at;
-    let route = append_home_launch_token_to_route(&target_summary.route, &req.query, &token)
-        .map_err(gateway_internal_error)?;
-    let route =
+    let route = if target_summary.attach_kind == "component" {
+        String::new()
+    } else {
+        let route = append_home_launch_token_to_route(&target_summary.route, &req.query, &token)
+            .map_err(gateway_internal_error)?;
         crate::api::browser_capsules::canonical_browser_capsule_route(&route).map_err(|error| {
             (
                 StatusCode::MISDIRECTED_REQUEST,
                 Json(serde_json::json!({ "error": error })),
             )
-        })?;
+        })?
+    };
+    let capsule_id =
+        if target_summary.target == "documents" && target_summary.attach_kind == "component" {
+            launch
+                .as_ref()
+                .and_then(|summary| summary.capsule_id.as_ref())
+                .map(|_| "documents".to_string())
+        } else {
+            launch
+                .as_ref()
+                .and_then(|summary| summary.capsule_id.clone())
+        };
 
     Ok(Json(HomeLaunchResponse {
         expires_at,
@@ -221,7 +235,7 @@ pub(super) async fn home_launch(
         viewer_title: target_summary.viewer_title,
         launch_status: launch.as_ref().map(|summary| summary.status.clone()),
         launch_detail: launch.as_ref().and_then(|summary| summary.detail.clone()),
-        capsule_id: launch.and_then(|summary| summary.capsule_id),
+        capsule_id,
     }))
 }
 
@@ -315,7 +329,7 @@ pub(in crate::api) fn capsule_icon_variants(
 }
 
 fn home_attach_kind(typed_frame: bool) -> String {
-    if typed_frame { "typed-frame" } else { "iframe" }.to_string()
+    if typed_frame { "component" } else { "iframe" }.to_string()
 }
 
 pub(super) fn home_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary> {
@@ -410,7 +424,11 @@ fn home_browser_targets(
             })
             .map(|app| HomeTargetSummary {
                 window_policy: app.window_policy,
-                route: format!("/apps/{}/", app.name),
+                route: if app.typed_frame {
+                    String::new()
+                } else {
+                    format!("/apps/{}/", app.name)
+                },
                 title: app_shell_title(&app.name),
                 description: app_shell_description(&app.name, app.description),
                 icon: capsule_icon_variants(&app.name, &app.entrypoint, app.icon.as_deref()),
@@ -1430,7 +1448,7 @@ fn app_shell_title(name: &str) -> String {
 
 fn app_shell_description(name: &str, manifest_description: Option<String>) -> String {
     match name {
-        DOCUMENTS_CAPSULE_ID => "Write Markdown and text documents.".to_string(),
+        DOCUMENTS_CAPSULE_ID => "Read Markdown and text documents.".to_string(),
         CHAT_ROOM_CAPSULE_ID => "Send messages and join conversations.".to_string(),
         LIBRARY_CAPSULE_ID => "Browse documents and open them in Documents.".to_string(),
         MARKETPLACE_CAPSULE_ID => {
@@ -2805,13 +2823,13 @@ mod tests {
         let context = bind_device_session_grant(dir.path(), &[HOME_CAPSULE_ID]).unwrap();
         let mut query = BTreeMap::new();
         query.insert("home_token".to_string(), "attacker".to_string());
-        query.insert("capsule".to_string(), "documents".to_string());
+        query.insert("capsule".to_string(), "archive-manager".to_string());
 
         let route = append_home_launch_token(
             dir.path(),
-            "/apps/documents/",
-            "documents",
-            "documents",
+            "/apps/archive-manager/",
+            "archive-manager",
+            "archive-manager",
             &query,
             &context,
         )
@@ -2835,7 +2853,7 @@ mod tests {
             .any(|(key, value)| key == "home_token" && value != "attacker"));
         assert!(query_pairs
             .iter()
-            .any(|(key, value)| key == "capsule" && value == "documents"));
+            .any(|(key, value)| key == "capsule" && value == "archive-manager"));
     }
 
     #[cfg(unix)]
@@ -2944,8 +2962,8 @@ mod tests {
                 .find(|target| target.target == name)
                 .map(|target| target.attach_kind.as_str())
         };
-        assert_eq!(attach_of("typed-docs"), Some("typed-frame"));
-        assert_eq!(attach_of("v1-app"), Some("iframe"));
+        assert_eq!(attach_of("typed-docs"), Some("component"));
+        assert_eq!(attach_of("v1-app"), None);
         assert_eq!(attach_of("web-app"), Some("iframe"));
 
         let fake_runtime = Router::new()
@@ -3035,7 +3053,7 @@ mod tests {
 
         let (status, typed) = launch_target("typed-docs").await;
         assert_eq!(status, StatusCode::OK, "{typed}");
-        assert_eq!(typed["attach_kind"], "typed-frame");
+        assert_eq!(typed["attach_kind"], "component");
         assert_eq!(typed["launch_status"], "launched");
         assert_eq!(typed["capsule_id"], "wasm-typed-docs-instance");
 
@@ -3044,8 +3062,7 @@ mod tests {
         assert_eq!(web["attach_kind"], "iframe");
 
         let (status, v1) = launch_target("v1-app").await;
-        assert_eq!(status, StatusCode::OK, "{v1}");
-        assert_eq!(v1["attach_kind"], "iframe");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{v1}");
 
         runtime_task.abort();
     }

@@ -163,6 +163,10 @@ MEDIA_TOOLS_ARCHIVE=$(
 )
 export MEDIA_TOOLS_ARCHIVE
 
+rustup target add wasm32-unknown-unknown
+"${ROOT}/scripts/build-component-capsule.sh" "${ROOT}/capsules/documents"
+test ! -e "${ROOT}/capsules/documents/browser/index.html"
+
 echo "[home-frontdoor] verify first-party runtime projection entrypoints"
 for capsule in \
     home \
@@ -173,7 +177,6 @@ for capsule in \
     system \
     services \
     people \
-    documents \
     inbox \
     library \
     marketplace \
@@ -397,7 +400,7 @@ for installed in \
     "$HOME_DIR/xdg-data/elastos/capsules/system/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/people/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/browser/browser/index.html" \
-    "$HOME_DIR/xdg-data/elastos/capsules/documents/browser/index.html" \
+    "$HOME_DIR/xdg-data/elastos/capsules/documents/documents.component.wasm" \
     "$HOME_DIR/xdg-data/elastos/capsules/inbox/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/library/browser/index.html" \
     "$HOME_DIR/xdg-data/elastos/capsules/library/browser/library.css" \

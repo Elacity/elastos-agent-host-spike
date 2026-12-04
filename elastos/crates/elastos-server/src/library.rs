@@ -4372,6 +4372,7 @@ fn library_target_from_root(
 /// Refuses an object reached through a link anywhere from the data root down
 /// to the object itself, so a viewer that opens or saves by URI stays inside
 /// the principal's own folders.
+#[cfg(test)]
 pub(crate) fn refuse_linked_library_object(
     data_dir: &Path,
     principal_id: &str,

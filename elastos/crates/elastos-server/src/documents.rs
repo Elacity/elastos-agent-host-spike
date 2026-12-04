@@ -1,3 +1,6 @@
+// Home and the component compile the same document model, without a new package.
+use elastos_common::document_model as model;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -556,21 +559,7 @@ async fn documents_publish_via_provider_plane(
 ) -> anyhow::Result<DocumentsPublishResponse> {
     let export = documents_export_publish(data_dir, principal_id, doc_did)?;
 
-    let publish_input = tempfile::Builder::new()
-        .prefix("elastos-documents-publish-")
-        .tempdir()?;
-    let input_path = publish_input.path().join(&export.file_name);
-    std::fs::write(&input_path, export.body.as_bytes())?;
-
-    let viewer_dir = documents_viewer_dir(data_dir)?;
-    let (bundle, share_meta) = crate::shares::build_share_bundle_with_viewer_dir(
-        &input_path,
-        &export.doc_did,
-        export.next_version,
-        export.latest_published_cid.as_deref(),
-        Some(&export.owner_did),
-        &viewer_dir,
-    )?;
+    let (bundle, share_meta) = documents_static_bundle(&export)?;
     let content_digest = share_meta.content_digest.clone();
     if let Some(existing) = documents_existing_publish_response(&export, &content_digest) {
         return Ok(existing);
@@ -705,18 +694,89 @@ fn documents_operation_error_message(err: anyhow::Error) -> String {
     text
 }
 
-fn documents_viewer_dir(data_dir: &Path) -> anyhow::Result<PathBuf> {
-    let viewer_dir = data_dir.join("capsules").join("documents");
-    if crate::shares::check_viewer_entrypoint(&viewer_dir).is_ok() {
-        return Ok(viewer_dir);
-    }
+fn documents_static_bundle(
+    export: &DocumentsPublishExport,
+) -> anyhow::Result<(tempfile::TempDir, crate::shares::ShareMeta)> {
+    let page = documents_static_page(&export.body)?;
+    let bundle = tempfile::Builder::new()
+        .prefix("elastos-documents-share-")
+        .tempdir()?;
+    std::fs::write(bundle.path().join("index.html"), &page)?;
+    std::fs::write(bundle.path().join(&export.file_name), &export.body)?;
+    let meta = crate::shares::ShareMeta {
+        schema: "elastos.share.meta/v1".to_string(),
+        share_id: export.doc_did.clone(),
+        version: export.next_version,
+        prev: export.latest_published_cid.clone(),
+        created_at: now_ts(),
+        content_digest: crate::shares::compute_content_digest(&[
+            (export.file_name.clone(), export.body.as_bytes().to_vec()),
+            ("index.html".to_string(), page.into_bytes()),
+        ])?,
+        author_did: Some(export.owner_did.clone()),
+    };
+    std::fs::write(
+        bundle.path().join("_share.json"),
+        serde_json::to_string_pretty(&meta)? + "\n",
+    )?;
+    Ok((bundle, meta))
+}
 
-    bail!(
-        "Viewer 'documents' not installed.\n\n\
-         Run first:\n\n\
-         \x20 elastos setup --with documents\n\n\
-         Then try again."
-    )
+fn documents_escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn documents_static_spans(spans: &[model::Span]) -> String {
+    spans
+        .iter()
+        .map(|span| {
+            let text = documents_escape_html(&span.text);
+            match span.style {
+                model::Style::Plain => text,
+                model::Style::Strong => format!("<strong>{text}</strong>"),
+                model::Style::Em => format!("<em>{text}</em>"),
+                model::Style::Code => format!("<code>{text}</code>"),
+            }
+        })
+        .collect()
+}
+
+fn documents_static_page(body: &str) -> anyhow::Result<String> {
+    use model::Block;
+    let blocks = model::blocks(model::Kind::Markdown, body)
+        .map_err(|_| anyhow!("Document is too long to publish."))?;
+    let mut content = String::new();
+    for block in blocks {
+        content.push_str(&match block {
+            Block::Heading { level, spans } => {
+                let level = level.clamp(1, 6);
+                format!("<h{level}>{}</h{level}>", documents_static_spans(&spans))
+            }
+            Block::Paragraph { spans } => format!("<p>{}</p>", documents_static_spans(&spans)),
+            Block::List { ordered, items } => {
+                let tag = if ordered { "ol" } else { "ul" };
+                let items: String = items
+                    .iter()
+                    .map(|spans| format!("<li>{}</li>", documents_static_spans(spans)))
+                    .collect();
+                format!("<{tag}>{items}</{tag}>")
+            }
+            Block::Code { text } => {
+                format!("<pre><code>{}</code></pre>", documents_escape_html(&text))
+            }
+            Block::Quote { spans } => format!(
+                "<blockquote><p>{}</p></blockquote>",
+                documents_static_spans(&spans)
+            ),
+            Block::Rule => "<hr>".to_string(),
+        });
+        content.push('\n');
+    }
+    Ok(include_str!("documents-static.html").replace("{{content}}", &content))
 }
 
 fn now_ts() -> u64 {
@@ -2156,6 +2216,7 @@ mod tests {
         cid: String,
         add_count: tokio::sync::Mutex<usize>,
         published_paths: tokio::sync::Mutex<Vec<String>>,
+        published_files: tokio::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
         unpinned: tokio::sync::Mutex<Vec<String>>,
     }
 
@@ -2165,6 +2226,7 @@ mod tests {
                 cid: cid.to_string(),
                 add_count: tokio::sync::Mutex::new(0),
                 published_paths: tokio::sync::Mutex::new(Vec::new()),
+                published_files: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
                 unpinned: tokio::sync::Mutex::new(Vec::new()),
             }
         }
@@ -2199,6 +2261,20 @@ mod tests {
                         .flatten()
                         .filter_map(|file| file["path"].as_str().map(str::to_string))
                         .collect();
+                    use base64::Engine as _;
+                    *self.published_files.lock().await = request["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|file| {
+                            (
+                                file["path"].as_str().unwrap().to_string(),
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(file["data"].as_str().unwrap())
+                                    .unwrap(),
+                            )
+                        })
+                        .collect();
                     Ok(json!({
                         "status": "ok",
                         "data": {
@@ -2224,21 +2300,6 @@ mod tests {
                 )),
             }
         }
-    }
-
-    /// Installs the repository's real Documents capsule (manifest plus its
-    /// `browser/` entrypoint directory), the layout setup installs.
-    fn install_test_documents_viewer(data_dir: &Path) {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        let viewer_dir = data_dir.join("capsules").join("documents");
-        let mut files = Vec::new();
-        crate::ipfs::collect_files_for_ipfs(&source, &source, &mut files).unwrap();
-        for rel in files {
-            let dest = viewer_dir.join(&rel);
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::copy(source.join(&rel), dest).unwrap();
-        }
-        assert!(!viewer_dir.join("index.html").exists());
     }
 
     #[cfg(unix)]
@@ -2706,11 +2767,35 @@ mod tests {
         assert!(valid.ends_with("did:key:z6Mkdoc/document.json"));
     }
 
+    #[test]
+    fn documents_static_publish_uses_escaped_model_blocks() {
+        let body = "# Heading & <tag>\n\n**Strong** and *em* and `inline`\n\n- one\n- two\n\n1. first\n2. second\n\n> quoted & text\n\n---\n\n```html\n<script>alert('x')</script>\n```\n\n[link](https://evil.example) ![image](https://evil.example/i.png)\n";
+        let html = documents_static_page(body).unwrap();
+        for expected in [
+            "<h1>Heading &amp; &lt;tag&gt;</h1>",
+            "<strong>Strong</strong>",
+            "<em>em</em>",
+            "<code>inline</code>",
+            "<ul><li>one</li>",
+            "<ol><li>first</li>",
+            "<blockquote><p>quoted &amp; text</p></blockquote>",
+            "<hr>",
+            "<pre><code>&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;</code></pre>",
+            "[image: image]",
+            "default-src 'none'",
+        ] {
+            assert!(html.contains(expected), "missing {expected}: {html}");
+        }
+        for forbidden in ["<script", "<img", "<a ", " src=", " href=", "{{content}}"] {
+            assert!(!html.contains(forbidden), "unexpected {forbidden}: {html}");
+        }
+        assert!(documents_static_page(&"x\n\n".repeat(model::MAX_BLOCKS + 1)).is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn documents_publish_and_unpublish_use_provider_plane() {
         let dir = test_home();
-        install_test_documents_viewer(dir.path());
         let registry = Arc::new(ProviderRegistry::new());
         let content_provider = Arc::new(crate::content::ContentProvider::new(
             dir.path().to_path_buf(),
@@ -2764,18 +2849,32 @@ mod tests {
         assert_eq!(published.route, format!("/s/{TEST_CID}/"));
         assert_eq!(*ipfs_provider.add_count.lock().await, 1);
         let paths = ipfs_provider.published_paths.lock().await.clone();
-        for expected in [
-            "index.html",
-            "documents.js",
-            "elastos-ui.css",
-            "_share.json",
-        ] {
-            assert!(
-                paths.iter().any(|path| path == expected),
-                "{expected} missing from {paths:?}"
-            );
-        }
-        assert!(!paths.iter().any(|path| path.starts_with("browser/")));
+        let loaded = client.get(&document.doc_did).await.unwrap();
+        let mut expected = vec![
+            "index.html".to_string(),
+            "_share.json".to_string(),
+            "_elastos_object.json".to_string(),
+            loaded.file_name.clone(),
+        ];
+        expected.sort();
+        let mut actual = paths.clone();
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "share contains only the static page, markdown and share/object metadata"
+        );
+        assert!(!paths.iter().any(|path| path.ends_with(".js")
+            || path.ends_with(".wasm")
+            || path == "capsule.json"
+            || path.starts_with("src/")
+            || path.ends_with(".rs")));
+        let files = ipfs_provider.published_files.lock().await;
+        assert_eq!(files[&loaded.file_name], loaded.body.as_bytes());
+        let html = String::from_utf8(files["index.html"].clone()).unwrap();
+        assert!(html.contains("<h1>Provider Plane</h1>"));
+        assert!(html.contains("<p>Runtime-owned publish.</p>"));
+        assert!(!html.contains("<script") && !html.contains("src=") && !html.contains("href="));
+        drop(files);
 
         let republished = client.publish(&document.doc_did).await.unwrap();
         assert_eq!(republished.cid, TEST_CID);
@@ -2836,7 +2935,6 @@ mod tests {
         );
 
         let dir = test_home();
-        install_test_documents_viewer(dir.path());
         let registry = Arc::new(ProviderRegistry::new());
         let ipfs_config = elastos_runtime::provider::BridgeProviderConfig {
             base_path: ipfs_data_dir.to_string_lossy().to_string(),
@@ -2913,7 +3011,6 @@ mod tests {
     #[tokio::test]
     async fn documents_publish_requires_content_provider() {
         let dir = test_home();
-        install_test_documents_viewer(dir.path());
         let registry = Arc::new(ProviderRegistry::new());
         crate::provider_claims::replace_builtin(
             &registry,

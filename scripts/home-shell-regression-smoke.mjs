@@ -2578,9 +2578,9 @@ for (const action of ["open-desktop-object", "open-desktop-object-new-window"]) 
 // Own File menus share the same bounded policy-derived blank-window command.
 shellCore.shellState.windows.clear();
 shellCore.shellState.activeWindowId = null;
-await openHybrid("documents");
+await openHybrid("archive-manager");
 const menuEntry = [...shellCore.shellState.windows.values()][0];
-const menuTarget = hybridTargets.find((target) => target.target === "documents");
+const menuTarget = hybridTargets.find((target) => target.target === "archive-manager");
 const renderedMenus = () => document.querySelector("#toolbar-menubar").children;
 const renderedRows = () => renderedMenus().flatMap((menu) => menu.children[1].children);
 const blankRows = () => renderedRows().filter((row) => row.textContent === "New Window");
@@ -2611,7 +2611,7 @@ for (const policy of ["single", "multiple", undefined]) {
   ] }]);
   assert(blankRows().length === (policy ? 0 : 1), `${policy || "absent"}: reserved blank command visibility drifted`);
   assert(renderedRows().some((row) => row.textContent === "Open selected"), "Capsule-owned selected command was removed");
-  assert(shellWindows.supportsMenuNewWindow("documents") === !policy, "Policy generic command support disagrees with menu");
+  assert(shellWindows.supportsMenuNewWindow("archive-manager") === !policy, "Policy generic command support disagrees with menu");
 }
 menuTarget.window_policy = "hybrid";
 
@@ -2662,26 +2662,11 @@ assert(inventory.filter((manifest) => manifest.role === "app" && !manifest.windo
   "Home alone owns the app host role without a window policy");
 console.log("[home-shell-regression] all40 roles, own menus and selected Player: PASS");
 
-// A verified in-app selection must replace only that window's
-// persisted presentation selector, then restore through a fresh Runtime launch.
-shellCore.shellState.windows.clear();
-shellCore.shellState.activeWindowId = null;
-await openHybrid("documents", { query: { doc: "did:document-a" } });
-await openHybrid("documents", { query: { doc: "did:document-c" } });
-const documentWindows = [...shellCore.shellState.windows.values()];
-const originalDocumentTokens = documentWindows.map((entry) =>
-  new URL(entry.node.querySelector(".window-frame").dataset.route, window.location.href).hash);
-const documentsSource = readFileSync(new URL("../capsules/documents/browser/documents.js", import.meta.url), "utf8");
 const navigationFunction = (source, name) => {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert(start >= 0, `Documents function missing: ${name}`);
   return source.slice(start, source.indexOf("\n}", start) + 2);
 };
-const documentFunction = (name) => navigationFunction(documentsSource, name);
-const savedB = { doc_did: "did:document-b", title: "Saved B", body: "Private saved body", revision: "b".repeat(64) };
-const selectionReads = [];
-const firstDocumentFrame = documentWindows[0].node.querySelector(".window-frame");
-firstDocumentFrame.contentWindow = {};
 const hostSource = readFileSync(new URL("../capsules/home/browser/home-shell-host.js", import.meta.url), "utf8");
 const guiSource = readFileSync(new URL("../capsules/home-gui/browser/home-gui.js", import.meta.url), "utf8");
 const guiShellSource = readFileSync(new URL("../capsules/home-gui/browser/home-gui-shell.js", import.meta.url), "utf8");
@@ -2714,175 +2699,6 @@ const navigationHost = vm.createContext({ window: hostWindow, URL, URLSearchPara
 });
 vm.runInContext(["hasExactMessageKeys", "homeLaunchTokenFromRoute", "homeMessageContext", "postToActiveShell", "relayHomeNavigation"]
   .map((name) => navigationFunction(hostSource, name)).join("\n"), navigationHost);
-const navigationToken = new URLSearchParams(originalDocumentTokens[0].slice(1)).get("home_token");
-navigationHost.launchedAppContexts.set(navigationToken,
-  { targetId: "documents", origin: "null", source: firstDocumentFrame.contentWindow });
-function deliverNavigation(data, overrides = {}) {
-  const event = { data, source: firstDocumentFrame.contentWindow, origin: "null", ...overrides };
-  const context = navigationHost.homeMessageContext(event, data);
-  return context ? navigationHost.relayHomeNavigation(context, data) : false;
-}
-assert(hostSource.includes("relayHomeNavigation(context, data);"), "Host listener must use the tested relay");
-const documentApp = vm.createContext({
-  state: { current: { doc_did: "did:document-a" }, currentSessionId: 1, dirty: false, homeToken: navigationToken },
-  elements: { titleInput: { value: "A" }, editor: { value: "Body A" } },
-  documentSelectionSequence: 0, autosaveQueued: false, queuedSaveTarget: null,
-  saveRecovery: null, savedWorkingCopy: null, saveInFlight: null, unsavedDocuments: new Map(),
-  clearAutosaveTimer() {}, upsertDocumentListItem() {}, renderDocumentsList() {},
-  renderCurrentDocument() {}, showError() {},
-  baseName: (uri) => uri.split("/").pop(), base64ToUtf8: () => "Library text",
-  documentsProviderApi: async (op, payload) => {
-    selectionReads.push({ op, ...payload });
-    assert(op === "get" && payload.doc_did === savedB.doc_did, "Selection must read exact saved B");
-    return { document: { ...savedB } };
-  },
-  homeOrigin: "http://localhost:61180",
-  window: { parent: guiFrameWindow, top: { postMessage(data, origin) {
-    assert(origin === hostWindow.location.origin, "Documents navigation must target exact Home origin");
-    deliverNavigation(data);
-  } } },
-});
-vm.runInContext(["hasExactKeys", "updateDocumentsNavigation", "prepareToLeaveCurrent", "keepUnsavedCurrent", "restoreUnsavedDocument",
-  "resetPendingSaveIntent", "replaceCurrentDocument", "requireSavedWorkingCopy", "selectDocument", "loadLibraryObject"]
-  .map(documentFunction).join("\n"), documentApp);
-let documentClient = navigationClientFixture({ homeToken: navigationToken, homeOrigin: hostWindow.location.origin,
-  parent: guiFrameWindow, top: documentApp.window.top });
-documentApp.homeNavigation = documentClient.client;
-firstDocumentFrame.contentWindow.postMessage = (data, origin) => {
-  assert(origin === "*", "Documents recipient is an opaque frame");
-  documentClient.dispatch("message", { data, source: guiFrameWindow, origin: "null" });
-};
-guiNavigation.handleGuiCommand({ type: "home:gui-command", command: "navigation-hint", homeToken: navigationToken, navigation: null });
-assert(documentWindows[0].launchQuery.doc === "did:document-a", "Loading must retain the approved startup selector");
-await documentApp.selectDocument(savedB.doc_did);
-assert(selectionReads.length === 1 && documentApp.state.current.doc_did === savedB.doc_did,
-  "Fixture did not commit the real verified Documents selection");
-const validNavigation = () => ({ ...navigationRelayMessages.at(-1).navigation });
-const selectedHint = () => JSON.stringify(documentWindows[0].launchQuery);
-const selectedBHint = selectedHint();
-const initialBReport = validNavigation();
-for (const event of [{ source: {} }, { origin: "https://untrusted.invalid" }]) {
-  deliverNavigation({ ...initialBReport, sequence: 100, query: {} }, event);
-  assert(selectedHint() === selectedBHint, "Wrong source/origin changed the restore hint");
-}
-for (const invalid of [
-  { homeToken: "wrong-token" }, { documentNonce: "old-document" }, { requestId: "old-request" },
-  { sequence: initialBReport.sequence }, { sequence: -1 },
-  { query: { doc: "did:other", body: "private body" } }, { query: { intent: "new" } },
-  { query: { home_token: "forged" } }, { query: { route: "/api/private" } },
-  { query: { objectUri: "https://example.invalid/file" } },
-  ...["../secret", "./secret", "one\\two.md", "bad\u0000.md"]
-    .map((path) => ({ query: { objectUri: `localhost://fixture/Documents/${path}` } })),
-  { query: { objectUri: "localhost://user:pass@fixture/Documents/a.md" } },
-  { query: { objectUri: "localhost:///Documents/a.md" } },
-  { query: { objectUri: "localhost://fixture:8080/Documents/a.md" } },
-  { query: { doc: "did:" + "x".repeat(513) } }, { body: "unexpected field" },
-]) {
-  deliverNavigation({ ...initialBReport, sequence: 100, query: {}, ...invalid });
-  assert(selectedHint() === selectedBHint, `Invalid navigation changed restore: ${JSON.stringify(invalid)}`);
-}
-const validProbe = { type: "elastos.home.navigation.request/v1", homeToken: navigationToken,
-  requestId: documentWindows[0].homeNavigation.requestId };
-for (const event of [{ source: {} }, { origin: "https://untrusted.invalid" },
-  { data: { ...validProbe, homeToken: "wrong-token" } }]) {
-  const before = navigationRelayMessages.length;
-  documentClient.dispatch("message", { data: validProbe, source: guiFrameWindow, origin: "null", ...event });
-  assert(navigationRelayMessages.length === before, "Documents accepted an untrusted navigation probe");
-}
-// Reload renews the Home challenge even though WindowProxy and launch token persist.
-documentClient = navigationClientFixture({ homeToken: navigationToken, homeOrigin: hostWindow.location.origin,
-  parent: guiFrameWindow, top: documentApp.window.top });
-documentApp.homeNavigation = documentClient.client;
-shellWindows.probeHomeNavigation(documentWindows[0], true);
-deliverNavigation({ ...initialBReport, sequence: 100 });
-assert(selectedHint() === selectedBHint, "Old document response crossed a reload challenge");
-deliverNavigation({ ...validNavigation(), documentNonce: "old-document", sequence: 100, query: {} });
-assert(selectedHint() === selectedBHint, "Wrong current-document nonce changed restore");
-await documentApp.selectDocument(savedB.doc_did, { force: true });
-// Retiring or replacing the exact entry/frame/route rejects queued responses.
-const currentReport = validNavigation();
-const registeredDocument = navigationHost.launchedAppContexts.get(navigationToken);
-navigationHost.launchedAppContexts.delete(navigationToken);
-deliverNavigation({ ...currentReport, sequence: 100, query: {} });
-assert(selectedHint() === selectedBHint, "Retired Home app context accepted navigation");
-navigationHost.launchedAppContexts.set(navigationToken, registeredDocument);
-shellCore.shellState.windows.delete(documentWindows[0].id);
-deliverNavigation({ ...currentReport, sequence: 100, query: {} });
-assert(selectedHint() === selectedBHint, "Retired window accepted navigation");
-shellCore.shellState.windows.set(documentWindows[0].id, documentWindows[0]);
-const currentRoute = firstDocumentFrame.dataset.route;
-firstDocumentFrame.dataset.route = "/apps/documents/#home_token=replacement-token";
-deliverNavigation({ ...currentReport, sequence: 100, query: {} });
-assert(selectedHint() === selectedBHint, "Replaced route accepted navigation");
-firstDocumentFrame.dataset.route = currentRoute;
-const currentSource = firstDocumentFrame.contentWindow;
-firstDocumentFrame.contentWindow = {};
-deliverNavigation({ ...currentReport, sequence: 100, query: {} }, { source: currentSource });
-assert(selectedHint() === selectedBHint, "Replaced frame accepted an old document response");
-firstDocumentFrame.contentWindow = currentSource;
-documentClient.dispatch("pagehide");
-deliverNavigation({ ...currentReport, sequence: 100, query: {} });
-assert(selectedHint() === selectedBHint && !documentWindows[0].homeNavigation,
-  "An unloading document retained its navigation binding");
-documentClient.dispatch("pageshow");
-shellWindows.probeHomeNavigation(documentWindows[0], true);
-// A stale asynchronous selection cannot publish another document's identity.
-let finishStaleRead;
-const readGate = new Promise((resolve) => { finishStaleRead = resolve; });
-documentApp.documentsProviderApi = async (_op, payload) => {
-  if (payload.doc_did === "did:stale") await readGate;
-  return { document: { ...savedB, doc_did: payload.doc_did } };
-};
-const staleSelection = documentApp.selectDocument("did:stale");
-await documentApp.selectDocument(savedB.doc_did, { force: true });
-finishStaleRead();
-await staleSelection;
-assert(selectedHint() === selectedBHint, "Stale GET replaced the current saved selection hint");
-for (const name of ["My notes #one?.md", "My%20notes%23one.md", "%2e%2e.md", "one%2Ftwo.md", "100% notes.md"]) {
-  const libraryUri = `localhost://Users/fixture/Documents/${name}`;
-  documentApp.libraryObjectApi = async () => ({ object: { uri: libraryUri, revision: "verified-library-revision" }, data: "" });
-  await documentApp.loadLibraryObject(libraryUri);
-  assert(documentWindows[0].launchQuery.objectUri === libraryUri, "Literal Library filename identity changed");
-  const restoredLiteral = shellWindows.normalizeRestorableSession(shellCore.shellState.currentSummary,
-    shellWindows.snapshotBrowserSession()).find((item) => item.query?.objectUri);
-  assert(restoredLiteral?.query.objectUri === libraryUri, "Snapshot/restore changed literal Library identity");
-}
-let finishLibraryRead;
-const libraryReadGate = new Promise((resolve) => { finishLibraryRead = resolve; });
-documentApp.libraryObjectApi = async () => { await libraryReadGate; return { object: {
-  uri: "localhost://Users/fixture/Documents/late.md", revision: "verified-library-revision" }, data: "" }; };
-const staleLibrarySelection = documentApp.loadLibraryObject("localhost://Users/fixture/Documents/late.md");
-await documentApp.selectDocument(savedB.doc_did, { force: true });
-finishLibraryRead();
-await staleLibrarySelection;
-assert(selectedHint() === selectedBHint, "Late Library read replaced a newer saved document hint");
-documentApp.replaceCurrentDocument({ doc_did: "", title: "Unsaved draft", body: "Private draft" });
-assert(selectedHint() === "{}", "New draft resurrected the previous saved identity");
-documentApp.replaceCurrentDocument(null);
-assert(selectedHint() === "{}", "Cleared selection resurrected the previous saved identity");
-assert(!JSON.stringify(navigationRelayMessages).includes("Private draft") &&
-  !JSON.stringify(navigationRelayMessages).includes("Private saved body"), "Content bytes escaped into Home navigation");
-await documentApp.selectDocument(savedB.doc_did, { force: true });
-const afterDocumentSelection = shellWindows.snapshotBrowserSession();
-assert(!JSON.stringify(afterDocumentSelection).includes(navigationToken) &&
-  !JSON.stringify(afterDocumentSelection).includes("Private saved body") &&
-  !JSON.stringify(afterDocumentSelection).includes("documentNonce"), "Session store contains navigation authority or content bytes");
-const freshDocumentLaunches = restoredBrowserLaunches.length;
-shellCore.shellState.windows.clear();
-shellCore.shellState.activeWindowId = null;
-shellCore.shellState.homeBrowserState.session = { ...afterDocumentSelection,
-  browser_context_id: shellCore.shellState.browserContextId };
-await shellWindows.restoreShellSession();
-const restoredDocuments = [...shellCore.shellState.windows.values()];
-assert(restoredDocuments.length === 2 && restoredBrowserLaunches.length === freshDocumentLaunches + 2,
-  "Documents restore must independently reauthorize both windows");
-assert(restoredDocuments.every((entry) => !originalDocumentTokens.includes(
-  new URL(entry.node.querySelector(".window-frame").dataset.route, window.location.href).hash)),
-  "Documents restore reused old launch authority");
-const restoredDocumentIds = restoredBrowserLaunches.slice(freshDocumentLaunches).map((launch) => launch.query.doc).sort();
-assert(restoredDocumentIds.join(",") === "did:document-b,did:document-c",
-  `Verified selection B was lost across restore: ${restoredDocumentIds.join(",")}`);
-console.log("[home-shell-regression] Documents current selection, exact relay, isolation and fresh restore: PASS");
 // Four consumers share this exact transport. Each owns two independent windows;
 // only the real settled selection in the first may change its restore selector.
 shellCore.shellState.windows.clear();
@@ -3056,93 +2872,6 @@ assert(
 );
 console.log("[home-shell-regression] auto-arrange, manual move and reveal survive reload: PASS");
 
-// Documents windows: "Save automatically" reaches every window and survives a
-// reload; sign-out settles each window's unsaved changes first.
-shellCore.initializeShellLayout(arrangedSummary);
-shellCore.shellState.currentSummary = { ...summary, targets: hybridTargets };
-shellCore.shellState.windows.clear();
-shellCore.shellState.activeWindowId = null;
-await openHybrid("documents", { query: { doc: "did:document-one" } });
-await openHybrid("documents", { query: { doc: "did:document-two" } });
-const preferenceWindows = [...shellCore.shellState.windows.values()].map((entry) => {
-  const frame = entry.node.querySelector(".window-frame");
-  frame.contentWindow = { posted: [], postMessage(message) { this.posted.push(message); } };
-  return { entry, frameWindow: frame.contentWindow,
-    token: new URLSearchParams(new URL(frame.dataset.route, window.location.href).hash.slice(1)).get("home_token") };
-});
-assert(preferenceWindows.length === 2 && preferenceWindows[0].token !== preferenceWindows[1].token,
-  "two Documents windows with their own launch tokens");
-const preferencesType = "elastos.documents.preferences/v1";
-sendWindowEvent("message", { origin: "null", source: preferenceWindows[0].frameWindow,
-  data: { type: "elastos.documents.preferences.set/v1", homeToken: preferenceWindows[0].token, autosave: true } });
-for (const { frameWindow, token } of preferenceWindows) {
-  assert(JSON.stringify(frameWindow.posted.at(-1)) === JSON.stringify({ type: preferencesType, homeToken: token, autosave: true }),
-    "every Documents window must hear Save automatically turn on", frameWindow.posted);
-}
-const preferencePatch = savedStatePatches.at(-1);
-assert(preferencePatch?.layout?.documentsAutosave === true, "Save automatically did not persist in the Home layout", preferencePatch);
-shellCore.initializeShellLayout({ ...arrangedSummary,
-  browser_state: { principal_id: "principal:arranged-layout", layout: preferencePatch.layout } });
-sendWindowEvent("message", { origin: "null", source: preferenceWindows[1].frameWindow,
-  data: { type: "elastos.documents.preferences.request/v1", homeToken: preferenceWindows[1].token } });
-assert(JSON.stringify(preferenceWindows[1].frameWindow.posted.at(-1)) ===
-  JSON.stringify({ type: preferencesType, homeToken: preferenceWindows[1].token, autosave: true }),
-  "Save automatically did not survive reload", preferenceWindows[1].frameWindow.posted);
-
-const closeRequestType = "elastos.documents.window-close.request/v1";
-const answerClose = (win, ok, reason) => {
-  const request = win.frameWindow.posted.at(-1);
-  assert(request?.type === closeRequestType && request.homeToken === win.token, "Lock and sign-out must ask the Documents window", win.frameWindow.posted);
-  for (const [state, settledOk, settledReason] of [["pending", false, "awaiting_decision"], ["terminal", ok, reason]]) {
-    sendWindowEvent("message", { origin: "null", source: win.frameWindow, data: {
-      type: "elastos.documents.window-close.result/v1", requestId: request.requestId, homeToken: win.token,
-      state, ok: settledOk, reason: settledReason, sessionId: 1 } });
-  }
-};
-// Lock and sign-out run through the same step in Home's desktop: Cancel in the
-// second window stops it and keeps that window; settled windows let it go on.
-const sessionEnd = vm.createContext({ sessionEndPending: false,
-  closeDocumentsWindowsBeforeSessionEnd: shellWindows.closeDocumentsWindowsBeforeSessionEnd });
-vm.runInContext(navigationFunction(guiSource, "endHomeSessionAfterDocuments"), sessionEnd);
-let lockRequests = 0;
-const lock = () => sessionEnd.endHomeSessionAfterDocuments(() => { lockRequests += 1; });
-const cancelledLock = lock();
-await settleOpen();
-assert(preferenceWindows[1].frameWindow.posted.at(-1)?.type !== closeRequestType,
-  "Lock must ask one Documents window at a time");
-assert(await lock() === false && lockRequests === 0, "a second Lock press must wait for the first");
-answerClose(preferenceWindows[0], true, "");
-await settleOpen();
-answerClose(preferenceWindows[1], false, "cancelled");
-assert(await cancelledLock === false && lockRequests === 0, "Cancel in a Documents window must stop the Lock");
-assert(!shellCore.shellState.windows.has(preferenceWindows[0].entry.id) &&
-  shellCore.shellState.windows.has(preferenceWindows[1].entry.id),
-  "the cancelled Documents window must stay open");
-const settledLock = lock();
-await settleOpen();
-answerClose(preferenceWindows[1], true, "");
-assert(await settledLock === true && lockRequests === 1, "settled Documents windows must let the Lock go on");
-// A Documents window opened while another is asking is asked too.
-const fakeDocumentsWindow = (entry) => {
-  const frame = entry.node.querySelector(".window-frame");
-  frame.contentWindow = { posted: [], postMessage(message) { this.posted.push(message); } };
-  return { entry, frameWindow: frame.contentWindow,
-    token: new URLSearchParams(new URL(frame.dataset.route, window.location.href).hash.slice(1)).get("home_token") };
-};
-await openHybrid("documents", { query: { doc: "did:document-three" } });
-const firstLate = fakeDocumentsWindow([...shellCore.shellState.windows.values()].at(-1));
-const lockWithLateWindow = lock();
-await settleOpen();
-await openHybrid("documents", { query: { doc: "did:document-four" } });
-const lateWindow = fakeDocumentsWindow([...shellCore.shellState.windows.values()].at(-1));
-assert(lateWindow.entry !== firstLate.entry, "a second Documents window opened during the Lock");
-answerClose(firstLate, true, "");
-await settleOpen();
-answerClose(lateWindow, false, "cancelled");
-assert(await lockWithLateWindow === false && lockRequests === 1,
-  "a Documents window opened during the Lock must be asked before the Lock goes on");
-assert(shellCore.shellState.windows.has(lateWindow.entry.id), "the late window keeps its edits");
-console.log("[home-shell-regression] Documents preference reaches every window, survives reload, and Lock and sign-out ask first: PASS");
 console.log("[home-shell-regression] PASS");
 
 {

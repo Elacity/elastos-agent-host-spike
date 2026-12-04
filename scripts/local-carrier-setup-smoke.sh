@@ -166,6 +166,10 @@ MEDIA_TOOLS_ARCHIVE=$(
         build_packaged_media_tools_archive "${SETUP_PLATFORM}"
 )
 export MEDIA_TOOLS_ARCHIVE
+rustup target add wasm32-unknown-unknown
+"${REPO_ROOT}/scripts/build-component-capsule.sh" "${REPO_ROOT}/capsules/documents"
+test ! -e "${REPO_ROOT}/capsules/documents/browser/index.html"
+
 for capsule in \
     home \
     home-cli \
@@ -175,7 +179,6 @@ for capsule in \
     browser \
     system \
     services \
-    documents \
     elacity-player \
     chat-room \
     inbox \
@@ -636,7 +639,7 @@ for installed in \
     "${DATA_DIR}/capsules/system/browser/index.html" \
     "${DATA_DIR}/capsules/people/browser/index.html" \
     "${DATA_DIR}/capsules/browser/browser/index.html" \
-    "${DATA_DIR}/capsules/documents/browser/index.html" \
+    "${DATA_DIR}/capsules/documents/documents.component.wasm" \
     "${DATA_DIR}/capsules/inbox/browser/index.html" \
     "${DATA_DIR}/capsules/chat-room/browser/index.html" \
     "${DATA_DIR}/capsules/chat-room/browser/chat_room_ui_bg.wasm" \

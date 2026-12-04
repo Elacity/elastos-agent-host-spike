@@ -108,7 +108,6 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
 });
 const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["documents"]),
-  documents: new Set(["chat-room"]),
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
 const PASSKEY_STEP_UP_TARGETS = new Set(["inbox", SYSTEM_APP_ID, "wallet"]);
@@ -618,7 +617,7 @@ async function launchHomeTarget(target, query = {}) {
   // iframe launch, a renewal, and a launch with no capsule id leave the frame
   // that is already showing.
   if (
-    launched?.attach_kind === "typed-frame" &&
+    launched?.attach_kind === "component" &&
     capsuleId &&
     (!launched.launch_status || launched.launch_status === "launched")
   ) {
@@ -1804,7 +1803,7 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (data.type === "home:app-ready") {
-    if (context.kind === "app-frame" && ["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) &&
+    if (context.kind === "app-frame" && ["library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) &&
         hasExactMessageKeys(data, ["type", "homeToken"])) {
       postToActiveShell({ type: "home:gui-command", command: "navigation-hint",
         homeToken: context.homeToken, navigation: null });
@@ -1873,12 +1872,12 @@ window.addEventListener("message", (event) => {
   if (data.type === "home:launch-target") {
     const requestId = typeof data.requestId === "string" ? data.requestId.trim() : "";
     const target = typeof data.target === "string" ? data.target.trim() : "";
-    if (context.kind === "app-frame" && ["chat-room", "people", "documents", "assistant", "library"].includes(context.targetId)) {
+    if (context.kind === "app-frame" && ["chat-room", "people", "assistant", "library"].includes(context.targetId)) {
       const query = data.query;
       const keys = query && typeof query === "object" && !Array.isArray(query) ? Object.keys(query) : null;
       const allowedKeys = {
         "chat-room": ["conversation_id"], people: [], assistant: [],
-        documents: ["doc", "objectUri"], library: ["uri", "pickerRequestId"],
+        library: ["uri", "pickerRequestId"],
       }[context.targetId];
       const picker = launchedAppContexts.get(context.homeToken)?.pickerOwner;
       const validQuery = keys && keys.length <= (context.targetId === "library" ? 2 : 1)
@@ -2280,7 +2279,7 @@ window.addEventListener("message", (event) => {
 });
 
 function relayHomeNavigation(context, data) {
-  if (context.kind !== "app-frame" || !["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) ||
+  if (context.kind !== "app-frame" || !["library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) ||
       !hasExactMessageKeys(data, ["type", "homeToken", "requestId", "documentNonce", "sequence", "phase", "query"]) ||
       ![data.requestId, data.documentNonce].every((value) => typeof value === "string" && /^[A-Za-z0-9-]{1,64}$/.test(value)) ||
       !Number.isSafeInteger(data.sequence) || data.sequence < 0 ||

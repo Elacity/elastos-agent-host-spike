@@ -141,13 +141,15 @@ pub(crate) async fn resident_press(
     let Some(provider) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    match provider
-        .press_v2_frame(
-            Some(&principal),
-            &request.app,
-            request.revision,
-            &request.action,
+    let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
+        return (
+            StatusCode::CONFLICT,
+            "the app has stopped or has multiple activations",
         )
+            .into_response();
+    };
+    match provider
+        .press_v2_frame(Some(&principal), &app, request.revision, &request.action)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -223,6 +225,20 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
+/// The public Documents name selects exactly one live activation owned by this principal.
+async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
+    if app != "documents" {
+        return Some(app.to_string());
+    }
+    let mut owned = runtime.list_capsules().await.into_iter().filter(|capsule| {
+        capsule.name == "documents"
+            && capsule.principal.as_deref() == Some(principal)
+            && matches!(capsule.status.as_str(), "starting" | "running")
+    });
+    let id = owned.next()?.id;
+    owned.next().is_none().then_some(id)
+}
+
 async fn resident_frame_body(
     runtime: &Runtime,
     app: &str,
@@ -234,7 +250,10 @@ async fn resident_frame_body(
     let Some(provider) = runtime.component_guests() else {
         return Json(serde_json::json!({ "nodes": [] })).into_response();
     };
-    match crate::component::v2_frame_answer(provider.as_ref(), principal, app).await {
+    let Some(app) = resident_app_id(runtime, app, principal).await else {
+        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
+    };
+    match crate::component::v2_frame_answer(provider.as_ref(), principal, &app).await {
         Ok(bytes) => (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -1059,6 +1078,62 @@ pub(crate) mod tests {
     use super::*;
     use crate::api::gateway;
     use std::future::Future;
+
+    #[tokio::test]
+    async fn documents_public_name_selects_only_one_live_owner_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = elastos_storage::providers::LocalFSProvider::new(dir.path())
+            .await
+            .unwrap();
+        let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        let entry = |id: &str, principal: &str| crate::runtime::RunningCapsuleInfo {
+            id: id.into(),
+            name: "documents".into(),
+            status: "running".into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.into(),
+            principal: Some(principal.into()),
+            cause: None,
+            ended_at: None,
+        };
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .insert("foreign".into(), entry("foreign", "other"));
+        assert!(resident_app_id(&runtime, "documents", "owner")
+            .await
+            .is_none());
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .insert("own".into(), entry("own", "owner"));
+        assert_eq!(
+            resident_app_id(&runtime, "documents", "owner")
+                .await
+                .as_deref(),
+            Some("own")
+        );
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .insert("second".into(), entry("second", "owner"));
+        assert!(resident_app_id(&runtime, "documents", "owner")
+            .await
+            .is_none());
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .get_mut("second")
+            .unwrap()
+            .status = "stopped".into();
+        assert_eq!(
+            resident_app_id(&runtime, "documents", "owner")
+                .await
+                .as_deref(),
+            Some("own")
+        );
+    }
 
     pub(crate) fn make_admin(data_dir: &std::path::Path, principal_id: &str) {
         let mut state = crate::auth::load_auth_state(data_dir).unwrap();

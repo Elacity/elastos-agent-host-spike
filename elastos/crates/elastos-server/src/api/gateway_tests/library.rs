@@ -1235,173 +1235,35 @@ async fn test_library_chunked_upload_session_writes_object_and_emits_receipt() {
 }
 
 #[tokio::test]
-async fn test_documents_viewer_route_can_read_and_save_library_file_only() {
+async fn test_documents_component_refuses_viewer_library_route() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(library_test_state(dir.path()).await);
     let authority = passkey_authority_with_name(dir.path(), Some("admin"));
-    let library_token = app_token_for_authority(dir.path(), LIBRARY_CAPSULE_ID, &authority);
-    let documents_token = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
-    let root = crate::auth::principal_localhost_root(&authority.principal_id);
-    let uri = format!("{root}/Documents/from-library.md");
-    write_test_static_capsule(
-        dir.path(),
-        DOCUMENTS_CAPSULE_ID,
-        "viewer",
-        "Test Documents viewer",
-        "<!doctype html><title>Documents Viewer</title>",
-    );
-    let encoded_uri = uri.replace(':', "%3A").replace('/', "%2F");
-
-    let (write_status, write) = post_library(
-        app.clone(),
-        &library_token,
-        "write",
-        json!({
-            "uri": uri,
-            "data": base64::engine::general_purpose::STANDARD.encode(b"# From Library"),
-        }),
+    let token = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
+    let capsule = dir.path().join("capsules/documents");
+    std::fs::create_dir_all(&capsule).unwrap();
+    std::fs::write(
+        capsule.join("capsule.json"),
+        include_str!("../../../../../../capsules/documents/capsule.json"),
     )
-    .await;
-    assert_eq!(write_status, StatusCode::OK);
-    assert_eq!(write["status"], "ok");
-
-    let direct_read = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("POST")
-                .uri("/api/provider/object/read")
-                .header("x-elastos-home-token", documents_token.clone())
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "uri": uri,
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(direct_read.status(), StatusCode::FORBIDDEN);
-
-    let read = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("GET")
-                .uri(format!(
-                    "/api/viewers/documents/library-object?uri={encoded_uri}"
-                ))
-                .header("x-elastos-home-token", documents_token.clone())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(read.status(), StatusCode::OK);
-    let read_body = axum::body::to_bytes(read.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let read: serde_json::Value = serde_json::from_slice(&read_body).unwrap();
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(read["data"]["data"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(decoded, b"# From Library");
-
-    let revision = read["data"]["object"]["revision"].as_str().unwrap();
-    let save = app
-        .clone()
-        .oneshot(
-            test_browser_request("localhost:61180", "null")
-                .method("PUT")
-                .uri(format!(
-                    "/api/viewers/documents/library-object?uri={encoded_uri}"
-                ))
-                .header("x-elastos-home-token", documents_token.clone())
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "if_revision": revision,
-                        "data": base64::engine::general_purpose::STANDARD
-                            .encode(b"# Saved From Documents"),
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(save.status(), StatusCode::OK);
-    let save_body = axum::body::to_bytes(save.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let save: serde_json::Value = serde_json::from_slice(&save_body).unwrap();
-    assert_eq!(save["status"], "ok");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn test_documents_viewer_route_refuses_a_file_reached_through_a_link() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(library_test_state(dir.path()).await);
-    let authority = passkey_authority_with_name(dir.path(), Some("admin"));
-    let documents_token = app_token_for_authority(dir.path(), DOCUMENTS_CAPSULE_ID, &authority);
-    let root = crate::auth::principal_localhost_root(&authority.principal_id);
-    write_test_static_capsule(
-        dir.path(),
-        DOCUMENTS_CAPSULE_ID,
-        "viewer",
-        "Test Documents viewer",
-        "<!doctype html><title>Documents Viewer</title>",
-    );
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::write(outside.path().join("Secret.txt"), b"outside secret").unwrap();
-    let documents_path = library_object_path(dir.path(), &format!("{root}/Documents"));
-    std::fs::create_dir_all(&documents_path).unwrap();
-    std::os::unix::fs::symlink(outside.path(), documents_path.join("Linked")).unwrap();
-    let uri = format!("{root}/Documents/Linked/Secret.txt");
-    let encoded_uri = uri.replace(':', "%3A").replace('/', "%2F");
-
-    for (method, body) in [
-        ("GET", Body::empty()),
-        (
-            "PUT",
-            Body::from(
-                serde_json::to_vec(&json!({
-                    "data": base64::engine::general_purpose::STANDARD.encode(b"overwritten"),
-                }))
-                .unwrap(),
-            ),
-        ),
+    .unwrap();
+    for path in [
+        "/api/viewers/documents/library-object?uri=localhost%3A%2F%2FUsers%2Fself%2Fnote.md",
+        "/api/viewers/documents/library",
     ] {
         let response = app
             .clone()
             .oneshot(
                 test_browser_request("localhost:61180", "null")
-                    .method(method)
-                    .uri(format!(
-                        "/api/viewers/documents/library-object?uri={encoded_uri}"
-                    ))
-                    .header("x-elastos-home-token", documents_token.clone())
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(body)
+                    .uri(path)
+                    .header("x-elastos-home-token", &token)
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        let status = response.status();
-        let text = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let text = String::from_utf8_lossy(&text);
-        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {text}");
-        assert!(text.contains("linked folder"), "{method}: {text}");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-    assert_eq!(
-        std::fs::read(outside.path().join("Secret.txt")).unwrap(),
-        b"outside secret"
-    );
 }
 
 #[tokio::test]

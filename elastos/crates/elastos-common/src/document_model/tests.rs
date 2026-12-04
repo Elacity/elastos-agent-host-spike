@@ -1,5 +1,5 @@
-use crate::markdown::{inline, parse};
-use crate::*;
+use super::markdown::{inline, parse};
+use super::*;
 
 fn plain(text: &str) -> Span {
     Span::plain(text)

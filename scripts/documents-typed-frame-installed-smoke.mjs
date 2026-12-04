@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// Candidate source-home installation; real Home, Bus guest, provider and keyboard.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { productSmokeLaunchOptions, requireProductSmokePlaywright } from "./product-smoke-browser.mjs";
+
+const [base, data, evidence] = process.argv.slice(2);
+assert(base && data && evidence, "usage: documents-typed-frame-installed-smoke.mjs <Home URL> <installed data> <evidence>");
+const receipt = JSON.parse(readFileSync(join(data, "receipts/source-home-installation.json"), "utf8"));
+const capsule = join(data, "capsules/documents");
+const wasm = join(capsule, "documents.component.wasm");
+assert(existsSync(wasm), "installed Documents component exists");
+assert(!existsSync(join(capsule, "browser")), "installed Documents web tree is removed");
+const sha = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+assert.equal(sha(wasm), sha(new URL("../capsules/documents/documents.component.wasm", import.meta.url)));
+mkdirSync(evidence, { recursive: true });
+const { chromium } = requireProductSmokePlaywright();
+const browser = await chromium.launch(productSmokeLaunchOptions());
+try {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+  } });
+  assert((await page.goto(`${base}/home/`)).ok());
+  await page.locator("#home-unlock-name").waitFor({ state: "visible", timeout: 60000 });
+  await page.locator("#home-unlock-name").fill("Documents installed proof");
+  const registered = page.waitForResponse(r => r.url().endsWith("/api/auth/passkey/register/complete"));
+  await page.locator("#home-unlock-primary").click();
+  assert((await registered).ok());
+  await page.waitForFunction(() => document.body.dataset.homeStatus === "ready" && document.body.dataset.homeAuthority === "signed", null, { timeout: 60000 });
+  const shell = await (await page.locator("#active-shell-frame").elementHandle()).contentFrame();
+  await shell.locator("#desktop").waitFor({ state: "visible" });
+  if (await shell.locator("#setup-sheet").isVisible()) await shell.locator("#setup-sheet-close").click();
+  // The shell supplies its existing Home authority to the real host launch handler.
+  const launch = async (target, query = {}) => {
+    const response = page.waitForResponse(r => r.url().endsWith("/api/apps/home/launch") && r.request().postDataJSON().target === target);
+    await shell.evaluate(({ target, query }) => parent.postMessage({ type: "home:launch-target", requestId: `installed-${target}`, target, query,
+      homeToken: new URLSearchParams(location.hash.slice(1)).get("home_token") }, "*"), { target, query });
+    const result = await response;
+    assert.equal(result.status(), 200);
+    return result.json();
+  };
+  const library = await launch("library");
+  const token = new URLSearchParams(new URL(library.route, base).hash.slice(1)).get("home_token");
+  const home = await page.evaluate(async () => {
+    const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
+    return fetchJson("/api/apps/home/summary");
+  });
+  const uri = `${home.browser_state.localhost_root}/Documents/ap5-installed.md`;
+  const write = await context.request.post(`${base}/api/provider/object/write`, { headers: {
+    "x-elastos-home-token": token, origin: "null", referer: `${base}/apps/library/`,
+  }, data: { uri, data: Buffer.from("# Installed Documents\n\nRetained body.\n\n## Second heading\n").toString("base64") } });
+  assert.equal(write.status(), 200);
+  assert.equal((await write.json()).status, "ok");
+  const documents = await launch("documents", { uri });
+  assert.equal(documents.attach_kind, "component");
+  assert.equal(documents.capsule_id, "documents");
+  assert.equal(documents.route, "");
+  const readFrame = () => page.evaluate(async () => {
+    const { fetchJson } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
+    return fetchJson("/api/apps/home/frame?app=documents");
+  });
+  await page.locator('#home-v2-frame[data-app="documents"]').getByRole("button", { name: "Outline", exact: true }).waitFor({ state: "visible", timeout: 60000 });
+  const before = await readFrame();
+  assert.equal(before.revision, 1);
+  assert(JSON.stringify(before.nodes).includes("Installed Documents"));
+  const outline = page.locator("#home-v2-frame").getByRole("button", { name: "Outline", exact: true });
+  // Reach the rendered button through native Tab traversal, then activate Enter.
+  for (let index = 0; index < 100 && !await outline.evaluate(el => el === document.activeElement); index++) await page.keyboard.press("Tab");
+  assert(await outline.evaluate(el => el === document.activeElement), "Tab reaches Outline");
+  const press = page.waitForResponse(r => r.url().endsWith("/api/apps/home/press"));
+  await page.keyboard.press("Enter");
+  assert.equal((await press).status(), 204);
+  await page.locator("#home-v2-frame").getByText("Document outline", { exact: true }).waitFor();
+  const after = await readFrame();
+  assert.equal(after.revision, 2);
+  assert.notDeepEqual(after.nodes, before.nodes);
+  assert(!JSON.stringify(after.nodes).includes("Retained body."));
+  for (const action of ["view.outline", "unknown"]) {
+    const refusal = await page.evaluate(async ({ action }) => {
+      const { homeAuthorityToken } = await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b");
+      const response = await fetch("/api/apps/home/press", { method: "POST", headers: { "content-type": "application/json", "x-elastos-home-token": homeAuthorityToken }, body: JSON.stringify({ app: "documents", revision: action === "unknown" ? 2 : 1, action }) });
+      return response.status;
+    }, { action });
+    assert.equal(refusal, 409);
+  }
+  for (const path of ["/apps/documents/", "/apps/documents/documents.js"]) {
+    const response = await context.request.get(base + path);
+    assert.equal(response.status(), 404);
+    assert.equal(await response.text(), "web_projection_removed: documents");
+  }
+  await page.screenshot({ path: join(evidence, "documents-desktop.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: join(evidence, "documents-phone.png"), fullPage: true });
+  writeFileSync(join(evidence, "documents-installed.json"), JSON.stringify({ source: receipt.source, installation_receipt_sha256: sha(join(data, "receipts/source-home-installation.json")), runtime_sha256: sha(join(data, "bin/elastos")), component_sha256: sha(wasm), first_revision: before.revision, pressed_revision: after.revision, keyboard: "Tab/Enter", web_refusal: "web_projection_removed: documents" }) + "\n");
+  console.log("[documents-typed-frame-installed] PASS");
+} finally {
+  await browser.close();
+}

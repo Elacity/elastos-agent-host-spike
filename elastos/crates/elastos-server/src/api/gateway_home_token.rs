@@ -3795,8 +3795,8 @@ mod tests {
 
         let routes = [
             "/api/provider/object/stat",
-            "/api/viewers/documents/storage/documents/save/note.md",
-            "/api/viewers/documents/library-object",
+            "/api/viewers/archive-manager/storage/archive-manager/save/note.md",
+            "/api/viewers/archive-manager/library-object",
             "/api/provider/object/upload",
         ];
         for route in routes {

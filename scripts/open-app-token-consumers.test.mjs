@@ -28,7 +28,6 @@ function fixture() {
         text: async () => "{}", json: async () => ({}) };
     },
     sharedFileName: value => value || "", readText: value => value || "",
-    DOCUMENTS_REQUEST_DEADLINE_MS: 1000,
   });
   return { context, requests, clips, renew() { assert.ok(options?.onHomeToken); options.onHomeToken("fresh"); } };
 }
@@ -40,19 +39,6 @@ test("People requests and Clipboard use the replacement token", async () => {
   await f.context.fetchJson("/people"); f.renew(); await f.context.fetchJson("/people");
   assert.deepEqual(f.requests.map(r => r.token), ["old", "fresh"]);
   assert.equal(f.clips.length, 1); assert.equal(f.clips[0].retired, false); assert.equal(f.clips[0].token, "fresh");
-});
-
-test("Documents keeps its draft and sends the next save with the replacement token", async () => {
-  const f = fixture(), source = read("capsules/documents/browser/documents.js");
-  vm.runInContext(source.slice(source.indexOf("const state"), source.indexOf("const DOCUMENTS_WINDOW_CLOSE_REQUEST_TYPE")), f.context);
-  vm.runInContext(fn(source, "documentsApi"), f.context);
-  vm.runInContext('state.dirty = true; state.current = { text: "Keep my edits" };', f.context);
-  await f.context.documentsApi("/save", { method: "POST", body: "first revision" });
-  f.renew();
-  await f.context.documentsApi("/save", { method: "POST", body: "saved revision" });
-  assert.deepEqual(f.requests.map(r => r.token), ["old", "fresh"]);
-  assert.equal(f.requests[1].body, "saved revision");
-  assert.equal(vm.runInContext("state.dirty && state.current.text", f.context), "Keep my edits");
 });
 
 test("Assistant requests and token listeners receive the replacement", async () => {

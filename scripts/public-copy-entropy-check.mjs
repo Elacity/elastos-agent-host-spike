@@ -109,7 +109,7 @@ for (const [path, options] of [
   ["capsules/services/browser/index.html", {}],
   ["capsules/inbox/browser/index.html", {}],
   ["capsules/library/browser/index.html", {}],
-  ["capsules/documents/browser/index.html", {}],
+  ["elastos/crates/elastos-server/src/documents-static.html", {}],
   ["capsules/wallet/browser/index.html", {}],
   ["capsules/browser/browser/index.html", {}],
 ]) {
@@ -277,14 +277,21 @@ assert(
 
 const inbox = read("capsules/inbox/browser/index.html") +
   read("capsules/inbox/browser/inbox.js");
-const documents = read("capsules/documents/browser/index.html") +
-  read("capsules/documents/browser/documents.js");
+const documents = read("elastos/crates/elastos-server/src/documents-static.html");
+const documentsRenderer = read("elastos/crates/elastos-server/src/documents.rs");
 const walletCreate = read("capsules/wallet/browser/wallet-create-account-flow.js");
 const walletSend = read("capsules/wallet/browser/wallet-send-flow.js");
 const walletRender = read("capsules/wallet/browser/wallet-render.js");
 const walletFlows = read("capsules/wallet/browser/wallet-flows.js");
 assert(inbox.includes("publicInboxText"), "Inbox must sanitize request and error copy");
-assert(documents.includes("readableDocumentsError") && !documents.includes("Documents provider request failed") && !documents.includes('escapeHtml(error.message || "Could not load documents.")'), "Documents must sanitize provider errors");
+assertPlain("Documents static page", visibleHtml("elastos/crates/elastos-server/src/documents-static.html"));
+assert(!/<script\b|\bon[a-z]+\s*=|\b(?:src|href)\s*=/i.test(documents)
+  && documents.includes("default-src 'none'")
+  && documentsRenderer.includes("fn documents_escape_html(")
+  && documentsRenderer.includes("documents_escape_html(&span.text)")
+  && documentsRenderer.includes("documents_escape_html(&text)")
+  && !documents.includes("Documents provider request failed"),
+"Documents must escape document text and publish a static page without scripts, remote resources or provider errors");
 assert(!walletCreate.includes("Chains are provider routes") && !walletCreate.includes('placeholder=\'{"schema"'), "Wallet must not expose route or schema instructions");
 assert(!walletSend.includes("chain-provider") && !walletSend.includes("from this Runtime"), "Wallet send must use device-level copy");
 assert(walletRender.includes("export function publicWalletText(") && walletFlows.includes("publicWalletText(message)"), "Wallet must sanitize status and modal errors");

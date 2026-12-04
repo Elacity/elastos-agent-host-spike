@@ -1173,7 +1173,7 @@
     },
     "documents": {
       "install_path": "capsules/documents",
-      "description": "Documents capsule for local markdown editing and published revisions",
+      "description": "Documents Bus v2 component for reading Markdown and text",
       "platforms": {
         "*": {
           "cid": "",

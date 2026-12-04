@@ -102,7 +102,7 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
 }
 
 // A wrapper is counted when a direct or already-counted wrapper call admits
-// Home. Guarded connector and fixed documents-viewer wrappers remain listed
+// Home. Guarded connector wrappers remain listed
 // as non-admitting decisions, so a new wrapper needs an explicit decision.
 fn wrapper_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
     BTreeMap::from([
@@ -117,10 +117,6 @@ fn wrapper_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
         ("require_library_object_viewer_context", (true, "")),
         ("require_viewer_library_launch_context", (true, "")),
         ("require_viewer_bound_launch_token_context", (true, "")),
-        (
-            "require_documents_viewer_context",
-            (false, "Documents viewer pin"),
-        ),
         (
             "require_wallet_connector_launch_authority",
             (false, "Connector ID guard"),
@@ -659,8 +655,6 @@ fn rows() -> Vec<AuthorityRow> {
             "delegates:wallet via connector authority"),
         row(HOME_CONNECTOR, "home_wallet_connector_approval_complete", "require_home_wallet_connector_authority", 1,
             "delegates:wallet via connector authority"),
-        row(VIEWER, "require_documents_viewer_context", "require_viewer_library_launch_context", 1,
-            "app-grant:list not resolved: counted; documents viewer guard"),
         row(VIEWER, "require_library_object_viewer_context", "require_viewer_library_launch_context", 1,
             "app-own: actor equals URL viewer; Home refused by is_viewer_capsule"),
         row(VIEWER, "require_viewer_bound_launch_token_context", "require_viewer_library_launch_context", 1,

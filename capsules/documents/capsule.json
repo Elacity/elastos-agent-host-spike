@@ -2,17 +2,16 @@
   "schema": "elastos.capsule/v1",
   "name": "documents",
   "version": "0.2.0",
-  "description": "Create, edit, and save markdown and text documents",
+  "description": "Read Markdown and text documents",
   "role": "viewer",
   "window_policy": "hybrid",
   "type": "wasm",
-  "runtime_abi": "elastos.runtime-projection/v1",
-  "bus_contract": "elastos.runtime-projection/v1",
-  "execution": "web-projection",
-  "projections": ["web", "facts", "affordances", "gates"],
+  "runtime_abi": "elastos.component/v1",
+  "bus_contract": "elastos:bus@2.0.0",
+  "execution": "component",
   "author": "elastos",
-  "entrypoint": "browser/index.html",
-  "icon": "browser/icons",
+  "entrypoint": "documents.component.wasm",
+  "icon": "icons",
   "interfaces": [
     {
       "id": "elastos.documents.editor",
@@ -32,8 +31,14 @@
             "accepts": [
               {
                 "kind": "library_object",
-                "extensions": [".md", ".txt"],
-                "mime": ["text/plain", "text/markdown"]
+                "extensions": [
+                  ".md",
+                  ".txt"
+                ],
+                "mime": [
+                  "text/plain",
+                  "text/markdown"
+                ]
               }
             ]
           }
@@ -62,5 +67,6 @@
   "resources": {
     "memory_mb": 24,
     "gpu": false
-  }
+  },
+  "wit_world_sha256": "c62ab8a822f8e4b5fc886c127af108b13cdfe1e5161aceddfad6aa05aac5d1be"
 }

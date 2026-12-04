@@ -83,7 +83,7 @@ function fixture(target = "chat-room", enabled = true) {
 }
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 
-for (const target of ["chat-room", "people", "documents", "assistant", "library"]) {
+for (const target of ["chat-room", "people", "assistant", "library"]) {
   test(`Home refresh replaces an expiring open ${target} frame authority`, async () => {
     const f = fixture(target);
     await f.context.refreshSignedHomeSession(); await settle();
@@ -107,7 +107,7 @@ test("A stolen frame token, wrong origin or another target cannot request renewa
   assert.equal(f.token(), "old-frame");
 });
 
-for (const target of ["chat-room", "people", "documents", "assistant", "library"]) {
+for (const target of ["chat-room", "people", "assistant", "library"]) {
   test(`${target} renewal refuses unexpected query keys and picker authority`, async () => {
     for (const query of [{ unexpected: "value" }, { pickerRequestId: "foreign-picker" }]) {
       const f = fixture(target);
@@ -120,7 +120,6 @@ for (const target of ["chat-room", "people", "documents", "assistant", "library"
 }
 
 for (const [target, query] of [["chat-room", { conversation_id: "direct:fixture" }],
-  ["documents", { doc: "did:fixture" }], ["documents", { objectUri: "library://fixture/file" }],
   ["library", { uri: "library://fixture/folder" }]]) {
   test(`${target} renewal accepts its ${Object.keys(query)[0]} selector`, async () => {
     const f = fixture(target);
@@ -160,7 +159,8 @@ for (const invalidation of ["close", "principal", "sign-out"]) {
   });
 }
 
-function pickerFixture(renewTarget, openerTarget = "chat-room") {
+function pickerFixture(renewTarget) {
+  const openerTarget = "chat-room";
   const f = fixture(renewTarget, renewTarget !== "library");
   const opener = renewTarget === "library" ? { targetId: openerTarget, source: { postMessage(data) { delivered.push(data); } }, origin: "null" } : f.old;
   const delivered = [];
@@ -183,12 +183,6 @@ function pickerFixture(renewTarget, openerTarget = "chat-room") {
     };
     f.context.openLibraryPicker({ homeToken: openerToken, source: opener.source, targetId: openerTarget },
       { requestId: "pick-request", documentNonce: "document-nonce", query: { mode: "attach", returnTarget: openerTarget } });
-  } else {
-    // Documents has no picker UI in this tree. Exercise association ownership
-    // without adding a new Documents selection contract to a renewal fix.
-    record = { id: "picker-id", requestId: "pick-request", documentNonce: "document-nonce",
-      openerToken, opener, source: opener.source, pickerToken, phase: "ready" };
-    opener.pickerRequest = record; picker.pickerOwner = record;
   }
   return { ...f, record, delivered, opener, picker };
 }
@@ -242,17 +236,6 @@ for (const target of ["chat-room", "library"]) {
     assert.equal(f.record.phase, "delivering");
     assert.equal(f.context.acceptLibraryPicker({ homeToken: f.record.openerToken, source: f.record.source }, reply), true);
     assert.equal(await delivery, true);
-  });
-}
-
-for (const target of ["documents", "library"]) {
-  test(`A Documents-owned picker record survives ${target} renewal`, async () => {
-    const f = pickerFixture(target, "documents");
-    await f.client.renewAuthority(); await settle();
-    assert.equal(f.context.currentLibraryPicker(f.record), true);
-    assert.equal(f.record.phase, "ready");
-    assert.equal(f.record.openerToken, target === "documents" ? "fresh-frame" : "opener");
-    assert.equal(f.record.pickerToken, target === "library" ? "fresh-frame" : "picker");
   });
 }
 

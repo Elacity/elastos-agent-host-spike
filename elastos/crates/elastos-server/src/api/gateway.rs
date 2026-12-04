@@ -1475,8 +1475,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route(
             "/api/viewers/:viewer/library-object",
             get(super::viewer_gateway::viewer_library_object_get)
-                .post(super::viewer_gateway::viewer_library_object_post)
-                .put(super::viewer_gateway::viewer_library_object_put),
+                .post(super::viewer_gateway::viewer_library_object_post),
         )
         .route(
             "/api/viewers/:viewer/library-roots",

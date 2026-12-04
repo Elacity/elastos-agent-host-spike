@@ -213,7 +213,7 @@ const summary = () => ({
       description: "Documents",
       role: "app",
       target_kind: "app",
-      attach_kind: "typed-frame",
+      attach_kind: "component",
     },
     {
       target: "chat-room",
@@ -322,10 +322,10 @@ async function api(req, res, url) {
       return json(res, {
         target: "documents",
         title: "Documents",
-        attach_kind: "typed-frame",
+        attach_kind: "component",
         capsule_id: DOCS_APP_ID,
         launch_status: "launched",
-        route: "/apps/documents/",
+        route: "",
       });
     }
     throw new Error(`Unexpected launch target: ${input.target}`);

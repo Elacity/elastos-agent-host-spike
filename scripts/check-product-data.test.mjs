@@ -91,20 +91,20 @@ for (const [name, mutate, message] of [
   ["missing method approval", (value) => delete value.interfaces[0].methods[0].approval, /method approval/],
 ]) {
   test(`capsule refuses ${name}`, () => {
-    const value = clone(manifests.documents);
+    const value = clone(manifests["archive-manager"]);
     mutate(value);
     assert.throws(() => validateCapsule(value), message);
   });
 }
 
 for (const [name, field, invalid, message] of [
-  ["documents", "type", "microvm", /projection type/],
+  ["archive-manager", "type", "microvm", /projection type/],
   ["home-cli", "type", "native-provider", /projection type/],
   ["home-gui", "type", "microvm", /projection type/],
   ["browser", "execution", "component", /projection execution/],
-  ["documents", "execution", null, /projection execution/],
-  ["documents", "runtime_abi", "elastos.provider-stdio/v1", /projection ABI/],
-  ["documents", "microvm", {}, /projection.*metadata/],
+  ["archive-manager", "execution", null, /projection execution/],
+  ["archive-manager", "runtime_abi", "elastos.provider-stdio/v1", /projection ABI/],
+  ["archive-manager", "microvm", {}, /projection.*metadata/],
   ["chain-provider", "type", "microvm", /native provider type/],
   ["chain-provider", "type", "wasm", /native provider type/],
   ["chain-provider", "execution", "microvm", /native provider execution/],
@@ -133,9 +133,9 @@ test("old and new provider and web projection formats validate during expansion"
   validateCapsule(old);
   validateCapsule({...old, type: "wasm"});
   validateCapsule({...old, type: "native-provider", execution: "native-provider", runtime_abi: "elastos.provider-stdio/v1", entrypoint: old.name});
-  assert.equal(manifests.documents.type, "wasm");
-  validateCapsule(manifests.documents);
-  validateCapsule({...manifests.documents, type: "web-projection"});
+  assert.equal(manifests["archive-manager"].type, "wasm");
+  validateCapsule(manifests["archive-manager"]);
+  validateCapsule({...manifests["archive-manager"], type: "web-projection"});
 });
 
 test("shipped execution enums stay readable by released Runtimes", () => {
@@ -147,7 +147,7 @@ test("shipped execution enums stay readable by released Runtimes", () => {
 });
 
 test("descriptive types require their execution metadata in both directions", () => {
-  for (const [name, message] of [["documents", /projection execution/], ["chain-provider", /native provider execution/], ["shell", /native host execution/]]) {
+  for (const [name, message] of [["archive-manager", /projection execution/], ["chain-provider", /native provider execution/], ["shell", /native host execution/]]) {
     const value = clone(manifests[name]);
     value.type = name === "chain-provider" ? "native-provider" : name === "shell" ? "native-host" : "web-projection";
     for (const field of ["execution", "runtime_abi", "bus_contract"]) delete value[field];

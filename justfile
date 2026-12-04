@@ -207,7 +207,6 @@ product-ui-source:
     node scripts/inbox-product-behavior-smoke.mjs
     node scripts/archive-product-behavior-smoke.mjs
     node scripts/marketplace-product-behavior-smoke.mjs
-    node --test scripts/documents-markdown.test.mjs
     node scripts/library-product-behavior-smoke.mjs
     node scripts/chat-room-product-behavior-smoke.mjs
     node --test scripts/chat-room-reconnect.test.mjs
@@ -219,7 +218,6 @@ product-ui-browser:
     node scripts/archive-product-layout-smoke.mjs
     node scripts/marketplace-product-layout-smoke.mjs
     node scripts/isolation-ui-truth-browser-smoke.mjs
-    node scripts/documents-product-layout-smoke.mjs
     node scripts/library-product-layout-smoke.mjs
     node scripts/library-menu-smoke.mjs
     node scripts/library-shared-cid-smoke.mjs
