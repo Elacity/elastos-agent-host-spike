@@ -6,7 +6,9 @@ use super::{
     CheckedExecutable,
 };
 use elastos_provider_fence::ForkChild;
-use std::{ffi::CString, os::fd::OwnedFd};
+#[cfg(any(test, not(elastos_unsupported_os_check)))]
+use std::ffi::CString;
+use std::os::fd::OwnedFd;
 
 /// Runtime constructs this only after admission and directory checks.
 /// This seam has no model or engine caller in this slice.
@@ -15,6 +17,7 @@ pub struct ChildSpec<'a> {
     pub(super) provider: RuntimeProviderId,
     pub(super) admitted: AdmittedRights,
     pub(super) executable: CheckedExecutable,
+    #[cfg(any(test, not(elastos_unsupported_os_check)))]
     pub(super) args: Vec<CString>,
     pub(super) stdio: ChildStdio,
 }

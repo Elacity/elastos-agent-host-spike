@@ -2089,6 +2089,8 @@ impl ProviderBridge {
         config.extra["runtime_hosted_socket"] = serde_json::json!(hosted_socket);
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command.arg("-p").arg(policy).arg(prepared.exec_path());
+        // The unsupported-OS check build compiles this path without the macOS launch helpers.
+        #[cfg(not(elastos_unsupported_os_check))]
         super::os_entry::macos_close_descriptors(command.as_std_mut())
             .map_err(BridgeError::Refused)?;
         let mut bridge = Self::spawn_command(
