@@ -2158,6 +2158,7 @@ impl LaunchTurn {
                 .map_err(|_| "Browser VZ TURN listen host is invalid".to_string())?,
             listen_port,
         );
+        let prepared = checked.verify_at_spawn()?;
         let config_path = paths.session_dir.join("turnserver.conf");
         let mut file = OpenOptions::new()
             .write(true)
@@ -2205,7 +2206,6 @@ impl LaunchTurn {
             .and_then(|_| file.sync_all())
             .map_err(|err| format!("Browser VZ TURN config write failed: {err}"))?;
         drop(file);
-        let prepared = checked.verify_at_spawn()?;
         let program = prepared.exec_path().to_path_buf();
         let mut command = std::process::Command::new(&program);
         let executable = prepared.bind_command(&mut command)?;
@@ -5569,7 +5569,7 @@ mod tests {
         assert_eq!(data_dir_from(None), default_data_dir());
     }
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn browser_vm_vcpus_linux_reserves_host_capacity() {
@@ -6986,7 +6986,10 @@ mod tests {
         let _turn_program = EnvVarRestore::capture("ELASTOS_BROWSER_VM_TURN_PROGRAM");
         let _turn_capture = EnvVarRestore::capture("ELASTOS_TEST_TURN_CONFIG_CAPTURE");
         let root = tempfile::tempdir().unwrap();
-        let program = root.path().join("turn-failure.sh");
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", root.path());
+        fs::create_dir(root.path().join("bin")).unwrap();
+        let program = root.path().join("bin/turnserver");
         let capture = root.path().join("captured-turnserver.conf");
         fs::write(
             &program,
@@ -7016,17 +7019,25 @@ mod tests {
             memory_mib: 2048,
             vcpu_count: 2,
         };
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let transport = transport_fixture_on_port('c', listener.local_addr().unwrap().port());
-        drop(listener);
-        let checked = elastos_runtime::provider::CheckedExecutable::pinned(
-            &program, &sha256_label(&fs::read(&program).unwrap()),
-        ).unwrap().with_home_data_dir(root.path()).require_private_copy();
-        let mut error = match LaunchTurn::start_checked(&paths, &transport, checked) {
+        let transport = transport_fixture('c');
+        signed_helper_fixture::sign_helper(root.path(), "turnserver");
+        let signed_bytes = fs::read(&program).unwrap();
+        fs::write(&program, "#!/bin/sh\nexit 99\n").unwrap();
+        let refused = match LaunchTurn::start(&paths, &transport) {
+            Ok(_) => panic!("swapped TURN helper started"),
+            Err(error) => error,
+        };
+        assert!(refused.message.contains("checksum"), "{}", refused.message);
+        assert!(!refused.spawned);
+        assert!(!session_dir.join("turnserver.conf").exists());
+        assert!(!capture.exists());
+        fs::write(&program, signed_bytes).unwrap();
+        let mut error = match LaunchTurn::start(&paths, &transport) {
             Ok(_) => panic!("failing TURN fixture unexpectedly started"),
             Err(error) => error,
         };
         assert!(error.message.contains("exited before readiness"));
+        assert!(error.spawned, "the signed TURN pin must reach the real spawn");
         if let Some(mut turn) = error.retained_turn.take() {
             // Process exit can precede log-reader completion. Exercise the
             // retained cleanup owner until it proves both readers have ended.
@@ -7049,13 +7060,13 @@ mod tests {
         assert!(captured.lines().any(|line| line == "no-tcp-relay"));
     }
 
-    struct EnvVarRestore {
+    pub(super) struct EnvVarRestore {
         name: &'static str,
         value: Option<std::ffi::OsString>,
     }
 
     impl EnvVarRestore {
-        fn capture(name: &'static str) -> Self {
+        pub(super) fn capture(name: &'static str) -> Self {
             Self {
                 name,
                 value: std::env::var_os(name),

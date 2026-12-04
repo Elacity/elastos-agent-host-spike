@@ -1600,6 +1600,35 @@ pub(super) mod tests {
         handle
     }
 
+    #[test]
+    fn real_crosvm_start_refuses_swapped_helper_and_accepts_signed_pin() {
+        let _guard = super::super::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _data = super::super::tests::EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", root.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut provider, config) = fixture(root.path());
+            fs::create_dir(root.path().join("bin")).unwrap();
+            let binary = root.path().join("bin/crosvm");
+            fs::rename(&provider.binary, &binary).unwrap();
+            provider.binary = binary;
+            super::super::signed_helper_fixture::sign_crosvm(root.path());
+            let signed_bytes = fs::read(&provider.binary).unwrap();
+            fs::write(&provider.binary, "#!/bin/sh\nexit 99\n").unwrap();
+            let handle = load_fixture(&provider, config.clone());
+            let error = provider.start(&handle).await.unwrap_err();
+            assert!(error.contains("checksum"), "{error}");
+            assert!(provider.release_terminal_native_vm(&handle).await);
+            fs::write(&provider.binary, signed_bytes).unwrap();
+            let handle = load_fixture(&provider, config);
+            provider.start(&handle).await.unwrap();
+            provider.stop(&handle).await.unwrap();
+            assert!(provider.release_terminal_native_vm(&handle).await);
+        });
+    }
+
     #[tokio::test]
     async fn crosvm_command_has_locked_disks_and_only_fixed_vsock() {
         let root = tempfile::tempdir().unwrap();

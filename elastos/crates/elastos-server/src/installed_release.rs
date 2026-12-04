@@ -8,7 +8,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -370,9 +370,18 @@ fn read_pair_and_binary(
     private: bool,
     repair_version: bool,
 ) -> Result<(InstalledRelease, serde_json::Value)> {
-    check_parents(data, head.parent().context(REPAIR)?, private)?;
-    let head_bytes = read_regular(head, MAX_METADATA, private).context(REPAIR)?;
-    let release_bytes = read_regular(release, MAX_METADATA, private).context(REPAIR)?;
+    #[cfg(unix)]
+    let (head_bytes, release_bytes) =
+        elastos_runtime::provider::installed_release::read_pair(data, head, release, private)
+            .context(REPAIR)?;
+    #[cfg(windows)]
+    let (head_bytes, release_bytes) = {
+        check_parents(data, head.parent().context(REPAIR)?, private)?;
+        (
+            read_regular(head, MAX_METADATA, private)?,
+            read_regular(release, MAX_METADATA, private)?,
+        )
+    };
     admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, repair_version)
         .context(REPAIR)
 }
@@ -435,36 +444,15 @@ fn admit_pair(
     release_bytes: &[u8],
     repair_version: bool,
 ) -> Result<serde_json::Value> {
-    anyhow::ensure!(
-        !source.publisher_dids.is_empty()
-            && source.publisher_dids.iter().all(|did| !did.is_empty()),
-        "Installed publisher pins are missing"
-    );
-    let (head, _) = crate::crypto::verify_release_envelope_against_dids(
+    let release = elastos_runtime::provider::release_admission::admit_pair(
+        &serde_json::to_value(source)?,
         head_bytes,
-        "elastos.release.head.v1",
-        &source.publisher_dids,
-    )?;
-    let (release, _) = crate::crypto::verify_release_envelope_against_dids(
         release_bytes,
-        "elastos.release.v1",
-        &source.publisher_dids,
+        repair_version
+            && !source.installed_version.is_empty()
+            && semver::Version::parse(&source.installed_version).is_err(),
     )?;
-    // Older verified installers saved an empty discovery pin. Their signed pair
-    // still binds the installed release; an independently saved pin remains exact.
-    if !source.head_cid.is_empty() {
-        crate::update::verify_release_metadata_cid(&source.head_cid, head_bytes)?;
-    }
-    let release_cid = head["payload"]["latest_release_cid"]
-        .as_str()
-        .context("Installed release CID is missing")?;
-    crate::update::verify_release_metadata_cid(release_cid, release_bytes)?;
-    crate::update::verify_release_binding(&head, release_bytes, &release)?;
-    crate::update::verify_installed_channel(
-        source,
-        head["payload"]["channel"].as_str().unwrap_or(""),
-    )?;
-    let signed_version = head["payload"]["version"]
+    let signed_version = release["payload"]["version"]
         .as_str()
         .context("Installed signed version missing")?;
     semver::Version::parse(signed_version)?;
@@ -586,25 +574,20 @@ fn present(path: &Path) -> Result<bool> {
 }
 
 fn consumed_present(data: &Path, allow_update_scratch: bool) -> Result<bool> {
-    let root = data.join("installation");
-    if !present(&root)? {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        elastos_runtime::provider::installed_release::consumed_present(data, allow_update_scratch)
+            .context(REPAIR)
     }
-    check_directory(&root, true)?;
-    let mut count = 0;
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if allow_update_scratch
-            && (name == ".elastos.update-stage" || name == ".elastos.update-rollback")
-        {
-            check_directory(&entry.path(), true)?;
-            continue;
+    #[cfg(windows)]
+    {
+        let _ = allow_update_scratch;
+        let root = data.join("installation");
+        if present(&root)? {
+            check_directory(&root, true)?;
         }
-        anyhow::ensure!(name == HEAD || name == RELEASE, "{REPAIR}");
-        count += 1;
+        Ok(false)
     }
-    Ok(count > 0)
 }
 
 fn check_directory(path: &Path, private: bool) -> Result<()> {
@@ -619,15 +602,8 @@ fn check_data_root(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn check_directory_mode(path: &Path, refused: u32, private: bool) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    anyhow::ensure!(
-        metadata.is_dir()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & refused == 0
-            && (!private || metadata.mode() & 0o7777 == 0o700),
-        "{REPAIR}"
-    );
-    Ok(())
+    elastos_runtime::provider::installed_release::check_directory_mode(path, refused, private)
+        .context(REPAIR)
 }
 
 #[cfg(windows)]
@@ -639,6 +615,13 @@ fn check_directory_mode(_path: &Path, _refused: u32, _private: bool) -> Result<(
     .into())
 }
 
+#[cfg(unix)]
+fn check_parents(data: &Path, parent: &Path, private: bool) -> Result<()> {
+    elastos_runtime::provider::installed_release::check_parents(data, parent, private)
+        .context(REPAIR)
+}
+
+#[cfg(windows)]
 fn check_parents(data: &Path, parent: &Path, private: bool) -> Result<()> {
     check_data_root(data)?;
     let relative = parent.strip_prefix(data).context(REPAIR)?;

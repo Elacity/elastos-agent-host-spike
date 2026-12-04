@@ -10,13 +10,6 @@ use tokio::process::{Child, Command};
 
 use crate::config::VmConfig;
 
-fn data_dir_from_override(value: Option<std::ffi::OsString>) -> PathBuf {
-    value
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(crate::config::default_data_dir)
-}
-
 /// A running crosvm VM instance
 pub struct RunningVm {
     /// VM configuration
@@ -40,6 +33,7 @@ pub struct RunningVm {
 
     /// Path to crosvm binary (for `crosvm stop`)
     crosvm_bin: Option<PathBuf>,
+    data_dir: PathBuf,
 }
 
 impl RunningVm {
@@ -54,18 +48,23 @@ impl RunningVm {
             _executable: None,
             pid: None,
             crosvm_bin: None,
+            data_dir: PathBuf::new(),
         }
     }
 
     /// Start the VM using crosvm
-    pub async fn start(&mut self, crosvm_bin: &std::path::Path) -> Result<()> {
+    pub async fn start(
+        &mut self,
+        crosvm_bin: &std::path::Path,
+        data_dir: &std::path::Path,
+    ) -> Result<()> {
         if self.process.is_some() {
             return Err(ElastosError::Compute("VM already started".into()));
         }
 
-        let data = data_dir_from_override(std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR"));
+        self.data_dir = data_dir.to_path_buf();
         let checked = elastos_runtime::provider::host_executable::checked_host_executable(
-            &data, "crosvm", crosvm_bin,
+            data_dir, "crosvm", crosvm_bin,
         )
         .map_err(|err| ElastosError::Compute(format!("crosvm executable refused: {err}")))?;
 
@@ -215,9 +214,10 @@ impl RunningVm {
             let crosvm = self.crosvm_bin.as_deref().ok_or_else(|| {
                 ElastosError::Compute("crosvm stop has no admitted executable path".into())
             })?;
-            let data = data_dir_from_override(std::env::var_os("ELASTOS_BROWSER_VM_DATA_DIR"));
             let checked = elastos_runtime::provider::host_executable::checked_host_executable(
-                &data, "crosvm", crosvm,
+                &self.data_dir,
+                "crosvm",
+                crosvm,
             )
             .map_err(|err| ElastosError::Compute(format!("crosvm executable refused: {err}")))?;
             let prepared = checked.verify_at_spawn().map_err(ElastosError::Compute)?;
@@ -365,18 +365,6 @@ mod tests {
     use super::*;
     use elastos_common::{CapsuleType, MicroVmConfig, ResourceLimits};
 
-    #[test]
-    fn empty_vm_data_dir_uses_the_default_like_an_unset_override() {
-        let default = crate::config::default_data_dir();
-        assert_eq!(data_dir_from_override(None), default);
-        assert_eq!(data_dir_from_override(Some("".into())), default);
-        let explicit = PathBuf::from("/fixture/custom-home");
-        assert_eq!(
-            data_dir_from_override(Some(explicit.clone().into_os_string())),
-            explicit
-        );
-    }
-
     fn fixture(socket: PathBuf) -> RunningVm {
         let manifest = CapsuleManifest {
             schema: elastos_common::SCHEMA_V1.into(),
@@ -436,10 +424,35 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut vm = fixture(root.path().join("vm.sock"));
         let error = vm
-            .start(std::path::Path::new("unchecked-crosvm"))
+            .start(std::path::Path::new("unchecked-crosvm"), root.path())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("absolute path"), "{error}");
+        assert!(vm.process.is_none());
+        assert_eq!(vm.data_dir, root.path());
+    }
+
+    #[tokio::test]
+    async fn start_reads_the_callers_custom_home() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("sources.json"), b"[]").unwrap();
+        std::fs::set_permissions(root.path().join("sources.json"), {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::Permissions::from_mode(0o600)
+        })
+        .unwrap();
+        let mut vm = fixture(root.path().join("vm.sock"));
+        let error = vm
+            .start(&root.path().join("crosvm"), root.path())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Trusted sources metadata is invalid"),
+            "{error}"
+        );
+        assert_eq!(vm.data_dir, root.path());
         assert!(vm.process.is_none());
     }
 

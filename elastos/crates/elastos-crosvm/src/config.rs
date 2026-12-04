@@ -9,6 +9,8 @@ use elastos_common::CapsuleManifest;
 /// Configuration for the crosvm provider
 #[derive(Debug, Clone)]
 pub struct CrosvmConfig {
+    /// Home that owns signed release admission for start and stop.
+    pub data_dir: PathBuf,
     /// Path to the crosvm binary
     pub crosvm_bin: PathBuf,
 
@@ -27,6 +29,7 @@ impl CrosvmConfig {
     pub fn new() -> Self {
         let data_dir = default_data_dir();
         Self {
+            data_dir: data_dir.clone(),
             crosvm_bin: data_dir.join("bin/crosvm"),
             kernel_path: data_dir.join("bin/vmlinux"),
             socket_dir: data_dir.join("crosvm"),

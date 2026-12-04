@@ -6398,9 +6398,14 @@ fn sync_tree(path: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn atomic_write_file(dest: &Path, data: &[u8]) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let (parent, tmp) = sibling_scratch(dest)?;
     {
-        let mut file = fs::File::create(&tmp)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
     }
@@ -6710,6 +6715,18 @@ pub(crate) mod tests {
     use elastos_storage::providers::LocalFSProvider;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn atomic_metadata_publication_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("components.json");
+        atomic_write_file(&path, b"{}").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
 
     fn replacement_manifest(targets: &[(&str, &str)]) -> ComponentsManifest {
         let external: serde_json::Map<_, _> = targets

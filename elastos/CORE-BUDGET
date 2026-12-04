@@ -121,4 +121,9 @@
 # VZ and server tests. Measured 4 Dec 2026 with scripts/core-size.py.
 # Round 6 keeps the core at 14094; standalone lockfile repairs and signed VM
 # test fixtures add no Runtime production code. Measured 4 Dec 2026.
-14094
+# +81: round 7 moves installed pair reads, source compatibility, ancestor checks,
+# update scratch admission and pair verification into one Runtime reader used
+# by the server and VM helpers. The server retains its binary, support closure,
+# update-generation and version-repair gates. Measured 4 Dec 2026 with
+# scripts/core-size.py (14094 -> 14175).
+14175

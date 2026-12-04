@@ -93,5 +93,7 @@ pub use registry::{ResourceEntry, ResourceRequest};
 
 #[cfg(unix)]
 pub mod host_executable;
+#[cfg(unix)]
+pub mod installed_release;
 
 pub mod release_admission;

@@ -56,6 +56,12 @@ impl GuestWait {
     }
 }
 
+/// One host call observes only guest execution during its own suspension.
+pub(crate) struct HostWait {
+    since: Instant,
+    guest_runs: u64,
+}
+
 pub(crate) struct FuelBucket {
     capacity: u64,
     balance: u64,
@@ -69,6 +75,7 @@ pub(crate) struct FuelBucket {
     /// Ticks since the last wake from a parked wait. An event that arrives
     /// while the guest is executing does not refill this.
     pub(crate) window_ticks: u64,
+    guest_runs: u64,
     event_wait: GuestWait,
     sleep_wait: GuestWait,
     /// Store fuel right after a host wait armed the deadline. A tick with
@@ -93,6 +100,7 @@ impl FuelBucket {
             open: false,
             parked: false,
             window_ticks: 0,
+            guest_runs: 0,
             event_wait: GuestWait::default(),
             sleep_wait: GuestWait::default(),
             host_arm: None,
@@ -162,7 +170,19 @@ impl FuelBucket {
         self.sleep_wait.clear();
         self.sleep_wait.begin(now);
     }
+    pub(crate) fn begin_host_wait(&self, now: Instant) -> HostWait {
+        HostWait {
+            since: now,
+            guest_runs: self.guest_runs,
+        }
+    }
+    pub(crate) fn end_host_wait(&mut self, wait: HostWait, now: Instant, tick: Duration) {
+        if wait.guest_runs == self.guest_runs && now.saturating_duration_since(wait.since) > tick {
+            self.parked = true;
+        }
+    }
     pub(crate) fn note_guest_ran(&mut self) {
+        self.guest_runs = self.guest_runs.saturating_add(1);
         self.event_wait.note();
         self.sleep_wait.note();
     }
@@ -313,6 +333,29 @@ mod tests {
         let cap = V2_BUCKET_CAPACITY
             .saturating_add(V2_BUCKET_REFILL_PER_SEC.saturating_mul(window) / 1_000);
         assert!(spent <= cap, "spent {spent} over {window} ms, bound {cap}");
+    }
+
+    #[test]
+    fn host_wait_refills_only_its_idle_gap_even_with_an_open_events_read() {
+        let start = Instant::now();
+        let tick = Duration::from_millis(10);
+        let mut bucket = FuelBucket::full(100, start);
+        bucket.open = true; // A pending events read already owns the loan.
+        bucket.window_ticks = 29;
+        let wait = bucket.begin_host_wait(start);
+        bucket.end_host_wait(wait, start + tick * 2, tick);
+        bucket.resume();
+        assert_eq!(bucket.window_ticks, 0);
+        for (elapsed, guest_ran) in [(tick / 2, false), (tick * 2, true)] {
+            bucket.window_ticks = 29;
+            let wait = bucket.begin_host_wait(start);
+            if guest_ran {
+                bucket.note_guest_ran();
+            }
+            bucket.end_host_wait(wait, start + elapsed, tick);
+            bucket.resume();
+            assert_eq!(bucket.window_ticks, 29);
+        }
     }
 
     #[test]

@@ -4,6 +4,10 @@ use super::*;
 use ed25519_dalek::{Signer as _, SigningKey};
 
 pub(super) fn sign_crosvm(data: &Path) {
+    sign_helper(data, "crosvm");
+}
+
+pub(super) fn sign_helper(data: &Path, name: &str) {
     let key = SigningKey::from_bytes(&[42; 32]);
     let did = elastos_identity::encode_signing_key_did(&key);
     let os = if cfg!(target_os = "macos") {
@@ -16,9 +20,9 @@ pub(super) fn sign_crosvm(data: &Path) {
         "x86_64" => ("x86_64", "amd64"),
         other => panic!("unsupported fixture CPU: {other}"),
     };
-    let manifest = serde_json::to_vec(&json!({"external": {"crosvm": {"platforms": {
-        format!("{os}-{component_arch}"): {"install_path": "bin", "binary_path": "crosvm",
-            "extract_path": "archive", "executable_checksum": sha256_label(&fs::read(data.join("bin/crosvm")).unwrap())}
+    let manifest = serde_json::to_vec(&json!({"external": {name: {"platforms": {
+        format!("{os}-{component_arch}"): {"install_path": "bin", "binary_path": name,
+            "extract_path": "archive", "executable_checksum": sha256_label(&fs::read(data.join("bin").join(name)).unwrap())}
     }}}})).unwrap();
     fs::write(data.join("components.json"), &manifest).unwrap();
     fs::write(

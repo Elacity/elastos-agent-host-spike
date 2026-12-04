@@ -2265,14 +2265,34 @@ fn release_access(access: &mut impl wasmtime::AsContextMut<Data = ComponentState
     }
 }
 
-/// The guard clears `open` if the future is dropped before it resumes.
-/// The call does not park. Ticks count time the guest ran. The resume
-/// settles fuel and resets the deadline, even when an events read holds `open`.
+/// Each host call measures its own idle gap, including when an events read
+/// already holds the loan. A concurrent guest burn keeps its tick window.
+struct HostWait {
+    _resume: ResumeOnDrop,
+    bucket: Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
+    wait: Option<crate::providers::fuel_bucket::HostWait>,
+}
+impl HostWait {
+    fn finish(mut self) {
+        if let (Some(bucket), Some(wait)) = (&self.bucket, self.wait.take()) {
+            bucket
+                .lock()
+                .expect("fuel")
+                .end_host_wait(wait, Instant::now(), DEADLINE_TICK);
+        }
+    }
+}
 fn arm_host_wait(
     opened: bool,
     bucket: &Option<Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>>,
-) -> ResumeOnDrop {
-    resume_guard(&if opened { bucket.clone() } else { None })
+) -> HostWait {
+    HostWait {
+        _resume: resume_guard(&if opened { bucket.clone() } else { None }),
+        bucket: bucket.clone(),
+        wait: bucket
+            .as_ref()
+            .map(|bucket| bucket.lock().expect("fuel").begin_host_wait(Instant::now())),
+    }
 }
 
 /// Charge the burn of a call that does not wait. `open` ends clear, and
@@ -3505,9 +3525,10 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
                 });
             (opened, bucket, pending)
         });
-        let _guard = arm_host_wait(opened, &bucket);
+        let wait = arm_host_wait(opened, &bucket);
         let pending = pending.map_err(v2_error)?;
         let raw = await_v2_bridge(&pending.bridge, V2_APPROVAL_DEADLINE).await;
+        wait.finish();
         let decided = accessor.with(|mut access| {
             release_access(&mut access);
             access.get().finish_grant(pending, raw)
@@ -3559,10 +3580,11 @@ impl v2::elastos::bus::providers::HostWithStore<ComponentState> for HasSelf<Comp
                     cancel_requested,
                 )
             });
-        let _guard = arm_host_wait(opened, &bucket);
+        let wait = arm_host_wait(opened, &bucket);
         let pending = pending?;
         let grant_id = pending.grant.clone();
         let raw = await_v2_bridge(&pending.bridge, V2_HOST_DEADLINE).await;
+        wait.finish();
         let super::bus2_stream::PreparedRead { bytes, audit, hold } =
             accessor.with(|mut access| {
                 release_access(&mut access);
@@ -3609,7 +3631,7 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
             let prepared = access.get().present_parts(blocks);
             (opened, bucket, prepared)
         });
-        let _guard = arm_host_wait(opened, &bucket);
+        let wait = arm_host_wait(opened, &bucket);
         let deadline = std::time::Instant::now() + V2_HOST_DEADLINE;
         let outcome = async {
             let (frame, bridges) = prepared?;
@@ -3622,6 +3644,7 @@ impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentSt
             Ok((frame, raws, checks))
         }
         .await;
+        wait.finish();
         accessor.with(|mut access| {
             release_access(&mut access);
             outcome

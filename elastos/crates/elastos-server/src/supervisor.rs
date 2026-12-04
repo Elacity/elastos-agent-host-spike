@@ -1118,7 +1118,7 @@ impl Supervisor {
 
         // Start the VM (after bridge socket is listening)
         let mut vm = RunningVm::new(vm_config, manifest, socket_path);
-        vm.start(&self.crosvm_config.crosvm_bin)
+        vm.start(&self.crosvm_config.crosvm_bin, &self.data_dir)
             .await
             .map_err(|e| anyhow::anyhow!("VM boot failed for '{}': {}", name, e))?;
 

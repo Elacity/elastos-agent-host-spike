@@ -3,154 +3,15 @@
 //! the file loaded by the kernel. Local receipts and environment digests confer
 //! no authority. A source Home without signed pins receives a refusal.
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path};
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::release_admission::{verify_installed_channel, verify_release_binding};
+pub use super::installed_release::open_signed_input;
+use super::installed_release::{read_json_bytes, read_release, read_sources};
 use super::CheckedExecutable;
-
-/// The installed-release readers share no-follow, owner and hard-link admission.
-pub fn open_signed_input(path: &Path, private: bool) -> Result<fs::File> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("VM helper signed input {} is unavailable", path.display()))?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.nlink() == 1
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o7022 == 0
-            && (!private || metadata.mode() & 0o7777 == 0o600),
-        "Installed signed input has unsafe ownership or permissions"
-    );
-    Ok(file)
-}
-
-fn read_json_bytes(path: &Path) -> Result<Vec<u8>> {
-    let file = open_signed_input(path, false)?;
-    let mut bytes = Vec::new();
-    file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= 4 * 1024 * 1024,
-        "VM helper signed input is too large"
-    );
-    Ok(bytes)
-}
-
-fn verify_envelope(bytes: &[u8], source: &Value, domain: &[u8]) -> Result<Value> {
-    let envelope: Value = serde_json::from_slice(bytes)?;
-    let signer = envelope["signer_did"]
-        .as_str()
-        .context("VM helper release signer is missing")?;
-    ensure!(
-        source["publisher_dids"]
-            .as_array()
-            .is_some_and(|pins| pins.iter().any(|pin| pin.as_str() == Some(signer))),
-        "VM helper release signer differs from the installed publisher pins"
-    );
-    let key = elastos_identity::decode_did_key(signer)?;
-    let signature = ed25519_dalek::Signature::from_slice(&hex::decode(
-        envelope["signature"]
-            .as_str()
-            .context("VM helper release signature is missing")?,
-    )?)?;
-    let payload = &envelope["payload"];
-    ensure!(!payload.is_null(), "VM helper release payload is missing");
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(serde_json::to_vec(payload)?);
-    key.verify_strict(&hash.finalize(), &signature)
-        .context("VM helper release signature refused")?;
-    Ok(envelope)
-}
-
-fn read_release(data: &Path, source: &Value) -> Result<Value> {
-    use std::os::unix::fs::MetadataExt as _;
-    let check_dir = |path: &Path, mask: u32, private: bool| -> Result<()> {
-        let meta = fs::symlink_metadata(path)?;
-        ensure!(
-            meta.is_dir()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.mode() & mask == 0
-                && (!private || meta.mode() & 0o7777 == 0o700),
-            "Installed release directory has unsafe ownership or permissions"
-        );
-        Ok(())
-    };
-    check_dir(data, 0o7002, false)?;
-    let installation = data.join("installation");
-    let private = match fs::symlink_metadata(&installation) {
-        Ok(_) => {
-            check_dir(&installation, 0o7022, true)?;
-            let entries = fs::read_dir(&installation)?.collect::<std::io::Result<Vec<_>>>()?;
-            for entry in &entries {
-                ensure!(
-                    entry.file_name() == "release.json" || entry.file_name() == "release-head.json",
-                    "Installed release directory contains unexpected state"
-                );
-            }
-            !entries.is_empty()
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
-    let root = if private {
-        installation
-    } else {
-        elastos_common::localhost::publisher_root_path(data)
-    };
-    let mut parent = data.to_path_buf();
-    for part in root.strip_prefix(data)?.components() {
-        ensure!(
-            matches!(part, Component::Normal(_)),
-            "Invalid installed release directory"
-        );
-        parent.push(part);
-        check_dir(&parent, 0o7022, private)?;
-    }
-    let read = |name| -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        open_signed_input(&root.join(name), private)?
-            .take(256 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= 256 * 1024,
-            "VM helper signed input is too large"
-        );
-        Ok(bytes)
-    };
-    let head_bytes = read("release-head.json")?;
-    let head = verify_envelope(&head_bytes, source, b"elastos.release.head.v1\0")?;
-    let bytes = read("release.json")?;
-    let release = verify_envelope(&bytes, source, b"elastos.release.v1\0")?;
-    verify_release_binding(&head, &bytes, &release)?;
-    if let Some(cid) = source["head_cid"].as_str().filter(|cid| !cid.is_empty()) {
-        elastos_namespace::verify_single_block_cid(cid, &head_bytes).map_err(anyhow::Error::msg)?;
-    }
-    let cid = head["payload"]["latest_release_cid"]
-        .as_str()
-        .context("Installed release CID is missing")?;
-    elastos_namespace::verify_single_block_cid(cid, &bytes).map_err(anyhow::Error::msg)?;
-    ensure!(
-        release["payload"]["version"].as_str() == source["installed_version"].as_str()
-            && source["installed_version"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()),
-        "VM helper release version differs from the installed source"
-    );
-    verify_installed_channel(
-        source["channel"].as_str().unwrap_or(""),
-        release["payload"]["channel"].as_str().unwrap_or(""),
-    )?;
-    Ok(release)
-}
 
 fn platforms() -> Result<(String, String)> {
     let os = match std::env::consts::OS {
@@ -186,11 +47,7 @@ pub fn checked_host_executable(data: &Path, name: &str, path: &Path) -> Result<C
         path.is_absolute(),
         "VM helper executable requires an absolute path"
     );
-    let sources: Value = serde_json::from_slice(&read_json_bytes(&data.join("sources.json"))?)?;
-    ensure!(
-        sources["schema"] == "elastos.trusted-sources/v1",
-        "VM helper source schema is invalid"
-    );
+    let sources = read_sources(data)?;
     let rows = sources["sources"]
         .as_array()
         .context("VM helper publisher pins are missing")?;
@@ -390,6 +247,36 @@ mod tests {
     }
 
     #[test]
+    fn installed_helpers_share_update_scratch_and_legacy_sources_admission() {
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(b"#!/bin/sh\nexit 0\n"))
+        );
+        let fixture = Fixture::new("debugfs", Some(&checksum));
+        let path = fixture.root.path().join("sources.json");
+        let mut sources: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        sources.as_object_mut().unwrap().remove("schema");
+        fs::write(&path, serde_json::to_vec(&sources).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        for name in [".elastos.update-stage", ".elastos.update-rollback"] {
+            let scratch = fixture.root.path().join("installation").join(name);
+            fs::create_dir(&scratch).unwrap();
+            fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(fixture.admit("debugfs").unwrap().verify_at_spawn().is_ok());
+            fs::set_permissions(&scratch, fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(fixture.admit("debugfs").is_err());
+            fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(fixture.admit("debugfs").is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for bytes in [b"null".as_slice(), b"[]"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(fixture.admit("debugfs").is_err());
+        }
+    }
+
+    #[test]
     fn legacy_release_pair_checks_every_ancestor() {
         let checksum = format!(
             "sha256:{}",
@@ -583,8 +470,7 @@ print(json.dumps(manifest))
                 let prepared = admitted.unwrap().verify_at_spawn();
                 if pin == "wrong" {
                     assert!(prepared
-                        .err()
-                        .expect("unsafe input must refuse")
+                        .expect_err("unsafe input must refuse")
                         .contains("checksum"));
                     continue;
                 }
@@ -619,8 +505,7 @@ print(json.dumps(manifest))
             assert!(
                 checked
                     .verify_at_spawn()
-                    .err()
-                    .expect("unsafe input must refuse")
+                    .expect_err("unsafe input must refuse")
                     .contains("checksum"),
                 "{name} swap was accepted"
             );
@@ -629,8 +514,7 @@ print(json.dumps(manifest))
                 .admit(name)
                 .unwrap()
                 .verify_at_spawn()
-                .err()
-                .expect("unsafe input must refuse")
+                .expect_err("unsafe input must refuse")
                 .contains("checksum"));
             let missing = Fixture::new(name, None);
             assert!(missing
