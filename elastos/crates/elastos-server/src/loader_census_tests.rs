@@ -218,6 +218,16 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // `elastos build-capsule` runs cargo from PATH without byte admission.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "cargo",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
         row(
             "elastos-server/src/carrier.rs",
             "start_carrier_node_with_network",

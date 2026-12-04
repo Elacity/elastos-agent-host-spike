@@ -1843,6 +1843,7 @@ dependencies = [
  "wasmparser 0.254.2",
  "wat",
  "webpki-roots 1.0.10",
+ "wit-component 0.247.0",
  "x-wing",
  "zeroize",
  "zip",

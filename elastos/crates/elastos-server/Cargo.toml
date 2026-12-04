@@ -52,6 +52,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 semver = "1.0"
 wasmparser = "=0.254.2"
+# Encoder already in elastos/Cargo.lock. A different wit-component version is a new package.
+wit-component = "=0.247.0"
 
 # Async trait support
 async-trait = "0.1"
@@ -155,4 +157,6 @@ default = []
 prototype-agents = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_check)"] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(elastos_unsupported_os_check)",
+] }
