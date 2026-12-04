@@ -486,6 +486,7 @@ pub struct BridgeTail {
     shutdown_timeout: std::time::Duration,
     /// The S1 worker settles on pipe EOF and accepts no provider requests.
     worker: bool,
+    worker_stderr: std::sync::Mutex<Option<super::os_entry::WorkerStderr>>,
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
     omitted_libraries: std::sync::Mutex<Vec<String>>,
@@ -583,7 +584,7 @@ fn launched_pid_line(_pid: libc::pid_t) -> Option<String> {
 #[cfg(test)]
 fn swap_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().expect("cleanup swap tests")
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -821,6 +822,9 @@ fn pause_before_private_unlink(
 
 #[cfg(test)]
 struct UnopenedSwap {
+    parent_dev: u64,
+    parent_ino: u64,
+    name: std::ffi::CString,
     aside: std::ffi::CString,
     canary: std::ffi::CString,
 }
@@ -829,18 +833,42 @@ struct UnopenedSwap {
 static UNOPENED_SWAP: std::sync::Mutex<Option<UnopenedSwap>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn arm_unopened_swap(aside: &std::ffi::CStr, canary: &std::ffi::CStr) {
+fn arm_unopened_swap(
+    parent: &OwnedFd,
+    name: &std::ffi::CStr,
+    aside: &std::ffi::CStr,
+    canary: &std::ffi::CStr,
+) {
+    let info = stat_fd(parent.as_raw_fd()).expect("unopened root parent");
     *UNOPENED_SWAP.lock().expect("unopened root") = Some(UnopenedSwap {
+        parent_dev: stat_dev(&info),
+        parent_ino: stat_ino(&info),
+        name: name.to_owned(),
         aside: aside.to_owned(),
         canary: canary.to_owned(),
     });
 }
 
-/// Tests can replace a directory this start just created, before it is opened.
+/// Tests can replace one root under their unique fixture parent before it is opened.
 /// Production returns at once.
 #[cfg(test)]
 fn pause_after_creating_root(parent: &OwnedFd, name: &std::ffi::CStr) {
-    let Some(swap) = UNOPENED_SWAP.lock().expect("unopened root").take() else {
+    let Ok(info) = stat_fd(parent.as_raw_fd()) else {
+        return;
+    };
+    let swap = {
+        let mut slot = UNOPENED_SWAP.lock().expect("unopened root");
+        let matches = slot.as_ref().is_some_and(|swap| {
+            swap.parent_dev == stat_dev(&info)
+                && swap.parent_ino == stat_ino(&info)
+                && swap.name.as_c_str() == name
+        });
+        if !matches {
+            return;
+        }
+        slot.take()
+    };
+    let Some(swap) = swap else {
         return;
     };
     let aside = unsafe {
@@ -1613,7 +1641,13 @@ impl ProviderBridge {
                 None
             }
         };
-        let fork = ForkChild::start(launched.pid).map_err(|error| refused(&error.to_string()))?;
+        let worker_stderr = launched.stderr;
+        #[cfg(all(not(elastos_unsupported_os_check), target_os = "linux"))]
+        let prepared = Some(launched.prepared);
+        #[cfg(not(all(not(elastos_unsupported_os_check), target_os = "linux")))]
+        let prepared: Option<PreparedExecutable> = None;
+        let fork = ForkChild::start_with_guard(launched.pid, prepared)
+            .map_err(|error| refused(&error.to_string()))?;
         let mut to_child = std::fs::File::from(launched.to_child);
         if let Some(line) = launched_pid_line(launched.pid) {
             use std::io::Write as _;
@@ -1641,6 +1675,7 @@ impl ProviderBridge {
         if let Some(opened) = elastos_common::resolv::take_opened_resolv() {
             bridge.resolv_opened.set(opened).ok();
         }
+        *bridge.worker_stderr.lock().unwrap() = worker_stderr;
         #[cfg(target_os = "macos")]
         bridge.watch_confined_executable_copy();
         Ok(bridge)
@@ -1657,6 +1692,28 @@ impl ProviderBridge {
     /// the plan and the fork. The child's stdin and stdout are fresh pipes. A
     /// refusal returns `Err` and starts nothing; there is no fallback to the
     /// plain `spawn`.
+    pub async fn exited(&self) -> Option<i32> {
+        let mut status = self.clone_exit_watch().await?;
+        loop {
+            if let Some(code) = *status.borrow_and_update() {
+                return Some(code);
+            }
+            if status.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// Clone the exit watch while the fork is still owned by this bridge.
+    /// Stop can take the fork later; this receiver still sees the real exit.
+    pub async fn clone_exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        self.fork
+            .lock()
+            .await
+            .as_ref()
+            .map(|fork| fork.exit_watch())
+    }
+
     pub async fn spawn_confined(
         component_key: &str,
         authority: &ProviderAuthority,
@@ -1683,14 +1740,10 @@ impl ProviderBridge {
             &created_root.directory,
             &created_root.name,
         );
-        let (stdin_read, stdout_write, stdio) = Self::protocol_pipes()?;
+        let stdio = Self::protocol_pipes()?;
         let launched =
             super::os_entry::start_provider(provider, authority, binary_path, checked, stdio)
                 .map_err(BridgeError::Refused)?;
-        // The child holds its copies; these are the parent's, and must close
-        // so the child sees EOF on stdin and the parent sees EOF on stdout.
-        drop(stdin_read);
-        drop(stdout_write);
 
         let bridge = Self::bridge_from_launch(launched)?;
         let mut start = ConfinedStart {
@@ -1714,16 +1767,15 @@ impl ProviderBridge {
         })
     }
 
-    fn protocol_pipes() -> Result<(OwnedFd, OwnedFd, super::os_entry::ChildStdio), BridgeError> {
+    fn protocol_pipes() -> Result<super::os_entry::ChildStdio, BridgeError> {
         let (stdin_read, to_child) = pipe_pair()?;
         let (from_child, stdout_write) = pipe_pair()?;
-        let stdio = super::os_entry::ChildStdio {
-            stdin: stdin_read.as_raw_fd(),
-            stdout: stdout_write.as_raw_fd(),
+        Ok(super::os_entry::ChildStdio {
+            stdin: stdin_read,
+            stdout: stdout_write,
             to_child,
             from_child,
-        };
-        Ok((stdin_read, stdout_write, stdio))
+        })
     }
 
     /// `chain-provider/` must be a real directory this user owns before the
@@ -1843,7 +1895,7 @@ impl ProviderBridge {
             // The values are not logged.
             insert_chain_operator_settings(&mut config);
         }
-        let (stdin_read, stdout_write, stdio) = Self::protocol_pipes()?;
+        let stdio = Self::protocol_pipes()?;
         let launched = super::os_entry::start_path_allow(
             component_key,
             authority,
@@ -1852,8 +1904,6 @@ impl ProviderBridge {
             stdio,
         )
         .map_err(BridgeError::Refused)?;
-        drop(stdin_read);
-        drop(stdout_write);
         let mut bridge = Self::bridge_from_launch(launched)?;
         bridge.tail.worker = component_key == "elastos-component-worker";
         if attach_resolver && component_key == "chain-provider" {
@@ -1894,8 +1944,14 @@ impl ProviderBridge {
             Ok((reply, reply.len()))
         })
         .await;
-        let detail = match ready {
-            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => return Ok(()),
+        let mut detail = match ready {
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => {
+                self.worker_stderr
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take();
+                return Ok(());
+            }
             Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":false}\n" => {
                 "worker Ready was refused".into()
             }
@@ -1928,6 +1984,25 @@ impl ProviderBridge {
             }
         };
         self.abandon_child_for_restart().await;
+        let worker_stderr = self
+            .worker_stderr
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(stderr) = worker_stderr {
+            let (bytes, read_error) = tokio::task::spawn_blocking(move || {
+                stderr.take_bounded(std::time::Duration::from_millis(250))
+            })
+            .await
+            .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())));
+            if !bytes.is_empty() {
+                detail.push_str("; worker stderr (up to 16 KiB): ");
+                detail.push_str(String::from_utf8_lossy(&bytes).trim());
+            }
+            if let Some(error) = read_error {
+                detail.push_str(&format!("; stderr read failed: {error}"));
+            }
+        }
         #[cfg(target_os = "macos")]
         self.executable_copy.lock().await.take();
         Err(BridgeError::InitFailed(format!(
@@ -3283,8 +3358,12 @@ impl ProviderBridge {
 /// A provider that delegates to a capsule process via ProviderBridge.
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
-    /// Leaked once at construction — providers live for program lifetime.
+    /// Interned once per distinct scheme, with a process-wide bound.
     scheme_static: &'static str,
+    /// Set when the scheme table refuses the claim. The scheme is not stored.
+    refusal: Option<&'static str>,
+    /// Bundle namespaces are reached only through `elastos://<scheme>/...`.
+    top_level: bool,
 }
 
 impl CapsuleProvider {
@@ -3296,10 +3375,35 @@ impl CapsuleProvider {
 
     /// Create a new CapsuleProvider with a custom scheme name.
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
-        let scheme_static = Box::leak(scheme.into().into_boxed_str()) as &'static str;
+        Self::with_scheme_routing(bridge, scheme, true)
+    }
+
+    /// A bundle claim. `<scheme>://` does not route here.
+    pub fn with_elastos_namespace(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, false)
+    }
+
+    fn with_scheme_routing(
+        bridge: Arc<ProviderBridge>,
+        scheme: impl Into<String>,
+        top_level: bool,
+    ) -> Self {
+        let (scheme_static, refusal) = match super::bridge_protocol::intern_scheme(scheme.into()) {
+            Ok(scheme) => (scheme, None),
+            Err(refusal) => ("", Some(refusal)),
+        };
         Self {
             bridge,
             scheme_static,
+            refusal,
+            top_level,
+        }
+    }
+
+    fn reject_uninterned_scheme(&self) -> Result<(), ProviderError> {
+        match self.refusal {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -3459,6 +3563,7 @@ impl CapsuleProvider {
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
     async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.reject_uninterned_scheme()?;
         let action = request.action;
         let provider_req = Self::to_provider_request(&request);
 
@@ -3472,17 +3577,30 @@ impl Provider for CapsuleProvider {
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec![self.scheme_static]
+        if self.refusal.is_some() {
+            Vec::new()
+        } else {
+            vec![self.scheme_static]
+        }
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn name(&self) -> &'static str {
         "capsule-provider"
     }
 
+    fn top_level_scheme(&self) -> bool {
+        self.top_level
+    }
+
     async fn send_raw(
         &self,
         request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
         self.bridge
             .send_raw(request)
             .await
@@ -3648,44 +3766,6 @@ mod tests {
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
-    }
-
-    #[cfg(unix)]
-    async fn wait_for_file(path: &std::path::Path) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if path.is_file() {
-                return;
-            }
-            // Let the launch task progress beyond its first poll. Keep a task
-            // runnable: a Tokio sleep would let a paused clock auto-advance
-            // through the provider's Init timeout before its marker appears.
-            tokio::task::yield_now().await;
-            std::thread::sleep(
-                std::time::Duration::from_millis(20)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            );
-        }
-        panic!("expected test provider marker {} to exist", path.display());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn marker_wait_polls_writer_without_advancing_paused_time() {
-        let temp = TempDir::new().unwrap();
-        let marker = temp.path().join("delayed.marker");
-        let writer_marker = marker.clone();
-        let writer = tokio::spawn(async move {
-            // The marker needs multiple polls, as an async launch could.
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-            std::fs::write(writer_marker, b"ready").unwrap();
-        });
-        let paused = tokio::time::Instant::now();
-        tokio::task::yield_now().await;
-        wait_for_file(&marker).await;
-        writer.await.unwrap();
-        assert_eq!(tokio::time::Instant::now(), paused);
     }
 
     #[cfg(target_os = "macos")]
@@ -4337,26 +4417,54 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
+    fn try_read_pid(path: &Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let pid_text = text.trim();
+        let digits = !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
+        if !digits {
+            return None;
+        }
+        let pid = pid_text.parse::<libc::pid_t>().ok()?;
+        (pid > 0).then_some(pid)
+    }
+
     /// A child can create the file before the pid bytes land. The macOS
     /// launcher also sweeps descriptors before exec, so the wait covers that.
     #[cfg(unix)]
     fn read_pid_when_written(path: &Path) -> libc::pid_t {
         for _ in 0..500 {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let pid_text = text.trim();
-                let digits =
-                    !pid_text.is_empty() && pid_text.bytes().all(|byte| byte.is_ascii_digit());
-                if digits {
-                    if let Ok(pid) = pid_text.parse::<libc::pid_t>() {
-                        if pid > 0 {
-                            return pid;
-                        }
-                    }
-                }
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("pid file {} was not written", path.display());
+    }
+
+    /// Same as `read_pid_when_written`, yielding to the runtime on each poll so
+    /// a `current_thread` `start_paused` test always drives the spawning task
+    /// while waiting for the child's pid file, without advancing mock time.
+    #[cfg(unix)]
+    async fn read_pid_when_written_yielding(path: &Path) -> libc::pid_t {
+        for _ in 0..500 {
+            tokio::task::yield_now().await;
+            if let Some(pid) = try_read_pid(path) {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("pid file {} was not written", path.display());
+    }
+
+    /// Advance the paused clock past `INIT_TIMEOUT`, yield so the waiting
+    /// `init_provider` task observes the timeout and enters `shutdown`, then
+    /// resume real time so shutdown settle stages race real OS child events.
+    #[cfg(unix)]
+    async fn trigger_init_timeout_and_resume() {
+        tokio::time::advance(INIT_TIMEOUT + std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
     }
 
     #[cfg(unix)]
@@ -4478,15 +4586,13 @@ mod tests {
                 result
             }
         });
-        tokio::task::yield_now().await;
-        let grandchild = read_pid_when_written(&grandchild_pid_path);
+        let grandchild = read_pid_when_written_yielding(&grandchild_pid_path).await;
         let leader = owned_parent_of(grandchild);
         let reap = ReapProviderTree::new(leader, grandchild);
         let provider = leader
             .expect("the hanging provider is this test's child")
             .get();
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -4628,15 +4734,11 @@ mod tests {
             )
             .await
         });
-        tokio::task::yield_now().await;
-        wait_for_file(&provider_pid_path).await;
-        wait_for_file(&grandchild_pid_path).await;
-        let provider_pid = read_pid_when_written(&provider_pid_path);
-        let grandchild_pid = read_pid_when_written(&grandchild_pid_path);
+        let provider_pid = read_pid_when_written_yielding(&provider_pid_path).await;
+        let grandchild_pid = read_pid_when_written_yielding(&grandchild_pid_path).await;
         assert_ne!(provider_pid, grandchild_pid);
         let reap = ReapProviderTree::new(ProviderPid::new(provider_pid), grandchild_pid);
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -4732,11 +4834,9 @@ mod tests {
             .verify_at_spawn()
             .expect("the provider script copies");
         let command = std::process::Command::new(prepared.exec_path());
-        let (stdin_read, stdout_write, stdio) = ProviderBridge::protocol_pipes().unwrap();
+        let stdio = ProviderBridge::protocol_pipes().unwrap();
         let launched = super::super::os_entry::launch_test_provider_group(command, stdio, prepared)
             .expect("the macOS provider starts in its own group");
-        drop(stdin_read);
-        drop(stdout_write);
         let bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
         let provider = read_pid_when_written(&provider_pid_path);
         let grandchild = read_pid_when_written(&grandchild_pid_path);
@@ -4848,8 +4948,11 @@ mod tests {
                     if attempts >= 40 {
                         return Err(BridgeError::Spawn(error));
                     }
-                    // Use real time for ETXTBSY retries. A Tokio sleep can
-                    // auto-advance a paused test clock through Init's deadline.
+                    // Blocking sleep on purpose: the spawn syscall fails
+                    // synchronously on the first poll, so the whole retry
+                    // loop resolves within a single poll and stays correct
+                    // under start_paused tests, where an async sleep could
+                    // never fire while the test body polls for the pid file.
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
                 result => return result,
@@ -5879,13 +5982,8 @@ int main(void) {
             )
             .await
         });
-        tokio::task::yield_now().await;
-        wait_for_file(&pid_path).await;
-        // Fire the init timeout deterministically, then resume real time so
-        // the settle stages race real child events (SIGKILL + reap) instead
-        // of the auto-advancing paused clock.
-        tokio::time::advance(INIT_TIMEOUT).await;
-        tokio::time::resume();
+        let pid = read_pid_when_written_yielding(&pid_path).await;
+        trigger_init_timeout_and_resume().await;
         let error = match task.await.unwrap() {
             Ok(_) => panic!("init timeout should not return a usable bridge"),
             Err(error) => error,
@@ -5895,8 +5993,7 @@ int main(void) {
             error,
             BridgeError::InitFailed(ref detail) if detail.starts_with("provider init timed out")
         ));
-        let pid = std::fs::read_to_string(&pid_path).unwrap();
-        assert_process_absent(pid.trim());
+        assert_process_absent(&pid.to_string());
     }
 
     #[cfg(unix)]
@@ -6454,6 +6551,10 @@ int main(void) {
         mode: &str,
         stderr_report: &str,
     ) -> PathBuf {
+        assert!(
+            matches!(mode, "ok" | "reject_init" | "hang"),
+            "unsupported confined probe mode: {mode}"
+        );
         let source = root.join("confined-provider-probe.rs");
         let binary = root.join("confined-provider-probe");
         let pid = pid_file.to_str().unwrap();
@@ -6997,7 +7098,7 @@ int main(void) {
     #[test]
     fn a_swap_during_cleanup_keeps_the_name_and_removes_the_opened_directory() {
         use std::os::unix::fs::MetadataExt;
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -7034,13 +7135,12 @@ int main(void) {
                 .is_some_and(|name| name.starts_with(".elastos-held-"))
         });
         assert!(!leftover, "cleanup leaves no private name");
-        drop(swap_tests);
     }
 
     #[test]
     fn a_private_name_that_fails_the_identity_check_stays() {
         use std::os::unix::fs::MetadataExt;
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -7082,13 +7182,12 @@ int main(void) {
             "a directory that failed the identity check stays under its private name"
         );
         assert_eq!(std::fs::read(temp.path().join("root")).unwrap(), b"block");
-        drop(swap_tests);
     }
 
     #[test]
     fn a_swap_of_the_private_name_keeps_the_directory_placed_there() {
         use std::os::unix::fs::MetadataExt;
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -7117,18 +7216,18 @@ int main(void) {
             0o755
         );
         assert!(!temp.path().join("root.held").exists());
-        drop(swap_tests);
     }
 
     #[test]
     fn an_unopened_created_root_leaves_the_directory_now_at_its_name() {
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let canary = temp.path().join("canary");
         std::fs::create_dir(&canary).unwrap();
         std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        arm_unopened_swap(c"root.created", c"canary");
+        let parent = open_directory(temp.path()).unwrap();
+        arm_unopened_swap(&parent, c"root", c"root.created", c"canary");
         struct Clear<'a> {
             root: &'a Path,
         }
@@ -7139,6 +7238,19 @@ int main(void) {
             }
         }
         let _clear = Clear { root: &root };
+        // Other tests can create roots while this process-wide hook is armed.
+        // Both the unique fixture parent and the root name must match.
+        let other = tempfile::tempdir().unwrap();
+        let other_root = other.path().join("root");
+        drop(create_storage_root(&other_root).unwrap());
+        assert!(!other_root.exists(), "an unrelated root is cleaned up");
+        let sibling = temp.path().join("other-root");
+        drop(create_storage_root(&sibling).unwrap());
+        assert!(!sibling.exists(), "an unrelated sibling is cleaned up");
+        assert!(
+            UNOPENED_SWAP.lock().expect("unopened root").is_some(),
+            "the unopened-root swap stays armed for its fixture"
+        );
         assert!(
             create_storage_root(&root).is_err(),
             "an unopened root must be refused"
@@ -7148,12 +7260,11 @@ int main(void) {
             "a directory this start never opened stays at the storage root name"
         );
         assert!(temp.path().join("root.created").is_dir());
-        drop(swap_tests);
     }
 
     #[test]
     fn a_swap_for_one_root_stays_armed_while_another_root_is_removed() {
-        let swap_tests = swap_test_lock();
+        let _swap_tests = swap_test_lock();
         let temp = tempfile::tempdir().unwrap();
         let root_a = temp.path().join("root-a");
         let root_b = temp.path().join("root-b");
@@ -7183,7 +7294,6 @@ int main(void) {
         assert!(!root_b.exists());
         *HELD_UNLINK_SWAP.lock().expect("held unlink swap") = None;
         drop(guard_a);
-        drop(swap_tests);
     }
 
     #[tokio::test]

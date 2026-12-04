@@ -38,7 +38,7 @@ export const shellState = {
   homeGuiMounted: false,
 };
 
-let homeAuthorityToken = "";
+export let homeAuthorityToken = "";
 let homeAuthorityContext = null;
 
 export function setHomeAuthorityToken(value, session = {}) {
@@ -82,14 +82,17 @@ export function createHomeBackgroundImageReader() {
 }
 
 export async function fetchJson(url, init) {
-  const requiresHomeAuthority = url === "/api/apps/home/launch"
+  const requiresHomeAuthority = url.startsWith("/api/home/publisher-trust/")
+    || url.startsWith("/api/auth/passkey-step-up/")
+    || url === "/api/apps/home/launch"
     || url === "/api/apps/home/active-shell"
     || url === "/api/apps/home/shared-content/get"
     || url === "/api/apps/home/shared-content/check"
     || url === "/api/home/cli-mint/waiting"
     || url === "/api/home/cli-mint/begin"
     || url === "/api/home/cli-mint/approve"
-    || url === "/api/home/cli-mint/cancel";
+    || url === "/api/home/cli-mint/cancel"
+    || String(url).split("?")[0] === "/api/apps/home/frame";
   const authorityHeaders = requiresHomeAuthority && homeAuthorityToken
     ? { "x-elastos-home-token": homeAuthorityToken }
     : {};

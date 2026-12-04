@@ -20,7 +20,11 @@ const NUMBERS: &str = concat!(
     "prlimit64:302:261 pwrite64:18:68 read:0:63 readlinkat:267:78 readv:19:65 rename:82:- ",
     "renameat:-:38 renameat2:316:276 rmdir:84:- rseq:334:293 rt_sigaction:13:134 socketpair:53:199 statx:332:291 ",
     "sysinfo:99:179 uname:63:160 unlink:87:- unlinkat:263:35 write:1:64 writev:20:66 ",
-    "clone:56:220 clone3:435:435 prctl:157:167 getcwd:79:17 ",
+    "clone:56:220 clone3:435:435 prctl:157:167 getcwd:79:17 sigaltstack:131:132 rt_sigreturn:15:139 ",
+    // libc 0.2.189 SYS_membarrier is 324 on x86_64 and 283 on aarch64, in both
+    // gnu and musl. Only the worker argument rules admit it, and only for
+    // commands 32 and 64 with flags 0. Other providers keep the default deny.
+    "membarrier:324:283 ",
     // Linux probe rows. The measured x86-only dup2, getpgrp, and readlink
     // have no AArch64 syscall or libc::SYS_* constant; '-' excludes each there.
     "accept4:288:242 bind:49:200 connect:42:203 dup2:33:- getpgrp:111:- getpid:39:172 getsockopt:55:209 kill:62:129 listen:50:201 pipe2:293:59 readlink:89:- recvfrom:45:207 rt_sigprocmask:14:135 sendto:44:206 setpgid:109:154 socket:41:198 waitid:247:95 ",
@@ -117,7 +121,39 @@ pub(super) fn program(
 // The flag mask covers glibc threads and musl threads with CLONE_DETACHED.
 fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     let nr = |name| number(name, arch).expect("worker syscall number");
-    let mut code = vec![jump(0x15, nr("clone3"), 0, 1), stmt(6, 0x0005_0026)];
+    // Wasmtime 48.0.9 unix/signals.rs:184-192 returns from its handler after
+    // changing ucontext to the trap continuation (:348). Linux rt_sigreturn
+    // restores registers, signal mask and alternate stack from that frame.
+    // It has no syscall arguments on either supported architecture; argument
+    // registers hold arbitrary interrupted values. BPF cannot inspect the frame.
+    let mut code = vec![
+        jump(0x15, nr("rt_sigreturn"), 0, 1),
+        stmt(6, ALLOW),
+        jump(0x15, nr("clone3"), 0, 1),
+        stmt(6, 0x0005_0026),
+    ];
+    // Wasmtime 48.0.9 publishes Linux aarch64 JIT code through membarrier
+    // (wasmtime-internal-jit-icache-coherence-48.0.9/src/libc.rs:50-82).
+    // Command 32 is PRIVATE_EXPEDITED_SYNC_CORE. On EPERM the process has not
+    // registered, so Wasmtime calls command 64 and then 32 again. Flags are 0.
+    // Command 1 is MEMBARRIER_CMD_GLOBAL, a system-wide barrier, and stays
+    // refused. On a kernel without the sync-core commands, the worker fails
+    // closed. That is acceptable. libc's syscall wrapper leaves unused
+    // argument registers alone, so only the command and the flags are checked.
+    code.extend([
+        jump(0x15, nr("membarrier"), 0, 11),
+        stmt(0x20, 16),
+        jump(0x15, 32, 1, 0),
+        jump(0x15, 64, 0, 7),
+        stmt(0x20, 20),
+        jump(0x15, 0, 0, 5),
+        stmt(0x20, 24),
+        jump(0x15, 0, 0, 3),
+        stmt(0x20, 28),
+        jump(0x15, 0, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
     code.extend([
         jump(0x15, nr("clone"), 0, 9),
         stmt(0x20, 20),
@@ -151,6 +187,29 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
         jump(0x15, 1, 2, 0),
         jump(0x15, 9, 1, 0),
         jump(0x15, 10, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
+    // Wasmtime 48 unix/signals.rs queries with (NULL, &old), then registers
+    // and disables with (&stack, NULL). BPF cannot read stack_t through a
+    // pointer. Admit only these one-way forms, checking both pointer halves;
+    // the kernel validates stack flags and size. Other providers keep EACCES.
+    code.extend([
+        jump(0x15, nr("sigaltstack"), 0, 16),
+        stmt(0x20, 16),
+        jump(0x15, 0, 0, 8),
+        stmt(0x20, 20),
+        jump(0x15, 0, 0, 6),
+        stmt(0x20, 24),
+        jump(0x15, 0, 0, 3),
+        stmt(0x20, 28),
+        jump(0x15, 0, 0, 1),
+        stmt(6, DENY),
+        stmt(6, ALLOW),
+        stmt(0x20, 24),
+        jump(0x15, 0, 0, 3),
+        stmt(0x20, 28),
+        jump(0x15, 0, 0, 1),
         stmt(6, ALLOW),
         stmt(6, DENY),
     ]);
@@ -448,6 +507,22 @@ mod tests {
             let code = program(RuntimeProviderId::Worker, &rights, arch);
             assert!(code.len() <= 256, "{} instructions", code.len());
             let check = |name, args| interpret(&code, number(name, arch).unwrap(), args, audit);
+            // Wasmtime publishes JIT code by changing RW pages to R+X.
+            // Exercise both architecture filters with PROT_READ | PROT_EXEC.
+            assert_eq!(check("mprotect", [0x10000, 0x1000, 5, 0, 0, 0]), ALLOW);
+            for args in [[0, 0x10000, 0, 0, 0, 0], [0, 1 << 32, 0, 0, 0, 0], [0x10000, 0, 0, 0, 0, 0], [1 << 32, 0, 0, 0, 0, 0]] {
+                assert_eq!(check("sigaltstack", args), ALLOW, "{arch:?} query or update {args:?}");
+            }
+            assert_eq!(check("sigaltstack", [0; 6]), DENY);
+            for stack in [0x10000, 1 << 32] {
+                for old in [0x20000, 1 << 32] {
+                    assert_eq!(check("sigaltstack", [stack, old, 0, 0, 0, 0]), DENY);
+                }
+            }
+            for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model, RuntimeProviderId::Localhost, RuntimeProviderId::Object, RuntimeProviderId::Chain] {
+                let other = program(provider, &admit_committed(provider), arch);
+                assert_eq!(interpret(&other, number("sigaltstack", arch).unwrap(), [0, 0x10000, 0, 0, 0, 0], audit), DENY);
+            }
             assert_eq!(check("prctl", [4, 0, 0, 0, 0, 0]), ALLOW);
             for args in [[1, 0, 0, 0, 0, 0], [4, 1, 0, 0, 0, 0], [4 | (1 << 32), 0, 0, 0, 0, 0], [4, 1 << 32, 0, 0, 0, 0]] {
                 assert_eq!(check("prctl", args), DENY);
@@ -493,6 +568,144 @@ mod tests {
                 AuditArch::Aarch64 => &[117, 270], // ptrace, process_vm_readv
             };
             for nr in forbidden { assert_eq!(interpret(&code, *nr, [0; 6], audit), DENY); }
+        }
+    }
+
+    #[test]
+    fn worker_trap_signal_return_is_argumentless_and_worker_only() {
+        use super::super::rights::admit_runtime_grant;
+        // Linux rt_sigreturn reads the saved signal frame from SP, not the
+        // syscall argument registers. Wasmtime 48.0.9 unix/signals.rs changes
+        // that frame to its trap continuation before returning normally.
+        for (arch, audit, nr) in [(AuditArch::X86_64, 0xc000_003e, 15), (AuditArch::Aarch64, 0xc000_00b7, 139)] {
+            let code = program(RuntimeProviderId::Worker, &admit_runtime_grant(RuntimeProviderId::Worker), arch);
+            for args in [[0; 6], [u64::MAX; 6], [1 << 32; 6], [1, 2, 3, 4, 5, 6]] {
+                let action = interpret(&code, nr, args, audit);
+                assert_eq!(action, ALLOW, "{arch:?} rt_sigreturn syscall {nr}, registers {args:?}, seccomp action {action:#x}");
+                assert_eq!(number("rt_sigreturn", arch), Some(nr));
+                assert_eq!(interpret(&code, nr, args, 0), DENY, "foreign audit architecture");
+                assert_eq!(interpret(&code, nr | 0x4000_0000, args, audit), DENY, "foreign syscall ABI");
+                for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model, RuntimeProviderId::Localhost, RuntimeProviderId::Object, RuntimeProviderId::Chain] {
+                    let other = program(provider, &admit_runtime_grant(provider), arch);
+                    assert_eq!(interpret(&other, nr, args, audit), DENY, "{provider:?} {arch:?} rt_sigreturn");
+                }
+            }
+            // Re-raise and guard-page calls are absent from this recovery path.
+            let refused = match arch {
+                AuditArch::X86_64 => [234, 186, 28], // tgkill, gettid, madvise
+                AuditArch::Aarch64 => [131, 178, 233],
+            };
+            for nr in refused {
+                assert_eq!(interpret(&code, nr, [0; 6], audit), DENY, "{arch:?} syscall {nr}");
+            }
+        }
+    }
+
+    #[test]
+    fn worker_membarrier_sync_core_is_argument_checked_and_worker_only() {
+        use super::super::rights::admit_runtime_grant;
+        // Wasmtime 48.0.9 libc.rs:50-82. Command 32 is
+        // PRIVATE_EXPEDITED_SYNC_CORE. EPERM registers with command 64 and
+        // then repeats 32. Flags are 0. Command 1 is GLOBAL and stays refused,
+        // so a kernel without the sync-core commands fails the worker closed.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(libc::SYS_membarrier, 324);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(libc::SYS_membarrier, 283);
+        let denied_cmds = [
+            0u64,
+            1,
+            2,
+            16,
+            31,
+            33,
+            63,
+            65,
+            96,
+            128,
+            1 << 32,
+            32 | (1 << 32),
+            64 | (1 << 32),
+            u64::MAX,
+        ];
+        let denied_flags = [1u64, 2, 32, 64, 1 << 32, u64::MAX];
+        for (arch, audit, nr) in [
+            (AuditArch::X86_64, 0xc000_003e, 324u32),
+            (AuditArch::Aarch64, 0xc000_00b7, 283u32),
+        ] {
+            let rights = admit_runtime_grant(RuntimeProviderId::Worker);
+            let code = program(RuntimeProviderId::Worker, &rights, arch);
+            assert!(
+                code.len() <= 256,
+                "{arch:?} worker filter is {} instructions",
+                code.len()
+            );
+            assert_eq!(number("membarrier", arch), Some(nr));
+            let names = super::linux_seccomp_list(RuntimeProviderId::Worker, &rights, arch);
+            assert!(
+                !names.contains(&"membarrier"),
+                "{arch:?} membarrier stays out of the unconditional list"
+            );
+            for cmd in [32u64, 64] {
+                let mut args = [0u64; 6];
+                args[0] = cmd;
+                let action = interpret(&code, nr, args, audit);
+                assert_eq!(action, ALLOW, "{arch:?} membarrier cmd {cmd} flags 0");
+                // libc syscall(2) does not clear unused argument registers.
+                args[2] = u64::MAX;
+                args[5] = 1;
+                assert_eq!(
+                    interpret(&code, nr, args, audit),
+                    ALLOW,
+                    "{arch:?} membarrier cmd {cmd} unused registers"
+                );
+                assert_eq!(
+                    interpret(&code, nr, args, 0),
+                    DENY,
+                    "foreign audit architecture"
+                );
+                assert_eq!(
+                    interpret(&code, nr | 0x4000_0000, args, audit),
+                    DENY,
+                    "foreign syscall ABI"
+                );
+            }
+            for cmd in denied_cmds {
+                let args = [cmd, 0, 0, 0, 0, 0];
+                assert_eq!(
+                    interpret(&code, nr, args, audit),
+                    DENY,
+                    "{arch:?} membarrier cmd {cmd:#x}"
+                );
+            }
+            for cmd in [32u64, 64] {
+                for flags in denied_flags {
+                    let args = [cmd, flags, 0, 0, 0, 0];
+                    assert_eq!(
+                        interpret(&code, nr, args, audit),
+                        DENY,
+                        "{arch:?} membarrier cmd {cmd} flags {flags:#x}"
+                    );
+                }
+            }
+            for provider in [
+                RuntimeProviderId::Did,
+                RuntimeProviderId::Wallet,
+                RuntimeProviderId::Model,
+                RuntimeProviderId::Localhost,
+                RuntimeProviderId::Object,
+                RuntimeProviderId::Chain,
+            ] {
+                let other = program(provider, &admit_runtime_grant(provider), arch);
+                for cmd in [0u64, 1, 32, 64] {
+                    let args = [cmd, 0, 0, 0, 0, 0];
+                    assert_eq!(
+                        interpret(&other, nr, args, audit),
+                        DENY,
+                        "{provider:?} {arch:?} membarrier cmd {cmd}"
+                    );
+                }
+            }
         }
     }
 

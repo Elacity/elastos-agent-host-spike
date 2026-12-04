@@ -1,6 +1,6 @@
 //! Fixed child install report. All allocation and path preparation finish before fork.
 
-use super::super::CheckedExecutable;
+use super::super::{checked_executable::PreparedExecutable, CheckedExecutable};
 use super::super::{landlock_plan, rights::AdmittedRights, rights_table::RuntimeProviderId};
 use super::preexec_installer;
 use std::{
@@ -73,7 +73,16 @@ pub(super) enum LaunchError {
     ChildFailed { pid: libc::pid_t, reason: String },
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct LaunchStdio {
+    pub(super) stdin: Option<i32>,
+    pub(super) stdout: Option<i32>,
+    pub(super) stderr: Option<i32>,
+}
+
 /// The successful PID belongs to the caller. Failed children belong to this function.
+/// Stdio numbers borrow the caller's descriptors until return; the parent leaves
+/// their ownership with the caller. The fork child exits or execs without drops.
 pub(super) fn start(
     provider: RuntimeProviderId,
     admitted: &AdmittedRights,
@@ -82,7 +91,7 @@ pub(super) fn start(
     args: &[&CStr],
     stdin_read: Option<i32>,
     stdout_write: Option<i32>,
-) -> Result<libc::pid_t, LaunchError> {
+) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
     // The NUL check is the before-fork reason this row names. It runs before
     // the executable check, which refuses a path that cannot be opened.
     let _path = CString::new(executable.path().as_os_str().as_bytes()).map_err(|_| {
@@ -131,32 +140,27 @@ pub(super) fn start(
             executable,
             args,
             NORMAL_TEST_HOOK,
-            stdin_read,
-            stdout_write,
+            LaunchStdio {
+                stdin: stdin_read,
+                stdout: stdout_write,
+                stderr: None,
+            },
             None,
         )
     })
+    .map(|pid| (pid, _hold_verified))
 }
 
 /// Start a child whose Landlock plan and seccomp filter are already prepared.
 /// `data_dir` is one `ELASTOS_DATA_DIR=...` entry. The single-root launcher
-/// passes none.
+/// passes none. Stdio numbers borrow descriptors held by the caller until return.
 pub(super) fn start_prepared(
     prepared: &preexec_installer::Prepared,
     executable: &CheckedExecutable,
-    stdin_read: Option<i32>,
-    stdout_write: Option<i32>,
+    stdio: LaunchStdio,
     data_dir: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
-    launch(
-        prepared,
-        executable,
-        &[],
-        NORMAL_TEST_HOOK,
-        stdin_read,
-        stdout_write,
-        data_dir,
-    )
+    launch(prepared, executable, &[], NORMAL_TEST_HOOK, stdio, data_dir)
 }
 
 fn directory_identity(path: &Path) -> Result<(u64, u64, OwnedFd), String> {
@@ -297,8 +301,7 @@ fn launch(
     executable: &CheckedExecutable,
     args: &[&CStr],
     test_hook: TestHook,
-    stdin_read: Option<i32>,
-    stdout_write: Option<i32>,
+    stdio: LaunchStdio,
     data_dir: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
     // One verify: with_launch_fd already checked a staged descriptor.
@@ -370,7 +373,7 @@ fn launch(
             return Err(LaunchError::BeforeFork(reason));
         }
     };
-    let stderr_fd = stderr_null.as_raw_fd();
+    let stderr_fd = stdio.stderr.unwrap_or_else(|| stderr_null.as_raw_fd());
     let armed_grandchild = armed_grandchild_bytes();
     let expected_parent = launch_parent(test_hook);
     let pid = unsafe { libc::fork() };
@@ -399,7 +402,15 @@ fn launch(
             };
             if unsafe { libc::chdir(c"/".as_ptr()) } != 0
                 || unsafe { libc::setrlimit(libc::RLIMIT_CORE, &core) } != 0
-                || unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0
+                || unsafe {
+                    libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                        0 as libc::c_ulong,
+                    )
+                } != 0
             {
                 write_record_and_exit(
                     pipe[1],
@@ -415,7 +426,7 @@ fn launch(
         unsafe {
             libc::close(pipe[0]);
         }
-        if let Some(fd) = stdin_read {
+        if let Some(fd) = stdio.stdin {
             if unsafe { libc::dup2(fd, 0) } < 0 {
                 write_record_and_exit(
                     pipe[1],
@@ -423,7 +434,7 @@ fn launch(
                 );
             }
         }
-        if let Some(fd) = stdout_write {
+        if let Some(fd) = stdio.stdout {
             if unsafe { libc::dup2(fd, 1) } < 0 {
                 write_record_and_exit(
                     pipe[1],
@@ -866,8 +877,7 @@ mod tests {
             &CheckedExecutable::for_test(executable),
             &[],
             TestReport::WrongWorkerParent,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
@@ -998,8 +1008,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::Normal,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
@@ -1054,7 +1063,7 @@ mod tests {
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
-            Ok(pid) => {
+            Ok((pid, _verified)) => {
                 let mut status = 0;
                 unsafe { libc::waitpid(pid, &mut status, 0) };
                 panic!("execve failure must refuse the launch");
@@ -1098,8 +1107,7 @@ mod tests {
             &checked,
             &[],
             TestReport::Normal,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         );
         assert!(matches!(result, Err(LaunchError::BeforeFork(reason))
@@ -1121,8 +1129,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::NoRecordAfterDelay,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
@@ -1164,8 +1171,7 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/true")),
             &[],
             TestReport::ShortRecord,
-            None,
-            None,
+            LaunchStdio::default(),
             None,
         ) {
             Err(LaunchError::ChildFailed { pid, reason }) => (pid, reason),
@@ -1216,8 +1222,11 @@ mod tests {
             &CheckedExecutable::for_test(Path::new("/bin/cat")),
             &[],
             TestReport::Normal,
-            Some(input[0]),
-            Some(output[1]),
+            LaunchStdio {
+                stdin: Some(input[0]),
+                stdout: Some(output[1]),
+                stderr: None,
+            },
             None,
         )
         .unwrap_or_else(|err| panic!("exec must succeed: {err:?}"));

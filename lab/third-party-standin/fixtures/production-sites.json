@@ -170,15 +170,21 @@
     },
     {
       "count": 1,
-      "file": "elastos/crates/elastos-server/src/run_cmd.rs",
-      "function": "run_bundle",
-      "label": "create_runtime"
+      "file": "elastos/crates/elastos-server/src/provider_install.rs",
+      "function": "begin_stored_bundle",
+      "label": "run_by_bundle"
     },
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/run_cmd.rs",
       "function": "run_bundle",
-      "label": "run_by_bundle"
+      "label": "begin_stored_bundle"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/run_cmd.rs",
+      "function": "run_bundle",
+      "label": "create_runtime"
     },
     {
       "count": 1,
@@ -226,9 +232,15 @@
   "h6_stage_and_run": [
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/provider_install.rs",
+      "function": "begin_stored_bundle",
+      "label": "run_by_bundle"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/run_cmd.rs",
       "function": "run_bundle",
-      "label": "run_by_bundle"
+      "label": "begin_stored_bundle"
     },
     {
       "count": 1,
@@ -278,6 +290,18 @@
       "count": 4,
       "file": "elastos/crates/elastos-server/src/binaries.rs",
       "function": "admit_with_bin_dir",
+      "label": ".provides"
+    },
+    {
+      "count": 2,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "admit_bundle_manifest",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "provider_scheme",
       "label": ".provides"
     },
     {

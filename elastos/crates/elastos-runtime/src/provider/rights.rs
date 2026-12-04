@@ -60,6 +60,7 @@ fn rules_match(declared: &[impl AsRef<str>], template: &[&str]) -> bool {
 fn provider_label(provider: RuntimeProviderId) -> &'static str {
     match provider {
         RuntimeProviderId::Did => "did-provider",
+        RuntimeProviderId::BundleProvider => "bundle-provider",
         RuntimeProviderId::Wallet => "wallet-provider",
         RuntimeProviderId::Model => "model-provider",
         RuntimeProviderId::Localhost => "localhost-provider",
@@ -126,8 +127,9 @@ pub(super) fn git_show(spec: &str) -> std::process::Output {
 #[cfg(test)]
 #[rustfmt::skip]
 pub(super) fn admit_committed(provider: RuntimeProviderId) -> AdmittedRights {
-    let name = match provider { RuntimeProviderId::Did => "did-provider", RuntimeProviderId::Wallet => "wallet-provider", RuntimeProviderId::Model => "model-provider", RuntimeProviderId::Localhost => "localhost-provider", RuntimeProviderId::Object => "object-provider", RuntimeProviderId::Chain => "chain-provider", RuntimeProviderId::Worker => return admit_runtime_grant(provider) };
-    let path = format!("{}/../../../capsules/{name}/capsule.json", env!("CARGO_MANIFEST_DIR"));
+    let name = match provider { RuntimeProviderId::BundleProvider => "bundle-provider", RuntimeProviderId::Did => "did-provider", RuntimeProviderId::Wallet => "wallet-provider", RuntimeProviderId::Model => "model-provider", RuntimeProviderId::Localhost => "localhost-provider", RuntimeProviderId::Object => "object-provider", RuntimeProviderId::Chain => "chain-provider", RuntimeProviderId::Worker => return admit_runtime_grant(provider) };
+    let root = if name == "localhost-provider" { "../../capsules" } else { "../../../capsules" }; // localhost-provider lives in elastos/capsules
+    let path = format!("{}/{root}/{name}/capsule.json", env!("CARGO_MANIFEST_DIR"));
     let json = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(&json).unwrap_or_else(|err| panic!("{path}: {err}"));
     let authority = manifest.authority.unwrap_or_else(|| panic!("{path}: provider authority is missing"));
@@ -147,6 +149,14 @@ pub(super) fn check_rights_against_runtime_templates(
     authority: &ProviderAuthority,
     dictionary: &[rights_table::RightRow],
 ) -> Result<AdmittedRights, String> {
+    if matches!(provider, RuntimeProviderId::BundleProvider)
+        && !authority
+            .rights
+            .iter()
+            .any(|right| right.id == "bound-executable")
+    {
+        return Err("bundle provider requires explicit bound-executable authority".into());
+    }
     if authority.rights.is_empty() {
         return Ok(AdmittedRights::from_table(rights_table::resolve(
             provider,
@@ -214,6 +224,57 @@ pub(super) fn check_rights_against_runtime_templates(
 mod tests {
     use super::*;
     use elastos_common::CapsuleManifest;
+
+    fn bundle_gate(authority: &ProviderAuthority) -> Result<AdmittedRights, String> {
+        check_rights_against_runtime_templates(
+            RuntimeProviderId::BundleProvider,
+            authority,
+            rights_table::RIGHTS,
+        )
+    }
+    #[test]
+    fn bundle_provider_key_is_runtime_owned() {
+        assert!(matches!(
+            RuntimeProviderId::from_component_key("bundle-provider"),
+            Some(RuntimeProviderId::BundleProvider)
+        ));
+    }
+    #[test]
+    fn bundle_provider_requires_exec_and_grants_only_explicit_storage() {
+        let mut authority = did_authority();
+        authority.rights.clear();
+        assert!(bundle_gate(&authority)
+            .err()
+            .unwrap()
+            .contains("explicit bound-executable"));
+        authority = did_authority();
+        authority.rights.retain(|right| right.id == "storage");
+        assert!(bundle_gate(&authority).is_err());
+        authority = did_authority();
+        authority
+            .rights
+            .retain(|right| right.id == "bound-executable");
+        assert_eq!(
+            bundle_gate(&authority)
+                .unwrap()
+                .rows()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["bound-executable"]
+        );
+    }
+    #[test]
+    fn bundle_provider_has_did_floor_and_refuses_gpu() {
+        assert_eq!(
+            RuntimeProviderId::BundleProvider.measured_syscalls(),
+            RuntimeProviderId::Did.measured_syscalls()
+        );
+        let mut model = committed_authority("model");
+        assert!(bundle_gate(&model).is_err());
+        model.rights.retain(|right| right.id != "model-gpu");
+        assert!(bundle_gate(&model).is_ok());
+    }
 
     fn gate(authority: &ProviderAuthority) -> Result<(), String> {
         check_rights_against_runtime_templates(

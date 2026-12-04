@@ -7,6 +7,7 @@ description = "Compute abstraction layer for ElastOS"
 
 [dependencies]
 elastos-common = { path = "../elastos-common" }
+elastos-frame-rules = { path = "../elastos-frame-rules" }
 elastos-guest = { path = "../elastos-guest" }
 async-trait = "0.1"
 serde_json = "1"

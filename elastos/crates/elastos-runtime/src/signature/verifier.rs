@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 
 use elastos_common::{CapsuleManifest, ElastosError, Result};
 
+use crate::bootstrap::TrustedPublisher;
+
 /// Re-export for use by CLI
 pub use ed25519_dalek::SigningKey;
 
@@ -14,6 +16,9 @@ pub use ed25519_dalek::SigningKey;
 pub struct SignatureVerifier {
     /// Trusted public keys for verification
     trusted_keys: Vec<VerifyingKey>,
+    /// Publishers the person approved. The bundle check reads these rows.
+    /// They are not added to `trusted_keys`.
+    approved_publishers: Vec<TrustedPublisher>,
 }
 
 impl SignatureVerifier {
@@ -21,6 +26,7 @@ impl SignatureVerifier {
     pub fn new() -> Self {
         Self {
             trusted_keys: Vec::new(),
+            approved_publishers: Vec::new(),
         }
     }
 
@@ -76,6 +82,16 @@ impl SignatureVerifier {
     /// Get the number of trusted keys
     pub fn trusted_key_count(&self) -> usize {
         self.trusted_keys.len()
+    }
+
+    /// Remember one approved publisher for the bundle check to read.
+    pub fn add_approved_publisher(&mut self, publisher: TrustedPublisher) {
+        self.approved_publishers.push(publisher);
+    }
+
+    /// Approved publishers, in the order they were remembered.
+    pub fn approved_publishers(&self) -> &[TrustedPublisher] {
+        &self.approved_publishers
     }
 
     /// Verify a capsule's signature and name the trusted key that verified it
@@ -168,7 +184,7 @@ pub fn sign_capsule(
 
 /// Generate a new signing keypair
 pub fn generate_keypair() -> (SigningKey, VerifyingKey) {
-    let signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let signing_key = SigningKey::generate(&mut rand10::rng());
     let verifying_key = signing_key.verifying_key();
     (signing_key, verifying_key)
 }
@@ -417,6 +433,7 @@ mod tests {
         manifest.signature = Some(BASE64.encode(sig));
         let verifier = SignatureVerifier {
             trusted_keys: vec![key],
+            approved_publishers: Vec::new(),
         };
         let result = verifier
             .verify_capsule(&manifest, &hash_content(b"any entrypoint"))

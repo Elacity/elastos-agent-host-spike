@@ -153,8 +153,21 @@ async fn test_browser_open_expired_token_reopens_from_home_without_engine_warnin
             runtime_wallet_authority_for_app_token(dir.path(), BROWSER_CAPSULE_ID, &token)
                 .home_launch_context();
         let token = if case == "already_expired" {
-            issue_expired_home_launch_token_with_context(dir.path(), BROWSER_CAPSULE_ID, &context)
-                .unwrap()
+            // Use a fixed past issue time rather than expiring one second
+            // before the wall clock, which can step backwards on a VM host.
+            super::super::gateway_home_token::issue_home_launch_token_at(
+                dir.path(),
+                &HomeLaunchContext {
+                    schema: "elastos.runtime.browser-launch/v1".to_string(),
+                    selected_resource: BROWSER_CAPSULE_ID.to_string(),
+                    executable_actor: BROWSER_CAPSULE_ID.to_string(),
+                    authority_actor: BROWSER_CAPSULE_ID.to_string(),
+                },
+                &context,
+                0,
+                super::super::gateway_home_token::LaunchExpiry::Grant,
+            )
+            .unwrap()
         } else {
             token
         };
@@ -163,8 +176,12 @@ async fn test_browser_open_expired_token_reopens_from_home_without_engine_warnin
             let mut grant =
                 crate::auth::load_active_session_grant(dir.path(), &context.session_id, now)
                     .unwrap();
-            grant.expires_at = now;
+            grant.expires_at = 0;
             crate::auth::store_session_grant(dir.path(), grant).unwrap();
+            assert!(
+                !crate::auth::is_auth_session_active(dir.path(), &context.session_id, 0).unwrap(),
+                "already_inactive: the fixture session must be inactive before admission"
+            );
         }
         let expected = if case == "already_expired" {
             "home launch token expired"
@@ -194,12 +211,20 @@ async fn test_browser_open_expired_token_reopens_from_home_without_engine_warnin
             move |state| async move {
                 let (data_dir, context, lapse) = state?;
                 if lapse {
+                    // Admission has accepted the active session before it
+                    // polls this body. Expire it independently of later clock
+                    // readings before the handler can probe the engine.
                     let now = crate::auth::now_ts();
                     let mut grant =
                         crate::auth::load_active_session_grant(&data_dir, &context.session_id, now)
                             .unwrap();
-                    grant.expires_at = now;
+                    grant.expires_at = 0;
                     crate::auth::store_session_grant(&data_dir, grant).unwrap();
+                    assert!(
+                        !crate::auth::is_auth_session_active(&data_dir, &context.session_id, 0)
+                            .unwrap(),
+                        "inactive_after_admission: the fixture session must be inactive before JSON extraction completes"
+                    );
                 }
                 Some((
                     Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
@@ -2458,8 +2483,11 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
 
     let open_id = first_accepted["open_id"].as_str().unwrap();
-    let mut completed = None;
-    for _ in 0..20 {
+    // The mock launch alone waits 250 ms; under load, completing the launch
+    // can outlast 20 polls. Match the sibling async test's deadlock guard and
+    // wait for the job's state instead of limiting its scheduling window.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let completed = loop {
         let status_response = app
             .clone()
             .oneshot(
@@ -2471,18 +2499,22 @@ async fn test_browser_async_duplicate_open_coalesces_by_verified_launch_owner() 
             )
             .await
             .unwrap();
+        assert_eq!(status_response.status(), StatusCode::OK);
         let status_body = axum::body::to_bytes(status_response.into_body(), usize::MAX)
             .await
             .unwrap();
         let status: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status["schema"], "elastos.browser.open-status/v1");
         if status["status"] == "completed" {
-            completed = Some(status);
-            break;
+            break status;
         }
-        assert_eq!(status["status"], "pending");
+        assert_eq!(status["status"], "pending", "{status}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coalesced Browser open did not complete in time; last status: {status}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let completed = completed.expect("coalesced Browser open should complete");
+    };
     let page_id = completed["result"]["engine_page"]["page_id"]
         .as_str()
         .unwrap();

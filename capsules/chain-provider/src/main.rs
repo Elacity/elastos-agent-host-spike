@@ -1047,19 +1047,16 @@ impl ChainProvider {
                 )
             }
         };
-        let acquired_at = now;
-        let expires_at = match acquired_at
-            .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)
-            .map(|expires_at| expires_at.min(operation.statement().expires_at()))
-        {
-            Some(expires_at) if expires_at > acquired_at => expires_at,
-            _ => {
-                return Response::error(
-                    "invalid_evidence_window",
-                    "rights evidence window is outside Runtime operation",
-                )
-            }
-        };
+        let (acquired_at, expires_at) =
+            match protected_content_rights_evidence_window(&operation, now) {
+                Some(window) => window,
+                None => {
+                    return Response::error(
+                        "invalid_evidence_window",
+                        "rights evidence window is outside Runtime operation",
+                    )
+                }
+            };
         let evidence = match RightsEvaluationEvidenceV1::new(
             authenticated.operation_hash(),
             authenticated.release_request_hash(),
@@ -2898,6 +2895,20 @@ struct ProtectedContentVerifiedListingObservation {
     price: String,
     pay_token: String,
     payment_processor: Option<String>,
+}
+
+fn protected_content_rights_evidence_window(
+    operation: &SignedRuntimeReleaseOperationV1,
+    now: u64,
+) -> Option<(u64, u64)> {
+    // Authentication accepts a signed start within the existing skew. A
+    // backward reading must still stamp evidence inside that parent window.
+    // Keep expiry anchored to the actual reading, as before.
+    let acquired_at = now.max(operation.statement().issued_at());
+    let expires_at = now
+        .checked_add(MAX_RIGHTS_EVIDENCE_LIFETIME_SECS)?
+        .min(operation.statement().expires_at());
+    (expires_at > acquired_at).then_some((acquired_at, expires_at))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

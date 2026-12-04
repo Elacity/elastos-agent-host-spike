@@ -115,6 +115,11 @@ fn oversize_rejected_before_allocation() {
     let chunk = decode_with(huge.as_bytes(), |_| built += 1);
     assert!(matches!(chunk, Err(CodecError::Oversize)));
     assert_eq!(built, 0);
+
+    let oversized = vec![b' '; MAX_ENCODED_FRAME + 1];
+    let result = decode_with(&oversized, |_| built += 1);
+    assert!(matches!(result, Err(CodecError::Oversize)));
+    assert_eq!(built, 0);
 }
 
 #[test]
@@ -128,6 +133,7 @@ fn unknown_fields_and_duplicates_refused() {
     let cases = [
         r#"{"v":1,"op":"stop","activation":"act","generation":1,"seq":1,"extra":"no"}"#,
         r#"{"v":1,"op":"stop","op":"stop","activation":"act","generation":1,"seq":1}"#,
+        r#"{"v":1,"op":"stop","o\u0070":"stop","activation":"act","generation":1,"seq":1}"#,
         r#"{"v":1,"op":"call","activation":"act","generation":1,"seq":1,"call":1,"resource":"elastos://notes/page","action":"read","count_use":"1"}"#,
         r#"{"v":1,"op":"call","activation":"act","generation":1,"seq":1,"call":1,"resource":"elastos://notes/page","action":"read","use_grant":"1"}"#,
         r#"{"v":1,"op":"stop","activation":"act","generation":1,"seq":1,"chunk":"YQ=="}"#,
@@ -141,27 +147,31 @@ fn unknown_fields_and_duplicates_refused() {
 }
 
 #[test]
-fn protocol_depth_is_32_ui_depth_stays_8() {
+fn protocol_depth_is_32_scanner_honours_each_cap() {
     // Root is scan depth 1. A number inside N objects is scanned at depth N+1.
     // Protocol allows depth 32, so 31 objects pass and 32 objects fail.
-    let protocol_ok = elastos_compute::providers::bus2_ui::reject_closed_json(
+    let protocol_ok = super::codec::closed_json::reject_closed_json(
         &nest(31),
         super::codec::PROTOCOL_DEPTH,
         |key| key == "v",
     );
     assert!(protocol_ok.is_ok(), "{protocol_ok:?}");
-    let protocol_deep = elastos_compute::providers::bus2_ui::reject_closed_json(
+    let protocol_deep = super::codec::closed_json::reject_closed_json(
         &nest(32),
         super::codec::PROTOCOL_DEPTH,
         |key| key == "v",
     );
     let protocol_err = protocol_deep.unwrap_err();
     assert!(protocol_err.contains("depth cap 32"), "{protocol_err}");
-    let ui_ok = elastos_compute::providers::bus2_ui::reject_guest_json(&nest(7));
-    assert!(ui_ok.is_ok(), "{ui_ok:?}");
-    let ui_deep = elastos_compute::providers::bus2_ui::reject_guest_json(&nest(8));
-    let ui_err = ui_deep.unwrap_err();
-    assert!(ui_err.contains("depth cap 8"), "{ui_err}");
+    let mut built = 0;
+    let result = decode_with(&nest(32), |_| built += 1);
+    assert!(matches!(result, Err(CodecError::Depth(_))));
+    assert_eq!(built, 0);
+    let shallow_ok = super::codec::closed_json::reject_closed_json(&nest(7), 8, |key| key == "v");
+    assert!(shallow_ok.is_ok(), "{shallow_ok:?}");
+    let shallow_deep = super::codec::closed_json::reject_closed_json(&nest(8), 8, |key| key == "v");
+    let shallow_err = shallow_deep.unwrap_err();
+    assert!(shallow_err.contains("depth cap 8"), "{shallow_err}");
 }
 
 #[test]

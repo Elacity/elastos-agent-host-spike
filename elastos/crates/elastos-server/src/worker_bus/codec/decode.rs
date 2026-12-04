@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use elastos_compute::providers::bus2_ui::{reject_closed_json, root_string_fields};
 
+use super::closed_json::{reject_closed_json, root_string_fields};
 use super::keys::{allowed_keys, vocabulary};
 use super::{
     legal_activation, CodecError, Message, Op, MAX_CHUNK_FRAME, MAX_ENCODED_FRAME, PROTOCOL_DEPTH,
@@ -22,6 +22,9 @@ fn map_scan(err: String) -> CodecError {
 /// Screens the body, then calls `build`, then reads the message.
 /// A refusal returns before `build`, so no JSON value is constructed for it.
 pub fn decode_with(bytes: &[u8], mut build: impl FnMut(&[u8])) -> Result<Message, CodecError> {
+    if bytes.len() > MAX_ENCODED_FRAME {
+        return Err(CodecError::Oversize);
+    }
     reject_closed_json(bytes, PROTOCOL_DEPTH, vocabulary).map_err(map_scan)?;
     let fields = root_string_fields(bytes, PROTOCOL_DEPTH).map_err(CodecError::Json)?;
     let op = fields

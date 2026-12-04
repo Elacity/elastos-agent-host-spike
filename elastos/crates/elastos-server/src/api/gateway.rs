@@ -76,6 +76,8 @@ mod gateway_home_agent;
 mod gateway_home_cli_mint;
 #[path = "gateway_home_external_link.rs"]
 mod gateway_home_external_link;
+#[path = "gateway_home_publisher_trust.rs"]
+mod gateway_home_publisher_trust;
 #[path = "gateway_home_runtime.rs"]
 mod gateway_home_runtime;
 #[path = "gateway_home_shared_content.rs"]
@@ -192,6 +194,7 @@ pub(crate) fn principal_root_protected_object_inventory(
 pub(in crate::api) use gateway_home_runtime::capsule_icon_variants;
 pub(super) use gateway_home_runtime::{gateway_attach_runtime_token, load_live_runtime_coords};
 pub(super) use gateway_home_runtime::{viewer_object_shell_description, viewer_object_shell_title};
+pub(in crate::api) use gateway_home_system::drop_frame_shells_for;
 pub(in crate::api) use gateway_home_system::profile_readiness_for_principal;
 use gateway_home_system::*;
 pub(crate) use gateway_home_system::{
@@ -826,6 +829,34 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             post(passkey_step_up_cancel).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route(
+            "/api/home/publisher-trust/request",
+            post(gateway_home_publisher_trust::request).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/waiting",
+            post(gateway_home_publisher_trust::waiting).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/claim",
+            post(gateway_home_publisher_trust::claim).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/approve",
+            post(gateway_home_publisher_trust::approve).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/provider-bundles/uninstall",
+            post(gateway_home_publisher_trust::uninstall).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/revoke",
+            post(gateway_home_publisher_trust::revoke).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
+            "/api/home/publisher-trust/cancel",
+            post(gateway_home_publisher_trust::cancel).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
             "/api/home/cli-mint/request",
             post(home_cli_mint_request).layer(DefaultBodyLimit::max(8 * 1024)),
         )
@@ -970,6 +1001,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/api/apps/system/agents/enable", post(agents_enable))
         .route("/api/apps/system/agents/disable", post(agents_disable))
         .route("/api/apps/system/agents/create", post(agents_create))
+        .route("/api/apps/system/agents/document", post(agents_document))
         .route("/api/apps/system/agents/retire", post(agents_retire))
         .route("/api/apps/system/agents/rename", post(agents_rename))
         .route("/api/apps/system/agents/activate", post(agents_activate))
@@ -1774,3 +1806,8 @@ mod gateway_browser_tests;
 // fixtures only they use are unused in the Windows test build.
 #[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 pub(in crate::api) mod gateway_tests;
+
+#[cfg(all(test, unix))]
+pub(crate) use gateway_tests::provider_install::{
+    approve_bundle_for_start_test, provider_lifecycle_for_start_test,
+};

@@ -76,7 +76,7 @@ KEY_ENVELOPE = {
     "policy_hash": "sha256:test",
     "algorithms": {
         "cipher": "aes-256-gcm",
-        "signature": ["ed25519", "ml-dsa-65"],
+        "signature": ["ed25519"],
         "kem": ["x25519", "ml-kem-768"],
         "share_scheme": "shamir-t-of-n",
     },

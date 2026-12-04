@@ -156,14 +156,14 @@ fn places() -> Vec<Place> {
             "spawn",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "signed installed-component start gate",
         ),
         place(
             "elastos-server/src/carrier_service.rs",
             "send_raw_blocking",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "signed installed-component start gate",
         ),
         place(
             "elastos-runtime/src/provider/bridge.rs",
@@ -382,6 +382,13 @@ fn places() -> Vec<Place> {
             spawn.clone(),
             1,
             P2_2,
+        ),
+        place(
+            "elastos-server/src/provider_install.rs",
+            "start_approved_provider_bundle",
+            [spawn.as_str(), "_confined"].concat(),
+            1,
+            "P2-10: signed bundle, exact signed owner approval, confined executable",
         ),
         place(
             "elastos-server/src/server_infra.rs",

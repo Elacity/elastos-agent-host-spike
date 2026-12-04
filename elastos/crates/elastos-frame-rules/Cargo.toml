@@ -1,0 +1,9 @@
+[package]
+name = "elastos-frame-rules"
+version = "2.0.1"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Frame grant and text rules shared by the Runtime and the Bus v2 proof host."
+
+[dependencies]

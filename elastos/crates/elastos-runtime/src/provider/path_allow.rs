@@ -75,6 +75,7 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> 
         RuntimeProviderId::Object => OBJECT_ROOTS.to_vec(),
         RuntimeProviderId::Chain => CHAIN_ROOTS.iter().map(|name| (*name, *name)).collect(),
         RuntimeProviderId::Did
+        | RuntimeProviderId::BundleProvider
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Model
         | RuntimeProviderId::Worker => Vec::new(),
@@ -325,6 +326,8 @@ pub(super) fn render_with_plan(
         executable_right,
     )?;
     if matches!(provider, RuntimeProviderId::Worker) {
+        // Wasmtime 48 publishes anonymous code pages with mprotect(R+X).
+        // Keep the existing JIT right worker-only; no Mach or file-root grants.
         // Keep system-socket denied as defence in depth for the Worker.
         // macOS 26 still permits socket creation; the native row proves
         // connect/bind/listen refusal through network* instead.

@@ -64,6 +64,16 @@ fn managed_runtime_trust_root() -> &'static str {
 
 fn columns() -> Vec<TrustColumn> {
     vec![
+        TrustColumn {
+            file: "elastos-server/src/provider_install.rs",
+            function: "start_approved_provider_bundle",
+            call: concat!("ProviderBridge::spawn", "_confined"),
+            class: "n/a",
+            trust_root: "publisher-did-signature+home-device-approval",
+            verified_when: "at-every-start",
+            evidence: "verify_approval(data_dir, &expected)".into(),
+            os_path: "",
+        },
         // The shared Linux loader accepts the worker's caller-pinned digest
         // as well as release-admitted providers. Record its weakest input.
         TrustColumn {
@@ -118,12 +128,15 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
             os_path: "/usr/bin/sandbox-exec",
         },
-        // The helper accepts a path from its caller. Byte admission stays in
-        // spawn_command, not in this command constructor.
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs", function: "command_for_provider", call: "command",
-            class: "other", trust_root: "none", verified_when: "never",
-            evidence: ["Command::new", "(path)"].concat(), os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_owned_helpers", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_timeouts", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
         },
         // S1 accepts a CheckedExecutable supplied by Home. Its digest can be
         // caller-pinned; S1 has no installed release registration yet.
@@ -223,9 +236,9 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/carrier_service.rs",
             function: "send_raw_blocking",
             call: "spawn()",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
             evidence: ["self.s", "pawn()?"].concat(),
             os_path: "",
         },
@@ -233,20 +246,30 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/carrier_service.rs",
             function: "spawn",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&s", "elf.binary_path)"].concat(),
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new(prepared", ".exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/carrier_service.rs",
             function: "spawn",
             call: "spawn()",
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new(prepared", ".exec_path())"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/init.rs",
+            function: "init_component_capsule_in",
+            call: "command",
             class: "other",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["Command::new(&s", "elf.binary_path)"].concat(),
+            evidence: ["Command::new", "(\"rustc\")"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -482,13 +505,13 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
-            file: "elastos-server/src/run_cmd.rs",
-            function: "run_bundle",
+            file: "elastos-server/src/provider_install.rs",
+            function: "begin_stored_bundle",
             call: "bundle start",
             class: "n/a",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
-            evidence: [".run_b", "y_bundle(&data_dir"].concat(),
+            evidence: [".run_b", "y_bundle(data_dir, cid"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -850,16 +873,6 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["download_", "component("].concat(),
-            os_path: "",
-        },
-        TrustColumn {
-            file: "elastos-server/src/setup.rs",
-            function: "extract_from_tarball",
-            call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::", "new(\"tar\")"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1779,7 +1792,9 @@ fn trust_column_counts_and_chokepoint_queue() {
                 && matches!(column.trust_root, "none" | "components-json-in-data-dir")
         })
         .count();
-    // Counts are the columns() list on this merged tree.
+    // Counts combine both branches: base + (ours - base) + (theirs - base).
+    // Rows: 107 + (108 - 107) + (106 - 107) = 107; n/a: 58.
+    // At-every-start: 43 on Unix, 38 on Windows.
     // The fence rows stay: spawn_allow_listed_provider and restart_once are
     // class n/a, trust root release-signature, verified at-every-start, and
     // register_chain_provider_plane stays on that same pair.
@@ -1796,25 +1811,33 @@ fn trust_column_counts_and_chokepoint_queue() {
     // release-signature is only that exact root. The separate root
     // "release-signature or source Home dev-pinned image" stays one row
     // and is not added into this number.
+    // The three carrier-service rows are a signed installed component,
+    // checked at every start, so they leave none, never, other, and to_gate.
     println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
-    assert_eq!(columns.len(), 105);
-    assert_eq!(classes.get("n/a"), Some(&57));
+    // Archive extraction now uses the Rust tar reader; its host-process row is gone.
+    // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
+    assert_eq!(columns.len(), 107);
+    assert_eq!(classes.get("n/a"), Some(&58));
     assert_eq!(classes.get("os-tool"), Some(&2));
-    assert_eq!(classes.get("other"), Some(&36));
+    assert_eq!(classes.get("other"), Some(&34));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&5));
+    assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&2));
+    assert_eq!(
+        roots.get("publisher-did-signature+home-device-approval"),
+        Some(&1)
+    );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&49));
-        assert_eq!(roots.get("release-signature"), Some(&29));
+        assert_eq!(roots.get("none"), Some(&45));
+        assert_eq!(roots.get("release-signature"), Some(&34));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&54));
-        assert_eq!(roots.get("release-signature"), Some(&24));
+        assert_eq!(roots.get("none"), Some(&50));
+        assert_eq!(roots.get("release-signature"), Some(&29));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -1822,17 +1845,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&40));
+    assert_eq!(times.get("at-every-start"), Some(&46));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&35));
+        assert_eq!(times.get("at-every-start"), Some(&41));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&49));
-    assert_eq!(to_gate, 32);
+    assert_eq!(times.get("never"), Some(&45));
+    assert_eq!(to_gate, 28);
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
 }
 
@@ -1881,6 +1904,7 @@ fn installed_component_start_callers_keep_the_signed_gate() {
             "elastos-server/src/setup/browser_config.rs",
             "native_host_available",
         ),
+        ("elastos-server/src/carrier_service.rs", "spawn"),
     ] {
         let text = &sources[file];
         let code = source::code_only(text);

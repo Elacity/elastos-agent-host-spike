@@ -5,6 +5,7 @@
 //! guest as a stream. The trailer is the only success. An object over the
 //! cap never opens a chunk.
 
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -141,9 +142,9 @@ pub(crate) fn read_cap(params: &[u8]) -> Result<usize, String> {
     if params.len() > READ_PARAMS_MAX {
         return Err(bad("are over 256 bytes"));
     }
-    // Same depth cap as a UI document, before serde_json parses.
+    // A depth cap before serde_json parses.
     // Every scan error is a refusal, including a duplicate or a broken key.
-    if let Err(err) = super::bus2_ui::reject_guest_json(params) {
+    if let Err(err) = reject_guest_json(params) {
         return Err(bad(&err));
     }
     let value: serde_json::Value =
@@ -162,6 +163,187 @@ pub(crate) fn read_cap(params: &[u8]) -> Result<usize, String> {
     Ok(usize::try_from(cap)
         .unwrap_or(usize::MAX)
         .min(HOST_MAX_READ_BYTES))
+}
+
+/// The read-params scan nests at most this deep.
+const JSON_DEPTH: usize = 8;
+
+/// serde_json keeps the last copy of a repeated key. This walk refuses that
+/// before the value is built. Keys are compared after string escapes.
+/// Guest JSON, bounded before any recursive walk. `read` params use this.
+fn reject_guest_json(bytes: &[u8]) -> Result<(), String> {
+    reject_duplicate_keys(bytes)
+}
+
+fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), String> {
+    let mut i = 0;
+    scan_value(bytes, &mut i, 1)?;
+    skip_ws(bytes, &mut i);
+    if i != bytes.len() {
+        return Err("document is not JSON".to_string());
+    }
+    Ok(())
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while bytes.get(*i).is_some_and(|byte| byte.is_ascii_whitespace()) {
+        *i += 1;
+    }
+}
+
+fn scan_value(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+    // Checked before any further call. Eight is this checker's own cap.
+    if depth > JSON_DEPTH {
+        return Err(format!("depth cap {JSON_DEPTH}"));
+    }
+    skip_ws(bytes, i);
+    match bytes.get(*i).copied() {
+        Some(b'{') => scan_object(bytes, i, depth),
+        Some(b'[') => scan_array(bytes, i, depth),
+        Some(b'"') => {
+            scan_string(bytes, i)?;
+            Ok(())
+        }
+        Some(b't') => scan_lit(bytes, i, b"true"),
+        Some(b'f') => scan_lit(bytes, i, b"false"),
+        Some(b'n') => scan_lit(bytes, i, b"null"),
+        Some(b'-') | Some(b'0'..=b'9') => scan_number(bytes, i),
+        _ => Err("document is not JSON".to_string()),
+    }
+}
+
+fn scan_object(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+    *i += 1;
+    let mut keys = HashSet::new();
+    loop {
+        skip_ws(bytes, i);
+        if bytes.get(*i) == Some(&b'}') {
+            *i += 1;
+            return Ok(());
+        }
+        if !keys.is_empty() {
+            if bytes.get(*i) != Some(&b',') {
+                return Err("document is not JSON".to_string());
+            }
+            *i += 1;
+            skip_ws(bytes, i);
+        }
+        let key = scan_string(bytes, i)?;
+        if !keys.insert(key.clone()) {
+            return Err(format!("duplicate key {key:?}"));
+        }
+        skip_ws(bytes, i);
+        if bytes.get(*i) != Some(&b':') {
+            return Err("document is not JSON".to_string());
+        }
+        *i += 1;
+        scan_value(bytes, i, depth + 1)?;
+    }
+}
+
+fn scan_array(bytes: &[u8], i: &mut usize, depth: usize) -> Result<(), String> {
+    *i += 1;
+    let mut seen = false;
+    loop {
+        skip_ws(bytes, i);
+        if bytes.get(*i) == Some(&b']') {
+            *i += 1;
+            return Ok(());
+        }
+        if seen {
+            if bytes.get(*i) != Some(&b',') {
+                return Err("document is not JSON".to_string());
+            }
+            *i += 1;
+        }
+        scan_value(bytes, i, depth + 1)?;
+        seen = true;
+    }
+}
+
+fn scan_string(bytes: &[u8], i: &mut usize) -> Result<String, String> {
+    if bytes.get(*i) != Some(&b'"') {
+        return Err("document is not JSON".to_string());
+    }
+    *i += 1;
+    let mut raw = Vec::new();
+    while let Some(byte) = bytes.get(*i).copied() {
+        *i += 1;
+        match byte {
+            b'"' => {
+                return String::from_utf8(raw).map_err(|_| "document is not JSON".to_string());
+            }
+            b'\\' => {
+                let esc = bytes.get(*i).copied().ok_or("document is not JSON")?;
+                *i += 1;
+                let ch = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000c}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let hex = bytes.get(*i..*i + 4).ok_or("document is not JSON")?;
+                        *i += 4;
+                        let text = std::str::from_utf8(hex).map_err(|_| "document is not JSON")?;
+                        let code = u32::from_str_radix(text, 16)
+                            .map_err(|_| "document is not JSON".to_string())?;
+                        char::from_u32(code).ok_or("document is not JSON")?
+                    }
+                    _ => return Err("document is not JSON".to_string()),
+                };
+                raw.extend(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            byte if byte < 0x20 => return Err("document is not JSON".to_string()),
+            byte => raw.push(byte),
+        }
+    }
+    Err("document is not JSON".to_string())
+}
+
+fn scan_lit(bytes: &[u8], i: &mut usize, lit: &[u8]) -> Result<(), String> {
+    if bytes.get(*i..).is_some_and(|rest| rest.starts_with(lit)) {
+        *i += lit.len();
+        Ok(())
+    } else {
+        Err("document is not JSON".to_string())
+    }
+}
+
+fn scan_number(bytes: &[u8], i: &mut usize) -> Result<(), String> {
+    if bytes.get(*i) == Some(&b'-') {
+        *i += 1;
+    }
+    if !take_digits(bytes, i) {
+        return Err("document is not JSON".to_string());
+    }
+    if bytes.get(*i) == Some(&b'.') {
+        *i += 1;
+        if !take_digits(bytes, i) {
+            return Err("document is not JSON".to_string());
+        }
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+        *i += 1;
+        if matches!(bytes.get(*i), Some(b'+' | b'-')) {
+            *i += 1;
+        }
+        if !take_digits(bytes, i) {
+            return Err("document is not JSON".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn take_digits(bytes: &[u8], i: &mut usize) -> bool {
+    let start = *i;
+    while bytes.get(*i).is_some_and(|byte| byte.is_ascii_digit()) {
+        *i += 1;
+    }
+    *i > start
 }
 
 pub(crate) struct WindowRead {

@@ -15,6 +15,12 @@
 use super::rights::AdmittedRights;
 use super::rights_table::{self, RuntimeProviderId};
 use elastos_common::ProviderAuthority;
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
@@ -29,14 +35,133 @@ pub(super) struct CheckedDirectory<'a> {
 /// The descriptors the caller created for the child's fd 0 and fd 1 (the
 /// child ends), plus the parent ends that are returned in `Launched`.
 ///
-/// The caller creates both pipes, passes the child ends to the launcher, and
-/// drops them after the call. The parent ends travel through this value so the
-/// launched handle carries the only remaining copies.
+/// The caller moves both pipes here. The launcher borrows the child ends until
+/// spawn returns, then drops them on success or error. The parent ends move
+/// into the launched handle on success.
 pub(super) struct ChildStdio {
-    pub stdin: i32,
-    pub stdout: i32,
+    pub stdin: OwnedFd,
+    pub stdout: OwnedFd,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,
+}
+
+#[derive(Debug, Default)]
+struct WorkerStderrCapture {
+    bytes: Vec<u8>,
+    error: Option<String>,
+}
+
+/// Drains a worker's stderr pipe until EOF, retaining at most the first
+/// 16 KiB. Dropping the capture leaves the drainer running.
+#[derive(Debug)]
+pub(super) struct WorkerStderr {
+    captured: std::sync::Arc<std::sync::Mutex<Option<WorkerStderrCapture>>>,
+    settled: std::sync::mpsc::Receiver<()>,
+}
+
+impl WorkerStderr {
+    #[cfg(any(
+        test,
+        all(
+            not(elastos_unsupported_os_check),
+            any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            )
+        )
+    ))]
+    pub(super) fn spawn(fd: OwnedFd) -> Result<Self, String> {
+        const WORKER_STDERR_LIMIT: usize = 16 * 1024;
+        let captured =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(WorkerStderrCapture::default())));
+        let shared = std::sync::Arc::clone(&captured);
+        let (sender, settled) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("worker-stderr".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut reader = std::fs::File::from(fd);
+                let mut chunk = [0u8; 4096];
+                let mut sender = Some(sender);
+                let error = loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break None,
+                        Ok(count) => {
+                            if sender.is_some() {
+                                let mut capture = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(capture) = capture.as_mut() else {
+                                    sender.take();
+                                    continue;
+                                };
+                                let bytes = &mut capture.bytes;
+                                let room = WORKER_STDERR_LIMIT - bytes.len();
+                                bytes.extend_from_slice(&chunk[..count.min(room)]);
+                                if bytes.len() == WORKER_STDERR_LIMIT {
+                                    // One notification into a one-slot channel cannot block.
+                                    let _ = sender.take().unwrap().send(());
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => break Some(error.to_string()),
+                    }
+                };
+                if let Some(capture) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    capture.error = error;
+                }
+                if let Some(sender) = sender {
+                    let _ = sender.send(());
+                }
+            })
+            .map_err(|error| format!("worker stderr drainer failed to start: {error}"))?;
+        Ok(Self { captured, settled })
+    }
+
+    pub(super) fn take_bounded(self, timeout: std::time::Duration) -> (Vec<u8>, Option<String>) {
+        let _ = self.settled.recv_timeout(timeout);
+        let capture = self
+            .captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        (capture.bytes, capture.error)
+    }
+}
+
+/// Keep diagnostics separate from the worker protocol and inherited descriptors.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+fn worker_stderr(
+    provider: RuntimeProviderId,
+) -> Result<(Option<WorkerStderr>, Option<OwnedFd>), String> {
+    use std::os::fd::IntoRawFd;
+    if !matches!(provider, RuntimeProviderId::Worker) {
+        return Ok((None, None));
+    }
+    let (read, write) = std::io::pipe().map_err(|error| error.to_string())?;
+    let hold = |fd| {
+        super::landlock_plan::owned_fd_above_stdio(fd).map_err(|errno| {
+            format!(
+                "worker stderr pipe setup failed: {}",
+                std::io::Error::from_raw_os_error(errno)
+            )
+        })
+    };
+    let read = hold(read.into_raw_fd())?;
+    let write = hold(write.into_raw_fd())?;
+    Ok((Some(WorkerStderr::spawn(read)?), Some(write)))
 }
 
 /// A provider process the OS arm started. `pid` is the launcher's, and the two
@@ -50,9 +175,14 @@ pub(super) struct Launched {
     /// Optional libraries the plan left out. The bridge names them when the
     /// helper exits before it answers.
     pub omitted_libraries: Vec<String>,
+    /// Worker-only stderr drainer; keeps at most 16 KiB for Ready failures.
+    pub stderr: Option<WorkerStderr>,
     /// The verified copy sandbox-exec runs. The bridge holds it while the
     /// provider lives, so the checked bytes are the bytes that start.
-    #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux")
+    ))]
     pub prepared: super::checked_executable::PreparedExecutable,
 }
 
@@ -193,12 +323,16 @@ fn start_path_allow_os(
         let env = std::ffi::CString::new(format!("ELASTOS_DATA_DIR={data}")).map_err(|_| {
             "provider start is refused: the data directory path contains NUL".to_string()
         })?;
+        let (stderr, stderr_write) = worker_stderr(provider)?;
         let pid = failure_record::with_launch_fd(verified.fd(), || {
             failure_record::start_prepared(
                 &prepared,
                 executable,
-                Some(stdio.stdin),
-                Some(stdio.stdout),
+                failure_record::LaunchStdio {
+                    stdin: Some(stdio.stdin.as_raw_fd()),
+                    stdout: Some(stdio.stdout.as_raw_fd()),
+                    stderr: stderr_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+                },
                 (!matches!(provider, RuntimeProviderId::Worker)).then_some(env.as_c_str()),
             )
         })
@@ -213,6 +347,8 @@ fn start_path_allow_os(
             to_child: stdio.to_child,
             from_child: stdio.from_child,
             omitted_libraries,
+            stderr,
+            prepared: verified,
         })
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -370,14 +506,14 @@ fn dispatch(
     // then forks. Allocation finishes before the fork. This function adds
     // nothing between fork and exec.
     let args: &[&std::ffi::CStr] = &[];
-    let pid = failure_record::start(
+    let (pid, prepared) = failure_record::start(
         provider,
         admitted,
         checked,
         executable,
         args,
-        Some(stdio.stdin),
-        Some(stdio.stdout),
+        Some(stdio.stdin.as_raw_fd()),
+        Some(stdio.stdout.as_raw_fd()),
     )
     .map_err(|error| match error {
         failure_record::LaunchError::BeforeFork(reason) => reason,
@@ -390,6 +526,8 @@ fn dispatch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries: super::landlock_plan::take_omitted_libraries(),
+        stderr: None,
+        prepared,
     })
 }
 
@@ -485,25 +623,14 @@ fn macos_launch(
     omitted_libraries: Vec<String>,
     worker: bool,
 ) -> Result<Launched, String> {
-    use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    let duplicate = |fd| {
-        // Command maps this copy to fd 0 or 1. Keep the original copy closed
-        // across exec so the provider receives only the protocol descriptors.
-        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if copy < 0 {
-            Err(format!(
-                "provider start is refused: cannot duplicate child pipe: {}",
-                std::io::Error::last_os_error()
-            ))
-        } else {
-            Ok(unsafe { OwnedFd::from_raw_fd(copy) })
-        }
-    };
-    let input = duplicate(stdio.stdin)?;
-    let output = duplicate(stdio.stdout)?;
+    let (stderr, stderr_write) = worker_stderr(if worker {
+        RuntimeProviderId::Worker
+    } else {
+        RuntimeProviderId::Did
+    })?;
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
         return Err(format!(
@@ -537,9 +664,9 @@ fn macos_launch(
     }
     command.process_group(0);
     let mut child = command
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::from(output))
-        .stderr(Stdio::null())
+        .stdin(Stdio::from(stdio.stdin))
+        .stdout(Stdio::from(stdio.stdout))
+        .stderr(stderr_write.map(Stdio::from).unwrap_or_else(Stdio::null))
         .spawn()
         .map_err(|error| {
             format!("provider start is refused: cannot start sandbox-exec: {error}")
@@ -555,6 +682,7 @@ fn macos_launch(
         to_child: stdio.to_child,
         from_child: stdio.from_child,
         omitted_libraries,
+        stderr,
         prepared,
     })
 }
@@ -834,8 +962,8 @@ mod tests {
         let (output_read, output_write) = pipe_pair();
         unsafe {
             ChildStdio {
-                stdin: input_read,
-                stdout: output_write,
+                stdin: OwnedFd::from_raw_fd(input_read),
+                stdout: OwnedFd::from_raw_fd(output_write),
                 to_child: OwnedFd::from_raw_fd(input_write),
                 from_child: OwnedFd::from_raw_fd(output_read),
             }
@@ -1073,6 +1201,61 @@ mod tests {
             "rights": []
         }))
         .expect("full grant authority")
+    }
+
+    /// A separate test process prevents parallel opens from recycling the
+    /// numbers between return and F_GETFD. This fails with raw child ends:
+    /// each refused launch leaves its two child descriptors open.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    #[test]
+    fn refused_launch_consumes_all_pipe_ends() {
+        const CHILD: &str = "ELASTOS_FD_OWNERSHIP_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::os_entry::tests::refused_launch_consumes_all_pipe_ends",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let authority = full_grant();
+        let missing = Path::new("/no/such/elastos-fd-probe");
+        let executable = super::super::CheckedExecutable::for_test(missing);
+        for key in ["unknown-provider", "chain-provider"] {
+            let pipes = stdio();
+            let numbers = [
+                pipes.stdin.as_raw_fd(),
+                pipes.stdout.as_raw_fd(),
+                pipes.to_child.as_raw_fd(),
+                pipes.from_child.as_raw_fd(),
+            ];
+            let result = start_path_allow(key, &authority, &executable, missing, pipes);
+            // Make all four observations before assertion formatting can open a file.
+            let observed = numbers.map(|fd| {
+                let result = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                (result, std::io::Error::last_os_error().raw_os_error())
+            });
+            assert!(result.is_err());
+            assert_eq!(observed, [(-1, Some(libc::EBADF)); 4], "{key}: {numbers:?}");
+        }
     }
 
     #[test]
@@ -1316,6 +1499,36 @@ mod tests {
         assert!(!marker.exists(), "the provider binary never runs");
     }
 
+    #[cfg(any(
+        elastos_unsupported_os_check,
+        not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    ))]
+    #[test]
+    fn unsupported_os_worker_start_path_allow_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, marker) = marker_program(dir.path());
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"unsupported worker refusal", "capabilities":[], "audit_events":[], "rights":[]
+        }))
+        .unwrap();
+        let error = start_path_allow(
+            "elastos-component-worker",
+            &authority,
+            &super::super::CheckedExecutable::for_test(&binary),
+            dir.path(),
+            stdio(),
+        )
+        .unwrap_err();
+        assert_eq!(error, UNSUPPORTED_OS);
+        assert!(!marker.exists(), "refused worker stays unexecuted");
+    }
+
     #[test]
     fn unsupported_dispatch_only_calls_the_refusal() {
         let production = production_source();
@@ -1367,6 +1580,40 @@ mod tests {
         assert!(
             !module.contains("failure_record"),
             "the launcher stays a child of the OS entry"
+        );
+    }
+
+    #[test]
+    fn linux_reap_match_arms_follow_launch_and_start() {
+        let body = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/provider/failure_record.rs"),
+        )
+        .unwrap();
+        fn test_body<'a>(body: &'a str, name: &str) -> &'a str {
+            let signature = format!("fn {name}(");
+            let start = body
+                .find(&signature)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let rest = &body[start..];
+            let next = rest[signature.len()..]
+                .find("\n    #[")
+                .map(|index| signature.len() + index)
+                .unwrap_or(rest.len());
+            &rest[..next]
+        }
+        let installer = test_body(&body, "installer_failure_crosses_pipe_and_child_is_reaped");
+        assert!(
+            installer.contains("Ok(pid) =>"),
+            "launch returns a pid, so the reap arm must bind that pid"
+        );
+        assert!(
+            !installer.contains("Ok((pid"),
+            "launch's success arm bound a prepared tuple"
+        );
+        let exec_refusal = test_body(&body, "exec_refusal_crosses_pipe_and_child_is_reaped");
+        assert!(
+            exec_refusal.contains("Ok((pid, _verified)) =>"),
+            "start returns the pid and the prepared executable"
         );
     }
 
@@ -1481,7 +1728,7 @@ mod tests {
         assert!(!production.contains("applied_rows"));
         let normalised: String = production.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(normalised.contains(
-            "failure_record::start( provider, admitted, checked, executable, args, Some(stdio.stdin), Some(stdio.stdout), )"
+            "failure_record::start( provider, admitted, checked, executable, args, Some(stdio.stdin.as_raw_fd()), Some(stdio.stdout.as_raw_fd()), )"
         ));
         assert!(production.contains("render_macos_profile(provider, admitted)"));
         assert!(
@@ -1757,7 +2004,7 @@ mod tests {
                 .status()
                 .unwrap_or_else(|err| panic!("rustc: {err}"));
             assert!(compiled.success(), "{key} probe did not compile");
-            let (pipes, child_in, child_out) = probe_stdio();
+            let pipes = stdio();
             let started = start_path_allow(
                 key,
                 &full_grant(),
@@ -1765,10 +2012,6 @@ mod tests {
                 &data,
                 pipes,
             );
-            unsafe {
-                libc::close(child_in);
-                libc::close(child_out);
-            }
             let mut launched = started.unwrap_or_else(|err| panic!("{key} did not start: {err}"));
             let release = std::fs::File::open("/dev/null").expect("the probe release");
             drop(std::mem::replace(
@@ -1976,7 +2219,7 @@ mod tests {
             serde_json::from_str(text.trim()).unwrap_or_else(|err| panic!("{err} in {text}"))
         }
         fn launch(bin: &std::path::Path, data: &std::path::Path) -> Launched {
-            let (pipes, child_in, child_out) = probe_stdio();
+            let pipes = stdio();
             let started = start_path_allow(
                 "chain-provider",
                 &full_grant(),
@@ -1984,10 +2227,6 @@ mod tests {
                 data,
                 pipes,
             );
-            unsafe {
-                libc::close(child_in);
-                libc::close(child_out);
-            }
             started.unwrap_or_else(|err| panic!("chain-provider did not start: {err}"))
         }
         let quick = std::time::Duration::from_secs(20);
@@ -2157,30 +2396,6 @@ mod tests {
             )
         )
     ))]
-    fn probe_stdio() -> (ChildStdio, i32, i32) {
-        let (input_read, input_write) = pipe_pair();
-        let (output_read, output_write) = pipe_pair();
-        let stdio = unsafe {
-            ChildStdio {
-                stdin: input_read,
-                stdout: output_write,
-                to_child: OwnedFd::from_raw_fd(input_write),
-                from_child: OwnedFd::from_raw_fd(output_read),
-            }
-        };
-        (stdio, input_read, output_write)
-    }
-
-    #[cfg(all(
-        not(elastos_unsupported_os_check),
-        any(
-            target_os = "macos",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )
-    ))]
     fn wait_text(status: i32) -> String {
         if libc::WIFEXITED(status) {
             format!("exit {}", libc::WEXITSTATUS(status))
@@ -2250,7 +2465,7 @@ fn main() {
         std::fs::rename(&root, &parked).unwrap();
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (stdio, child_in, child_out) = probe_stdio();
+        let stdio = stdio();
         let started = super::launch_macos_path_allow(
             &confinement,
             &plan,
@@ -2259,10 +2474,6 @@ fn main() {
             stdio,
             false,
         );
-        unsafe {
-            libc::close(child_in);
-            libc::close(child_out);
-        }
         match started {
             Err(error) => {
                 assert!(error.contains("chain-provider"), "{error}");

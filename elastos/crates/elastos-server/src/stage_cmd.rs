@@ -70,6 +70,7 @@ pub async fn stage_bundle(
 
 /// [`stage_bundle`], telling `after_walk` when the one walk of `folder` is
 /// done. Tests change the folder at that moment, as another process could.
+#[rustfmt::skip]
 async fn stage_bundle_observed(
     runtime: &Runtime,
     data_dir: &Path,
@@ -89,6 +90,15 @@ async fn stage_bundle_observed(
     // and hands back the bytes it checked.
     let accepted = runtime.check_bundle_signature(signature, &cid).await?;
 
+    let provider = if bundle.entry("capsule.json").and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).is_some_and(|m| m["role"] == "provider") {
+        let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle)?;
+        if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
+        Some(admitted.surface)
+    } else { None };
+    let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
+    // Hold install custody across preflight and all bundle writes. A refused publisher
+    // or unapprovable card leaves the first publisher's slot and signature intact.
+    let persist = || -> anyhow::Result<bool> {
     let slot = bundle_slot(data_dir, &cid);
     let files_written = if fs::symlink_metadata(&slot).is_ok() {
         // A slot is written whole, once, under its own name. One that does
@@ -102,7 +112,7 @@ async fn stage_bundle_observed(
             return Err(BundleRefusal::SlotDiffers {
                 cid: cid.to_string(),
                 found,
-            });
+            }.into());
         }
         false
     } else {
@@ -118,6 +128,13 @@ async fn stage_bundle_observed(
     file.persist(&signature_path)
         .map_err(|error| store(error.error))?;
 
+    Ok(files_written)
+    };
+    let files_written = if let Some(surface) = provider {
+        crate::provider_install::stage_provider(data_dir, &cid.to_string(), &accepted.signer_did, &surface, persist)
+    } else { persist() }.map_err(|e| match e.downcast::<BundleRefusal>() {
+        Ok(refusal) => refusal, Err(error) => BundleRefusal::Store(error.to_string()),
+    })?;
     Ok(Staged {
         cid: cid.to_string(),
         signer_did: accepted.signer_did,
@@ -264,6 +281,84 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    #[tokio::test]
+    async fn staging_leaves_lifecycle_free_during_walk_and_verification() {
+        use std::future::Future;
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("source");
+        copy_of(&fixture("web-app"), &source);
+        let signature = home.write("offered.sig.json", &signed(CID_A, &publisher));
+        let data = home.data();
+        stage_bundle_observed(&home.runtime, &data, &source, &signature, || {
+            let mut uninstall = Box::pin(crate::provider_install::uninstall_provider_bundle(
+                &data, CID_A,
+            ));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                matches!(
+                    uninstall.as_mut().poll(&mut context),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "walk held the lifecycle lock before verification"
+            );
+        })
+        .await
+        .unwrap();
+        crate::provider_install::uninstall_provider_bundle(&data, CID_A)
+            .await
+            .unwrap();
+        assert!(home.store_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_stage_leaves_home_and_lifecycle_lock_uncreated() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let data = home.dir.path().join("uncreated-home");
+        let source = home.dir.path().join("missing-source");
+        assert!(stage_bundle(&home.runtime, &data, &source, &source)
+            .await
+            .is_err());
+        assert!(!data.exists());
+
+        let stranger = key(7);
+        let signature = home.write("untrusted.sig.json", &signed(CID_A, &stranger));
+        let data = home.dir.path().join("untrusted-home");
+        let refusal = stage_bundle(&home.runtime, &data, &fixture("web-app"), &signature)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, BundleRefusal::SignatureNotAccepted);
+        assert!(
+            !data.exists(),
+            "signature refusal created a Home or lifecycle lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_provider_manifest_leaves_home_and_lifecycle_lock_uncreated() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("refused-provider");
+        copy_of(&fixture("provider"), &source);
+        // This legacy provider walks successfully, but its capabilities field
+        // is outside the bundle-admission manifest surface.
+        let cid = bundle_cid(&source).unwrap();
+        let signature = home.write("refused-provider.sig.json", &signed(&cid, &publisher));
+        let data = home.dir.path().join("refused-provider-home");
+        let refusal = stage_bundle(&home.runtime, &data, &source, &signature)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            BundleRefusal::ManifestFieldRefused("capabilities".into())
+        );
+        assert!(
+            !data.exists(),
+            "manifest refusal created a Home or lifecycle lock"
+        );
     }
 
     #[tokio::test]
@@ -728,8 +823,9 @@ mod tests {
                 // is left of one budget. That this budget is the server's,
                 // and that it only shrinks, is held by the start's own pin
                 // (`the_start_by_cid_reads_each_slot_once_and_fetches_nothing`).
-                let what_is_left = file.ends_with("runtime.rs")
-                    && (line.contains("(&slot, *left)") || line.contains("(&slot, *left,"));
+                let closure_walk = ["checked_bundle", "_within_reported(folder, budget,"].concat();
+                let what_is_left =
+                    file.ends_with("bundle_admission.rs") && line.contains(&closure_walk);
                 // The reported walk takes the report after the budget, so the
                 // budget is followed by a comma there and by `)` on the others.
                 let server_budget =
@@ -745,13 +841,150 @@ mod tests {
             }
         }
         // Staging makes four (the name, the source, a slot that is there,
-        // the slot it wrote); the start by CID makes one, of each slot; agent
-        // admission makes two (the installed Agent Host at creation, and the
-        // launch folder, walked once and loaded from that walk); an install
-        // makes one, of the folder it wrote, for its record; and the folder
-        // gate makes two (the folder a start loads, and the by-CID slot it
-        // accepts).
-        assert_eq!(walks, 10, "the walks the server makes");
+        // the slot it wrote). The closure verifier makes one: a start calls
+        // it with what is left of the budget, and an install calls it with
+        // the server budget. Agent admission makes one (the launch folder).
+        // An install makes one, of the folder it wrote, for its record. The
+        // folder gate reuses the closure walk for the loaded folder and
+        // walks the by-CID slot it accepts. And the approved provider start
+        // walks the signed bundle once before it confines the executable.
+        assert_eq!(walks, 9, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
+        // The same budget binds all seventeen calls: the bundle verifiers,
+        // folder walks, artifact closure, legacy archive root and acquired
+        // capsule checks. Release payload parity streams file digests; an
+        // explicit bundle CID still enters the bounded identity walk.
+        let mut closure_walks = 0;
+        for file in &files {
+            closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
+        }
+        assert_eq!(closure_walks, 17, "the closure walks the server makes");
+    }
+
+    /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,
+    /// `*left`, or `budget` when that name is the enclosing parameter (or the
+    /// call is a test, which may pass a smaller budget under the same name).
+    fn closure_calls_under_budget(file: &Path, text: &str) -> usize {
+        let needles = [
+            ["walk_", "folder("].concat(),
+            ["verify_", "bundle_closure("].concat(),
+            ["verify_", "bundle_closure_", "async("].concat(),
+            ["verify_", "release_", "artifact_", "closure_", "async("].concat(),
+            ["artifact_", "files("].concat(),
+            ["open_", "artifact("].concat(),
+        ];
+        let lines: Vec<&str> = text.lines().collect();
+        let test_file = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with("_tests.rs") || name == "tests.rs");
+        let tests_at = if test_file {
+            0
+        } else {
+            lines
+                .iter()
+                .position(|line| {
+                    let trimmed = line.trim();
+                    trimmed == "mod tests {"
+                        || trimmed == "pub(crate) mod tests {"
+                        || trimmed == "pub mod tests {"
+                })
+                .unwrap_or(lines.len())
+        };
+        let mut production = 0;
+        for (index, line) in lines.iter().enumerate() {
+            for needle in &needles {
+                let mut from = 0;
+                while let Some(rel) = line[from..].find(needle.as_str()) {
+                    let at = from + rel;
+                    from = at + needle.len();
+                    if call_is_hidden(line, at) {
+                        continue;
+                    }
+                    let span = call_span(&lines, index, at + needle.len() - 1);
+                    let in_test = test_file || index >= tests_at;
+                    let signature = enclosing_signature(&lines, index);
+                    assert!(
+                        closure_budget_is_named(&span, &signature, in_test),
+                        "{}:{} a closure walk whose argument is not the server budget:\n{}",
+                        file.display(),
+                        index + 1,
+                        span
+                    );
+                    if !in_test {
+                        production += 1;
+                    }
+                }
+            }
+        }
+        production
+    }
+
+    fn call_is_hidden(line: &str, at: usize) -> bool {
+        let bytes = line.as_bytes();
+        let mut in_string = false;
+        let mut index = 0;
+        while index < at && index < bytes.len() {
+            if !in_string && bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+                return true;
+            }
+            if bytes[index] == b'"' && (index == 0 || bytes[index - 1] != b'\\') {
+                in_string = !in_string;
+            }
+            index += 1;
+        }
+        in_string || line[..at].trim_end().ends_with("fn")
+    }
+
+    fn call_span(lines: &[&str], line_index: usize, open_at: usize) -> String {
+        let mut span = String::new();
+        let mut depth = 0;
+        for (index, line) in lines.iter().enumerate().skip(line_index) {
+            let start = if index == line_index { open_at } else { 0 };
+            if start > line.len() {
+                continue;
+            }
+            for ch in line[start..].chars() {
+                span.push(ch);
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return span;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            span.push('\n');
+        }
+        span
+    }
+
+    fn enclosing_signature(lines: &[&str], call_line: usize) -> String {
+        let mut start = call_line;
+        while start > 0 && !lines[start].contains("fn ") {
+            start -= 1;
+        }
+        let mut signature = String::new();
+        for line in &lines[start..=call_line] {
+            signature.push_str(line);
+            signature.push('\n');
+            if line.contains('{') {
+                break;
+            }
+        }
+        signature
+    }
+
+    fn closure_budget_is_named(span: &str, signature: &str, in_test: bool) -> bool {
+        if span.contains("BUNDLE_WALK_BUDGET") || span.contains("*left") {
+            return true;
+        }
+        let names_budget = span
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|word| word == "budget");
+        names_budget && (in_test || signature.contains("budget:"))
     }
 }

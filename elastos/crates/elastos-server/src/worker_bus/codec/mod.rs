@@ -1,5 +1,6 @@
 //! Length-prefixed worker frames. Home screens every body before it builds a JSON value.
 
+pub(super) mod closed_json;
 mod decode;
 mod frame;
 mod keys;

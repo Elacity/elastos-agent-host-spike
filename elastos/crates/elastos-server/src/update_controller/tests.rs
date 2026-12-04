@@ -3462,6 +3462,8 @@ async fn real_controller_loader_failure_restores_previous_home_once() {
     real_controller_restart_failure("loader", 0).await;
 }
 
+// Keep the actual early OS exit: its exit status and generation custody cannot
+// be proved by a simulated process. Readiness policy time still uses the seam.
 #[tokio::test]
 async fn real_controller_crash_before_readiness_restores_previous_home_once() {
     real_controller_restart_failure("crash", 0).await;
@@ -3476,6 +3478,67 @@ async fn real_controller_hung_start_restores_previous_home_once() {
 #[tokio::test]
 async fn real_controller_rollback_start_taking_45_seconds_restores_previous_home() {
     real_controller_restart_failure("crash", 45).await;
+}
+
+/// Only readiness policy time is virtual. Process custody, HTTP and polling keep
+/// their real timers so the OS can run; each wait has a separate real-time guard.
+#[derive(Clone)]
+pub(super) struct ReadinessClock {
+    now: Arc<std::sync::Mutex<tokio::time::Instant>>,
+    pub(super) candidate_budget: Option<Duration>,
+}
+
+impl ReadinessClock {
+    fn new(candidate_budget: Option<Duration>) -> Self {
+        Self {
+            now: Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
+            candidate_budget,
+        }
+    }
+
+    pub(super) fn now(&self) -> tokio::time::Instant {
+        *self.now.lock().unwrap()
+    }
+
+    pub(super) fn poll(&self, data: &Path, generation: &str, real_started: std::time::Instant) {
+        assert!(
+            real_started.elapsed() < Duration::from_secs(30),
+            "fixture readiness made no progress within the real-time guard: {generation}"
+        );
+        let step = data.join(format!("readiness-step-{generation}"));
+        let release = data.join(format!("readiness-release-{generation}"));
+        if step.exists() && !release.exists() {
+            let seconds: u64 = read_private_json(&step).unwrap();
+            *self.now.lock().unwrap() += Duration::from_secs(seconds);
+            write_private(&release, &true).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fixture_clock_advances_once_for_the_matching_generation() {
+    let fixture = PrivateFixture::new();
+    let clock = ReadinessClock::new(None);
+    let started = clock.now();
+    let real_started = std::time::Instant::now();
+    write_private(&fixture.data.join("readiness-step-delayed"), &45_u64).unwrap();
+    clock.poll(&fixture.data, "other", real_started);
+    assert_eq!(clock.now(), started);
+    assert!(!fixture.data.join("readiness-release-delayed").exists());
+    clock.poll(&fixture.data, "delayed", real_started);
+    assert_eq!(clock.now() - started, Duration::from_secs(45));
+    assert!(fixture.data.join("readiness-release-delayed").exists());
+    clock.poll(&fixture.data, "delayed", real_started);
+    assert_eq!(clock.now() - started, Duration::from_secs(45));
+}
+
+/// Wait for an OS/file condition without making elapsed real time the assertion.
+async fn wait_for_fixture(description: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "{description}");
+        tokio::task::yield_now().await;
+    }
 }
 
 struct RestartScenario {
@@ -3502,8 +3565,9 @@ fn fixture_home_exec(settings: &str) -> String {
 
 /// Home runs the installed previous release (0.7.0) and the owner approved a signed
 /// 0.7.1 whose Runtime is `candidate`. After a restart the previous fixture Home
-/// answers only after `previous_delay` seconds. The previous wrapper runs under the
-/// `previous-interpreter` link, so a test can make its spawn fail.
+/// answers only after the controller advances its test clock by `previous_delay`
+/// seconds. The previous wrapper runs under the `previous-interpreter` link, so
+/// a test can make its spawn fail.
 async fn restart_scenario(
     candidate: impl FnOnce(&PrivateFixture) -> String,
     previous_delay: u64,
@@ -3606,7 +3670,7 @@ async fn restart_scenario(
             host_ready: false,
             carrier: None,
             carrier_close: None,
-            test_readiness: candidate_budget,
+            test_readiness: Some(ReadinessClock::new(candidate_budget)),
         },
         starts: Vec::new(),
         stops: 0,
@@ -3614,7 +3678,16 @@ async fn restart_scenario(
         candidate_exit: None,
         candidate_phase: None,
     };
-    owner.controller.start_initial().await.unwrap();
+    owner
+        .controller
+        .start_initial()
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "initial fixture Home failed: {error:#}\n{}",
+                fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
+            )
+        });
     owner.controller.request = Some(request.clone());
     write_private(&fixture.directory.join(ACTIVE_REQUEST), &request).unwrap();
     let old = [
@@ -3666,23 +3739,25 @@ async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
                 )
             }
             "crash" => crash_candidate(fixture),
-            _ => "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\nprintf 'candidate\\n' >> candidate-starts\nprintf 'candidate start evidence\\n' >&2\nexec /bin/sleep 60\n".into(),
+            _ => "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\nprintf 'candidate\\n' >> candidate-starts\nprintf 'candidate start evidence\\n' >&2\numask 077\nprintf '3' > readiness-step-pending\n/bin/mv readiness-step-pending \"readiness-step-$ELASTOS_UPDATE_GENERATION\"\nexec /bin/sleep 60\n".into(),
         },
         previous_delay,
         Some(Duration::from_secs(3)),
     )
     .await;
     let interpreter = fixture.data.join("candidate-interpreter");
-    let started = std::time::Instant::now();
+    let clock = owner.controller.test_readiness.as_ref().unwrap().clone();
+    let started = clock.now();
     let result =
         crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
             .await;
-    assert!(started.elapsed() >= Duration::from_secs(previous_delay));
+    assert!(clock.now() - started >= Duration::from_secs(previous_delay));
     owner.controller.publish_apply_result(&result).unwrap();
     let error = format!("{:#}", result.unwrap_err());
     assert!(
         error.contains("previous release restored and Home restarted; user data preserved"),
-        "{error}"
+        "{error}\nfixture Home log:\n{}",
+        fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
     );
     match failure {
         "loader" => {
@@ -3845,13 +3920,14 @@ async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
         None,
     )
     .await;
-    let started = std::time::Instant::now();
+    let clock = owner.controller.test_readiness.as_ref().unwrap().clone();
+    let started = clock.now();
     let result =
         crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
             .await;
     owner.controller.publish_apply_result(&result).unwrap();
     result.unwrap();
-    assert!(started.elapsed() >= Duration::from_secs(45));
+    assert!(clock.now() - started >= Duration::from_secs(45));
     assert_eq!(owner.starts, [RestartPhase::CandidateStartClaimed]);
     assert!(owner.controller.host_ready);
     let projected = status(&fixture.data).unwrap().unwrap();
@@ -3937,7 +4013,7 @@ fn retained_controller(fixture: &PrivateFixture) -> Controller {
         host_ready: false,
         carrier: None,
         carrier_close: None,
-        test_readiness: None,
+        test_readiness: Some(ReadinessClock::new(None)),
     }
 }
 
@@ -4048,6 +4124,54 @@ async fn home_recovers_the_previous_release_after_its_start_died() {
     assert_recovered(&fixture, controller, &old, 2).await;
 }
 
+#[test]
+fn home_starts_when_record_started_replaces_its_open_journal() {
+    use crate::install_transaction::{authorize_host_start_with_generation, JOURNAL_OPEN_HOOK};
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    let transaction = prepare_host_fence_release(&fixture, &fixture.binary, true);
+    transaction.commit_checked(|| Ok(())).unwrap();
+    let record = transaction.claim_start(false).unwrap();
+    let generation = record.generation.clone();
+    // Admit the StartClaimed state as a real Home does before record_started.
+    // The next read forces an unlinked descriptor and exercises the retry.
+    authorize_host_start_with_generation(
+        &fixture.data,
+        &fixture.binary,
+        Some(&generation),
+        std::process::id(),
+    )
+    .unwrap();
+    let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = replaced.clone();
+    JOURNAL_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |path, file| {
+            assert_eq!(path.file_name().unwrap(), ".elastos.update-journal.json");
+            assert_eq!(file.metadata().unwrap().nlink(), 1);
+            transaction
+                .record_started(
+                    &record.generation,
+                    std::process::id(),
+                    process_start(std::process::id()).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(file.metadata().unwrap().nlink(), 0);
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+    });
+    let result = authorize_host_start_with_generation(
+        &fixture.data,
+        &fixture.binary,
+        Some(&generation),
+        std::process::id(),
+    );
+    JOURNAL_OPEN_HOOK.with(|slot| slot.borrow_mut().take());
+    assert!(replaced.load(std::sync::atomic::Ordering::SeqCst));
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     let (fixture, old) = dead_previous_start().await;
@@ -4079,6 +4203,71 @@ async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     fs::remove_file(fixture.data.join("previous-fail")).unwrap();
     let controller = retained_controller(&fixture);
     assert_recovered(&fixture, controller, &old, 4).await;
+}
+
+// Reach the fixture's real readiness wait, then stop before releasing it.
+// This exercises SIGTERM with no listener and no controller grace-period wait.
+#[tokio::test]
+async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    let generation = "11223344556677889900aabbccddeeff";
+    let log_path = fixture.directory.join(RUNTIME_LOG);
+    let log = fs::File::create(&log_path).unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            &format!(
+                "{}::restart_home_fixture",
+                module_path!().split_once("::").unwrap().1
+            ),
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(&fixture.data)
+        .env("ELASTOS_UPDATE_GENERATION", generation)
+        .env("ELASTOS_UPDATE_RESTART", "1")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let mut child = child::OwnedChild::spawn(&mut command).unwrap();
+    wait_for_fixture("fixture did not reach its readiness wait", || {
+        assert!(
+            child.observed_exit().unwrap().is_none(),
+            "fixture exited before readiness wait: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        fixture
+            .data
+            .join(format!("readiness-step-{generation}"))
+            .exists()
+    })
+    .await;
+    assert!(!fixture
+        .data
+        .join(format!("readiness-release-{generation}"))
+        .exists());
+    assert_eq!(
+        unsafe { libc::kill(child.pid() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let exited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = child.observed_exit().unwrap() {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    child.stop().await.unwrap();
+    assert!(
+        exited
+            .expect("fixture ignored SIGTERM at readiness wait")
+            .success(),
+        "fixture did not return cleanly on SIGTERM: {}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
 }
 
 #[tokio::test]
@@ -4140,15 +4329,22 @@ async fn restart_home_fixture() {
             .unwrap()
             .write_all(b"start\n")
             .unwrap();
-        if role == "previous" && data.join("previous-fail").exists() {
-            eprintln!("fixture previous start refused");
-            std::process::exit(9);
-        }
-        // A slow device's Home: nothing answers until the delay has passed.
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
-            _ = term.recv() => return,
-        }
+    }
+    if restarting && role == "previous" && data.join("previous-fail").exists() {
+        eprintln!("fixture previous start refused");
+        std::process::exit(9);
+    }
+    // Delay only readiness; startup journal reads run concurrently with the controller.
+    write_private(
+        &data.join(format!("readiness-step-{generation}")),
+        &if restarting { delay } else { 0 },
+    )
+    .unwrap();
+    tokio::select! {
+        _ = wait_for_fixture("controller did not release fixture Home", || {
+            data.join(format!("readiness-release-{generation}")).exists()
+        }) => {},
+        _ = term.recv() => return,
     }
     // A private ephemeral port, away from the operator's Home, reported to the controller.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5050,6 +5246,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         "updated",
         "app fetch",
         "app verify",
+        "app manifest",
         "support path",
         "support path fetch",
         "moved",
@@ -5085,17 +5282,32 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             b"old app",
             0o644,
         );
+        // The cached app is staged through the capsule closure check, so the
+        // next app is a capsule. "app manifest" ships bytes that are not one.
+        let new_app = if outcome == "app manifest" {
+            b"new app".to_vec()
+        } else {
+            serde_json::to_vec(&json!({
+                "schema":"elastos.capsule/v1", "name":"fixture-app", "version":"0.7.1",
+                "role":"content", "type":"data", "projections":["content"],
+                "entrypoint":"payload.bin"
+            }))
+            .unwrap()
+        };
         let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
         ));
-        let mut header = tar::Header::new_gnu();
-        header.set_size(7);
-        header.set_mode(0o644);
-        header.set_cksum();
-        archive
-            .append_data(&mut header, "capsule.json", b"new app".as_slice())
-            .unwrap();
+        for (name, bytes) in [
+            ("capsule.json", new_app.as_slice()),
+            ("payload.bin", b"app".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, name, bytes).unwrap();
+        }
         let app = archive.into_inner().unwrap().finish().unwrap();
         let mut old_value: Value = serde_json::from_slice(&manifest(b"old support")).unwrap();
         old_value["capsules"]["fixture-app"] = json!({
@@ -5370,7 +5582,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             result.unwrap();
             assert_eq!(
                 fs::read(fixture.data.join("capsules/fixture-app/capsule.json")).unwrap(),
-                b"new app"
+                new_app
             );
             assert_eq!((owner.stops, owner.starts), (1, 1));
             assert_eq!(status.phase, "updated");
@@ -5422,6 +5634,11 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         } else {
             assert!(result.is_err(), "{outcome}");
             assert_eq!((owner.stops, owner.starts), (0, 0), "{outcome}");
+            if outcome == "app manifest" {
+                // The capsule closure check refuses the app before Home stops.
+                let error = format!("{:#}", result.as_ref().unwrap_err());
+                assert!(error.contains("bundle_walk_manifest_unparsed"), "{error}");
+            }
             assert_eq!(owner.controller.child.as_ref().unwrap().pid(), pid);
             assert_eq!(status.phase, "failed");
             assert!(status.message.contains("unchanged"));
@@ -5893,7 +6110,10 @@ fn a_copied_or_damaged_receipt_is_not_an_update_and_the_check_does_not_hash() {
         .mode(0o600)
         .open(fixture.directory.join("controller.lock"))
         .unwrap();
-    lock.try_lock().unwrap();
+    let lock = FileLock::try_exclusive(lock).unwrap();
+    // Keep the description inherited by a parallel spawn open past drop(lock),
+    // rather than relying on the scheduler to pause a child before exec.
+    let _command = SpawnedWhileOpen::new(&fixture.directory.join("controller.lock"));
     assert!(
         update_can_roll_back(&fixture.data),
         "a held lease was not an update"

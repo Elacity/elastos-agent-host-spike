@@ -14,7 +14,15 @@ fn main() -> std::io::Result<()> {
     }
     // Linux exec and parent identity verification finish before dump suppression.
     #[cfg(target_os = "linux")]
-    let protected = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let protected = unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     #[cfg(target_os = "macos")]
     let protected = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
     if protected != 0 {

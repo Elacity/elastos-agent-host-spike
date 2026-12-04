@@ -30,7 +30,7 @@ use elastos_guest::{
     runtime::{ResponseEnvelope, RuntimeRequest, RuntimeResponse},
 };
 
-use crate::providers::bus2_ui::{Frame, FrameNode};
+use crate::providers::bus2_ui::{Block, Frame};
 use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider};
 
 type HostAnswer = std::result::Result<String, String>;
@@ -42,7 +42,11 @@ bindgen!({
 });
 
 mod v2 {
-    wasmtime::component::bindgen!({ path: "../../wit-bus-v2", world: "product-capsule-v2" });
+    wasmtime::component::bindgen!({
+        path: "../../wit-bus-v2",
+        world: "product-capsule-v2",
+        imports: { "elastos:bus/random.fill": store | trappable },
+    });
 }
 
 type V2BusError = v2::elastos::bus::types::BusError;
@@ -150,7 +154,17 @@ impl TestGate {
     }
 }
 
+#[derive(Clone, Default)]
+struct LaunchContext {
+    cid: Option<String>,
+    session: String,
+    device: Option<String>,
+}
+
 struct ComponentActivation {
+    launch: LaunchContext,
+    #[cfg(test)]
+    observed_context: Option<(Option<String>, String, Option<String>)>,
     engine: Engine,
     component: Component,
     status: CapsuleStatus,
@@ -388,6 +402,7 @@ struct ComponentState {
     hostcall: Option<BridgeHostcall>,
     capsule_id: String,
     principal_id: Option<String>,
+    launch: LaunchContext,
     limits: StoreLimits,
     fuel: u64,
     run_deadline: Duration,
@@ -427,6 +442,9 @@ struct ComponentState {
     /// See [`ComponentActivation::host_deadline_tail_ms`].
     #[cfg(test)]
     host_deadline_tail_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The guest's event stream, weakly: the first stored frame says
+    /// `opened`. It does not keep the stream open after stop drops it.
+    ui_events: Option<mpsc::WeakUnboundedSender<v2::elastos::bus::types::Event>>,
 }
 
 /// The host's copy of one presented frame. The principal is the caller the
@@ -637,21 +655,45 @@ impl ComponentProvider {
             }
             stored.frame.clone()
         };
-        Some(crate::providers::bus2_ui::Frame {
-            nodes: stored
-                .nodes
-                .into_iter()
-                .filter(|node| match node {
-                    crate::providers::bus2_ui::FrameNode::Text(_) => true,
-                    crate::providers::bus2_ui::FrameNode::Image { grant, .. } => {
-                        // Authorised at present. Spending the last use on that
-                        // present leaves the node. Revoke, eviction, expiry,
-                        // and a closed book remove it.
-                        !book.blocks_presented_image(grant)
-                    }
-                })
-                .collect(),
-        })
+        // Authorised at present. Spending the last use on that present
+        // leaves the picture. Revoke, eviction, and expiry leave its named
+        // empty place. The other blocks stay.
+        let mut frame = stored;
+        for (grant, _) in crate::providers::bus2_ui::image_grants(&frame) {
+            if book.blocks_presented_image(&grant) {
+                crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
+            }
+        }
+        Some(frame)
+    }
+
+    /// The grant behind the picture of `resource` that `app` shows `caller`
+    /// now: the grant id written on that picture, checked in that app's own
+    /// live book. A stopped app has no book. Another app's book is not used.
+    /// This returns the grant id only. It reads no bytes.
+    pub async fn presented_picture_grant(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        resource: &str,
+    ) -> Option<String> {
+        let book = {
+            let instances = self.instances.read().await;
+            instances
+                .get(&elastos_common::CapsuleId::new(app))
+                .map(|instance| instance.grants.clone())
+        }?;
+        // Book, then frames: the same order as revoke and stop.
+        let book = book.lock().expect("grant book");
+        let frames = self.frames.lock().expect("frames");
+        let stored = frames.get(app)?;
+        if stored.principal.as_deref() != caller {
+            return None;
+        }
+        let grant =
+            crate::providers::bus2_ui::presented_image_grant(&stored.frame.nodes, resource)?;
+        book.backs_picture(grant, resource)
+            .then(|| grant.to_string())
     }
 
     /// Stores one frame so a same-process test can read it back through a
@@ -662,7 +704,7 @@ impl ComponentProvider {
         &self,
         id: &str,
         principal: Option<&str>,
-        nodes: Vec<crate::providers::bus2_ui::FrameNode>,
+        nodes: Vec<crate::providers::bus2_ui::Block>,
     ) {
         self.frames.lock().expect("frames").insert(
             id.to_string(),
@@ -695,9 +737,9 @@ impl ComponentProvider {
         Some(TestingOpenRead { window, trailer })
     }
 
-    /// Revokes `grant` in the guest's book and drops a frame that names it,
+    /// Revokes `grant` in the guest's book and blanks a picture that names it,
     /// then tells the guest. The book changes here, not when the guest polls.
-    /// Lock order is the book, then the frames.
+    /// Lock order is the book, then the frames. The other blocks stay.
     pub async fn deliver_grant_revoked(&self, id: &CapsuleId, grant: &str) -> Result<()> {
         let found = {
             let instances = self.instances.read().await;
@@ -706,16 +748,16 @@ impl ComponentProvider {
                 .map(|instance| (instance.grants.clone(), instance.events.clone()))
         };
         let Some((book, sender)) = found else {
-            // A stored frame can outlive the guest. Drop it even when the
-            // book is already gone. There is no book to lock.
-            drop_frame_naming(&self.frames, &id.0, grant);
+            // A stored frame can outlive the guest. Blank the picture even
+            // when the book is already gone. There is no book to lock.
+            blank_named(&self.frames, &id.0, grant);
             tracing::warn!(capsule_id = %id, "grant revoke delivery had no guest");
             return Err(ElastosError::CapsuleNotFound(id.0.clone()));
         };
         {
             let mut book = book.lock().expect("grant book");
             book.revoke(grant);
-            drop_frame_naming(&self.frames, &id.0, grant);
+            blank_named(&self.frames, &id.0, grant);
         }
         let Some(sender) = sender else {
             tracing::warn!(capsule_id = %id, "grant revoke delivery had no event stream");
@@ -756,6 +798,30 @@ impl ComponentProvider {
             .write()
             .await
             .insert(capsule_id.clone(), principal_id);
+    }
+
+    /// Runtime binds the admitted launch before the activation can start.
+    pub async fn set_launch_context(
+        &self,
+        id: &CapsuleId,
+        cid: Option<String>,
+        device: Option<String>,
+    ) -> Result<()> {
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        if instance.status != CapsuleStatus::Loading || instance.starting {
+            return Err(ElastosError::Compute(
+                "launch context is already in use".into(),
+            ));
+        }
+        instance.launch = LaunchContext {
+            cid,
+            session: id.0.clone(),
+            device,
+        };
+        Ok(())
     }
 
     pub async fn clear_bridge_principal(&self, capsule_id: &CapsuleId) {
@@ -1029,6 +1095,12 @@ impl ComponentProvider {
         self.instances.write().await.insert(
             id.clone(),
             ComponentActivation {
+                launch: LaunchContext {
+                    session: id.0.clone(),
+                    ..LaunchContext::default()
+                },
+                #[cfg(test)]
+                observed_context: None,
                 engine,
                 component,
                 status: CapsuleStatus::Loading,
@@ -1127,6 +1199,7 @@ impl ComponentProvider {
         #[cfg(test)]
         let exit_gate = instance.exit_gate.clone();
         let state = ComponentState {
+            launch: instance.launch.clone(),
             sealed: instance.sealed,
             grants: instance.grants.clone(),
             frames,
@@ -1143,7 +1216,16 @@ impl ComponentProvider {
             present_gate: instance.present_gate.clone(),
             #[cfg(test)]
             host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
+            ui_events: Some(sender.downgrade()),
             ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
+        };
+        #[cfg(test)]
+        let state = {
+            let mut state = state;
+            let info = v2::elastos::bus::runtime::Host::info(&mut state);
+            let identity = v2::elastos::bus::identity::Host::context(&mut state);
+            instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
+            state
         };
         let (engine, component) = (instance.engine.clone(), instance.component.clone());
         let control = V2RunControl {
@@ -2465,6 +2547,20 @@ impl ComputeProvider for ComponentProvider {
             return Ok(());
         }
         raise_flag(&instance.stop_requested, &instance.wake);
+        // The surface closes: each picture it showed is revoked, then closed.
+        if let Some(sender) = instance.events.as_ref() {
+            let shown = self
+                .frames
+                .lock()
+                .expect("frames")
+                .get(&id.0)
+                .map(|stored| crate::providers::bus2_ui::image_grant_ids(&stored.frame))
+                .unwrap_or_default();
+            for grant in shown {
+                let _ = sender.send(v2::elastos::bus::types::Event::GrantRevoked(grant));
+            }
+            let _ = sender.send(v2::elastos::bus::types::Event::Closed);
+        }
         instance.grants.lock().expect("grant book").clear();
         self.frames.lock().expect("frames").remove(&id.0);
         drop(instance.events.take());
@@ -2631,9 +2727,13 @@ fn encode_b64(bytes: &[u8]) -> String {
 fn bus_error(code: &str, message: impl Into<String>) -> elastos::bus::types::BusError {
     let message = message.into();
     match code {
-        "denied" | "capability_denied" | "missing_token" | "invalid_token" => {
-            elastos::bus::types::BusError::Denied(message)
-        }
+        // The hosted owner gate refuses before any provider dispatch. The
+        // guest keeps this sentence only when the bridge calls it a denial.
+        "denied"
+        | "capability_denied"
+        | "missing_token"
+        | "invalid_token"
+        | "hosted_agent_run_refused" => elastos::bus::types::BusError::Denied(message),
         "not_found" => elastos::bus::types::BusError::NotFound(message),
         "timeout" => elastos::bus::types::BusError::Timeout(message),
         "unavailable" => elastos::bus::types::BusError::Unavailable(message),
@@ -2709,6 +2809,10 @@ impl ComponentState {
         Self {
             sealed: false,
             hostcall,
+            launch: LaunchContext {
+                session: capsule_id.clone(),
+                ..LaunchContext::default()
+            },
             capsule_id,
             principal_id,
             limits: ComponentProvider::store_limits(),
@@ -2734,6 +2838,7 @@ impl ComponentState {
             present_gate: None,
             #[cfg(test)]
             host_deadline_tail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ui_events: None,
         }
     }
 
@@ -2886,7 +2991,11 @@ impl ComponentState {
                 )));
             }
             pending.hold.shrink(bytes.len());
-            book.lock().expect("grant book").spend(&pending.grant);
+            {
+                let mut book = book.lock().expect("grant book");
+                book.spend(&pending.grant);
+                book.note_bytes(&pending.grant, &bytes);
+            }
             Ok(super::bus2_stream::PreparedRead {
                 bytes,
                 audit,
@@ -2915,7 +3024,7 @@ impl ComponentState {
         self.stop_requested.load(Ordering::Acquire) || self.cancel_requested.load(Ordering::Acquire)
     }
 
-    fn present_parts(&self, media: &str, document: &[u8]) -> V2Result<(Frame, Vec<OpenBridge>)> {
+    fn present_parts(&self, blocks: Vec<Block>) -> V2Result<(Frame, Vec<OpenBridge>)> {
         if self.sealed {
             return Err(V2BusError::Denied(SEALED_BRIDGE.into()));
         }
@@ -2923,9 +3032,10 @@ impl ComponentState {
             return Err(V2BusError::Denied(BOOK_CLOSED.into()));
         }
         let book = self.grants.lock().expect("grant book");
-        let frame = crate::providers::bus2_ui::present_frame(media, document, &book)
-            .map_err(present_error)?;
-        let grants = image_grants(&frame);
+        let now = crate::providers::bus2_ui::wall_ms();
+        let frame =
+            crate::providers::bus2_ui::present_blocks(blocks, &book, now).map_err(present_error)?;
+        let grants = crate::providers::bus2_ui::image_grants(&frame);
         let mut bridges = Vec::new();
         for spend in [false, true] {
             for (grant, resource) in &grants {
@@ -2943,7 +3053,10 @@ impl ComponentState {
         // `use_spent` is spent here, even after an earlier refusal.
         let mut counted: Vec<String> = Vec::new();
         let mut refused = None;
-        for (raw, (grant, _)) in raws[checks..].iter().zip(&image_grants(&frame)) {
+        for (raw, (grant, _)) in raws[checks..]
+            .iter()
+            .zip(&crate::providers::bus2_ui::image_grants(&frame))
+        {
             if raw.as_deref().is_ok_and(runtime_spent_use) {
                 counted.push(grant.clone());
             }
@@ -2972,19 +3085,30 @@ impl ComponentState {
             let why = [BOOK_CLOSED, "the grant is spent"][usize::from(!stopped)];
             return Err(V2BusError::Denied(why.into()));
         }
-        self.frames.lock().expect("frames").insert(
-            self.capsule_id.clone(),
-            StoredFrame {
-                principal: self.principal_id.clone(),
-                frame,
-            },
-        );
+        let first = self
+            .frames
+            .lock()
+            .expect("frames")
+            .insert(
+                self.capsule_id.clone(),
+                StoredFrame {
+                    principal: self.principal_id.clone(),
+                    frame,
+                },
+            )
+            .is_none();
+        // The first stored frame tells the guest the surface opened.
+        if let Some(events) = self.ui_events.as_ref().and_then(|weak| weak.upgrade()) {
+            if first {
+                let _ = events.send(v2::elastos::bus::types::Event::Opened);
+            }
+        }
         Ok(())
     }
 
     #[cfg(test)]
-    fn present_document(&mut self, media: &str, document: &[u8]) -> V2Result<()> {
-        let (frame, bridges) = self.present_parts(media, document)?;
+    fn present_document(&mut self, blocks: Vec<Block>) -> V2Result<()> {
+        let (frame, bridges) = self.present_parts(blocks)?;
         let half = bridges.len() / 2;
         let mut raws: Vec<_> = bridges[..half].iter().map(sync_bridge).collect();
         let checks = raws.len();
@@ -3025,13 +3149,6 @@ fn sync_bridge(bridge: &OpenBridge) -> std::result::Result<String, String> {
         Ok(result) => result,
         Err(_) => Err("panicked".into()),
     }
-}
-
-#[rustfmt::skip]
-fn image_grants(frame: &Frame) -> Vec<(String, String)> {
-    let mut grants = Vec::new();
-    for node in &frame.nodes { if let FrameNode::Image { grant, resource } = node { if grants.iter().all(|(id, _)| id != grant) { grants.push((grant.clone(), resource.clone())); } } }
-    grants
 }
 
 #[rustfmt::skip]
@@ -3282,7 +3399,7 @@ impl v2::elastos::bus::runtime::Host for ComponentState {
         v2::elastos::bus::runtime::RuntimeInfo {
             abi: ELASTOS_BUS_V2_CONTRACT.into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
-            capsule_cid: None,
+            capsule_cid: self.launch.cid.clone(),
         }
     }
 }
@@ -3292,8 +3409,8 @@ impl v2::elastos::bus::identity::Host for ComponentState {
         v2::elastos::bus::identity::IdentityContext {
             principal: self.principal_id.clone(),
             capsule: self.capsule_id.clone(),
-            session: self.capsule_id.clone(),
-            device: None,
+            session: self.launch.session.clone(),
+            device: self.launch.device.clone(),
         }
     }
 }
@@ -3414,10 +3531,54 @@ impl v2::elastos::bus::clock::HostWithStore<ComponentState> for HasSelf<Componen
     }
 }
 
-impl v2::elastos::bus::random::Host for ComponentState {
-    fn fill(&mut self, _: u32) -> Vec<u8> {
-        Vec::new()
+// WIT returns a list without an error variant: trap above 64 KiB.
+const V2_RANDOM_MAX_BYTES: u32 = 64 * 1024;
+
+impl v2::elastos::bus::random::Host for ComponentState {}
+impl v2::elastos::bus::random::HostWithStore<ComponentState> for HasSelf<ComponentState> {
+    fn fill(
+        mut host: wasmtime::component::Access<'_, ComponentState, Self>,
+        len: u32,
+    ) -> wasmtime::Result<Vec<u8>> {
+        random_fill(&mut host, len)
     }
+}
+
+fn random_fill(
+    store: &mut impl wasmtime::AsContextMut<Data = ComponentState>,
+    len: u32,
+) -> wasmtime::Result<Vec<u8>> {
+    if len > V2_RANDOM_MAX_BYTES {
+        return Err(wasmtime::format_err!(
+            "random.fill request of {len} bytes exceeds the {V2_RANDOM_MAX_BYTES} byte limit"
+        ));
+    }
+    // Output is outside Wasmtime's input-byte budget. Charge one instruction
+    // per byte plus one per call, including empty calls, to the guest's loan.
+    let remaining = store.as_context().get_fuel()?;
+    let Some(left) = remaining.checked_sub(u64::from(len) + 1) else {
+        store.as_context_mut().set_fuel(0)?;
+        return Err(Trap::OutOfFuel.into());
+    };
+    store.as_context_mut().set_fuel(left)?;
+    if let Some(bucket) = store.as_context().data().fuel_bucket.clone() {
+        settle_guest_burn(&bucket, store);
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    while bytes.len() < len as usize {
+        // uuid's existing v4 dependency uses getrandom (the OS CSPRNG).
+        // Discard both bytes with UUID version/variant bits; every retained
+        // byte is unmodified OS randomness. RNG failure propagates as a panic.
+        let random = uuid::Uuid::new_v4().into_bytes();
+        bytes.extend(
+            random
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, byte)| (i != 6 && i != 8).then_some(byte))
+                .take(len as usize - bytes.len()),
+        );
+    }
+    Ok(bytes)
 }
 
 impl v2::elastos::bus::credentials::Host for ComponentState {
@@ -3545,13 +3706,13 @@ impl v2::elastos::bus::ui::Host for ComponentState {}
 impl v2::elastos::bus::ui::HostWithStore<ComponentState> for HasSelf<ComponentState> {
     async fn present(
         accessor: &wasmtime::component::Accessor<ComponentState, Self>,
-        media_type: String,
-        document: Vec<u8>,
+        document: Vec<v2::elastos::bus::ui::Block>,
     ) -> std::result::Result<(), v2::elastos::bus::types::BusError> {
         let (opened, bucket, prepared) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
-            let prepared = access.get().present_parts(&media_type, &document);
+            let blocks = document.into_iter().map(host_block).collect();
+            let prepared = access.get().present_parts(blocks);
             (opened, bucket, prepared)
         });
         let _guard = arm_host_wait(opened, &bucket);
@@ -3599,10 +3760,8 @@ pub(crate) fn v2_read_stopped(
             .blocks_presented_image(grant)
 }
 
-/// A delivered `grant-revoked` marks that grant and drops the host's stored
-/// frame when that frame names the grant. The draft leaves a frame already
-/// drawn unstated (WIT note 11). This drops the host's own copy. It does not
-/// clear a screen.
+/// A delivered `grant-revoked` marks that grant. The picture in the stored
+/// frame becomes a named empty place. The other blocks stay.
 fn note_delivered_event(
     book: &Mutex<crate::providers::bus2_ui::GrantBook>,
     frames: &Mutex<HashMap<String, StoredFrame>>,
@@ -3613,27 +3772,295 @@ fn note_delivered_event(
         return;
     };
     book.lock().expect("grant book").revoke(id);
-    drop_frame_naming(frames, capsule_id, id);
+    blank_named(frames, capsule_id, id);
 }
 
-/// Drops the host frame for `capsule_id` when an image node names `grant`.
-fn drop_frame_naming(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, grant: &str) {
+fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, grant: &str) {
     let mut frames = frames.lock().expect("frames");
-    let names = frames.get(capsule_id).is_some_and(|stored| {
-        stored.frame.nodes.iter().any(|node| match node {
-            crate::providers::bus2_ui::FrameNode::Image { grant: named, .. } => named == grant,
-            crate::providers::bus2_ui::FrameNode::Text(_) => false,
-        })
-    });
-    if names {
-        frames.remove(capsule_id);
+    if let Some(stored) = frames.get_mut(capsule_id) {
+        crate::providers::bus2_ui::blank_grant(&mut stored.frame, grant);
+    }
+}
+
+fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::Block {
+    use crate::providers::bus2_ui::Block;
+    use v2::elastos::bus::ui::Block as Guest;
+    match block {
+        Guest::Heading((level, spans)) => Block::Heading {
+            level,
+            spans: spans.into_iter().map(host_span).collect(),
+        },
+        Guest::Paragraph(spans) => Block::Paragraph {
+            spans: spans.into_iter().map(host_span).collect(),
+        },
+        Guest::CodeBlock(text) => Block::Code { text },
+        Guest::Quote(paragraphs) => Block::Quote {
+            paragraphs: paragraphs
+                .into_iter()
+                .map(|spans| spans.into_iter().map(host_span).collect())
+                .collect(),
+        },
+        Guest::List((ordered, items)) => Block::List {
+            ordered,
+            items: items.into_iter().map(host_item).collect(),
+        },
+        Guest::Rule => Block::Rule,
+        Guest::Image(image) => Block::Image {
+            grant: image.grant,
+            alt: image.alt,
+            resource: String::new(),
+            empty: false,
+        },
+    }
+}
+
+fn host_span(span: v2::elastos::bus::ui::Span) -> crate::providers::bus2_ui::Span {
+    use crate::providers::bus2_ui::Span as Host;
+    use v2::elastos::bus::ui::Span as Guest;
+    match span {
+        Guest::Plain(text) => Host::Plain(text),
+        Guest::Strong(text) => Host::Strong(text),
+        Guest::Emphasis(text) => Host::Emphasis(text),
+        Guest::Code(text) => Host::Code(text),
+    }
+}
+
+fn host_item(item: v2::elastos::bus::ui::Item) -> crate::providers::bus2_ui::Item {
+    use crate::providers::bus2_ui::Item as Host;
+    use v2::elastos::bus::ui::Item as Guest;
+    match item {
+        Guest::Spans(spans) => Host::Spans(spans.into_iter().map(host_span).collect()),
+        Guest::Blocks(blocks) => Host::Blocks(blocks.into_iter().map(host_nested).collect()),
+    }
+}
+
+fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui::Block {
+    use crate::providers::bus2_ui::{Block, Item};
+    use v2::elastos::bus::ui::Nested as Guest;
+    match block {
+        Guest::Heading((level, spans)) => Block::Heading {
+            level,
+            spans: spans.into_iter().map(host_span).collect(),
+        },
+        Guest::Paragraph(spans) => Block::Paragraph {
+            spans: spans.into_iter().map(host_span).collect(),
+        },
+        Guest::CodeBlock(text) => Block::Code { text },
+        Guest::Quote(paragraphs) => Block::Quote {
+            paragraphs: paragraphs
+                .into_iter()
+                .map(|spans| spans.into_iter().map(host_span).collect())
+                .collect(),
+        },
+        Guest::List((ordered, items)) => Block::List {
+            ordered,
+            items: items
+                .into_iter()
+                .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
+                .collect(),
+        },
+        Guest::Rule => Block::Rule,
+        Guest::Image(image) => Block::Image {
+            grant: image.grant,
+            alt: image.alt,
+            resource: String::new(),
+            empty: false,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two-kind view that rows from before typed blocks are written in.
+    /// A one-span plain paragraph is text. A shown picture is an image. A
+    /// named empty place is neither: it shows no picture.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum FrameNode {
+        Text(String),
+        Image { grant: String, resource: String },
+    }
+
+    fn view(nodes: &[Block]) -> Vec<FrameNode> {
+        nodes
+            .iter()
+            .filter_map(|node| match node {
+                Block::Paragraph { spans } => match spans.as_slice() {
+                    [crate::providers::bus2_ui::Span::Plain(text)] => {
+                        Some(FrameNode::Text(text.clone()))
+                    }
+                    _ => None,
+                },
+                Block::Image {
+                    grant,
+                    resource,
+                    empty: false,
+                    ..
+                } => Some(FrameNode::Image {
+                    grant: grant.clone(),
+                    resource: resource.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn blocks(nodes: Vec<FrameNode>) -> Vec<Block> {
+        nodes
+            .into_iter()
+            .map(|node| match node {
+                FrameNode::Text(text) => Block::text(text),
+                FrameNode::Image { grant, resource } => Block::image(grant, resource),
+            })
+            .collect()
+    }
+
+    /// `{"frame":[{"text":..},{"image":{"grant":..}}]}` as typed blocks.
+    fn typed_doc(json: &str) -> Vec<Block> {
+        let value: serde_json::Value = serde_json::from_str(json).expect("test document");
+        value["frame"]
+            .as_array()
+            .expect("frame")
+            .iter()
+            .map(|node| match node["text"].as_str() {
+                Some(text) => Block::text(text),
+                None => Block::image(node["image"]["grant"].as_str().expect("grant"), ""),
+            })
+            .collect()
+    }
     use std::sync::Mutex;
+
+    fn random_store(fuel: u64) -> Store<ComponentState> {
+        let mut store = Store::new(
+            &quiet_v2_engine(),
+            ComponentState::new(None, "random-test".into(), None),
+        );
+        store.set_fuel(fuel).unwrap();
+        store
+    }
+
+    fn call_random_fill(store: &mut Store<ComponentState>, len: u32) -> wasmtime::Result<Vec<u8>> {
+        use v2::elastos::bus::random::HostWithStore;
+        use wasmtime::AsContextMut;
+        HasSelf::<ComponentState>::fill(
+            wasmtime::component::Access::new(store.as_context_mut(), |state| state),
+            len,
+        )
+    }
+
+    fn assert_random_fill(bytes: &[u8], len: usize) {
+        assert_eq!(bytes.len(), len, "permitted fill is exact");
+        if len >= 32 {
+            assert!(
+                bytes.iter().any(|&byte| byte != 0),
+                "zero-filled placeholder"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_is_exact_and_distinct() {
+        let mut store = random_store(1_000_000);
+        for len in [0, 1, 13, 14, 15, 32, 257, V2_RANDOM_MAX_BYTES] {
+            let before = store.get_fuel().unwrap();
+            let bytes = call_random_fill(&mut store, len).unwrap();
+            assert_random_fill(&bytes, len as usize);
+            assert_eq!(store.get_fuel().unwrap(), before - u64::from(len) - 1);
+        }
+        let first = call_random_fill(&mut store, 64).unwrap();
+        let second = call_random_fill(&mut store, 64).unwrap();
+        assert_ne!(first, second, "each call draws fresh OS randomness");
+    }
+
+    #[test]
+    fn v2_random_fill_refuses_large_requests_and_traps_without_fuel() {
+        let mut store = random_store(1_000_000);
+        for len in [V2_RANDOM_MAX_BYTES + 1, u32::MAX] {
+            let before = store.get_fuel().unwrap();
+            let err = call_random_fill(&mut store, len).unwrap_err();
+            assert!(err.to_string().contains("exceeds the 65536 byte limit"));
+            assert_eq!(store.get_fuel().unwrap(), before);
+        }
+        store.set_fuel(64).unwrap();
+        let err = call_random_fill(&mut store, 64).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
+        assert_eq!(store.get_fuel().unwrap(), 0);
+        assert!(
+            call_random_fill(&mut store, 0).is_err(),
+            "empty calls also cost fuel"
+        );
+    }
+
+    fn assert_no_uuid_metadata(bytes: &[u8]) {
+        for (offset, mask, fixed) in [(6, 0xf0, 0x40), (8, 0xc0, 0x80)] {
+            assert!(
+                bytes
+                    .chunks_exact(16)
+                    .any(|chunk| chunk[offset] & mask != fixed),
+                "random bytes retain UUID metadata at offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_discards_uuid_metadata() {
+        let mut store = random_store(100_000);
+        let bytes = call_random_fill(&mut store, V2_RANDOM_MAX_BYTES).unwrap();
+        assert_no_uuid_metadata(&bytes);
+        let raw: Vec<_> = (0..4096)
+            .flat_map(|_| uuid::Uuid::new_v4().into_bytes())
+            .collect();
+        assert!(std::panic::catch_unwind(|| assert_no_uuid_metadata(&raw)).is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_random_fill_guest_checks_bytes_refusal_and_execution_bound() {
+        let engine = quiet_v2_engine();
+        let source = include_str!("../../../../tests/fixtures/components/v2-random.wat");
+        for (len, fuel, expected) in [
+            (64, 10_000_000, "returned"),
+            (65_536, 10_000_000, "returned"),
+            (65_537, 100_000, "exceeds the 65536 byte limit"),
+            (131_072, 100_000, "exceeds the 65536 byte limit"),
+            (65_536, 10_000, ENDING_EXECUTION_BOUND),
+        ] {
+            let bytes = wat::parse_str(source.replace("$requested", &len.to_string())).unwrap();
+            let component = Component::new(&engine, bytes).unwrap();
+            let ending = drive_v2_guest(&engine, component, fuel, fuel, 100, false).await;
+            assert!(
+                ending.contains(expected),
+                "len={len}, fuel={fuel}: {ending}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_random_fill_settles_the_guest_bucket_without_parking() {
+        let mut store = random_store(100_000);
+        // Keep refill at zero for this settlement, independent of test scheduling.
+        let mut bucket = super::super::fuel_bucket::FuelBucket::full(
+            100_000,
+            Instant::now() + Duration::from_secs(60),
+        );
+        bucket.window_ticks = 17;
+        let bucket = Arc::new(Mutex::new(bucket));
+        store.data_mut().fuel_bucket = Some(bucket.clone());
+        assert_random_fill(&call_random_fill(&mut store, 64).unwrap(), 64);
+        assert_eq!(store.get_fuel().unwrap(), 100_000 - 65);
+        let bucket = bucket.lock().unwrap();
+        assert_eq!(bucket.lent, 100_000 - 65);
+        assert_eq!(bucket.window_ticks, 17, "a sync call keeps the tick budget");
+        assert!(!bucket.open);
+        assert!(!bucket.parked);
+    }
+
+    #[test]
+    fn v2_random_fill_falsifier_rejects_zero_and_short_results() {
+        for bad in [vec![], vec![0; 64], vec![1; 63]] {
+            assert!(std::panic::catch_unwind(|| assert_random_fill(&bad, 64)).is_err());
+        }
+    }
 
     /// Linux counts the tasks in this directory. A missing directory is the
     /// macOS path, which uses `ps -M` instead.
@@ -3853,6 +4280,115 @@ mod tests {
         drop(instances);
         provider.stop(&handle).await.unwrap();
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn v2_launch_context_is_isolated_and_detects_a_copied_identity() {
+        for copy_identity in [false, true] {
+            let provider = ComponentProvider::new();
+            let bytes = v2_variant(&[]);
+            let first = load_v2_fixture(&provider, bytes.clone()).await;
+            let second = load_v2_fixture(&provider, bytes).await;
+            let device = Some("did:key:existing-device".to_string());
+            let mut expected = Vec::new();
+            for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
+                provider
+                    .set_bridge_principal(&handle.id, Some("same-owner".into()))
+                    .await;
+                provider
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .await
+                    .unwrap();
+                expected.push((Some(cid.to_string()), handle.id.0.clone(), device.clone()));
+            }
+            assert_ne!(first.id, second.id);
+            if copy_identity {
+                let mut entries = provider.instances.write().await;
+                let copied = entries[&first.id].launch.clone();
+                entries.get_mut(&second.id).unwrap().launch = copied;
+            }
+            provider.start(&first).await.unwrap();
+            provider.start(&second).await.unwrap();
+            let observed = {
+                let entries = provider.instances.read().await;
+                [&first, &second]
+                    .map(|handle| entries[&handle.id].observed_context.clone().unwrap())
+            };
+            // The same equality check rejects CID/session state copied from A to B.
+            let isolation = std::panic::catch_unwind(|| assert_eq!(observed.as_slice(), expected));
+            assert_eq!(isolation.is_err(), copy_identity);
+            assert_eq!(observed[0], expected[0]);
+            assert!(provider
+                .set_launch_context(&first.id, None, None)
+                .await
+                .is_err());
+            provider.stop(&first).await.unwrap();
+            provider.stop(&second).await.unwrap();
+
+            // Repeat the isolation check with actual guest-observed bytes. This
+            // path imports both interfaces and returns across Wasmtime's ABI.
+            let bytes = wat::parse_str(include_str!(
+                "../../../../tests/fixtures/components/v2-context.wat"
+            ))
+            .unwrap();
+            let first = load_v2_fixture(&provider, bytes.clone()).await;
+            let second = load_v2_fixture(&provider, bytes).await;
+            for (handle, cid) in [(&first, "cid-first"), (&second, "cid-second")] {
+                provider
+                    .set_launch_context(&handle.id, Some(cid.into()), device.clone())
+                    .await
+                    .unwrap();
+            }
+            let expected = [&first, &second].map(|handle| handle.id.0.clone());
+            if copy_identity {
+                let mut entries = provider.instances.write().await;
+                let copied = entries[&first.id].launch.clone();
+                entries.get_mut(&second.id).unwrap().launch = copied;
+            }
+            let mut observed = Vec::new();
+            for handle in [&first, &second] {
+                provider.start(handle).await.unwrap();
+            }
+            for handle in [&first, &second] {
+                provider
+                    .deliver_grant_revoked(&handle.id, "context-probe")
+                    .await
+                    .unwrap();
+            }
+            for handle in [&first, &second] {
+                observed.push(v2_ending(&provider, handle).await);
+            }
+            for (index, handle) in [&first, &second].into_iter().enumerate() {
+                let report = format!(
+                    "cid-{}|{}|{}|{}",
+                    if index == 0 { "first" } else { "second" },
+                    handle.id.0,
+                    expected[index],
+                    device.as_deref().unwrap()
+                );
+                assert_eq!(
+                    observed[index].contains(&report),
+                    !(copy_identity && index == 1),
+                    "guest report: {}",
+                    observed[index]
+                );
+            }
+            if copy_identity {
+                let copied = format!(
+                    "cid-first|{}|{}|{}",
+                    second.id.0,
+                    first.id.0,
+                    device.as_deref().unwrap()
+                );
+                assert!(
+                    observed[1].contains(&copied),
+                    "guest report: {}",
+                    observed[1]
+                );
+            }
+            provider.stop(&first).await.unwrap();
+            provider.stop(&second).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -4233,7 +4769,7 @@ mod tests {
         provider.testing_store_v2_frame(
             &first.id.0,
             None,
-            vec![crate::providers::bus2_ui::FrameNode::Text("late".into())],
+            blocks(vec![FrameNode::Text("late".into())]),
         );
         let err = provider.stop(&first).await.unwrap_err().to_string();
         assert!(
@@ -4378,10 +4914,10 @@ mod tests {
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::FrameNode::Image {
+                    nodes: blocks(vec![FrameNode::Image {
                         grant: "g1".into(),
                         resource: "file".into(),
-                    }],
+                    }]),
                 },
             },
         );
@@ -4395,7 +4931,21 @@ mod tests {
             .unwrap();
         assert!(book.lock().unwrap().blocks_read("g1"));
         assert!(book.lock().unwrap().blocks_read("g2"));
-        assert!(provider.frames.lock().unwrap().get(&handle.id.0).is_none());
+        let stored = provider
+            .frames
+            .lock()
+            .unwrap()
+            .get(&handle.id.0)
+            .cloned()
+            .expect("the document stays");
+        match &stored.frame.nodes[0] {
+            Block::Image {
+                empty: true,
+                resource,
+                ..
+            } => assert_eq!(resource, "file"),
+            other => panic!("the picture becomes a named empty place, got {other:?}"),
+        }
         let called = Arc::new(AtomicBool::new(false));
         let seen = called.clone();
         let mut state = ComponentState::new(
@@ -4407,11 +4957,10 @@ mod tests {
             None,
         );
         state.grants = book.clone();
-        let media = crate::providers::bus2_ui::UI_MEDIA_TYPE;
-        let present = crate::providers::bus2_ui::present_frame(
-            media,
-            br#"{"frame":[{"image":{"grant":"g1"}}]}"#,
+        let present = crate::providers::bus2_ui::present_blocks(
+            vec![Block::image("g1", "file")],
             &book.lock().unwrap(),
+            0,
         );
         assert!(present.is_err(), "{present:?}");
         let mut request = read_request(8);
@@ -4424,10 +4973,10 @@ mod tests {
         );
         book.lock().unwrap().clear();
         assert!(book.lock().unwrap().blocks_read("later"));
-        let present = crate::providers::bus2_ui::present_frame(
-            media,
-            br#"{"frame":[{"text":"still"}]}"#,
+        let present = crate::providers::bus2_ui::present_blocks(
+            vec![Block::text("still")],
             &book.lock().unwrap(),
+            0,
         );
         assert!(
             present.is_err(),
@@ -5041,7 +5590,7 @@ mod tests {
         assert!(state.grants.lock().expect("grant book").blocks_read("once"));
         let doc = r#"{"frame":[{"image":{"grant":"once"}}]}"#;
         let err = state
-            .present_document(crate::providers::bus2_ui::UI_MEDIA_TYPE, doc.as_bytes())
+            .present_document(typed_doc(doc))
             .expect_err("a spent grant is not presented");
         assert!(format!("{err:?}").contains("spent"), "{err:?}");
 
@@ -5053,7 +5602,7 @@ mod tests {
         assert!(state.grants.lock().expect("grant book").blocks_read("old"));
         let doc = r#"{"frame":[{"image":{"grant":"old"}}]}"#;
         let err = state
-            .present_document(crate::providers::bus2_ui::UI_MEDIA_TYPE, doc.as_bytes())
+            .present_document(typed_doc(doc))
             .expect_err("an expired grant is not presented");
         assert!(format!("{err:?}").contains("expired"), "{err:?}");
     }
@@ -5072,12 +5621,17 @@ mod tests {
             "capsule".into(),
             None,
         );
-        let media = crate::providers::bus2_ui::UI_MEDIA_TYPE;
         let once = |state: &mut ComponentState, id: &str| {
             let pending = one_read_grant(state);
-            state
+            let grant = state
                 .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
-                .expect("once grant")
+                .expect("once grant");
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .note_bytes(&grant.id, b"\x89PNG\r\n\x1a\n");
+            grant
         };
         let read_of = |id: &str| v2::elastos::bus::types::InvokeRequest {
             resource: "localhost://Local/a".into(),
@@ -5107,7 +5661,7 @@ mod tests {
             .expect_err("the read fails");
         assert!(state.grants.lock().expect("grant book").blocks_read("fail"));
         let err = state
-            .present_document(media, image("fail").as_bytes())
+            .present_document(typed_doc(&image("fail")))
             .expect_err("a failed read spends the present");
         assert!(format!("{err:?}").contains("fail is spent"), "{err:?}");
         assert!(lines.lock().expect("lines").is_empty());
@@ -5119,13 +5673,13 @@ mod tests {
             .expect_err("over the cap");
         assert!(state.grants.lock().expect("grant book").blocks_read("big"));
         let err = state
-            .present_document(media, image("big").as_bytes())
+            .present_document(typed_doc(&image("big")))
             .expect_err("an oversize read spends the present");
         assert!(format!("{err:?}").contains("big is spent"), "{err:?}");
 
         let show = once(&mut state, "show");
         state
-            .present_document(media, image(&show.id).as_bytes())
+            .present_document(typed_doc(&image(&show.id)))
             .expect("present spends through the runtime");
         let called = lines.lock().expect("lines").clone();
         assert_eq!(called.len(), 2, "{called:?}");
@@ -5152,7 +5706,7 @@ mod tests {
         }));
         let bare = once(&mut state, "bare");
         state
-            .present_document(media, image(&bare.id).as_bytes())
+            .present_document(typed_doc(&image(&bare.id)))
             .expect_err("a present with no runtime spend is refused");
         state
             .begin_read(&read_of(&bare.id), false)
@@ -5364,20 +5918,23 @@ mod tests {
             uses_left,
             expires_at_ms,
         );
+        grants
+            .lock()
+            .expect("grant book")
+            .note_bytes(grant, b"\x89PNG\r\n\x1a\n");
         let mut state = ComponentState::new(Some(use_spent_host()), id.into(), None);
         state.grants = grants;
         state.frames = provider.frames.clone();
         let doc = format!(r#"{{"frame":[{{"image":{{"grant":"{grant}"}}}},{{"text":"kept"}}]}}"#);
         state
-            .present_document(crate::providers::bus2_ui::UI_MEDIA_TYPE, doc.as_bytes())
+            .present_document(typed_doc(&doc))
             .expect("the live grant is presented");
     }
 
     fn image_count(frame: &crate::providers::bus2_ui::Frame) -> usize {
-        frame
-            .nodes
+        view(&frame.nodes)
             .iter()
-            .filter(|node| matches!(node, crate::providers::bus2_ui::FrameNode::Image { .. }))
+            .filter(|node| matches!(node, FrameNode::Image { .. }))
             .count()
     }
 
@@ -5405,8 +5962,8 @@ mod tests {
                 .expect("frame");
             assert_eq!(image_count(&frame), 1, "a spent present stays");
             assert!(matches!(
-                frame.nodes.first(),
-                Some(crate::providers::bus2_ui::FrameNode::Image { resource, .. })
+                view(&frame.nodes).first(),
+                Some(FrameNode::Image { resource, .. })
                     if resource == "localhost://Users/self/Pictures/a.png"
             ));
         }
@@ -5414,12 +5971,16 @@ mod tests {
             .deliver_grant_revoked(&handle.id, "pic")
             .await
             .expect("revoke");
+        let revoked = provider
+            .read_v2_frame(None, handle.id.as_str())
+            .await
+            .expect("the document stays");
         assert!(
-            provider
-                .read_v2_frame(None, handle.id.as_str())
-                .await
-                .is_none(),
-            "revoke removes the stored frame"
+            matches!(
+                revoked.nodes.first(),
+                Some(Block::Image { empty: true, .. })
+            ),
+            "revoke leaves a named empty place, got {revoked:?}"
         );
     }
 
@@ -5449,8 +6010,8 @@ mod tests {
             .expect("frame");
         assert_eq!(image_count(&later), 0);
         assert!(matches!(
-            later.nodes.first(),
-            Some(crate::providers::bus2_ui::FrameNode::Text(text)) if text == "kept"
+            view(&later.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
         ));
     }
 
@@ -5479,8 +6040,8 @@ mod tests {
             .expect("frame");
         assert_eq!(image_count(&frame), 0);
         assert!(matches!(
-            frame.nodes.first(),
-            Some(crate::providers::bus2_ui::FrameNode::Text(text)) if text == "kept"
+            view(&frame.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
         ));
     }
 
@@ -5499,13 +6060,13 @@ mod tests {
             .testing_hold_grant(&handle.id, "pic", "localhost://photo", "read")
             .await;
         let nodes = vec![
-            crate::providers::bus2_ui::FrameNode::Text("kept".into()),
-            crate::providers::bus2_ui::FrameNode::Image {
+            FrameNode::Text("kept".into()),
+            FrameNode::Image {
                 grant: "pic".into(),
                 resource: "localhost://photo".into(),
             },
         ];
-        provider.testing_store_v2_frame(handle.id.as_str(), None, nodes);
+        provider.testing_store_v2_frame(handle.id.as_str(), None, blocks(nodes));
         *provider.frame_read_bound.lock().expect("bound") = Some(Duration::from_millis(40));
         let hold = provider.instances.write().await;
         let reading = {
@@ -5527,9 +6088,9 @@ mod tests {
             .expect("frames")
             .get(&handle.id.0)
             .is_some_and(|stored| {
-                stored.frame.nodes.iter().any(|node| {
-                    matches!(node, crate::providers::bus2_ui::FrameNode::Text(text) if text == "kept")
-                })
+                view(&stored.frame.nodes)
+                    .iter()
+                    .any(|node| matches!(node, FrameNode::Text(text) if text == "kept"))
             }));
         drop(hold);
         let live = provider
@@ -5561,8 +6122,8 @@ mod tests {
             .expect("text stays after expiry");
         assert_eq!(image_count(&expired), 0);
         assert!(matches!(
-            expired.nodes.first(),
-            Some(crate::providers::bus2_ui::FrameNode::Text(text)) if text == "kept"
+            view(&expired.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
         ));
 
         provider.instances.read().await[&handle.id]
@@ -5573,13 +6134,13 @@ mod tests {
         provider.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![
-                crate::providers::bus2_ui::FrameNode::Text("kept".into()),
-                crate::providers::bus2_ui::FrameNode::Image {
+            blocks(vec![
+                FrameNode::Text("kept".into()),
+                FrameNode::Image {
                     grant: "evict".into(),
                     resource: "localhost://photo".into(),
                 },
-            ],
+            ]),
         );
         let hold = provider.instances.write().await;
         let book = hold[&handle.id].grants.clone();
@@ -5609,8 +6170,8 @@ mod tests {
             .expect("text stays after eviction");
         assert_eq!(image_count(&evicted), 0);
         assert!(matches!(
-            evicted.nodes.first(),
-            Some(crate::providers::bus2_ui::FrameNode::Text(text)) if text == "kept"
+            view(&evicted.nodes).first(),
+            Some(FrameNode::Text(text)) if text == "kept"
         ));
 
         provider.instances.read().await[&handle.id]
@@ -5628,9 +6189,9 @@ mod tests {
             .expect("frames")
             .get(&handle.id.0)
             .is_some_and(|stored| {
-                stored.frame.nodes.iter().any(|node| {
-                    matches!(node, crate::providers::bus2_ui::FrameNode::Text(text) if text == "kept")
-                })
+                view(&stored.frame.nodes)
+                    .iter()
+                    .any(|node| matches!(node, FrameNode::Text(text) if text == "kept"))
             }));
     }
 
@@ -5798,7 +6359,7 @@ mod tests {
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::FrameNode::Text("up".into())],
+                    nodes: blocks(vec![FrameNode::Text("up".into())]),
                 },
             },
         );
@@ -5831,7 +6392,7 @@ mod tests {
             StoredFrame {
                 principal: Some("person:local:a".into()),
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::FrameNode::Text("up".into())],
+                    nodes: blocks(vec![FrameNode::Text("up".into())]),
                 },
             },
         );
@@ -5849,7 +6410,7 @@ mod tests {
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::FrameNode::Text("stay".into())],
+                    nodes: blocks(vec![FrameNode::Text("stay".into())]),
                 },
             },
         );
@@ -5864,17 +6425,17 @@ mod tests {
                 .await
                 .expect("a text frame stays")
                 .nodes,
-            vec![crate::providers::bus2_ui::FrameNode::Text("stay".into())]
+            vec![Block::text("stay")]
         );
         provider.frames.lock().expect("frames").insert(
             handle.id.0.clone(),
             StoredFrame {
                 principal: None,
                 frame: crate::providers::bus2_ui::Frame {
-                    nodes: vec![crate::providers::bus2_ui::FrameNode::Image {
+                    nodes: blocks(vec![FrameNode::Image {
                         grant: "g1".into(),
                         resource: "localhost://Local/x".into(),
-                    }],
+                    }]),
                 },
             },
         );
@@ -5884,14 +6445,24 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if provider.read_v2_frame(None, &handle.id.0).await.is_none() {
+                let empty = provider
+                    .read_v2_frame(None, &handle.id.0)
+                    .await
+                    .is_some_and(|frame| {
+                        matches!(
+                            frame.nodes.first(),
+                            Some(Block::Image { empty: true, resource, .. })
+                                if resource == "localhost://Local/x"
+                        )
+                    });
+                if empty {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the host frame stays after revoke");
+        .expect("the image becomes a named empty place");
         assert!(provider.instances.read().await.contains_key(&handle.id));
         provider.stop(&handle).await.unwrap();
     }
@@ -5945,6 +6516,274 @@ mod tests {
             "localhost://Users/self/Documents/note.bin",
             "read",
         );
+    }
+
+    /// A held grant past its own expiry does not reach the bridge. A grant
+    /// that expires while the call is out returns no bytes.
+    #[test]
+    fn a_held_grant_past_its_expiry_is_not_read() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut state = state_for(b"hello".to_vec(), calls.clone());
+        hold_note_grant(&state.grants);
+        assert_eq!(
+            state.windowed_read(&read_request(64), false).unwrap().bytes,
+            b"hello"
+        );
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .testing_expire("grant-token");
+        let err = state.windowed_read(&read_request(64), false).unwrap_err();
+        assert!(format!("{err:?}").contains("closed"), "{err:?}");
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            1,
+            "a grant past its expiry does not reach the bridge"
+        );
+
+        let book = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
+        hold_note_grant(&book);
+        let during = book.clone();
+        let mut late = ComponentState::new(
+            Some(Arc::new(move |_line, _capsule, _principal| {
+                during
+                    .lock()
+                    .expect("grant book")
+                    .testing_expire("grant-token");
+                Ok(ok_text_read("hello"))
+            })),
+            "capsule-1".into(),
+            None,
+        );
+        late.grants = book;
+        let err = late.windowed_read(&read_request(64), false).unwrap_err();
+        assert!(format!("{err:?}").contains("closed"), "{err:?}");
+    }
+
+    /// The picture read is the grant written on the picture, checked in the
+    /// presenting app's own live book. Another live grant for the same
+    /// resource, another app's grant, a wrong caller, an empty place, a past
+    /// expiry, bytes that were not an image, and a forgotten app give none.
+    #[tokio::test]
+    async fn a_picture_read_uses_the_presenting_apps_live_book() {
+        use crate::providers::bus2_ui::Item;
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let docs = load_v2_fixture(&provider, bytes.clone()).await;
+        let other = load_v2_fixture(&provider, bytes).await;
+        let photo = "localhost://Users/self/Pictures/a.png";
+        let png = b"\x89PNG\r\n\x1a\n";
+        let docs_book = provider.instances.read().await[&docs.id].grants.clone();
+        let other_book = provider.instances.read().await[&other.id].grants.clone();
+        for id in ["g1", "g2", "g3"] {
+            docs_book.lock().unwrap().hold(id, photo, "read");
+        }
+        docs_book.lock().unwrap().note_bytes("g1", png);
+        docs_book.lock().unwrap().note_bytes("g2", png);
+        docs_book.lock().unwrap().note_bytes("g3", b"plain text");
+        other_book.lock().unwrap().hold("g9", photo, "read");
+        other_book.lock().unwrap().note_bytes("g9", png);
+        let image = |grant: &str| Block::Image {
+            grant: grant.into(),
+            alt: "a cat".into(),
+            resource: photo.into(),
+            empty: false,
+        };
+        let (d, o) = (docs.id.0.clone(), other.id.0.clone());
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g1")]);
+        provider.testing_store_v2_frame(&o, Some("person"), vec![image("g9")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            Some("g1".into())
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &o, photo)
+                .await,
+            Some("g9".into())
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("nope"), &d, photo)
+                .await,
+            None,
+            "a wrong caller"
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, "localhost://other")
+                .await,
+            None
+        );
+        provider.testing_store_v2_frame(
+            &d,
+            Some("person"),
+            vec![Block::List {
+                ordered: false,
+                items: vec![Item::Blocks(vec![image("g1")])],
+            }],
+        );
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            Some("g1".into()),
+            "a picture nested in a list"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g9")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "another app's grant"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g3")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "the read was not an image"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g1")]);
+        docs_book.lock().unwrap().revoke("g1");
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "g2 is live for the same picture, but the picture names g1"
+        );
+        provider.testing_store_v2_frame(&d, Some("person"), vec![image("g2")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            Some("g2".into())
+        );
+        docs_book.lock().unwrap().testing_expire("g2");
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &d, photo)
+                .await,
+            None,
+            "a past expiry"
+        );
+        let mut blank = image("g9");
+        if let Block::Image { empty, .. } = &mut blank {
+            *empty = true;
+        }
+        provider.testing_store_v2_frame(&o, Some("person"), vec![blank]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &o, photo)
+                .await,
+            None,
+            "an empty place"
+        );
+        provider.testing_store_v2_frame(&o, Some("person"), vec![image("g9")]);
+        provider.forget_instance(&other.id).await;
+        provider.testing_store_v2_frame(&o, Some("person"), vec![image("g9")]);
+        assert_eq!(
+            provider
+                .presented_picture_grant(Some("person"), &o, photo)
+                .await,
+            None,
+            "a forgotten app"
+        );
+    }
+
+    /// A picture whose grant has passed its expiry is a named empty place on
+    /// the next frame read. The text stays.
+    #[tokio::test]
+    async fn v2_expiry_leaves_a_named_empty_place() {
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let photo = "localhost://Users/self/Pictures/a.png";
+        let book = provider.instances.read().await[&handle.id].grants.clone();
+        book.lock().unwrap().hold("pic", photo, "read");
+        let image = |empty: bool| Block::Image {
+            grant: "pic".into(),
+            alt: "a cat".into(),
+            resource: photo.into(),
+            empty,
+        };
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            vec![Block::text("kept"), image(false)],
+        );
+        let shown = provider.read_v2_frame(None, handle.id.as_str()).await;
+        assert_eq!(
+            shown.unwrap().nodes,
+            vec![Block::text("kept"), image(false)]
+        );
+        book.lock().unwrap().testing_expire("pic");
+        let gone = provider.read_v2_frame(None, handle.id.as_str()).await;
+        assert_eq!(gone.unwrap().nodes, vec![Block::text("kept"), image(true)]);
+    }
+
+    /// The first stored frame tells the guest `opened`. A replaced frame does
+    /// not open again. Stop says `grant-revoked` for each shown picture, then
+    /// `closed`.
+    #[tokio::test]
+    async fn the_surface_says_opened_then_revoked_and_closed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = ComponentState::new(None, "capsule-1".into(), None);
+        state.ui_events = Some(tx.downgrade());
+        state.present_document(vec![Block::text("one")]).unwrap();
+        state.present_document(vec![Block::text("two")]).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(v2::elastos::bus::types::Event::Opened)
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a replaced frame does not open again"
+        );
+
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        provider
+            .instances
+            .write()
+            .await
+            .get_mut(&handle.id)
+            .unwrap()
+            .events = Some(tx);
+        provider.testing_store_v2_frame(
+            handle.id.as_str(),
+            None,
+            vec![
+                Block::image("pic", "localhost://photo"),
+                Block::text("kept"),
+            ],
+        );
+        provider.stop(&handle).await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(v2::elastos::bus::types::Event::GrantRevoked(ref id)) if id == "pic"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(v2::elastos::bus::types::Event::Closed)
+        ));
+        assert!(provider.frames.lock().unwrap().is_empty());
     }
 
     /// The bridge answers one window. `calls` records each `length`.
@@ -6388,10 +7227,14 @@ mod tests {
             "capsule-1",
             &v2::elastos::bus::types::Event::GrantRevoked(revoked.id.clone()),
         );
-        let media = crate::providers::bus2_ui::UI_MEDIA_TYPE;
         let present = |state: &mut ComponentState, document: &str| {
-            state.present_document(media, document.as_bytes())
+            state.present_document(typed_doc(document))
         };
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes(&read.id, b"\x89PNG\r\n\x1a\n");
         present(&mut state, r#"{"frame":[{"text":"one"}]}"#).unwrap();
         let second = format!(
             r#"{{"frame":[{{"image":{{"grant":"{}"}}}},{{"text":"two"}}]}}"#,
@@ -6408,13 +7251,7 @@ mod tests {
         assert_eq!(state.frames.lock().expect("frames").len(), 1, "one frame");
         assert_eq!(
             stored.frame.nodes,
-            vec![
-                crate::providers::bus2_ui::FrameNode::Image {
-                    grant: read.id.clone(),
-                    resource: photo.into(),
-                },
-                crate::providers::bus2_ui::FrameNode::Text("two".into()),
-            ]
+            vec![Block::image(read.id.clone(), photo), Block::text("two")]
         );
         let denied = |state: &mut ComponentState, id: &str| {
             present(
@@ -6435,20 +7272,20 @@ mod tests {
             matches!(denied(&mut state, &write.id), V2BusError::Denied(message)
             if message.contains("does not allow read"))
         );
-        let script = present(
-            &mut state,
-            r#"{"frame":[{"text":"x","script":"alert(1)"}]}"#,
-        )
-        .unwrap_err();
-        assert!(matches!(script, V2BusError::Invalid(message) if message.contains("scripts")));
+        state
+            .present_document(vec![Block::text("<script>alert(1)</script>")])
+            .unwrap();
         assert_eq!(
             state
                 .frames
                 .lock()
                 .expect("frames")
                 .get("capsule-1")
-                .unwrap(),
-            &stored
+                .unwrap()
+                .frame
+                .nodes,
+            vec![Block::text("<script>alert(1)</script>")],
+            "a script-shaped string is text"
         );
         state.sealed = true;
         let sealed = present(&mut state, r#"{"frame":[{"text":"no"}]}"#).unwrap_err();
@@ -6486,12 +7323,17 @@ mod tests {
             "capsule".into(),
             None,
         );
-        let media = crate::providers::bus2_ui::UI_MEDIA_TYPE;
         let once = |state: &mut ComponentState, id: &str| {
             let pending = one_read_grant(state);
-            state
+            let grant = state
                 .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
-                .expect("once")
+                .expect("once");
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .note_bytes(&grant.id, b"\x89PNG\r\n\x1a\n");
+            grant
         };
         let held = |state: &ComponentState, id: &str| {
             !state.grants.lock().expect("grant book").blocks_read(id)
@@ -6505,7 +7347,7 @@ mod tests {
         };
         let dup = once(&mut state, "dup");
         state
-            .present_document(media, frame_of(&[&dup.id, &dup.id]).as_bytes())
+            .present_document(typed_doc(&frame_of(&[&dup.id, &dup.id])))
             .expect("a repeated id is one frame");
         let called = lines.lock().expect("lines").clone();
         assert_eq!(called.len(), 2, "{called:?}");
@@ -6532,7 +7374,7 @@ mod tests {
         let good = once(&mut state, "good");
         let bad = once(&mut state, "bad");
         let err = state
-            .present_document(media, frame_of(&[&good.id, &bad.id]).as_bytes())
+            .present_document(typed_doc(&frame_of(&[&good.id, &bad.id])))
             .expect_err("a failed check stores nothing");
         assert!(
             matches!(err, V2BusError::Denied(ref message) if message == "revoked"),
@@ -6552,15 +7394,26 @@ mod tests {
             "{called:?}"
         );
         assert!(held(&state, "good") && held(&state, "bad"));
-        assert!(state.frames.lock().expect("frames").get("capsule").unwrap().frame.nodes.iter().all(|node| {
-            !matches!(node, crate::providers::bus2_ui::FrameNode::Image { grant, .. } if grant == "good" || grant == "bad")
+        assert!(view(
+            &state
+                .frames
+                .lock()
+                .expect("frames")
+                .get("capsule")
+                .unwrap()
+                .frame
+                .nodes
+        )
+        .iter()
+        .all(|node| {
+            !matches!(node, FrameNode::Image { grant, .. } if grant == "good" || grant == "bad")
         }));
 
         lines.lock().expect("lines").clear();
         let early = once(&mut state, "early");
         let late = once(&mut state, "late");
         let err = state
-            .present_document(media, frame_of(&[&early.id, &late.id]).as_bytes())
+            .present_document(typed_doc(&frame_of(&[&early.id, &late.id])))
             .expect_err("a failed count stores nothing");
         assert!(
             matches!(err, V2BusError::Denied(ref message) if message == "revoked"),
@@ -6578,8 +7431,8 @@ mod tests {
         assert!(!held(&state, "early"), "the count that returned is spent");
         assert!(held(&state, "late"), "the failed count is not spent");
         assert!(state.frames.lock().expect("frames").get("capsule").is_some_and(|stored| {
-            stored.frame.nodes.iter().all(|node| {
-                !matches!(node, crate::providers::bus2_ui::FrameNode::Image { grant, .. } if grant == "early" || grant == "late")
+            view(&stored.frame.nodes).iter().all(|node| {
+                !matches!(node, FrameNode::Image { grant, .. } if grant == "early" || grant == "late")
             })
         }));
     }
@@ -6609,13 +7462,18 @@ mod tests {
             "capsule".into(),
             None,
         );
-        let media = crate::providers::bus2_ui::UI_MEDIA_TYPE;
         let once = |state: &mut ComponentState, id: &str| {
             let pending = one_read_grant(state);
-            state
+            let grant = state
                 .finish_grant(pending, Ok(token_line(id, r#","max_uses":1"#)))
                 .expect("once")
-                .id
+                .id;
+            state
+                .grants
+                .lock()
+                .expect("grant book")
+                .note_bytes(&grant, b"\x89PNG\r\n\x1a\n");
+            grant
         };
         let frame_of = |ids: &[&str]| {
             let nodes: Vec<_> = ids
@@ -6639,7 +7497,7 @@ mod tests {
 
         let (g1, g2) = (once(&mut state, "g1"), once(&mut state, "g2"));
         let err = state
-            .present_document(media, frame_of(&[&g1, &g2]).as_bytes())
+            .present_document(typed_doc(&frame_of(&[&g1, &g2])))
             .expect_err("the revoked grant fails the present by name");
         assert!(
             matches!(err, V2BusError::Denied(ref m) if m == "revoked"),
@@ -6650,7 +7508,7 @@ mod tests {
 
         let g3 = once(&mut state, "g3");
         let err = state
-            .present_document(media, frame_of(&[&g3, &g1]).as_bytes())
+            .present_document(typed_doc(&frame_of(&[&g3, &g1])))
             .expect_err("the later refusal fails the present");
         assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
         assert_eq!(spends(&lines, "g3"), 1, "the Runtime counted g3");
@@ -6666,7 +7524,7 @@ mod tests {
         // A Runtime that answered for every grant after the refusal.
         let g4 = once(&mut state, "g4");
         let (frame, bridges) = state
-            .present_parts(media, frame_of(&[&g1, &g4]).as_bytes())
+            .present_parts(typed_doc(&frame_of(&[&g1, &g4])))
             .expect("parts");
         let raws: Vec<_> = bridges.iter().map(sync_bridge).collect();
         state
@@ -6680,7 +7538,7 @@ mod tests {
         // The Phase 2 list asks no further grant after the refusal.
         let g5 = once(&mut state, "g5");
         let (_, bridges) = state
-            .present_parts(media, frame_of(&[&g1, &g5]).as_bytes())
+            .present_parts(typed_doc(&frame_of(&[&g1, &g5])))
             .expect("parts");
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -6700,20 +7558,14 @@ mod tests {
         let mut state = ComponentState::new(None, "capsule-1".into(), None);
         state.stop_requested.store(true, Ordering::Release);
         let err = state
-            .present_document(
-                crate::providers::bus2_ui::UI_MEDIA_TYPE,
-                br#"{"frame":[{"text":"late"}]}"#,
-            )
+            .present_document(typed_doc(r#"{"frame":[{"text":"late"}]}"#))
             .expect_err("a stop denies present");
         assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
         assert!(state.frames.lock().expect("frames").is_empty());
         state.stop_requested.store(false, Ordering::Release);
         state.cancel_requested.store(true, Ordering::Release);
         let err = state
-            .present_document(
-                crate::providers::bus2_ui::UI_MEDIA_TYPE,
-                br#"{"frame":[{"text":"late"}]}"#,
-            )
+            .present_document(typed_doc(r#"{"frame":[{"text":"late"}]}"#))
             .expect_err("a cancel denies present");
         assert!(matches!(err, V2BusError::Denied(_)), "{err:?}");
         assert!(state.frames.lock().expect("frames").is_empty());
@@ -7894,6 +8746,49 @@ mod tests {
         assert_eq!(json_line(&line), json_line(&expected));
     }
 
+    /// The hosted owner gate answers the bridge with this code and sentence.
+    /// The guest must see a denial that still carries that sentence.
+    #[test]
+    fn hosted_agent_run_refused_reaches_the_guest_as_denied() {
+        const SENTENCE: &str = "An agent's hosted run needs its stored owner to be an admin with a current approval of this offer.";
+        let mut state = ComponentState {
+            hostcall: Some(Arc::new(|_line, _capsule, _principal| {
+                Ok(serde_json::json!({
+                    "id": 1,
+                    "response": {
+                        "type": "error",
+                        "code": "hosted_agent_run_refused",
+                        "message": SENTENCE
+                    }
+                })
+                .to_string())
+            })),
+            capsule_id: "capsule-1".into(),
+            principal_id: Some("person:local:test".into()),
+            ..ComponentState::new(None, String::new(), None)
+        };
+
+        let err = elastos::bus::providers::Host::invoke(
+            &mut state,
+            elastos::bus::types::InvokeRequest {
+                resource: "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs"
+                    .into(),
+                operation: "runs_create".into(),
+                body: b"{}".to_vec(),
+                grant: Some("grant-token".into()),
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                elastos::bus::types::BusError::Denied(ref message) if message == SENTENCE
+            ),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn bridge_refusals_made_before_storage_are_invalid() {
         let invoke_with = |code: &'static str| {
@@ -8275,6 +9170,11 @@ mod tests {
         state.present_gate = Some(gate.clone());
         hold_note_grant(&state.grants);
         let book = state.grants.clone();
+        state
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes("grant-token", b"\x89PNG\r\n\x1a\n");
         let frames = state.frames.clone();
         let id = state.capsule_id.clone();
         let revoker_gate = gate.clone();
@@ -8282,7 +9182,7 @@ mod tests {
             revoker_gate.entered();
             let mut book = book.lock().expect("grant book");
             book.revoke("grant-token");
-            drop_frame_naming(&frames, &id, "grant-token");
+            blank_named(&frames, &id, "grant-token");
         });
         let waiter = gate.clone();
         let opener = std::thread::spawn(move || {
@@ -8291,16 +9191,20 @@ mod tests {
             waiter.open();
         });
         state
-            .present_document(
-                crate::providers::bus2_ui::UI_MEDIA_TYPE,
-                br#"{"frame":[{"image":{"grant":"grant-token"}}]}"#,
-            )
+            .present_document(typed_doc(
+                r#"{"frame":[{"image":{"grant":"grant-token"}}]}"#,
+            ))
             .expect("present stores under the lock");
         opener.join().expect("opener");
         revoker.join().expect("revoker");
         assert!(
-            state.frames.lock().expect("frames").is_empty(),
-            "the frame of a grant revoked during present is gone"
+            state
+                .frames
+                .lock()
+                .expect("frames")
+                .values()
+                .all(|stored| view(&stored.frame.nodes).is_empty()),
+            "the picture of a grant revoked during present is gone"
         );
     }
 
@@ -8375,7 +9279,7 @@ mod tests {
         provider.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![crate::providers::bus2_ui::FrameNode::Text("one".into())],
+            blocks(vec![FrameNode::Text("one".into())]),
         );
         let gate = TestGate::new();
         *provider.revoke_gate.lock().expect("revoke gate") = Some(gate.clone());
@@ -8400,7 +9304,7 @@ mod tests {
         provider.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![crate::providers::bus2_ui::FrameNode::Text("two".into())],
+            blocks(vec![FrameNode::Text("two".into())]),
         );
         gate.open();
         sweeping.await.expect("sweep");
@@ -8556,6 +9460,11 @@ mod tests {
         provider
             .testing_hold_grant(&handle.id, "g", "localhost://Local/note.txt", "read")
             .await;
+        provider.instances.read().await[&handle.id]
+            .grants
+            .lock()
+            .expect("grant book")
+            .note_bytes("g", b"\x89PNG\r\n\x1a\n");
         provider
             .instances
             .write()
@@ -8789,10 +9698,10 @@ mod tests {
         provider.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![crate::providers::bus2_ui::FrameNode::Image {
+            blocks(vec![FrameNode::Image {
                 grant: "g1".into(),
                 resource: "localhost://Local/a".into(),
-            }],
+            }]),
         );
         provider.start(&handle).await.expect("the guest starts");
         tokio::task::spawn_blocking({
@@ -8815,7 +9724,7 @@ mod tests {
                     .lock()
                     .expect("frames")
                     .get(handle.id.as_str())
-                    .is_none();
+                    .is_none_or(|stored| view(&stored.frame.nodes).is_empty());
                 if gone {
                     break;
                 }
@@ -9393,7 +10302,7 @@ mod tests {
         provider.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![crate::providers::bus2_ui::FrameNode::Text("kept".into())],
+            blocks(vec![FrameNode::Text("kept".into())]),
         );
         provider.start(&handle).await.unwrap();
         let ending = tokio::time::timeout(Duration::from_secs(5), v2_ending(&provider, &handle))
@@ -9464,13 +10373,13 @@ mod tests {
         provider.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![
-                crate::providers::bus2_ui::FrameNode::Text("kept".into()),
-                crate::providers::bus2_ui::FrameNode::Image {
+            blocks(vec![
+                FrameNode::Text("kept".into()),
+                FrameNode::Image {
                     grant: "pic".into(),
                     resource: "localhost://photo".into(),
                 },
-            ],
+            ]),
         );
         let gate = TestGate::new();
         // A failed poll still releases the worker, so the harness can exit.

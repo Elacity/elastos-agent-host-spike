@@ -44,6 +44,9 @@ pub(crate) struct ServerInfrastructure {
     pub(crate) collaboration_context: api::gateway::GatewayCollaborationContext,
     pub(crate) collaboration_service:
         Option<elastos_server::collaboration_startup::CollaborationRuntimeService>,
+    /// The Runtime Home created so approved providers can be shut down.
+    /// `elastos serve` keeps its own Runtime and leaves this empty.
+    pub(crate) approved_provider_runtime: Option<Arc<elastos_server::runtime::Runtime>>,
 }
 
 const CONTENT_REPAIR_SCHEDULER_ENV: &str = "ELASTOS_CONTENT_REPAIR_SCHEDULER";
@@ -751,6 +754,19 @@ async fn register_media_provider(
 /// While an update is in progress and files need moving, each tick reads that state again.
 const LOCALHOST_UPDATE_TICK: Duration = Duration::from_secs(1);
 
+// Each test runtime owns its observer; parallel Homes keep separate signals.
+#[cfg(all(test, unix))]
+thread_local! {
+    static LOCALHOST_CHECK_TASK: std::cell::RefCell<Option<LocalhostCheckTask>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+struct LocalhostCheckTask {
+    waiting: tokio::sync::mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 async fn lc_check(
     registry: &Arc<provider::ProviderRegistry>,
     data_dir: &Path,
@@ -797,7 +813,9 @@ async fn refuse_localhost(
     }
     let (registry, data_dir) = (registry.clone(), data_dir.to_path_buf());
     let device_key = zeroize::Zeroizing::new(*device_key);
-    tokio::spawn(async move {
+    #[cfg(all(test, unix))]
+    let (waiting_tx, waiting) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
         async fn say(
             registry: &Arc<provider::ProviderRegistry>,
             data_dir: &Path,
@@ -940,9 +958,17 @@ async fn refuse_localhost(
             if !std::mem::replace(&mut said, true) {
                 apply(&registry, &data_dir, &helper, bringup).await;
             }
+            #[cfg(all(test, unix))]
+            let _ = waiting_tx.send(());
             tokio::time::sleep(LOCALHOST_UPDATE_TICK).await;
         }
     });
+    #[cfg(all(test, unix))]
+    LOCALHOST_CHECK_TASK.with(|slot| {
+        *slot.borrow_mut() = Some(LocalhostCheckTask { waiting, task });
+    });
+    #[cfg(not(all(test, unix)))]
+    drop(task);
 }
 
 #[cfg(all(test, unix))]
@@ -966,16 +992,23 @@ fn startup_data_dir() -> PathBuf {
     default_data_dir()
 }
 
-pub(crate) async fn setup_server_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User).await
+pub(crate) async fn setup_server_infrastructure(
+    runtime: &elastos_server::runtime::Runtime,
+) -> anyhow::Result<ServerInfrastructure> {
+    setup_server_infrastructure_impl(
+        true,
+        elastos_server::ipfs::IpfsHostRole::User,
+        Some(runtime),
+    )
+    .await
 }
 
 pub(crate) async fn setup_control_plane_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::User).await
+    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::User, None).await
 }
 
 pub(crate) async fn setup_gateway_infrastructure() -> anyhow::Result<ServerInfrastructure> {
-    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::Gateway).await
+    setup_server_infrastructure_impl(false, elastos_server::ipfs::IpfsHostRole::Gateway, None).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,6 +1357,7 @@ async fn start_did_provider_for_server(
 async fn setup_server_infrastructure_impl(
     spawn_host_providers: bool,
     ipfs_role: elastos_server::ipfs::IpfsHostRole,
+    runtime: Option<&elastos_server::runtime::Runtime>,
 ) -> anyhow::Result<ServerInfrastructure> {
     let data_dir = startup_data_dir();
     let device_key = elastos_identity::load_or_create_device_key(&data_dir).map_err(|_| {
@@ -2384,6 +2418,34 @@ async fn setup_server_infrastructure_impl(
         })
     });
 
+    let approved_provider_runtime = if let Some(runtime) = runtime {
+        elastos_server::provider_install::start_all_approved_providers(
+            runtime,
+            &provider_registry,
+            &data_dir,
+        )
+        .await;
+        None
+    } else if elastos_server::provider_install::approved_providers_present(&data_dir) {
+        match crate::create_runtime(data_dir.join("storage")).await {
+            Ok(runtime) => {
+                let runtime = Arc::new(runtime);
+                elastos_server::provider_install::start_all_approved_providers(
+                    &runtime,
+                    &provider_registry,
+                    &data_dir,
+                )
+                .await;
+                Some(runtime)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Approved provider Runtime setup refused");
+                None
+            }
+        }
+    } else {
+        None
+    };
     Ok(ServerInfrastructure {
         audit_log,
         session_registry,
@@ -2400,6 +2462,7 @@ async fn setup_server_infrastructure_impl(
         carrier_service,
         collaboration_context,
         collaboration_service,
+        approved_provider_runtime,
     })
 }
 
@@ -3235,9 +3298,10 @@ mod tests {
         );
         let data_dir = crate::sources::default_data_dir();
         assert_eq!(data_dir, expected);
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let registry = infrastructure.provider_registry.clone();
         let ask = |request: serde_json::Value| {
             let registry = registry.clone();
@@ -3527,9 +3591,10 @@ mod tests {
             elastos_server::update_controller::update_can_roll_back(&data_dir),
             "startup did not see an update that can roll back"
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let registry = infrastructure.provider_registry.clone();
         let ask = |request: serde_json::Value| {
             let registry = registry.clone();
@@ -3738,9 +3803,10 @@ mod tests {
             elastos_server::update_controller::update_can_roll_back(&data_dir),
             "startup did not see an update that can roll back"
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         if let Some(carrier) = infrastructure.carrier_service.as_mut() {
             carrier.shutdown().await.unwrap();
         }
@@ -3896,9 +3962,10 @@ fn main() {
             data_dir.display(),
             expected.display()
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let object = match infrastructure
             .provider_registry
             .send_raw("object", &serde_json::json!({"op": "status"}))
@@ -8246,7 +8313,7 @@ fn main() {
         assert!(entry.contains("pub async fn run_browser_home("));
         assert_eq!(entry.matches("prepare_localhost_files").count(), 2);
         let serve = include_str!("serve_cmd.rs");
-        assert!(serve.contains("setup_server_infrastructure()"));
+        assert!(serve.contains("setup_server_infrastructure(&runtime)"));
         let infra = include_str!("server_infra.rs");
         let prep = infra
             .find("prepare_localhost_files(&data_dir)?;")
@@ -10648,7 +10715,164 @@ fn main() {
         planted
     }
 
-    #[tokio::test]
+    /// `Spin` keeps polling so a paused clock cannot jump while file work runs.
+    /// `Park` leaves the task parked so the next product sleep is the only timer.
+    enum SignalWait {
+        Spin,
+        Park,
+    }
+
+    /// Wakes `on_timeout` on the wall clock, and returns early when dropped.
+    /// A paused runtime that is not polled does not check its own deadline.
+    struct WallState {
+        cancel: bool,
+    }
+
+    struct WallThread {
+        pair: std::sync::Arc<(Mutex<WallState>, std::sync::Condvar)>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WallThread {
+        fn spawn(limit: Duration, on_timeout: impl FnOnce() + Send + 'static) -> Self {
+            let pair = std::sync::Arc::new((
+                Mutex::new(WallState { cancel: false }),
+                std::sync::Condvar::new(),
+            ));
+            let pair_thread = std::sync::Arc::clone(&pair);
+            let thread = std::thread::spawn(move || {
+                let (lock, cvar) = &*pair_thread;
+                let guard = lock.lock().unwrap();
+                let (guard, status) = cvar
+                    .wait_timeout_while(guard, limit, |state| !state.cancel)
+                    .unwrap();
+                let timed_out = status.timed_out();
+                let cancelled = guard.cancel;
+                drop(guard);
+                if timed_out && !cancelled {
+                    on_timeout();
+                }
+            });
+            Self {
+                pair,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for WallThread {
+        fn drop(&mut self) {
+            {
+                let mut guard = self.pair.0.lock().unwrap();
+                guard.cancel = true;
+                self.pair.1.notify_one();
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// After `grace` of wall time, move the paused clock by `jump`.
+    /// Dropping the handle before `grace` leaves the clock where it is.
+    fn advance_paused_clock_after(grace: Duration, jump: Duration) -> WallThread {
+        let handle = tokio::runtime::Handle::current();
+        WallThread::spawn(grace, move || {
+            handle.spawn(async move {
+                tokio::time::advance(jump).await;
+            });
+        })
+    }
+
+    // Blocking file work uses host time. `Spin` keeps the paused clock fixed.
+    // `Park` lets the product sleep be the next timer. The wall thread polls
+    // again after `limit` when the signal stored no waker, so the wait cannot hang.
+    async fn localhost_check_signal<T>(
+        limit: Duration,
+        wait: SignalWait,
+        signal: impl std::future::Future<Output = T>,
+    ) -> T {
+        let mut signal = std::pin::pin!(signal);
+        let deadline = Instant::now() + limit;
+        let slot = std::sync::Arc::new(Mutex::new(None::<std::task::Waker>));
+        let slot_for_bound = std::sync::Arc::clone(&slot);
+        let _bound = WallThread::spawn(limit, move || {
+            if let Some(waker) = slot_for_bound.lock().unwrap().take() {
+                waker.wake();
+            }
+        });
+        std::future::poll_fn(|cx| {
+            assert!(
+                Instant::now() < deadline,
+                "localhost check signal timed out"
+            );
+            {
+                let mut guard = slot.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(cx.waker().clone());
+                }
+            }
+            let result = std::future::Future::poll(signal.as_mut(), cx);
+            if result.is_pending() && matches!(wait, SignalWait::Spin) {
+                cx.waker().wake_by_ref();
+            }
+            result
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_file_work_keeps_the_update_retry_clock_fixed() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("finished");
+        let output = path.clone();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            held.recv().unwrap();
+            fs::write(output, b"finished").unwrap();
+        });
+        let mut release = Some(release);
+        let mut observed_pending = false;
+        let started = tokio::time::Instant::now();
+        // The first poll sees the worker held and stores no waker. A later poll
+        // releases it only while the paused clock is still fixed. A moved clock
+        // leaves the worker on recv.
+        let completion = std::future::poll_fn(|cx| {
+            if !std::mem::replace(&mut observed_pending, true) {
+                assert!(!path.exists());
+                return std::task::Poll::Pending;
+            }
+            if started.elapsed() != Duration::ZERO {
+                assert!(!path.exists());
+                return std::task::Poll::Pending;
+            }
+            if let Some(release) = release.take() {
+                release.send(()).unwrap();
+                return std::task::Poll::Pending;
+            }
+            std::future::Future::poll(std::pin::Pin::new(&mut worker), cx)
+        });
+        // spawn_blocking inhibits paused-time auto-advance on Tokio 1.53.1, and
+        // the future above stores no waker while the worker is held. Without
+        // the busy wake the runtime parks. This helper then moves the paused
+        // clock to the five-tick timeout. The file is still absent and the wait
+        // returns Elapsed.
+        let outcome = {
+            let _nudge =
+                advance_paused_clock_after(Duration::from_secs(2), LOCALHOST_UPDATE_TICK * 5);
+            localhost_check_signal(
+                Duration::from_secs(30),
+                SignalWait::Spin,
+                tokio::time::timeout(LOCALHOST_UPDATE_TICK * 5, completion),
+            )
+            .await
+        };
+        outcome.unwrap().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"finished");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_finished_system_update_turns_local_apps_on_with_no_restart() {
         let _guard = LocalAppsGuard::lock();
         let device_key = [0x2a; 32];
@@ -10666,6 +10890,8 @@ fn main() {
             let planted = paths
                 .clone()
                 .map(|path| plant_device_envelope(&path, &device_key, b"kept"));
+            // This update journal is synchronous. The worker that later writes
+            // the migration journal is joined below before checking its output.
             let state = plant_update_state(data, bin.path(), kind);
             if kind == "damaged receipt" {
                 fs::write(
@@ -10676,7 +10902,8 @@ fn main() {
             }
             assert!(
                 elastos_server::update_controller::update_can_roll_back(data),
-                "{kind}"
+                "{kind}: planted journal did not establish rollback state; refusal={:?}",
+                elastos_server::local_apps::local_apps_refusal(data)
             );
             plant_device_key(data, &device_key);
             let registry = Arc::new(provider::ProviderRegistry::new());
@@ -10684,22 +10911,34 @@ fn main() {
             // Home answers, and the sentence arrives with no wait on update state.
             let body = elastos_server::api::routes::health().await;
             assert_eq!(serde_json::to_value(body.0).unwrap()["status"], "ok");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while elastos_server::local_apps::local_apps_refusal(data).as_deref() != Some(pending) {
-                assert!(
-                    Instant::now() < deadline,
-                    "{kind} never said the update sentence"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            assert!(registry.get("localhost").await.is_some(), "{kind}");
+            let mut check = LOCALHOST_CHECK_TASK.with(|slot| slot.borrow_mut().take().unwrap());
+            assert_eq!(
+                localhost_check_signal(
+                    Duration::from_secs(10),
+                    SignalWait::Spin,
+                    check.waiting.recv()
+                )
+                .await,
+                Some(())
+            );
+            assert_eq!(
+                elastos_server::local_apps::local_apps_refusal(data).as_deref(),
+                Some(pending),
+                "{kind} never said the update sentence"
+            );
+            assert!(
+                registry.get("localhost").await.is_some(),
+                "{kind}: pending localhost provider absent; refusal={:?}",
+                elastos_server::local_apps::local_apps_refusal(data)
+            );
             let nothing_moved = || {
                 for (path, bytes) in paths.iter().zip(&planted) {
                     assert_eq!(&fs::read(path).unwrap(), bytes, "{kind} {}", path.display());
                 }
                 assert!(
                     !data.join("identity/localhost-file-key-v1").exists(),
-                    "{kind}"
+                    "{kind}: migration marker written while rollback is possible; rollback={}",
+                    elastos_server::update_controller::update_can_roll_back(data)
                 );
             };
             nothing_moved();
@@ -10708,15 +10947,50 @@ fn main() {
             for path in &state {
                 fs::remove_file(path).unwrap();
             }
-            let finished = Instant::now();
+            let finished = tokio::time::Instant::now();
             let deadline = finished + Duration::from_secs(30);
-            while elastos_server::local_apps::local_apps_refusal(data).is_some()
-                || registry.get("localhost").await.is_some()
-            {
-                assert!(Instant::now() < deadline, "{kind} apps stayed off");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            assert!(finished.elapsed() < LOCALHOST_UPDATE_TICK * 5, "{kind}");
+            // Park until the retry sleep is due. That sleep is the next timer,
+            // so the paused clock moves one tick and the task then finishes.
+            // Removing the sleep finishes the task with the clock still fixed,
+            // and the equality below fails for this row.
+            localhost_check_signal(Duration::from_secs(30), SignalWait::Park, check.task)
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{kind}: completion exceeded deadline; elapsed={:?}, refusal={:?}, rollback={}",
+                finished.elapsed(),
+                elastos_server::local_apps::local_apps_refusal(data),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
+            assert!(
+                elastos_server::local_apps::local_apps_refusal(data).is_none(),
+                "{kind}: apps stayed off; refusal={:?}, elapsed={:?}, rollback={}",
+                elastos_server::local_apps::local_apps_refusal(data),
+                finished.elapsed(),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
+            assert!(
+                registry.get("localhost").await.is_none(),
+                "{kind}: refusal provider retained; refusal={:?}, elapsed={:?}, rollback={}",
+                elastos_server::local_apps::local_apps_refusal(data),
+                finished.elapsed(),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
+            assert!(
+                finished.elapsed() < LOCALHOST_UPDATE_TICK * 5,
+                "{kind}: retry exceeded five ticks; elapsed={:?}, refusal={:?}, rollback={}",
+                finished.elapsed(),
+                elastos_server::local_apps::local_apps_refusal(data),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
+            assert_eq!(
+                finished.elapsed(),
+                LOCALHOST_UPDATE_TICK,
+                "{kind}: retry did not take one tick; refusal={:?}, rollback={}",
+                elastos_server::local_apps::local_apps_refusal(data),
+                elastos_server::update_controller::update_can_roll_back(data)
+            );
             for path in &paths {
                 assert_envelope_opens_with_exactly_one_key(path, b"kept", &device_key, &file_key);
             }
@@ -15134,9 +15408,10 @@ fn main() {
                 .is_some(),
             "object-provider was not admitted, so a missing skip would not create ElastOS"
         );
-        let mut infrastructure = setup_server_infrastructure()
-            .await
-            .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
         let started = std::time::Instant::now();
         let sentence = loop {
             match elastos_server::local_apps::local_apps_refusal(&data_dir) {

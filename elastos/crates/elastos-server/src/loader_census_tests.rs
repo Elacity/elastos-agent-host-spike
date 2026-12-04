@@ -65,6 +65,15 @@ fn rows() -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     vec![
         row(
+            "elastos-server/src/provider_install.rs",
+            "start_approved_provider_bundle",
+            &confined_spawn,
+            "confined provider",
+            "signed bundle+exact signed install grant+bound executable",
+            "P2-10 S4",
+            1,
+        ),
+        row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_command",
             "spawn()",
@@ -118,16 +127,23 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // Command construction moved to a shared helper; both source calls
-        // belong to it. Its caller retains the checked executable.
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "command_for_provider",
+            "spawn_with_owned_helpers",
             "command",
             "host process",
-            "none",
+            "CID+DID",
             "P2-8",
-            2,
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_with_timeouts",
+            "command",
+            "host process",
+            "CID+DID",
+            "P2-8",
+            1,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
@@ -171,7 +187,7 @@ fn rows() -> Vec<Row> {
             "verify_agent_host",
             "release capsule",
             "release capsule",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -180,7 +196,7 @@ fn rows() -> Vec<Row> {
             "ensure_home_target_package",
             "Home install",
             "Home app",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -225,7 +241,7 @@ fn rows() -> Vec<Row> {
             "send_raw_blocking",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -234,7 +250,7 @@ fn rows() -> Vec<Row> {
             "spawn",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -243,9 +259,19 @@ fn rows() -> Vec<Row> {
             "spawn",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
+        ),
+        // Scaffold hints probe rustc and rustup from PATH without byte admission.
+        row(
+            "elastos-server/src/init.rs",
+            "init_component_capsule_in",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            2,
         ),
         row(
             "elastos-server/src/chat_cmd.rs",
@@ -455,8 +481,8 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
-            "elastos-server/src/run_cmd.rs",
-            "run_bundle",
+            "elastos-server/src/provider_install.rs",
+            "begin_stored_bundle",
             "bundle start",
             "WASM bundle",
             "CID+DID+closure",
@@ -761,7 +787,7 @@ fn rows() -> Vec<Row> {
             "ensure_capsule_component_for_home_launch",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -770,17 +796,8 @@ fn rows() -> Vec<Row> {
             "ensure_component_capsule_metadata",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
-            1,
-        ),
-        row(
-            "elastos-server/src/setup.rs",
-            "extract_from_tarball",
-            "command",
-            "host process",
-            "none",
-            "P2-8",
             1,
         ),
         row(
@@ -788,7 +805,7 @@ fn rows() -> Vec<Row> {
             "prepare_selected_component_prerequisites",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -815,7 +832,7 @@ fn rows() -> Vec<Row> {
             "refresh_support",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -824,7 +841,7 @@ fn rows() -> Vec<Row> {
             "run_with_data_dir",
             "component install",
             "release component",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -1093,7 +1110,10 @@ fn every_executable_loader_has_an_authority_row() {
     let found = found(&sources);
     let mut listed = BTreeSet::new();
     for row in rows() {
-        assert!(matches!(row.check_id, "P2-2" | "P2-8" | "B3 S10"));
+        assert!(matches!(
+            row.check_id,
+            "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4"
+        ));
         assert!(matches!(
             row.checks,
             "CID+DID+closure"
@@ -1108,6 +1128,7 @@ fn every_executable_loader_has_an_authority_row() {
                 | "none"
                 | "admitted rights+checked directory+bound executable"
                 | "admitted rights+bound executable+OS confinement"
+                | "signed bundle+exact signed install grant+bound executable"
         ));
         assert!(!row.kind.is_empty());
         let key = (row.file.to_string(), row.function.to_string(), row.call);
@@ -1173,7 +1194,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
-            "Self::command_for_provider(prepared.exec_path())",
+            "Command::new(prepared.exec_path())",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1188,7 +1209,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_timeouts",
-            "Self::command_for_provider(prepared.exec_path())",
+            "Command::new(prepared.exec_path())",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1223,7 +1244,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_path_allow_with",
-            "            binary_path,",
+            "super::os_entry::start_path_allow(component_key,authority,binary_path,data_dir,stdio,)",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
@@ -1295,9 +1316,15 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
     ] {
         let text = &sources[file];
         let code = source::code_only(text);
+        // Match the complete call across rustfmt changes, then use the original
+        // byte offset to bind the call to its owning production function.
+        let offsets: Vec<_> = text.bytes().enumerate()
+            .filter_map(|(at, byte)| (!byte.is_ascii_whitespace()).then_some(at)).collect();
+        let compact = String::from_utf8(offsets.iter().map(|&at| text.as_bytes()[at]).collect()).unwrap();
+        let needle: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            text.match_indices(needle)
-                .any(|(at, _)| source::enclosing_fn(&code, at) == function),
+            compact.match_indices(&needle)
+                .any(|(at, _)| source::enclosing_fn(&code, offsets[at]) == function),
             "checked executable route missing: {file}::{function} -> {needle}"
         );
     }
@@ -1427,6 +1454,12 @@ fn choose<'a>(
         Some(same[0].1.as_str())
     } else if defs.len() == 1 {
         Some(defs[0].1.as_str())
+    } else if same.len() > 1 {
+        // Windows and other hosts each have a copy. The installing copy is
+        // the one that extracts an archive.
+        same.iter()
+            .find(|(_, body)| body.contains("extract_release_tarball("))
+            .map(|(_, body)| body.as_str())
     } else {
         None
     }
@@ -1458,6 +1491,12 @@ fn reachable(
                 Some(file.clone())
             } else if defs.len() == 1 {
                 Some(defs[0].0.clone())
+            } else if same > 1
+                && defs.iter().any(|(def_file, body)| {
+                    def_file == &file && body.contains("extract_release_tarball(")
+                })
+            {
+                Some(file.clone())
             } else {
                 None
             }
@@ -1495,14 +1534,36 @@ fn binds() -> Vec<Bind> {
     let mut binds = Vec::new();
     for row in rows() {
         if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+            let agent_host = ["verify_agent_host"];
+            let release_artifact = [
+                "ensure_home_target_package",
+                "ensure_capsule_component_for_home_launch",
+                "ensure_component_capsule_metadata",
+                "prepare_selected_component_prerequisites",
+                "refresh_support",
+                "run_with_data_dir",
+            ];
+            let needle = if agent_host.contains(&row.function) {
+                "verify_bundle_closure("
+            } else if release_artifact.contains(&row.function) {
+                "verify_release_artifact_closure_async("
+            } else {
+                ".admit_closure_member(data_dir, &pinned"
+            };
             binds.push(Bind {
                 file: row.file,
                 function: row.function,
                 call: row.call.clone(),
-                needle: ".admit_closure_member(data_dir, &pinned".to_string(),
+                needle: needle.to_string(),
             });
         }
     }
+    binds.push(Bind {
+        file: "elastos-server/src/api/routes.rs",
+        function: "launch_capsule",
+        call: String::new(),
+        needle: "close_walked_launch(".to_owned(),
+    });
     // Folder walk, the unpinned-requirement name, the publisher DID check,
     // and the slot-accept check. The refusal text is a string, so code-only
     // blanks it; `requirement.name` is the value that refusal formats.
@@ -1521,7 +1582,7 @@ fn binds() -> Vec<Bind> {
     }
     // Joined at run time, so this file never holds the text that
     // `the_server_walks_a_bundle_only_under_its_budget` scans the server for.
-    let within = ["checked_bundle", "_within("].concat();
+    let within = ["checked_bundle", "_within_reported("].concat();
     let within_reported = ["checked_bundle", "_within_reported("].concat();
     binds.push(Bind {
         file: "elastos-server/src/runtime.rs",
@@ -1601,18 +1662,23 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 
 /// One check of every bound row against its needles. A miss panics.
 fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
-    let pinned = ".admit_closure_member(data_dir, &pinned";
+    let start_pin = ".admit_closure_member(data_dir, &pinned";
+    let install_pin = "verify_bundle_closure(";
+    let release_pin = "verify_release_artifact_closure_async(";
+    let is_closure = |bind: &Bind| {
+        bind.needle == start_pin || bind.needle == install_pin || bind.needle == release_pin
+    };
     let binds = binds();
-    let closure = binds.iter().filter(|bind| bind.needle == pinned).count();
-    assert_eq!(closure, 7, "a closure row was added or dropped");
+    let closure = binds.iter().filter(|bind| is_closure(bind)).count();
+    assert_eq!(closure, 14, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
-        .filter(|bind| bind.needle == pinned)
+        .filter(|bind| is_closure(bind))
         .map(|bind| (bind.file, bind.function, bind.call.as_str()))
         .collect();
     assert_eq!(
         closure_calls.len(),
-        7,
+        14,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1628,6 +1694,17 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID")
             .count(),
         1
+    );
+    assert_eq!(
+        rows()
+            .iter()
+            .filter(|row| {
+                row.function == "ensure_browser_vm_image_in_context_for_platform"
+                    && row.checks == "CID+DID"
+            })
+            .count(),
+        1,
+        "the browser VM image is not on this slice's closure path"
     );
     let index = function_index(sources);
     for bind in &binds {
@@ -1661,7 +1738,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        16,
+        24,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
