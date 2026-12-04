@@ -5598,6 +5598,7 @@ pub(crate) struct RuntimeCustodyBuyInput {
 }
 
 pub(crate) struct RuntimeCustodyViewerOpenInput {
+    pub player_pin: Option<(String, String)>,
     pub principal_id: String,
     pub mint_id: String,
     pub launch_id: Option<String>,
@@ -5609,6 +5610,12 @@ pub(crate) struct RuntimeCustodyViewerOpenInput {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimeCustodyViewerRecord {
+    /// Runtime-resolved executable actor and installed bundle CID.
+    #[serde(default)]
+    player_pin: Option<(String, String)>,
+    /// Runtime signer of the verified release.
+    #[serde(default)]
+    play_receipt_issuer: Option<String>,
     schema: String,
     principal_id: String,
     profile_did: String,
@@ -5731,6 +5738,8 @@ struct RuntimeCustodyOpenPendingInput<'a> {
 impl RuntimeCustodyViewerRecord {
     fn from_open_pending(input: RuntimeCustodyOpenPendingInput<'_>) -> anyhow::Result<Self> {
         let record = Self {
+            player_pin: None,
+            play_receipt_issuer: None,
             schema: RUNTIME_VIEWER_SCHEMA_V1.to_string(),
             principal_id: input.principal_id.to_string(),
             profile_did: input.profile_did.to_string(),
@@ -5768,6 +5777,8 @@ impl RuntimeCustodyViewerRecord {
         now: u64,
     ) -> anyhow::Result<Self> {
         Ok(Self {
+            player_pin: None,
+            play_receipt_issuer: None,
             schema: RUNTIME_VIEWER_SCHEMA_V1.to_string(),
             principal_id: principal_id.to_string(),
             profile_did: profile_did.to_string(),
@@ -6315,6 +6326,7 @@ pub(crate) async fn open_runtime_custody_viewer(
         match record.lifecycle_status {
             RuntimeCustodyViewerLifecycleStatus::Active
                 if record.matches_runtime_session_binding(&runtime_session_binding)
+                    && record.player_pin == input.player_pin
                     && !record.is_expired(now) =>
             {
                 let session =
@@ -6329,6 +6341,7 @@ pub(crate) async fn open_runtime_custody_viewer(
             RuntimeCustodyViewerLifecycleStatus::OpenPending
                 if record.pending_release.is_some()
                     && record.matches_runtime_session_binding(&runtime_session_binding)
+                    && record.player_pin == input.player_pin
                     && !record.is_expired(now) =>
             {
                 tracing::debug!(
@@ -6381,7 +6394,7 @@ pub(crate) async fn open_runtime_custody_viewer(
     let buy = reconstructed_buy_receipt(&draft, &fresh_availability, &purchase, &profile_did)?;
     let composition = load_runtime_custody_composition(data_dir, registry.clone())?
         .ok_or_else(|| anyhow::anyhow!(RUNTIME_CUSTODY_COMPOSITION_MISSING_MESSAGE))?;
-    let (device_key, _) =
+    let (device_key, runtime_did) =
         crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
             .ok_or_else(|| anyhow::anyhow!("local Runtime device signing key is missing"))?;
     let runtime_issuer = RuntimeOperationIssuerKeyV1::new(device_key.verifying_key().to_bytes())
@@ -6429,7 +6442,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                 Ok(prepared) => prepared,
                 Err(_) => anyhow::bail!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE),
             };
-            let open_pending =
+            let mut open_pending =
                 RuntimeCustodyViewerRecord::from_open_pending(RuntimeCustodyOpenPendingInput {
                     principal_id: &input.principal_id,
                     profile_did: &profile_did,
@@ -6441,6 +6454,7 @@ pub(crate) async fn open_runtime_custody_viewer(
                     expires_at: prepared.expires_at(),
                     now,
                 })?;
+            open_pending.player_pin = input.player_pin.clone();
             if let Err(error) = persist_runtime_custody_viewer_record(
                 data_dir,
                 &input.principal_id,
@@ -6855,7 +6869,7 @@ pub(crate) async fn open_runtime_custody_viewer(
     };
     let handle = *session.viewer_session_handle();
     let expires_at = session.expires_at();
-    let record = RuntimeCustodyViewerRecord::from_active_session(
+    let mut record = RuntimeCustodyViewerRecord::from_active_session(
         &input.principal_id,
         &profile_did,
         mint_id,
@@ -6864,6 +6878,8 @@ pub(crate) async fn open_runtime_custody_viewer(
         &session,
         now,
     )?;
+    record.player_pin = open_pending.player_pin.clone();
+    record.play_receipt_issuer = Some(runtime_did);
     if let Err(error) =
         persist_runtime_custody_viewer_record(data_dir, &input.principal_id, mint_id, &record)
     {
@@ -6960,6 +6976,15 @@ pub(crate) async fn read_runtime_custody_viewer(
         }
     };
     record.require_media_part_index(segment_index)?;
+    if segment_index.is_some() {
+        let pin = record
+            .player_pin
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
+        if runtime_viewer_player_pin(data_dir, &pin.0).ok().as_ref() != Some(pin) {
+            anyhow::bail!("play_receipt_player_unbound");
+        }
+    }
     let selector = if let Some(segment_index) = segment_index {
         let path = protected_content_segment_path(
             usize::try_from(segment_index)
@@ -6987,8 +7012,23 @@ pub(crate) async fn read_runtime_custody_viewer(
     )
     .await
     .map_err(|_| anyhow::anyhow!(RUNTIME_CUSTODY_DECRYPT_UNAVAILABLE_MESSAGE))?;
-    record.mark_media_part_read(crate::auth::now_ts())?;
-    if persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record).is_err() {
+    let prepared = (|| -> anyhow::Result<()> {
+        if segment_index == Some(0) {
+            persist_runtime_play_receipt(data_dir, &record, &purchase, &asset).map_err(
+                |error| {
+                    anyhow::anyhow!(if error.to_string() == "play_receipt_conflict" {
+                        "play_receipt_conflict"
+                    } else {
+                        "play_receipt_unavailable"
+                    })
+                },
+            )?;
+        }
+        record.mark_media_part_read(crate::auth::now_ts())?;
+        persist_runtime_custody_viewer_record(data_dir, principal_id, mint_id, &record)
+            .map_err(|_| anyhow::anyhow!("Runtime custody viewer session is unavailable"))
+    })();
+    if let Err(error) = prepared {
         let _ = settle_runtime_custody_viewer_cleanup(
             data_dir,
             registry,
@@ -6998,7 +7038,7 @@ pub(crate) async fn read_runtime_custody_viewer(
             record,
         )
         .await;
-        anyhow::bail!("Runtime custody viewer session is unavailable");
+        return Err(error);
     }
     Ok(json!({
         "schema": "elastos.library.runtime-custody-viewer-part/v1",
@@ -7422,6 +7462,82 @@ fn validate_runtime_custody_viewer_record_identity(
         let _ = record.to_runtime_viewer_session(asset.media_identity.encrypted_content())?;
     }
     Ok((mint_id, listing))
+}
+
+pub(crate) fn runtime_viewer_player_pin(
+    data_dir: &Path,
+    actor: &str,
+) -> anyhow::Result<(String, String)> {
+    let folder = crate::api::capsule_inventory::installed_active_capsule_dir(data_dir, actor)
+        .ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
+    let cid = crate::stage_cmd::bundle_cid(&folder)
+        .map_err(|_| anyhow::anyhow!("play_receipt_player_unbound"))?;
+    Ok((actor.to_string(), cid))
+}
+
+fn persist_runtime_play_receipt(
+    data_dir: &Path,
+    record: &RuntimeCustodyViewerRecord,
+    purchase: &RuntimeCustodyPurchaseRecord,
+    asset: &DecodedRuntimePortableAsset,
+) -> anyhow::Result<()> {
+    use crate::protected_content_play_receipt::{
+        canonical_bytes, sign, verify, PlayReceipt, SignedPlayReceipt,
+    };
+    let unavailable = || anyhow::anyhow!("play_receipt_unavailable");
+    let conflict = || anyhow::anyhow!("play_receipt_conflict");
+    let (_, issuer) =
+        crate::collaboration_profile_authority::load_existing_device_signing_key(data_dir)?
+            .ok_or_else(unavailable)?;
+    let expected_issuer = record
+        .play_receipt_issuer
+        .as_ref()
+        .ok_or_else(unavailable)?;
+    anyhow::ensure!(&issuer == expected_issuer, "play_receipt_conflict");
+    let pin = record.player_pin.as_ref().ok_or_else(unavailable)?;
+    let root = data_dir.join("protected-content/play-receipts");
+    let path = root.join(format!(
+        "{:x}-{}.json",
+        sha2::Sha256::digest(issuer.as_bytes()),
+        record.audit_request_id
+    ));
+    let now = crate::auth::now_ts();
+    let mut payload = PlayReceipt {
+        schema: "elastos.protected-content.play-receipt/v1".into(),
+        event: "first-segment-release-prepared".into(),
+        issuer_did: issuer.clone(),
+        content_cid: purchase.cid.clone(),
+        rights_id: hex::encode(asset.rights_policy.canonical_hash()?.as_bytes()),
+        content_access_id: hex::encode(asset.content_access_id.as_bytes()),
+        player_capsule_cid: pin.1.clone(),
+        viewer_did: record.profile_did.clone(),
+        audit_request_id: record.audit_request_id.clone(),
+        runtime_session_binding: record.runtime_session_binding_digest.clone(),
+        window_start: now,
+        window_end: record.expires_at,
+        nonce: String::new(),
+        play_counter: 1,
+        first_segment_index: 0,
+    };
+    if let Some(bytes) = load_runtime_custody_viewer_record_bytes(&path)? {
+        let previous: SignedPlayReceipt = serde_json::from_slice(&bytes).map_err(|_| conflict())?;
+        payload.window_start = previous.payload.window_start;
+        payload.nonce = previous.payload.nonce;
+        anyhow::ensure!(
+            payload.window_start >= record.created_at && payload.window_start <= now,
+            "play_receipt_conflict"
+        );
+        verify(&bytes, &issuer, &payload).map_err(|_| conflict())?;
+        // Finish any sync interrupted after a prior rename.
+        fs::File::open(path)?.sync_all()?;
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    } else {
+        let mut nonce = [0u8; 16];
+        rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
+        payload.nonce = hex::encode(nonce);
+        write_owner_only_bytes(&path, &canonical_bytes(&sign(data_dir, payload)?)?)
+    }
 }
 
 fn persist_runtime_custody_viewer_record(

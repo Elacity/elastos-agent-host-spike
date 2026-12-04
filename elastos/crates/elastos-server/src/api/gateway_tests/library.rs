@@ -10326,7 +10326,9 @@ async fn test_runtime_custody_import_rejects_manifest_and_package_mismatch() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
+async fn first_segment_requires_durable_play_receipt() {
+    use crate::protected_content_play_receipt::{verify, SignedPlayReceipt};
+    use std::os::unix::fs::PermissionsExt;
     let _guard = protected_content_gateway_mock_test_guard().lock().await;
     let dir = tempfile::tempdir().unwrap();
     enable_protected_content(dir.path());
@@ -10585,6 +10587,14 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         crate::protected_content_runtime::RuntimeCustodyPurchaseProgress::Complete { .. }
     ));
 
+    let receipts = dir.path().join("protected-content/play-receipts");
+    let receipt_files = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&receipts)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
     wallet_provider.clear_requests().await;
     let (open_status, open_payload) = post_library(
         app.clone(),
@@ -10638,6 +10648,7 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         Some(clear_segments.len() as u64)
     );
 
+    assert!(receipt_files().is_empty());
     let substituted_player_token = projection_launch_token_for_authority_context(
         dir.path(),
         ELACITY_PLAYER_CAPSULE_ID_FOR_TEST,
@@ -10681,6 +10692,7 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         .unwrap();
     assert_eq!(init_bytes, clear_init);
 
+    assert!(receipt_files().is_empty());
     let (segment_status, segment_payload) = post_library(
         app.clone(),
         &player_token,
@@ -10703,6 +10715,28 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         .unwrap();
     assert_eq!(segment_bytes, clear_segments[0]);
 
+    assert_eq!(receipt_files().len(), 1);
+    let receipt_bytes = std::fs::read(&receipt_files()[0]).unwrap();
+    let receipt: SignedPlayReceipt = serde_json::from_slice(&receipt_bytes).unwrap();
+    let player_dir = dir.path().join("capsules/elacity-player");
+    let actual_pin = crate::stage_cmd::bundle_cid(&player_dir).unwrap();
+    let draft = persisted_mint.draft();
+    let rights = hex::encode(draft.policy().canonical_hash().unwrap().as_bytes());
+    let access = hex::encode(draft.content_access_id().as_bytes());
+    assert_eq!(receipt.payload.player_capsule_cid, actual_pin);
+    assert_eq!(receipt.payload.content_cid, purchase.cid);
+    assert_eq!(receipt.payload.viewer_did, purchase.profile_did);
+    assert_eq!(receipt.payload.rights_id, rights);
+    assert_eq!(receipt.payload.content_access_id, access);
+    verify(&receipt_bytes, &receipt.signer_did, &receipt.payload).unwrap();
+    for index in 0..clear_segments.len() as u32 {
+        let (_, later) = post_library(app.clone(), &player_token, "read_viewer", json!({
+            "mint_id": mint_id_hex, "viewer_session_handle": viewer_handle, "segment_index": index,
+        })).await;
+        assert_eq!(later["status"], if index == 0 { "error" } else { "ok" });
+        assert_eq!(std::fs::read(&receipt_files()[0]).unwrap(), receipt_bytes);
+        assert_eq!(receipt_files().len(), 1);
+    }
     let (close_status, close_payload) = post_library(
         app.clone(),
         &player_token,
@@ -10771,6 +10805,7 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
             .unwrap(),
         clear_init
     );
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o500)).unwrap();
     let (_, imported_segment) = post_library(
         app.clone(),
         &imported_player_token,
@@ -10782,13 +10817,11 @@ async fn test_runtime_custody_typed_publish_buy_open_read_segment_and_close() {
         }),
     )
     .await;
-    assert_eq!(imported_segment["status"], "ok", "{imported_segment}");
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(imported_segment["data"]["data"].as_str().unwrap())
-            .unwrap(),
-        clear_segments[0]
-    );
+    assert_eq!(imported_segment["status"], "error", "{imported_segment}");
+    assert_eq!(imported_segment["message"], "play_receipt_unavailable");
+    assert!(imported_segment["data"]["data"].is_null());
+    std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(receipt_files().len(), 1);
     let (_, imported_close) = post_library(
         app,
         &imported_player_token,

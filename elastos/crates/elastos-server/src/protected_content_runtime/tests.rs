@@ -10896,6 +10896,7 @@ async fn runtime_custody_viewer_open_replays_exact_active_session_without_provid
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -10990,6 +10991,7 @@ async fn runtime_custody_viewer_open_rejects_a_record_that_expires_while_waiting
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -11072,6 +11074,7 @@ async fn runtime_custody_viewer_open_rejects_substituted_session_without_provide
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -11132,6 +11135,7 @@ async fn runtime_custody_viewer_open_rejects_missing_live_availability_before_ne
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -11221,6 +11225,7 @@ async fn runtime_custody_viewer_open_rejects_missing_or_tampered_listing_before_
             &harness.data_dir,
             harness.registry.clone(),
             super::RuntimeCustodyViewerOpenInput {
+                player_pin: None,
                 principal_id: principal_id.to_string(),
                 mint_id: hex::encode(harness.mint_id.as_bytes()),
                 launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -11522,6 +11527,7 @@ async fn runtime_custody_viewer_open_read_and_close_reject_wrong_principal_witho
         &harness.data_dir,
         registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: wrong_principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -12701,6 +12707,7 @@ async fn runtime_custody_viewer_expired_old_binding_allows_cleanup_before_fresh_
         &harness.data_dir,
         registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -13163,6 +13170,7 @@ async fn runtime_custody_library_open_after_purchase_fails_closed_without_profil
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -13217,6 +13225,7 @@ async fn runtime_custody_library_open_after_purchase_rejects_mismatched_purchase
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -13270,6 +13279,7 @@ async fn runtime_custody_library_open_after_buy_fails_closed_without_decrypt() {
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -13626,6 +13636,7 @@ async fn runtime_custody_library_open_after_buy_fails_closed_without_launch_toke
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -13685,6 +13696,7 @@ async fn runtime_custody_library_open_after_buy_fails_closed_without_release_wal
         &harness.data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.to_string(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -13981,6 +13993,7 @@ async fn runtime_custody_open_uses_the_stored_release_root() {
             .await
             .unwrap();
         let open_input = || super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: principal_id.clone(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
@@ -14113,6 +14126,7 @@ async fn runtime_custody_open_for_an_agent_is_refused_before_custody() {
         data_dir,
         harness.registry.clone(),
         super::RuntimeCustodyViewerOpenInput {
+            player_pin: None,
             principal_id: agent.principal_id.clone(),
             mint_id: hex::encode(harness.mint_id.as_bytes()),
             launch_id: Some(TEST_VIEWER_LAUNCH_ID.to_string()),
