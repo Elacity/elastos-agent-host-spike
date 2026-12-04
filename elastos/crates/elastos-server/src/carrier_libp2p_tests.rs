@@ -1191,6 +1191,77 @@ async fn eight_concurrent_exchanges_to_one_peer_all_complete() {
     right.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn late_stream_permit_gets_a_fresh_negotiation_deadline() {
+    for expired in [false, true] {
+        let mut owner = owner_table_fixture();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        owner.endpoint.commands = commands;
+        let endpoint = owner.endpoint.clone();
+        let conn = ConnectionId::new_unchecked(701);
+        let key = endpoint.key;
+        let connection = table_connection(key, key.peer_id, Role::Primary, true, Duration::ZERO);
+        let client = Libp2pClient {
+            key,
+            conn,
+            eligible: connection.eligible.clone(),
+            endpoint: endpoint.clone(),
+        };
+        owner.connections.insert(conn, connection);
+        let semaphore = endpoint
+            .slots
+            .lock()
+            .unwrap()
+            .entry(key.peer_id)
+            .or_default()
+            .outbound
+            .clone();
+        let mut permits = Vec::new();
+        for _ in 0..4 {
+            permits.push(semaphore.clone().try_acquire_owned().unwrap());
+        }
+        let started = Instant::now();
+        let mut opening = Box::pin(endpoint.open_stream(&client, false, false));
+        assert!(libp2p::futures::poll!(&mut opening).is_pending());
+        let margin = Duration::from_millis(1);
+        tokio::time::advance(
+            CARRIER_PEER_LINE_WAIT - if expired { Duration::ZERO } else { margin },
+        )
+        .await;
+        drop(permits.pop());
+        if expired {
+            let error = match libp2p::futures::poll!(&mut opening) {
+                std::task::Poll::Ready(Err(error)) => error,
+                _ => panic!("an expired local wait must return CarrierStreamBusy"),
+            };
+            assert!(error.is::<CarrierStreamBusy>());
+            assert!(
+                received.try_recv().is_err(),
+                "expired wait sent an open command"
+            );
+        } else {
+            assert!(libp2p::futures::poll!(&mut opening).is_pending());
+            let command = received.try_recv().expect("released permit sends an open");
+            let Command::Open { until, .. } = &command else {
+                panic!("expected stream open");
+            };
+            assert_eq!(*until, Instant::now() + CARRIER_PEER_LINE_WAIT);
+            // Delay the owner beyond the original local wait, as a real negotiation can be.
+            tokio::time::advance(margin * 2).await;
+            assert!(Instant::now() > started + CARRIER_PEER_LINE_WAIT);
+            assert!(owner.command(command).await);
+            assert_eq!(
+                owner.opens.len(),
+                1,
+                "owner rejected the fresh negotiation budget"
+            );
+            assert!(libp2p::futures::poll!(&mut opening).is_pending());
+        }
+        assert!(client.eligible.load(Ordering::Acquire));
+        assert_eq!(owner.connections[&conn].role, Role::Primary);
+    }
+}
+
 #[tokio::test]
 async fn stream_permit_wait_does_not_drop_a_live_connection() {
     let left_dir = tempfile::tempdir().unwrap();

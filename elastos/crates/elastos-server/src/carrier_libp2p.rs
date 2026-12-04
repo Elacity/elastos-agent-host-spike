@@ -491,6 +491,12 @@ impl Libp2pEndpoint {
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => return Err(anyhow::Error::new(CarrierStreamBusy)),
         };
+        let now = Instant::now();
+        if now >= until {
+            return Err(anyhow::Error::new(CarrierStreamBusy));
+        }
+        // Local permit pressure leaves the remote negotiation its full budget.
+        let until = now + CARRIER_PEER_LINE_WAIT;
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::Open {
@@ -971,7 +977,7 @@ impl Owner {
             pending.replies.push(reply);
             return;
         }
-        // addresses() disables behaviour address extension in swarm 0.47.1.
+        // addresses() disables behaviour address extension in swarm 0.48.0.
         // This is the sole provider-authorized dial site.
         // Redial uses a new local port. Reusing the listen port hits
         // EADDRINUSE on macOS while the previous socket is still closing.

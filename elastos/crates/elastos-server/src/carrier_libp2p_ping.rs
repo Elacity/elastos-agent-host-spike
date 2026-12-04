@@ -30,6 +30,8 @@ pub(super) struct BoundedPingHandler<H> {
     /// After one setup failure, wait out the ping interval before the inner handler may retry.
     resume: Option<Pin<Box<Sleep>>>,
     reported: bool,
+    /// The wrapper already reported the setup miss used to unblock the inner handler.
+    recovering: bool,
 }
 impl<H> BoundedPingHandler<H> {
     fn new(inner: H) -> Self {
@@ -38,6 +40,7 @@ impl<H> BoundedPingHandler<H> {
             setup: None,
             resume: None,
             reported: false,
+            recovering: false,
         }
     }
     fn expire(&mut self) {
@@ -96,6 +99,7 @@ where
         if resume_ready {
             self.resume = None;
             self.reported = false;
+            self.recovering = true;
             // The inner handler is stuck in OpenStream until it sees this upgrade error.
             // Deliver it after the interval so the next attempt is not immediate.
             self.inner
@@ -117,18 +121,25 @@ where
                 },
             )));
         }
-        match self.inner.poll(cx) {
-            Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol }) => {
-                self.setup = Some(Box::pin(tokio::time::sleep(PING_OPEN_WAIT)));
-                // Register immediately; the inner handler may await Swarm forever.
-                if let Some(timer) = self.setup.as_mut() {
-                    let _ = timer.as_mut().poll(cx);
+        loop {
+            match self.inner.poll(cx) {
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol }) => {
+                    self.recovering = false;
+                    self.setup = Some(Box::pin(tokio::time::sleep(PING_OPEN_WAIT)));
+                    // Register immediately; the inner handler may await Swarm forever.
+                    if let Some(timer) = self.setup.as_mut() {
+                        let _ = timer.as_mut().poll(cx);
+                    }
+                    return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
+                        protocol: protocol.with_timeout(PING_OPEN_WAIT),
+                    });
                 }
-                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
-                    protocol: protocol.with_timeout(PING_OPEN_WAIT),
-                })
+                Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(_))) if self.recovering => {
+                    // This is the synthetic upgrade error, already counted at setup expiry.
+                    self.recovering = false;
+                }
+                other => return other,
             }
-            other => other,
         }
     }
     fn on_connection_event(
@@ -342,6 +353,80 @@ mod tests {
             Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { .. })
         ));
         assert_eq!(forwarded.load(Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn real_ping_handler_reports_each_setup_timeout_once_and_retries() {
+        let mut behaviour = BoundedPing::new();
+        let mut seed = [121; 32];
+        let peer = libp2p::identity::Keypair::ed25519_from_bytes(&mut seed)
+            .unwrap()
+            .public()
+            .to_peer_id();
+        let mut handler = behaviour
+            .handle_established_outbound_connection(
+                ConnectionId::new_unchecked(702),
+                peer,
+                &"/ip4/127.0.0.1/tcp/12345".parse().unwrap(),
+                Direction::Dialer,
+                PortUse::Reuse,
+            )
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), poll_fn(|cx| handler.poll(cx)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            event,
+            ConnectionHandlerEvent::OutboundSubstreamRequest { .. }
+        ));
+        // The second cycle also covers the inner handler's first-failure grace.
+        for swarm_first in [false, true] {
+            if swarm_first {
+                handler.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                    info: (),
+                    error: StreamUpgradeError::Timeout,
+                }));
+            } else {
+                tokio::time::sleep(PING_OPEN_WAIT).await;
+            }
+            let mut errors = 0;
+            let event = poll_fn(|cx| handler.poll(cx)).await;
+            if matches!(event, ConnectionHandlerEvent::NotifyBehaviour(Err(_))) {
+                errors += 1;
+            } else {
+                panic!("setup timeout must report a failure");
+            }
+            // The Swarm can deliver the same timeout after the wrapper's timer.
+            handler.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                info: (),
+                error: StreamUpgradeError::Timeout,
+            }));
+            let mut cx = TaskContext::from_waker(noop_waker_ref());
+            assert!(
+                handler.poll(&mut cx).is_pending(),
+                "retry must wait for the interval"
+            );
+            tokio::time::sleep(PING_INTERVAL).await;
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                poll_fn(|cx| loop {
+                    match handler.poll(cx) {
+                        Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(_))) => errors += 1,
+                        Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
+                            protocol,
+                        }) => {
+                            assert_eq!(*protocol.timeout(), PING_OPEN_WAIT);
+                            return Poll::Ready(());
+                        }
+                        Poll::Ready(_) => panic!("unexpected ping event"),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }),
+            )
+            .await
+            .expect("real ping handler must request the next substream");
+            assert_eq!(errors, 1, "one setup miss must produce exactly one error");
+            assert!(handler.poll(&mut cx).is_pending(), "only one retry request");
+        }
     }
     #[test]
     fn establishment_relative_composed_ping_budget_precedes_inbound_idle_deadline() {
