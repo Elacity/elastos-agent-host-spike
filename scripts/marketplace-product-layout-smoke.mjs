@@ -1718,6 +1718,53 @@ async function waitForRequestCount(requestLog, token, path, count) {
   throw new Error(`Timed out waiting for ${path}`, { cause: { token, path, expected: count, current } });
 }
 
+// The installed clock follows wall time. A slow wait after the overdue read
+// also reaches the next minute re-check, so a count taken then is no longer
+// that one read. Holding the clock runs timers already due and leaves the
+// following minute unfired. 250 ms is inside the 15 s first-recheck floor.
+async function holdInstalledClock(frame) {
+  await frame.evaluate(async () => {
+    const clock = globalThis.__pwClock && globalThis.__pwClock.controller;
+    if (!clock) {
+      throw new Error("page clock is not installed");
+    }
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await clock.pauseAt(clock.now() + 250);
+        return;
+      } catch (error) {
+        if (!String(error && error.message).includes("past")) {
+          throw error;
+        }
+      }
+    }
+    throw new Error("page clock could not be held");
+  });
+}
+
+async function releaseInstalledClock(page) {
+  await page.clock.resume();
+}
+
+// The overdue re-check is a timer already due. Flushing it paints the card.
+// The minute after it stays in the future while the clock is held, so a slow
+// paint cannot add a second read. 15 s bounds the wait for that one read.
+async function waitForExactListingReads(page, read, expected, done) {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    await page.clock.runFor(0);
+    const current = read();
+    if (current > expected) {
+      throw new Error(`listing reads reached ${current}, expected ${expected}`);
+    }
+    if (current === expected && await done()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`listing reads stayed ${read()}, expected ${expected}`);
+}
+
 async function assertNoHorizontalOverflow(frame, label) {
   const overflow = await frame.evaluate(() => ({
     doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -2098,6 +2145,23 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
     );
 
     // A hidden tab reads nothing; back in sight, the overdue re-check runs.
+    // A waiting card leaves the access watch. Wait until that delivery has
+    // happened, so coming back does not also read the card because its
+    // access answer is past its TTL.
+    const pressedCard = `${finalityPressedItem.ledger}:${finalityPressedItem.tokenId}`;
+    await frame.locator(`[data-id="${pressedCard}"] [data-access-key]`).waitFor({ state: "detached" });
+    await Promise.race([
+      frame.evaluate(() => new Promise((resolve) => {
+        const observer = new IntersectionObserver(() => {
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(document.documentElement);
+      })),
+      new Promise((_, reject) => {
+        setTimeout(() => reject(new Error("access watch was not notified")), 5_000);
+      }),
+    ]);
     const setTabHidden = (hidden) => frame.evaluate((value) => {
       Object.defineProperty(document, "hidden", { value, configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -2108,23 +2172,44 @@ async function runFinalityScenario(browser, port, state, requestLog, notFoundPat
     const visibleNow = Math.floor((await frame.evaluate(() => Date.now())) / 1000);
     scenario.finality.set(finalityKey(finalityPressedItem), { readyAt: visibleNow + 120 });
     await setTabHidden(false);
-    await waitForNote(frame, finalityPressedItem, "Confirming on Base · ready in about 2 min");
-    assert(listingReads(finalityPressedItem) === pressedReadsAfter + 1,
-      "Back in sight, the overdue re-check runs once");
+    const pressedListingReads = () => listingReads(finalityPressedItem);
+    const pressedNote = async (text) => frame.evaluate(([id, expected]) =>
+      document.querySelector(`[data-id="${id}"] .card-progress`)?.textContent?.trim() === expected,
+    [`${pressedCard}`, text]);
+    // The clock stays held until both overdue reads are counted. Resuming it
+    // would let the following minute re-check run during a slow navigation.
+    await holdInstalledClock(frame);
+    try {
+      await waitForExactListingReads(
+        page,
+        pressedListingReads,
+        pressedReadsAfter + 1,
+        () => pressedNote("Confirming on Base · ready in about 2 min"),
+      );
+      assert(pressedListingReads() === pressedReadsAfter + 1,
+        "Back in sight, the overdue re-check runs once");
 
-    // Off screen, nothing is read; back on screen, the overdue re-check runs
-    // once and the card is enabled.
-    scenario.finality.set(finalityKey(finalityPressedItem), { final: true });
-    await frame.locator('[data-destination="discover"]').click();
-    await frame.locator('.store-row[data-app="people"]').first().waitFor();
-    await page.clock.fastForward(15 * 60_000);
-    assert(listingReads(finalityPressedItem) === pressedReadsAfter + 1, "A card that is not shown is not re-read");
-    await frame.locator('[data-destination="media"]').click();
-    await frame.waitForFunction(
-      (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
-      `${finalityPressedItem.ledger}:${finalityPressedItem.tokenId}`,
-    );
-    assert(listingReads(finalityPressedItem) === pressedReadsAfter + 2, "Shown again, the overdue re-check runs once");
+      // Off screen, nothing is read; back on screen, the overdue re-check runs
+      // once and the card is enabled.
+      scenario.finality.set(finalityKey(finalityPressedItem), { final: true });
+      await frame.locator('[data-destination="discover"]').click();
+      await frame.locator('.store-row[data-app="people"]').first().waitFor();
+      await page.clock.fastForward(15 * 60_000);
+      assert(listingReads(finalityPressedItem) === pressedReadsAfter + 1, "A card that is not shown is not re-read");
+      await frame.locator('[data-destination="media"]').click();
+      await waitForExactListingReads(
+        page,
+        pressedListingReads,
+        pressedReadsAfter + 2,
+        () => frame.evaluate(
+          (id) => document.querySelector(`[data-id="${id}"] [data-action="buy-listing"]`) !== null,
+          pressedCard,
+        ),
+      );
+      assert(pressedListingReads() === pressedReadsAfter + 2, "Shown again, the overdue re-check runs once");
+    } finally {
+      await releaseInstalledClock(page);
+    }
     assert(pageErrors.length === 0, "The finality scenario saw page errors", pageErrors);
     assert(
       notFoundPaths.length === notFoundBefore,

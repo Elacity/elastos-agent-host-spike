@@ -4,7 +4,18 @@ import { mkdir } from 'node:fs/promises';
 import { chromium, startSystemFixtureServer, jsonResponse, makeAppearanceRecord, makeSystemSummary } from './system-uiux-fixture.mjs';
 import { productSmokeLaunchOptions } from './product-smoke-browser.mjs';
 
-for (const summaryFails of [false, true]) test(`password Kit keeps Profile confirmation and updates setup in place (summary failure ${summaryFails})`, { timeout: 30000 }, async () => {
+// The Kit note and the Profile row are conditions: the download event, then
+// the note text, then the setup row hidden. Measured 0.94 s and 0.71 s on
+// this Mac once Chromium was warm (5 Dec 2026). A loaded CI runner spent the
+// whole 30 s node budget before those conditions were checked, because that
+// budget was also Playwright's 30 s navigation cap. 90 s is startup plus the
+// same conditions. Navigation and the download event use 60 s. The note and
+// the hidden row stay on their 5 s condition caps.
+for (const summaryFails of [false, true]) {
+  test(
+    `password Kit keeps Profile confirmation and updates setup in place (summary failure ${summaryFails})`,
+    { timeout: 90_000 },
+    async () => {
   let exported = false, summaryReads = 0;
   const server = await startSystemFixtureServer({
     title: 'Recovery download regression',
@@ -42,6 +53,8 @@ for (const summaryFails of [false, true]) test(`password Kit keeps Profile confi
   const browser = await chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   try {
     const page = await browser.newPage({ viewport: { width: 1050, height: 900 } });
+    page.setDefaultTimeout(60_000);
+    page.setDefaultNavigationTimeout(60_000);
     // Exercise the full System module and real event handlers, with fixture authority responses.
     await page.route('**/fixture?*', async route => {
       const response = await route.fetch();
@@ -70,3 +83,4 @@ for (const summaryFails of [false, true]) test(`password Kit keeps Profile confi
     }
   } finally { await browser.close(); await server.close(); }
 });
+}
