@@ -71,6 +71,10 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "(allow network-bind (literal {}))",
         literal(&inputs.bind_dir.join("engine.sock")).unwrap()
     )));
+    assert!(engine.contains(&format!(
+        "(allow network-inbound (literal {}))",
+        literal(&inputs.bind_dir.join("engine.sock")).unwrap()
+    )));
     assert!(!engine.contains("(param "));
     assert_eq!(provider, include_str!("model-provider-slice1.sb"));
     assert!(provider.contains("STORAGE_ROOT"));
@@ -109,7 +113,6 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "(deny default)",
         "(deny network*)",
         "(allow sysctl-read)",
-        "(allow process-fork)",
         "(subpath \"/usr/lib\")",
         "(subpath \"/System/Library\")",
         "(allow file-read-data (literal \"/\"))",
@@ -119,6 +122,8 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
     ] {
         assert!(engine.contains(rule), "missing baseline: {rule}");
     }
+    // Round 3 keeps fork authority in the watcher; the payload only creates threads.
+    assert!(!engine.contains("(allow process-fork)"));
     assert!(!engine.contains("signal"));
 }
 
@@ -217,7 +222,22 @@ fn writable_bind_parent_is_refused_before_directory_creation() {
 #[cfg(target_os = "macos")]
 #[test]
 fn host_engine_plan_binds_only_its_fixed_socket() {
-    use std::{os::unix::net::UnixListener, process::Command};
+    use std::{
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    // Plants and failed assertions retain one owner for kill and wait.
+    struct ProbeChild(Option<std::process::Child>);
+    impl Drop for ProbeChild {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
     let (_temp, inputs) = fixture();
     fs::copy(std::env::current_exe().unwrap(), &inputs.copy).unwrap();
     let profile = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
@@ -250,8 +270,41 @@ fn host_engine_plan_binds_only_its_fixed_socket() {
                 "ELASTOS_ENGINE_BIND_ALLOWED",
                 if allowed { "1" } else { "0" },
             )
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let mut child = ProbeChild(Some(output));
+        if allowed {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match UnixStream::connect(path) {
+                    Ok(stream) => break stream,
+                    Err(error) => {
+                        assert!(
+                            child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                            "engine exited before connect: {error}"
+                        );
+                        assert!(
+                            Instant::now() < deadline,
+                            "engine connect timed out: {error}"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(b"probe").unwrap();
+            let mut answer = [0; 6];
+            stream.read_exact(&mut answer).unwrap();
+            assert_eq!(&answer, b"answer");
+        }
+        let output = child.0.take().unwrap().wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "Seatbelt bind probe {path:?}: {}\n{}",
@@ -275,7 +328,13 @@ fn host_bind_probe() {
     };
     let result = std::os::unix::net::UnixListener::bind(path);
     if std::env::var("ELASTOS_ENGINE_BIND_ALLOWED").unwrap() == "1" {
-        drop(result.unwrap());
+        use std::io::{Read, Write};
+        let listener = result.unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 5];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"probe");
+        stream.write_all(b"answer").unwrap();
     } else {
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
     }
@@ -342,4 +401,52 @@ fn engine_linux_plan_pins_weight_without_provider_storage() {
             fs::metadata(&inputs.weight).unwrap().ino()
         ))
     );
+}
+
+#[test]
+fn s3_p_socket_paths_count_bytes_and_reject_nul() {
+    use std::os::unix::ffi::OsStringExt;
+    for multibyte in [false, true] {
+        for length in [103usize, 104, 105] {
+            let prefix = if multibyte { "/é" } else { "/a" };
+            let directory = format!(
+                "{}{}",
+                prefix,
+                "x".repeat(length - prefix.len() - "/engine.sock".len())
+            );
+            let result = socket_path(Path::new(&directory));
+            if length == 103 {
+                assert_eq!(result.unwrap().as_os_str().len(), length);
+            } else {
+                assert!(result.unwrap_err().contains("engine socket path too long"));
+            }
+        }
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_vec(b"/nul\0dir".to_vec()));
+    assert!(socket_path(&path).unwrap_err().contains("NUL"));
+}
+
+#[tokio::test]
+async fn s3_p_long_socket_refuses_before_checked_start_including_restart() {
+    use crate::provider::child;
+    let launch_fixture = child::tests::Fixture::new();
+    let (_temp, mut inputs) = fixture();
+    let authority = authority();
+    for prefix in ["/a", "/é"] {
+        for length in [104usize, 105] {
+            inputs.bind_dir = PathBuf::from(format!(
+                "{}{}",
+                prefix,
+                "x".repeat(length - prefix.len() - "/engine.sock".len())
+            ));
+            for _restart in 0..2 {
+                let mut spec = launch_fixture.spec();
+                spec.engine = Some((&authority, &inputs));
+                let before = child::CHECKED_STARTS.with(|starts| starts.get());
+                let error = child::start(spec).err().expect("long socket refused");
+                assert!(error.contains("engine socket path too long"), "{error}");
+                assert_eq!(child::CHECKED_STARTS.with(|starts| starts.get()), before);
+            }
+        }
+    }
 }

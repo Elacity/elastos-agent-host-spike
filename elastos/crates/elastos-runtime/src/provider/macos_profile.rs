@@ -25,7 +25,9 @@ pub(super) fn render_watch_profile(watcher: &std::path::Path) -> Result<String, 
         .to_str()
         .filter(|path| !path.contains(['"', '\\', '\n', '\r']))
         .ok_or("child watcher refused: unrepresentable executable path")?;
-    Ok(format!("{}\n(allow process-fork)\n(allow process-exec (literal \"{watcher}\") (literal \"/usr/bin/sandbox-exec\"))\n(allow signal (target children))\n(allow file-read* (literal \"{watcher}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))\n(allow file-read-data (literal \"/\"))\n(allow sysctl-read)\n", HEAD.join("\n")))
+    // Birth lookup targets the child; the lifetime handshake uses inherited pipes.
+    // FIFO access leaves regular files and network access under the default deny.
+    Ok(format!("{}\n(allow process-info-pidinfo (target children))\n(allow file-read-data file-write-data (vnode-type FIFO))\n(allow process-fork)\n(allow process-exec (literal \"{watcher}\") (literal \"/usr/bin/sandbox-exec\"))\n(allow signal (target children))\n(allow file-read* (literal \"{watcher}\") (subpath \"/usr/lib\") (subpath \"/System/Library\"))\n(allow file-read-data (literal \"/\"))\n(allow sysctl-read)\n", HEAD.join("\n")))
 }
 
 /// Runtime-owned model launch inputs. Each numbered socket is a bound literal;

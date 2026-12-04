@@ -354,7 +354,8 @@ impl LocalLlamaEngines {
 fn client(socket: &str) -> Result<reqwest::Client, LocalLlamaFault> {
     let builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(125));
+        .timeout(Duration::from_secs(125))
+        .use_preconfigured_tls(crate::outbound_tls::outbound_https_config());
     #[cfg(unix)]
     let builder = builder.unix_socket(socket);
     #[cfg(not(unix))]
@@ -416,11 +417,16 @@ pub(crate) fn runtime_fixture_maps(
                     .into_owned();
             if sockets.values().any(|value| *value == socket) {
                 // An additional offer gets a distinct reserved Runtime slot.
-                // Refresh tests exercise admission before this slot can run.
+                // The same fixture engine serves that slot, so a later run can use it.
                 socket = format!(
                     "{}.{}.sock",
                     socket.trim_end_matches(".sock"),
                     sockets.len()
+                );
+                crate::test_support::start_fake_runtime_socket(
+                    std::path::Path::new(&engine.path),
+                    std::path::Path::new(&model.path),
+                    std::path::Path::new(&socket),
                 );
             }
             sockets.insert(offer.id.clone(), socket);

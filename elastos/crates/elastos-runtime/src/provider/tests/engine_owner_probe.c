@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <netinet/in.h>
 #include <sys/wait.h>
+#include <pthread.h>
 #ifndef OTHER_WEIGHT
 #define OTHER_WEIGHT "/unavailable-weight"
 #define JOURNAL "/unavailable-journal"
@@ -40,7 +41,23 @@ static int denied_domain(int domain) {
     int error = errno; close(fd);
     return result < 0 && (error == EACCES || error == EPERM);
 }
+static void *thread_answer(void *value) { return value; }
+static int process_creation_probe(void) {
+    int error;
+    pid_t child = fork(); error = errno;
+    if (child == 0) _exit(0);
+    if (child > 0) { waitpid(child, 0, 0); return 0; }
+    if (error != EACCES && error != EPERM) return 0;
+    pthread_t thread; void *answer = NULL;
+    if (pthread_create(&thread, NULL, thread_answer, (void *)1)) return 0;
+    if (pthread_join(thread, &answer) || answer != (void *)1) return 0;
+    return 1;
+}
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--creation")) {
+        printf("creation:%d\n", process_creation_probe()); fflush(stdout);
+        char ack; read(0, &ack, 1); return 0;
+    }
     if (argc == 5 && !strcmp(argv[1], "--authority")) {
         char *args[] = {argv[2], 0};
         int pid = atoi(argv[4]);
@@ -86,17 +103,19 @@ int main(int argc, char **argv) {
         int client = accept(server, 0, 0);
 #endif
         if (client < 0) return 86;
-        char request[8192]; int size = 0;
+        char request[8192] = {0}; int size = 0;
         while (size < (int)sizeof request - 1) {
             int count = read(client, request + size, 1);
             if (count <= 0) break;
             size += count; request[size] = 0;
             if (strstr(request, "\r\n\r\n")) break;
         }
+        /* Identity-only connections send no request. Keep the server ready. */
+        if (!size) { close(client); continue; }
         if (request[0] == 'P') { char byte; for (int i=0;i<2;i++) if (read(client,&byte,1)!=1) return 87; }
         char body[512], reply[1024];
         if (!strncmp(request, "GET /v1/models ", 15))
-            snprintf(body, sizeof body, "{\"data\":[{\"id\":\"%s\"}],\"probes\":%d}", alias, probes);
+            snprintf(body, sizeof body, "{\"data\":[{\"id\":\"%s\"}],\"probes\":%d,\"creation\":%d}", alias, probes, process_creation_probe());
         else strcpy(body, "{\"answer\":\"answer\"}");
         int length = snprintf(reply, sizeof reply, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n%s", (unsigned long)strlen(body), body);
         write(client, reply, length); close(client);

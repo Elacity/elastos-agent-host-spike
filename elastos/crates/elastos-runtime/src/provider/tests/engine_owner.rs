@@ -1,6 +1,22 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
+// Seatbelt publishes the checked image at exec, before dyld enters main.
+// Parallel macOS launches do not bind inside 1000 ms, and the process is
+// still that engine. This budget covers that startup. Linux static exec
+// keeps one second. Reap limits stay 50 ms and 5 s.
+#[cfg(target_os = "macos")]
+const HEALTH_MS: u64 = 30_000;
+#[cfg(not(target_os = "macos"))]
+const HEALTH_MS: u64 = 1_000;
+#[cfg(target_os = "macos")]
+const START_WAIT: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "macos"))]
+const START_WAIT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
+const FIXTURE_READY: Duration = Duration::from_secs(60);
+#[cfg(not(target_os = "macos"))]
+const FIXTURE_READY: Duration = Duration::from_secs(30);
 fn authority() -> ProviderAuthority {
     let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -126,7 +142,7 @@ impl Fixture {
         fs::create_dir_all(base.join("providers/model-provider")).unwrap();
         let config = ProviderConfig {
             base_path: base.to_str().unwrap().into(),
-            extra: serde_json::json!({"offers":[{"id":"a","adapter":{"kind":"local_llama_cpp_text","engine":{"path":engine,"sha256":digest(&engine)},"model":{"path":model,"sha256":digest(&model)},"settings":{"context_size":256,"parallel":1,"threads":1,"batch_threads":1,"gpu_layers":0,"health_timeout_ms":1000,"shutdown_timeout_ms":1000,"enable_thinking":false}}}],"runtime_local_sockets":{"a":"slot-a"},"runtime_engine_receipts":{"a":digest(&receipt)}}),
+            extra: serde_json::json!({"offers":[{"id":"a","adapter":{"kind":"local_llama_cpp_text","engine":{"path":engine,"sha256":digest(&engine)},"model":{"path":model,"sha256":digest(&model)},"settings":{"context_size":256,"parallel":1,"threads":1,"batch_threads":1,"gpu_layers":0,"health_timeout_ms":HEALTH_MS,"shutdown_timeout_ms":1000,"enable_thinking":false}}}],"runtime_local_sockets":{"a":"slot-a"},"runtime_engine_receipts":{"a":digest(&receipt)}}),
             ..Default::default()
         };
         Self {
@@ -326,7 +342,7 @@ async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch()
         .send(Request::Ensure(offer.clone(), reply))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(START_WAIT, async {
         while engine_dirs(&fixture).is_empty() {
             assert!(
                 matches!(
@@ -341,7 +357,7 @@ async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch()
     .await
     .unwrap();
     drop(cancelled);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(START_WAIT, async {
         while !engine_dirs(&fixture).is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -361,7 +377,7 @@ async fn s3_l_last_startup_waiter_cancellation_reaps_but_a_joiner_keeps_launch()
         .await
         .unwrap();
     drop(cancelled);
-    let generation = tokio::time::timeout(Duration::from_secs(5), receive)
+    let generation = tokio::time::timeout(START_WAIT, receive)
         .await
         .unwrap()
         .unwrap()
@@ -405,6 +421,7 @@ async fn provider_probe(
     owner: &EngineOwner,
     authority: &ProviderAuthority,
     target: u32,
+    creation: bool,
 ) {
     use std::io::BufRead;
     let mut config = fixture.config.clone();
@@ -428,15 +445,19 @@ async fn provider_probe(
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
             .unwrap()
             .with_home_data_dir(&base),
-        args: [
-            "--authority".into(),
-            offer.engine.path.to_string_lossy().into_owned(),
-            offer.weight.path.to_string_lossy().into_owned(),
-            target.to_string(),
-        ]
-        .iter()
-        .map(|arg: &String| CString::new(arg.as_bytes()).unwrap())
-        .collect(),
+        args: if creation {
+            vec![CString::new("--creation").unwrap()]
+        } else {
+            [
+                "--authority".into(),
+                offer.engine.path.to_string_lossy().into_owned(),
+                offer.weight.path.to_string_lossy().into_owned(),
+                target.to_string(),
+            ]
+            .iter()
+            .map(|arg: &String| CString::new(arg.as_bytes()).unwrap())
+            .collect()
+        },
         stdio: os_entry::ChildStdio {
             stdin,
             stdout,
@@ -448,12 +469,23 @@ async fn provider_probe(
     let mut output = String::new();
     let fd = provider.from_child.try_clone().unwrap();
     let read = tokio::task::spawn_blocking(move || {
-        std::io::BufReader::new(std::fs::File::from(fd))
-            .read_line(&mut output)
-            .unwrap();
-        output
+        let mut reader = std::io::BufReader::new(std::fs::File::from(fd));
+        // On macOS the re-exec watcher is a libtest fixture. Its banner shares
+        // stdout with the checked payload; only the payload owns this report.
+        loop {
+            output.clear();
+            assert_ne!(
+                reader.read_line(&mut output).unwrap(),
+                0,
+                "payload report missing"
+            );
+            if output.trim().is_empty() || output.trim() == "running 1 test" {
+                continue;
+            }
+            break output;
+        }
     });
-    let output = tokio::time::timeout(Duration::from_secs(5), read)
+    let output = tokio::time::timeout(START_WAIT, read)
         .await
         .unwrap()
         .unwrap();
@@ -465,7 +497,14 @@ async fn provider_probe(
     provider.process.mark_reaped();
     assert!(libc::WIFEXITED(status));
     assert_eq!(libc::WEXITSTATUS(status), 0);
-    assert_eq!(output.trim(), "authority:15");
+    assert_eq!(
+        output.trim(),
+        if creation {
+            "creation:1"
+        } else {
+            "authority:15"
+        }
+    );
     assert_eq!(
         unsafe {
             libc::waitpid(
@@ -487,7 +526,7 @@ async fn s3_f_provider_cannot_exec_read_signal_or_reap_its_runtime_engine() {
     let fixture = Fixture::new();
     let owner = fixture.owner(authority()).await;
     let engine = owner.ensure("slot-a").await.unwrap();
-    provider_probe(&fixture, &owner, &authority(), engine.1 .0).await;
+    provider_probe(&fixture, &owner, &authority(), engine.1 .0, false).await;
     owner.release(None).await.unwrap();
 }
 
@@ -505,7 +544,7 @@ async fn s3_r_provider_starts_with_missing_or_changed_engine_row() {
         }
         let owner = fixture.owner(authority.clone()).await;
         assert!(owner.ensure("slot-a").await.is_err());
-        provider_probe(&fixture, &owner, &authority, std::process::id()).await;
+        provider_probe(&fixture, &owner, &authority, std::process::id(), false).await;
         assert!(engine_dirs(&fixture).is_empty());
     }
 }
@@ -590,7 +629,7 @@ fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
             .unwrap(),
         None,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + FIXTURE_READY;
     let (socket, generation): (PathBuf, Generation) = loop {
         if let Ok(bytes) = fs::read(&receipt) {
             if let Ok(record) = serde_json::from_slice(&bytes) {
@@ -644,4 +683,60 @@ async fn s3_l_later_init_assigns_the_last_of_64_slots_without_widening_storage()
     assert_eq!(before.weight.digest, after.weight.digest);
     assert_ne!(before.alias, after.alias);
     assert_eq!(config.extra["runtime_local_aliases"]["a"], after.alias);
+}
+
+#[tokio::test]
+async fn s3_c_payloads_refuse_processes_keep_threads_and_reap_on_stop_and_kill() {
+    let fixture = Fixture::new();
+    let authority = authority();
+    let owner = fixture.owner(authority.clone()).await;
+    for kill in [false, true] {
+        let (socket, generation) = owner.ensure("slot-a").await.unwrap();
+        let response = broker_request(
+            socket.to_str().unwrap(),
+            b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("\"creation\":1"), "{response}");
+        provider_probe(&fixture, &owner, &authority, generation.0, true).await;
+        if kill {
+            assert_eq!(unsafe { libc::kill(generation.0 as i32, libc::SIGKILL) }, 0);
+        }
+        owner.release(Some("slot-a")).await.unwrap();
+        absent(generation, &socket, Duration::from_secs(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn s3_p_ensure_and_restart_refuse_long_paths_with_zero_checked_starts() {
+    let fixture = Fixture::new();
+    let original_base = PathBuf::from(&fixture.config.base_path);
+    for name in ["x".repeat(80), "é".repeat(40)] {
+        let base = original_base.join(name);
+        fs::create_dir_all(base.join("providers/model-provider")).unwrap();
+        let mut offer = Offer::admit(
+            &fixture.config.extra["offers"][0],
+            fixture.config.extra["runtime_engine_receipts"]["a"]
+                .as_str()
+                .unwrap(),
+            &original_base,
+            "long-path-probe".into(),
+        )
+        .unwrap();
+        offer.base = base;
+        let offer = Arc::new(offer);
+        let owner = EngineOwner::new(authority());
+        for _restart in 0..2 {
+            let before = child::CHECKED_STARTS.with(|starts| starts.get());
+            let (reply, receive) = oneshot::channel();
+            owner
+                .requests
+                .send(Request::Ensure(offer.clone(), reply))
+                .await
+                .unwrap();
+            let error = receive.await.unwrap().unwrap_err();
+            assert!(error.contains("engine socket path too long"), "{error}");
+            assert_eq!(child::CHECKED_STARTS.with(|starts| starts.get()), before);
+        }
+    }
 }

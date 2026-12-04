@@ -1467,23 +1467,10 @@ mod tests {
         };
         let terminal = request(&mut coordinator, history()).await;
         assert_eq!(terminal["data"]["status"], "completed");
-        let pid: i32 = fake_llama_events(&events)
-            .iter()
-            .find_map(|line| line.strip_prefix("start:")?.parse().ok())
-            .unwrap();
-        // The same real ECHILD injection as the engine-owner test. Reap the
-        // exact fixture child outside Tokio; the coordinator must retain uncertainty.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-        let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
-        loop {
-            let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-            if result == pid {
-                break;
-            }
-            assert_eq!(result, 0);
-            assert!(Instant::now() < deadline, "fixture child did not exit");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Runtime owns the engine and its reap. Inject a refused Runtime
+        // release response; the provider must retain uncertain ownership.
+        let refusal = events.with_extension("release-error");
+        std::fs::write(&refusal, b"refuse fixture release").unwrap();
         let retire = || init_request(&root, vec![operator.clone()]);
         let failed = request(&mut coordinator, retire()).await;
         assert_eq!(failed["code"], "selection_unavailable");
@@ -1530,7 +1517,7 @@ mod tests {
             other["data"]["terminal"]["output"]["text"],
             "operator unaffected"
         );
-        // ECHILD cannot confirm the original owner's close, so retries stay pending.
+        // Runtime still refuses close, so retries keep ownership pending.
         let retried = request(&mut coordinator, retire()).await;
         assert_eq!(retried["code"], "selection_unavailable");
         assert_eq!(retried["message"], "model offer is not available");
@@ -1554,6 +1541,13 @@ mod tests {
             request(&mut coordinator, history()).await["data"]["terminal"],
             terminal["data"]["terminal"]
         );
+        assert!(
+            std::fs::read_to_string(events.with_extension("release-refusals"))
+                .unwrap()
+                .lines()
+                .all(|reason| reason == "stop")
+        );
+        std::fs::remove_file(refusal).unwrap();
         coordinator.shutdown().await;
     }
 

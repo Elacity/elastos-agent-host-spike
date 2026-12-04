@@ -1,6 +1,6 @@
 //! The model provider owns its journal and reads a metadata projection only.
 use super::{bridge::ProviderConfig, os_entry::CheckedDirectory};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
 use std::collections::BTreeSet;
 use std::{
     fs,
@@ -122,7 +122,7 @@ impl ModelInputs {
                 .ok_or("model start refused: invalid plan path")?;
             Ok(format!("\"{text}\""))
         }
-        let mut profile = String::from("(version 1)\n(deny default)\n(deny network*)\n(allow sysctl-read)\n(allow file-read-data (literal \"/\"))\n(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library/Frameworks\") (subpath \"/System/Library/PrivateFrameworks\") (literal \"/dev/urandom\") (literal \"/dev/null\"))\n(allow file-write-data (literal \"/dev/null\"))\n");
+        let mut profile = String::from("(version 1)\n(deny default)\n(deny network*)\n(allow sysctl-read)\n(allow file-read-data (literal \"/\"))\n(allow file-read* (subpath \"/usr/lib\") (subpath \"/System\") (literal \"/dev/urandom\") (literal \"/dev/null\"))\n(allow file-write-data (literal \"/dev/null\"))\n");
         profile.push_str(&format!(
             "(allow process-exec (literal {}))\n(allow file-read* (literal {}))\n",
             literal(binary)?,

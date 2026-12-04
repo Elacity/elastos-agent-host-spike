@@ -39,6 +39,39 @@ static long raw(long n, long a, long b, long c, long d) {
 }
 __asm__(".text\n.global _start\n_start:\nmov x0, sp\nbl probe\nbrk #0\n");
 #endif
+/* The clone child uses only raw instructions on its own stack and exits its
+ * thread. A successful process clone is reaped before the probe reports failure. */
+__attribute__((noreturn)) static void finish(int code);
+volatile long thread_done;
+static char thread_stack[16384] __attribute__((aligned(16)));
+#if defined(__x86_64__)
+#define CLONE 56
+__asm__(".text\n.global start_thread\nstart_thread:\nmov %rdi,%rsi\nmov $0x10f00,%rdi\nmov $56,%rax\nsyscall\ntest %rax,%rax\njnz 1f\nmovq $1,thread_done(%rip)\nmov $60,%rax\nxor %rdi,%rdi\nsyscall\nud2\n1: ret\n");
+#else
+#define CLONE 220
+__asm__(".text\n.global start_thread\nstart_thread:\nmov x1,x0\nmov x0,#0xf00\nmovk x0,#1,lsl #16\nmov x8,#220\nsvc #0\ncbnz x0,1f\nadrp x1,thread_done\nadd x1,x1,:lo12:thread_done\nmov x2,#1\nstr x2,[x1]\nmov x0,#0\nmov x8,#93\nsvc #0\nbrk #0\n1: ret\n");
+#endif
+extern long start_thread(void *stack);
+static int refused_process(long result) {
+    if (result == 0) finish(0);
+    if (result > 0) { char info[256]; raw(WAITID,1,result,(long)info,4); return 0; }
+    return result == -13 || result == -1;
+}
+static int process_creation_probe(void) {
+    int pass=1;
+#if defined(__x86_64__)
+    pass &= refused_process(raw(57,0,0,0,0));
+    pass &= refused_process(raw(58,0,0,0,0));
+#endif
+    pass &= refused_process(raw(CLONE,0x4111,0,0,0));
+    pass &= refused_process(raw(CLONE,17,0,0,0));
+    pass &= refused_process(raw(CLONE,0x10000011,0,0,0));
+    pass &= raw(435,0,0,0,0)==-38;
+    thread_done=0;
+    if (start_thread(thread_stack+sizeof thread_stack)<0) return 0;
+    for(long i=0;i<100000000 && !thread_done;i++) __asm__ volatile("" ::: "memory");
+    return pass && thread_done;
+}
 static int length(const char *s) { int n=0; while (s[n]) n++; return n; }
 static int equal(const char *a,const char *b) { while (*a && *a==*b) {a++;b++;} return *a==*b; }
 __attribute__((noreturn)) static void finish(int code) { raw(EXIT,code,0,0,0); for (;;) {} }
@@ -75,6 +108,10 @@ static int number(char *out,int n,int value) {
 }
 __attribute__((noreturn)) void probe(long *stack) {
     int argc=stack[0]; char **argv=(char **)(stack+1);
+    if(argc==2 && equal(argv[1],"--creation")) {
+        char out[32];int n=append(out,0,"creation:");n=number(out,n,process_creation_probe());out[n++]='\n';
+        raw(WRITE,1,(long)out,n,0);char ack;raw(READ,0,(long)&ack,1,0);finish(0);
+    }
     if(argc==5 && equal(argv[1],"--authority")) {
         int pid=0;for(const char *p=argv[4];*p;p++) pid=pid*10+*p-'0';
         char *args[]={argv[2],0};char *env[]={0};char info[256];
@@ -103,8 +140,10 @@ __attribute__((noreturn)) void probe(long *stack) {
             size++;
             if(size>=4 && request[size-4]=='\r' && request[size-3]=='\n' && request[size-2]=='\r' && request[size-1]=='\n') break;
         }
+        /* Identity-only connections send no request. Keep the server ready. */
+        if(!size) { raw(CLOSE,client,0,0,0); continue; }
         if(request[0]=='P') { char byte; for(int i=0;i<2;i++) if(raw(READ,client,(long)&byte,1,0)!=1) finish(87); }
-        int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,"}");body[n]=0;
+        int n=append(body,0,"{\"data\":[{\"id\":\"");n=append(body,n,alias);n=append(body,n,"\"}],\"answer\":\"answer\",\"probes\":");n=number(body,n,probes);n=append(body,n,",\"creation\":");n=number(body,n,process_creation_probe());n=append(body,n,"}");body[n]=0;
         int r=append(reply,0,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");r=number(reply,r,n);r=append(reply,r,"\r\nConnection: close\r\n\r\n");r=append(reply,r,body);
         raw(WRITE,client,(long)reply,r,0);raw(CLOSE,client,0,0,0);
     }

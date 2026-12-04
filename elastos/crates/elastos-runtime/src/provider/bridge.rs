@@ -1581,7 +1581,17 @@ impl ProviderBridge {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn chain_resolver_restarts(&self) -> u64 {
         self.chain_resolver()
             .map(|resolver| resolver.restarts())
@@ -1742,6 +1752,16 @@ impl ProviderBridge {
             .await
             .map_err(BridgeError::Refused)?;
         let hosted = ipc_path.join("hosted.sock");
+        let hosted_text = hosted
+            .to_str()
+            .ok_or_else(|| BridgeError::Refused("invalid hosted socket path".into()))?;
+        if hosted_text.len() >= 104
+            || !hosted_text.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
+            })
+        {
+            return Err(BridgeError::Refused("hosted socket path too long".into()));
+        }
         let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
         config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
         paths.push(hosted);
@@ -1754,6 +1774,7 @@ impl ProviderBridge {
             provider: super::rights_table::RuntimeProviderId::Model,
             admitted,
             executable: binary.duplicate(),
+            #[cfg(any(test, not(elastos_unsupported_os_check)))]
             args: Vec::new(),
             stdio: Self::protocol_pipes()?,
         })

@@ -904,43 +904,97 @@ mod tests {
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
     fn inherited_descriptor_fixture() {
-        let Ok(fd) = std::env::var("ELASTOS_DESCRIPTOR_FIXTURE_FD") else {
+        use std::io::{Read, Write};
+        if std::env::var_os("ELASTOS_DESCRIPTOR_FIXTURE").is_none() {
             return;
-        };
-        let fd = fd.parse::<i32>().unwrap();
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
-        );
+        }
+        println!("descriptor fixture ready");
+        std::io::stdout().flush().unwrap();
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).unwrap();
     }
 
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
-    fn macos_launch_sweeps_inheritable_regular_descriptors() {
+    fn macos_launch_sweeps_inheritable_pipe_descriptors() {
+        use std::io::BufRead;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let file = tempfile::tempfile().unwrap();
-        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 20) };
-        assert!(fd >= 20);
-        let _held = unsafe { OwnedFd::from_raw_fd(fd) };
+        use std::process::Stdio;
+        // The unswept control intentionally inherits descriptors. Run it in
+        // isolation so it cannot retain pipes opened by parallel tests.
+        const ISOLATED: &str = "ELASTOS_DESCRIPTOR_SWEEP_PROBE";
+        if std::env::var_os(ISOLATED).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "provider::os_entry::tests::macos_launch_sweeps_inheritable_pipe_descriptors",
+                ])
+                .env(ISOLATED, "1");
+            macos_close_descriptors(&mut command).unwrap();
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
         for sweep in [false, true] {
+            let (read, write) = pipe_pair();
+            let read = unsafe { OwnedFd::from_raw_fd(read) };
+            let write = unsafe { OwnedFd::from_raw_fd(write) };
+            let fd = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_DUPFD, 20) };
+            assert!(fd >= 20);
+            let held = unsafe { OwnedFd::from_raw_fd(fd) };
+            drop(write);
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args([
                     "--exact",
                     "provider::os_entry::tests::inherited_descriptor_fixture",
+                    "--nocapture",
                 ])
-                .env("ELASTOS_DESCRIPTOR_FIXTURE_FD", fd.to_string());
+                .env("ELASTOS_DESCRIPTOR_FIXTURE", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
             if sweep {
                 macos_close_descriptors(&mut command).unwrap();
             }
-            let output = command.output().unwrap();
+            let mut child = command.spawn().unwrap();
+            drop(held);
+            let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            let ready = loop {
+                line.clear();
+                if output.read_line(&mut line).unwrap() == 0 {
+                    break false;
+                }
+                if line.contains("descriptor fixture ready") {
+                    break true;
+                }
+            };
+            let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
             assert_eq!(
-                output.status.success(),
-                sweep,
-                "descriptor sweep={sweep}: {}",
-                String::from_utf8_lossy(&output.stdout)
+                unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
             );
+            let mut byte = [0u8];
+            let observed = unsafe { libc::read(read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+            let error = std::io::Error::last_os_error().raw_os_error();
+            drop(child.stdin.take());
+            let status = child.wait().unwrap();
+            assert!(
+                ready && status.success(),
+                "descriptor fixture failed: {status}"
+            );
+            if sweep {
+                assert_eq!(observed, 0, "inherited write end remains open");
+            } else {
+                assert_eq!(observed, -1);
+                assert_eq!(error, Some(libc::EAGAIN));
+            }
         }
     }
 
@@ -1199,9 +1253,7 @@ mod tests {
         .expect("full grant authority")
     }
 
-    /// A separate test process prevents parallel opens from recycling the
-    /// numbers between return and F_GETFD. This fails with raw child ends:
-    /// each refused launch leaves its two child descriptors open.
+    /// Retained peers prove closure even when parallel tests reuse fd numbers.
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(
@@ -1214,43 +1266,14 @@ mod tests {
     ))]
     #[test]
     fn refused_launch_consumes_all_pipe_ends() {
-        const CHILD: &str = "ELASTOS_FD_OWNERSHIP_PROBE";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "provider::os_entry::tests::refused_launch_consumes_all_pipe_ends",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
         let authority = full_grant();
         let missing = Path::new("/no/such/elastos-fd-probe");
         let executable = super::super::CheckedExecutable::for_test(missing);
         for key in ["unknown-provider", "chain-provider"] {
-            let pipes = stdio();
-            let numbers = [
-                pipes.stdin.as_raw_fd(),
-                pipes.stdout.as_raw_fd(),
-                pipes.to_child.as_raw_fd(),
-                pipes.from_child.as_raw_fd(),
-            ];
+            let (pipes, peers) = super::super::child::tests::stdio_with_closure_peers();
             let result = start_path_allow(key, &authority, &executable, missing, pipes);
-            // Make all four observations before assertion formatting can open a file.
-            let observed = numbers.map(|fd| {
-                let result = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-                (result, std::io::Error::last_os_error().raw_os_error())
-            });
             assert!(result.is_err());
-            assert_eq!(observed, [(-1, Some(libc::EBADF)); 4], "{key}: {numbers:?}");
+            peers.assert_closed();
         }
     }
 
@@ -1758,29 +1781,36 @@ mod tests {
             rights_table::RIGHTS,
         )
         .unwrap();
-        let bindings = super::super::landlock_plan::Bindings {
-            storage_root: PathBuf::from("/provider/did"),
-            provider_executable: PathBuf::from("/bin/did"),
-            storage_dev: 0,
-            storage_ino: 0,
-        };
-        let narrow =
-            super::super::landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, 5)
-                .unwrap();
-        let full =
-            super::super::landlock_plan::build(RuntimeProviderId::Did, &full_rights, &bindings, 5)
-                .unwrap();
-        assert_eq!(
-            full.rules.len(),
-            narrow.rules.len() + 1,
-            "a narrower declaration applies one fewer Landlock rule"
-        );
-        assert!(narrow
-            .rules
-            .iter()
-            .any(|rule| rule.0 == "PROVIDER_EXECUTABLE"));
-        assert!(!narrow.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
-        assert!(full.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
+        #[cfg(not(elastos_unsupported_os_check))]
+        {
+            let bindings = super::super::landlock_plan::Bindings {
+                storage_root: PathBuf::from("/provider/did"),
+                provider_executable: PathBuf::from("/bin/did"),
+                storage_dev: 0,
+                storage_ino: 0,
+            };
+            let narrow =
+                super::super::landlock_plan::build(RuntimeProviderId::Did, &admitted, &bindings, 5)
+                    .unwrap();
+            let full = super::super::landlock_plan::build(
+                RuntimeProviderId::Did,
+                &full_rights,
+                &bindings,
+                5,
+            )
+            .unwrap();
+            assert_eq!(
+                full.rules.len(),
+                narrow.rules.len() + 1,
+                "a narrower declaration applies one fewer Landlock rule"
+            );
+            assert!(narrow
+                .rules
+                .iter()
+                .any(|rule| rule.0 == "PROVIDER_EXECUTABLE"));
+            assert!(!narrow.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
+            assert!(full.rules.iter().any(|rule| rule.0 == "STORAGE_ROOT"));
+        }
         let arch = super::super::seccomp_list::AuditArch::Aarch64;
         let narrow_names =
             super::super::seccomp_list::linux_seccomp_list(RuntimeProviderId::Did, &admitted, arch);

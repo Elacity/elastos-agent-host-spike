@@ -377,6 +377,12 @@ fn provider_shutdown_awaits_runtime_release_and_reap() {
 
     assert_engine_stopped(&events);
     assert_eq!(
+        std::fs::read_to_string(events.with_extension("releases"))
+            .unwrap()
+            .trim(),
+        "shutdown"
+    );
+    assert_eq!(
         event_lines(&events)
             .iter()
             .filter(|line| line.as_str() == "term")
@@ -443,6 +449,12 @@ fn managed_streaming_stop_switch(label: &str, mode: &str) {
     // The provider awaits the fixture Runtime's release response. The Runtime
     // confined-child suite proves the production authority and death fences.
     assert_engine_stopped(&events);
+    assert_eq!(
+        std::fs::read_to_string(events.with_extension("releases"))
+            .unwrap()
+            .trim(),
+        "stop"
+    );
     assert_eq!(terminal["data"]["status"], "cancelled", "{terminal}");
     let before = event_lines(&events);
     assert_eq!(

@@ -9,19 +9,17 @@ use elastos_common::{
 };
 use std::{
     collections::BTreeMap,
-    ffi::CString,
     fs,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        },
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
+#[cfg(any(test, not(elastos_unsupported_os_check)))]
+use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -47,38 +45,77 @@ struct Running {
     offer: Arc<Offer>,
     child: child::Child,
     _libraries: tempfile::TempDir,
-    bind: tempfile::TempDir,
+    _bind: tempfile::TempDir,
+    socket: PathBuf,
     ready: bool,
     closing: bool,
     retry_unhealthy: bool,
     reaped: bool,
     deadline: Instant,
 }
+fn remove_engine_socket(socket: &std::path::Path) -> Result<(), String> {
+    match fs::remove_file(socket) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("engine release refused: socket cleanup: {error}")),
+    }
+}
+
 impl Running {
     fn socket(&self) -> PathBuf {
-        self.bind.path().join("engine.sock")
+        self.socket.clone()
     }
     async fn stop(&mut self) -> Result<(), String> {
         self.closing = true;
         self.child.request_stop();
+        let generation = self.child.payload_generation;
+        let socket = self.socket();
+        // The payload's death closes the listener. The socket path is the
+        // stale name, so remove it then. Waiting for the watcher process to
+        // finish exiting leaves that name in place past the reap bound.
+        let mut socket_gone = false;
         if !self.reaped {
-            tokio::time::timeout(Duration::from_secs(5), self.child.process.status_mut())
-                .await
-                .map_err(|_| "engine release refused: reap timeout")?
-                .map_err(|_| "engine release refused: reaper lost")?;
+            {
+                let reap = self.child.process.status_mut();
+                tokio::pin!(reap);
+                let timeout = tokio::time::sleep(Duration::from_secs(5));
+                tokio::pin!(timeout);
+                let mut saw_reap = false;
+                loop {
+                    if !socket_gone
+                        && local_model_broker::process_birth(generation.0) != Some(generation.1)
+                    {
+                        remove_engine_socket(&socket)?;
+                        socket_gone = true;
+                    }
+                    if saw_reap && !socket_gone {
+                        return Err("engine release refused: payload remains".into());
+                    }
+                    if saw_reap && socket_gone {
+                        break;
+                    }
+                    tokio::select! {
+                        status = &mut reap, if !saw_reap => {
+                            status.map_err(|_| "engine release refused: reaper lost")?;
+                            saw_reap = true;
+                        }
+                        _ = &mut timeout => {
+                            return Err("engine release refused: reap timeout".into());
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(1)), if !socket_gone => {}
+                    }
+                }
+            }
             self.child.process.mark_reaped();
             self.reaped = true;
         }
-        if local_model_broker::process_birth(self.child.payload_generation.0)
-            == Some(self.child.payload_generation.1)
-        {
+        if local_model_broker::process_birth(generation.0) == Some(generation.1) {
             return Err("engine release refused: payload remains".into());
         }
-        match fs::remove_file(self.socket()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("engine release refused: socket cleanup: {error}")),
+        if !socket_gone {
+            remove_engine_socket(&socket)?;
         }
+        Ok(())
     }
 }
 impl EngineOwner {
@@ -189,6 +226,18 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
     }
     Ok(ends)
 }
+#[cfg(any(test, not(elastos_unsupported_os_check)))]
+fn engine_args(offer: &Offer, socket: &std::path::Path) -> Result<Vec<CString>, String> {
+    offer
+        .settings
+        .arguments(&offer.weight.path, socket, &offer.alias)
+        .iter()
+        .map(|arg| {
+            CString::new(arg.as_bytes())
+                .map_err(|_| "engine start refused: invalid argv".to_string())
+        })
+        .collect()
+}
 fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, String> {
     let admitted = rights::admit_engine(authority)?;
     let _engine = offer.engine.held()?;
@@ -239,21 +288,9 @@ fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, S
         weight: offer.weight.path.clone(),
         bind_dir: bind.path().to_path_buf(),
     };
+    let socket = engine_plan::socket_path(&inputs.bind_dir)?;
     let (stdin, to_child) = pipe()?;
     let (from_child, stdout) = pipe()?;
-    let args = offer
-        .settings
-        .arguments(
-            &offer.weight.path,
-            &bind.path().join("engine.sock"),
-            &offer.alias,
-        )
-        .iter()
-        .map(|arg| {
-            CString::new(arg.as_bytes())
-                .map_err(|_| "engine start refused: invalid argv".to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let spec = child::ChildSpec {
         model: None,
         engine: Some((authority, &inputs)),
@@ -266,7 +303,8 @@ fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, S
         admitted,
         executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)?
             .with_home_data_dir(&offer.base),
-        args,
+        #[cfg(any(test, not(elastos_unsupported_os_check)))]
+        args: engine_args(&offer, &socket)?,
         stdio: os_entry::ChildStdio {
             stdin,
             stdout,
@@ -286,7 +324,8 @@ fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, S
         offer,
         child,
         _libraries: libraries,
-        bind,
+        _bind: bind,
+        socket,
         ready: false,
         closing: false,
         retry_unhealthy: false,

@@ -112,6 +112,9 @@
 # receives the TLS key-exchange kill switch through Init.
 # +612: B3-R/C0-R slice 1 keeps the checked child, launcher, and re-exec watcher in Runtime; slice 4 retires 134 legacy lines.
 # +26: slice 1 round 2 installs the watcher fence after fork and shares the macOS descriptor sweep. Measured 4 Dec 2026.
+# +35: slice 1 round 3 checks prepared storage names before fork and enables the
+# shared directory pin check on Linux. Measured 4 Dec 2026; watcher permissions
+# and unsupported-OS test guards add no production lines.
 # +219: B3-R/C0-R slice 2 admits the signed engine row and renders separate engine plans; measured 4 Dec 2026.
 # +11: slice 2 round 2 checks the bind parent chain and renders one fixed engine socket; measured 4 Dec 2026.
 # +1: slice 2 round 3 grants the measured root-directory read so an engine image can start. Measured 4 Dec 2026.
@@ -121,4 +124,19 @@
 # +46: slice 3 round 2 retains health checks across actor ticks, revokes
 # queued ensures after provider exit, and keeps release retries safe after reap.
 # Measured with the unchanged counter over filesystem input; tests are excluded.
-15091
+# Merge of slice 1 round 3 into slice 2 (4 Dec 2026): measured on the merged tree.
+# The slice-1/2 merged budget before this cutover was 14,702.
+# Slice 3 round 3 preserves merged storage refusals, validates engine sockets before
+# checked launch, and removes process creation from engine and provider payloads.
+# Measured with the unchanged filesystem counter; Git enumeration is user-forbidden.
+15253
+
+# +4: slice 3 round 4 grants inbound accept only at the validated engine socket.
+# The signed engine row and watcher fork authority stay unchanged. Measured 5 Dec 2026.
+# +54: slice 3 round 6. The server unit-test harness re-execs itself as the
+# macOS watcher and uses the same report wait as Runtime's own debug tests.
+# The installed binary keeps the five-second report bound. Engine stop removes
+# the socket path when the payload generation is gone and still reaps the
+# watcher. Measured 5 Dec 2026.
+
+# CTO 5 Dec 05:10: number set to the measured 15253 (scripts/core-size.py at slice 3 round 6, after merging slice 2 round 3); the +4 and +54 notes above describe the growth inside it.

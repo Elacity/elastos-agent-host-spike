@@ -18,6 +18,16 @@ pub struct EngineInputs {
 
 /// Copy already verified private libraries beside the checked executable.
 /// Both launch arms render the resulting private directory, and rehash each copy.
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn with_copy(inputs: &EngineInputs, binary: &Path) -> Result<EngineInputs, String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::OpenOptionsExt;
@@ -60,8 +70,23 @@ pub struct EnginePathRule {
     pub access: u64,
 }
 
+/// Validate the final Unix socket in bytes before submitting checked launch work.
+pub(super) fn socket_path(bind_dir: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = bind_dir.join("engine.sock");
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err("engine start refused: engine socket path contains NUL".into());
+    }
+    if bytes.len() >= 104 {
+        return Err("engine start refused: engine socket path too long".into());
+    }
+    Ok(path)
+}
+
 /// Create only this engine's bind directory; existing directories pass the same check.
 pub fn ensure_bind_dir(path: &Path) -> Result<(), String> {
+    socket_path(path)?;
     // Root-owned sticky ancestors (for example /private/tmp) protect each
     // owned child. Other ancestors must keep writes with their trusted owner.
     for parent in path.ancestors().skip(1) {
@@ -163,10 +188,16 @@ pub fn render_macos(
         }
         rule = rule.replace(
             "(param \"ENGINE_SOCKET\")",
-            &literal(&inputs.bind_dir.join("engine.sock"))?,
+            &literal(&socket_path(&inputs.bind_dir)?)?,
         );
         lines.push(rule);
     }
+    // Seatbelt checks accept separately from bind/listen. The engine accepts
+    // connections only at the Runtime-owned socket admitted by its engine row.
+    lines.push(format!(
+        "(allow network-inbound (literal {}))",
+        literal(&socket_path(&inputs.bind_dir)?)?
+    ));
     for row in super::rights_table::RIGHTS
         .iter()
         .filter(|row| row.id == "model-gpu")
@@ -182,7 +213,6 @@ pub fn render_macos(
             r#"(allow file-read* file-write-data (literal "/dev/null"))"#,
             r#"(allow file-read* (literal "/dev/urandom"))"#,
             "(allow sysctl-read)",
-            "(allow process-fork)",
         ]
         .map(str::to_string),
     );
@@ -232,6 +262,6 @@ pub fn build_landlock(
     Ok(rules)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(elastos_unsupported_os_check)))]
 #[path = "tests/engine_plan.rs"]
 mod tests;

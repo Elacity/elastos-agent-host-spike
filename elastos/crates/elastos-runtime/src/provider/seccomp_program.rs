@@ -148,9 +148,18 @@ pub(super) fn engine_program(admitted: &AdmittedRights, arch: AuditArch) -> Vec<
 
 fn thread_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     let mut rules = measured_argument_rules(arch);
-    // The measured vfork alternative belongs to the retired provider guard.
-    // CLONE_THREAD is the sole successful clone shape for both new programs.
-    rules[7] = stmt(6, DENY);
+    // Replace the entire measured clone block, including its vfork alternative.
+    // Every jump stays within this block; later argument blocks keep their offsets.
+    rules.splice(
+        2..9,
+        [
+            jump(0x15, number("clone", arch).unwrap(), 0, 4),
+            stmt(0x20, 16),
+            jump(0x45, 0x10000, 0, 1),
+            stmt(6, ALLOW),
+            stmt(6, DENY),
+        ],
+    );
     rules
 }
 
@@ -356,6 +365,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn s3_c_engine_and_provider_allow_threads_and_refuse_process_creation() {
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap();
+        let admitted = super::super::rights::admit_engine(&manifest.authority.unwrap()).unwrap();
+        for (arch, audit, fork, vfork) in [(AuditArch::X86_64, 0xc000_003e, Some(57), Some(58)), (AuditArch::Aarch64, 0xc000_00b7, None, None)] {
+            for code in [engine_program(&admitted, arch), program(RuntimeProviderId::Model, &admit_committed(RuntimeProviderId::Model), arch)] {
+                for nr in [fork, vfork].into_iter().flatten() { assert_eq!(interpret(&code, nr, [0;6], audit), DENY); }
+                for flags in [0, 17, 0x4111, 0x1000_0011, 0x1000_4011] {
+                    assert_eq!(interpret(&code, number("clone", arch).unwrap(), [flags,0,0,0,0,0], audit), DENY);
+                }
+                assert_eq!(interpret(&code, number("clone3", arch).unwrap(), [0;6], audit), 0x0005_0026);
+                assert_eq!(interpret(&code, number("clone", arch).unwrap(), [0x3d_0f00,0,0,0,0,0], audit), ALLOW);
+            }
+        }
+    }
+
     fn golden(text: &str) -> Vec<Instruction> {
         text.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).map(|line| {
             let fields: Vec<u32> = line.split('#').next().unwrap().split_whitespace().map(|word| {
@@ -392,8 +417,8 @@ mod tests {
     fn model_whole_goldens_match_reviewed_pins() {
         use sha2::{Digest as _, Sha256};
         for (golden, expected) in [
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "bb72ff2209175f049079c9201b611df650b9ef5ebe19b996e23722f9d3dd90b0"),
-            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "1cde342c4e2624370342e4a26ab571dad8746770afeb2996f11674d429f63082"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-x86_64.golden").as_slice(), "ac41dadf1a380dce3e3069ca4866838087a6f30d95188697b017d5da19a5d111"),
+            (include_bytes!("../../../../../capsules/wallet-provider/tests/model-seccomp-aarch64.golden").as_slice(), "87cb6aa3fd3c3e29c7ccb97bc0d3c297d2747b0d935c89f9f66ece15251a26e2"),
         ] {
             assert_eq!(format!("{:x}", Sha256::digest(golden)), expected);
         }

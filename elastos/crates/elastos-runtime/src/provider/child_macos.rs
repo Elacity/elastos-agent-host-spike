@@ -136,11 +136,13 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     let (owner_read, owner_write) = pipe()?;
     let (report_read, report_write) = pipe()?;
     let input = high_fd(spec.stdio.stdin.as_raw_fd())?;
+    let output = high_fd(spec.stdio.stdout.as_raw_fd())?;
     let report_fd = report_write.as_raw_fd();
     let input_fd = input.as_raw_fd();
+    let output_fd = output.as_raw_fd();
     command.env(
         "ELASTOS_CHILD_WATCH",
-        serde_json::to_string(&(report_fd, input_fd, engine_args, watch_profile))
+        serde_json::to_string(&(report_fd, input_fd, output_fd, engine_args, watch_profile))
             .map_err(|error| error.to_string())?,
     );
     configure_test_watch(&mut command);
@@ -150,7 +152,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         .ok_or("child watcher refused: descriptor limit unavailable")?;
     unsafe {
         command.pre_exec(move || {
-            // Preserve std's exec-error channel. Normalize the two bootstrap
+            // Preserve std's exec-error channel. Normalize the bootstrap
             // descriptors only after the watcher has successfully re-execed.
             for fd in 3..limit {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
@@ -158,7 +160,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
                     return Err(std::io::Error::last_os_error());
                 }
             }
-            for fd in [report_fd, input_fd] {
+            for fd in [report_fd, input_fd, output_fd] {
                 if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -166,14 +168,22 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             Ok(())
         });
     }
+    // A test harness writes its banner on its own stdout. The payload alone
+    // owns the protocol pipe, through the descriptor passed above.
     let mut watcher = command
         .stdin(Stdio::from(owner_read))
-        .stdout(Stdio::from(spec.stdio.stdout))
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .map_err(|error| error.to_string())?;
-    drop((report_write, input, spec.stdio.stdin));
+    drop((
+        report_write,
+        input,
+        output,
+        spec.stdio.stdin,
+        spec.stdio.stdout,
+    ));
     let mut owner = OwnerGuard {
         pipe: std::sync::Arc::new(std::sync::Mutex::new(Some(std::fs::File::from(
             owner_write,
@@ -186,7 +196,11 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         let mut report = std::fs::File::from(report_read);
         let mut bytes = Vec::new();
         loop {
-            wait_readable(report.as_raw_fd(), 5000)?;
+            // The installed binary enters the watcher from main inside five
+            // seconds. A debug test harness does not: Runtime's own tests
+            // compile this crate with cfg(test), and the server harness is
+            // named below. Reap limits stay 50 ms and 5 s.
+            wait_readable(report.as_raw_fd(), report_wait_ms())?;
             let mut byte = [0];
             if report.read(&mut byte).map_err(|error| error.to_string())? != 1 || bytes.len() >= 64
             {
@@ -268,16 +282,42 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     })
 }
 
+fn server_test_harness() -> bool {
+    let Ok(path) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    name.starts_with("elastos_server-")
+}
+
+fn report_wait_ms() -> i32 {
+    if cfg!(test) || server_test_harness() {
+        30_000
+    } else {
+        5_000
+    }
+}
+
 #[cfg(test)]
 fn configure_test_watch(command: &mut Command) {
     command.args([
         "--exact",
         "provider::child::tests::watch_reexec_fixture",
+        // Keep the harness's per-test prefix out of payload protocol lines.
+        "--quiet",
         "--nocapture",
     ]);
 }
 #[cfg(not(test))]
-fn configure_test_watch(_command: &mut Command) {}
+fn configure_test_watch(command: &mut Command) {
+    // The server unit-test harness re-execs itself. Its fixture enters the
+    // watcher. The installed binary enters through main and keeps its argv.
+    if server_test_harness() {
+        command.args(["--exact", "watch_reexec_fixture", "--quiet", "--nocapture"]);
+    }
+}
 
 // sandbox-exec uses the same Seatbelt library. Only the watcher parent calls
 // this, while the child is blocked on its gate. Installation failure kills and
@@ -305,11 +345,18 @@ fn install_watch_profile(profile: &CStr) -> Result<(), String> {
 
 pub(super) fn watch() -> Result<(), String> {
     let mut command = Command::new("/usr/bin/sandbox-exec");
-    let (report, input, args, profile): (i32, i32, Vec<Vec<u8>>, String) = serde_json::from_str(
-        &std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    if report < 5 || input < 5 || report == input {
+    let (report, input, output, args, profile): (i32, i32, i32, Vec<Vec<u8>>, String) =
+        serde_json::from_str(
+            &std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    if report < 5
+        || input < 5
+        || output < 5
+        || report == input
+        || report == output
+        || input == output
+    {
         return Err("child watcher refused: invalid bootstrap descriptors".into());
     }
     if unsafe { libc::dup2(report, 3) } < 0 || unsafe { libc::dup2(input, 4) } < 0 {
@@ -344,7 +391,7 @@ pub(super) fn watch() -> Result<(), String> {
             }
         }
         unsafe {
-            if libc::dup2(4, 0) < 0 {
+            if libc::dup2(4, 0) < 0 || libc::dup2(output, 1) < 0 {
                 libc::_exit(127);
             }
             for fd in 3..limit {
@@ -357,6 +404,9 @@ pub(super) fn watch() -> Result<(), String> {
         }
     }
     drop(gate_read);
+    unsafe {
+        libc::close(output);
+    }
     let mut gate = std::fs::File::from(gate_write);
     let outcome = (|| {
         install_watch_profile(&profile)?;
@@ -441,13 +491,20 @@ mod tests {
             .map(|arg| arg.as_bytes().to_vec())
             .chain(std::iter::once(marker.as_os_str().as_bytes().to_vec()))
             .collect();
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let output = high_fd(sink.as_raw_fd()).unwrap();
+        let output_fd = output.as_raw_fd();
         command.env(
             "ELASTOS_CHILD_WATCH",
-            serde_json::to_string(&(report, input, args, "(invalid-watcher-profile)")).unwrap(),
+            serde_json::to_string(&(report, input, output_fd, args, "(invalid-watcher-profile)"))
+                .unwrap(),
         );
         unsafe {
             command.pre_exec(move || {
-                for fd in [report, input] {
+                for fd in [report, input, output_fd] {
                     if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -461,7 +518,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        drop((report_write, input_read, input_write));
+        drop((report_write, input_read, input_write, output));
         let mut report = std::fs::File::from(report_read);
         let mut byte = [0];
         wait_readable(report.as_raw_fd(), 5000).unwrap();

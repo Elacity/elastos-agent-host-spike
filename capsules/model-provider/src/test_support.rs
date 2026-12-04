@@ -413,19 +413,28 @@ server.serve_forever()
 
 #[cfg(unix)]
 pub(crate) fn start_fake_runtime(engine: &Path, model: &Path) {
-    let socket = fixture_socket_path(model);
+    start_fake_runtime_socket(engine, model, &fixture_socket_path(model));
+}
+
+#[cfg(unix)]
+pub(crate) fn start_fake_runtime_socket(engine: &Path, model: &Path, socket: &Path) {
     if socket.exists() {
         return;
     }
     let root = engine.parent().unwrap().parent().unwrap();
     let broker_script = root.join("fixture-broker.py");
     std::fs::write(&broker_script, include_str!("fixture_engine_broker.py")).unwrap();
-    TEST_ROOT_REGISTRY.with(|registry| registry.broker_paths.borrow_mut().push(socket.clone()));
+    TEST_ROOT_REGISTRY.with(|registry| {
+        registry
+            .broker_paths
+            .borrow_mut()
+            .push(socket.to_path_buf())
+    });
     let broker = std::process::Command::new("/usr/bin/python3")
         .arg(broker_script)
         .arg(engine)
         .arg(model)
-        .arg(&socket)
+        .arg(socket)
         .spawn()
         .unwrap();
     TEST_ROOT_REGISTRY.with(|registry| registry.brokers.borrow_mut().push(broker));

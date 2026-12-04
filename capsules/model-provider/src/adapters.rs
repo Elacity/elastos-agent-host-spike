@@ -3976,6 +3976,27 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn s3_l_critical_pressure_while_loading_awaits_runtime_reap() {
         use crate::local_memory::MemoryPressure;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn request(stream: &mut tokio::net::UnixStream) -> (String, Vec<u8>) {
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            (headers, body)
+        }
+
         static CRITICAL: AtomicBool = AtomicBool::new(false);
         fn pressure() -> MemoryPressure {
             if CRITICAL.load(Ordering::SeqCst) {
@@ -3984,29 +4005,80 @@ mod tests {
                 MemoryPressure::Normal
             }
         }
-        let (engine, model, events) = fake_engine("loading-pressure", "timeout");
-        let engines = crate::local_llama::fixture_engines(&model)
-            .with_memory_pressure(pressure, Duration::from_millis(10));
-        let (mut task, _cancel, mut updates) = fake_engine_task(&engines, &engine, &model, "hello");
-        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
-            let deadline = Instant::now() + crate::test_support::FIXTURE_EVENT_TIMEOUT;
-            while fake_engine_pids(&events).is_empty() {
-                assert!(Instant::now() < deadline, "loading did not begin");
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            CRITICAL.store(true, Ordering::SeqCst);
-        });
-        assert_eq!(result.unwrap_err().error.code, "model_memory_critical");
-        for pid in fake_engine_pids(&events) {
+        let (engine, model, _events) = fake_engine("loading-pressure", "timeout");
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("runtime.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                socket.to_string_lossy().into_owned(),
+            )]),
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                "fixture-runtime-alias".into(),
+            )]),
+        )
+        .with_memory_pressure(pressure, Duration::from_millis(10));
+        let (loading_tx, loading_rx) = oneshot::channel();
+        let (releasing_tx, releasing_rx) = oneshot::channel();
+        let (reap_tx, reap_rx) = oneshot::channel();
+        let runtime = async {
+            let (mut loading, _) = listener.accept().await.unwrap();
+            let (headers, _) = request(&mut loading).await;
+            assert!(headers.starts_with("GET /v1/models "));
+            // Runtime has begun loading, but holds readiness until pressure stops it.
+            let mut child = tokio::process::Command::new("/bin/sleep")
+                .arg("3600")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap() as i32;
+            loading_tx.send(pid).unwrap();
+            let (mut release, _) = listener.accept().await.unwrap();
+            let (headers, body) = request(&mut release).await;
+            assert!(headers.starts_with("POST /release "));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["reason"],
+                "pressure"
+            );
+            releasing_tx.send(()).unwrap();
+            reap_rx.await.unwrap();
+            child.kill().await.unwrap();
             assert!(!process_exists(pid));
-        }
-        assert_eq!(
-            std::fs::read_to_string(std::path::Path::new(&model.path).with_extension("releases"))
-                .unwrap()
-                .lines()
-                .collect::<Vec<_>>(),
-            vec!["pressure"]
-        );
+            release
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (mut task, _cancel, mut updates) = fake_engine_task(&engines, &engine, &model, "hello");
+        let exercise = async {
+            let worker = run_applied(&mut task, &mut updates);
+            tokio::pin!(worker);
+            let pid = tokio::select! {
+                result = &mut worker => panic!("worker ended before loading: {result:?}"),
+                pid = loading_rx => pid.unwrap(),
+            };
+            CRITICAL.store(true, Ordering::SeqCst);
+            tokio::select! {
+                result = &mut worker => panic!("worker ended before Runtime reap: {result:?}"),
+                releasing = releasing_rx => releasing.unwrap(),
+            }
+            assert!(process_exists(pid));
+            // Poll the worker while Runtime holds the reap acknowledgement.
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(worker.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            reap_tx.send(()).unwrap();
+            assert_eq!(
+                worker.await.unwrap_err().error.code,
+                "model_memory_critical"
+            );
+            assert!(!process_exists(pid));
+        };
+        tokio::join!(runtime, exercise);
         assert!(!engines.retains_artifacts().await);
     }
 

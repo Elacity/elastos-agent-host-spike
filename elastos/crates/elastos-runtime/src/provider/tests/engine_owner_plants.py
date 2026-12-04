@@ -125,6 +125,30 @@ plant('engine-filter-install', R+'s3_f_engine_weight_bind_and_separate_authority
     'seccomp_program::program(RuntimeProviderId::Model, &admitted, host_audit_arch())')], hosts=('linux',))
 
 
+# Round 3 process-creation and shared socket preparation rows.
+CREATION = 'provider::seccomp_program::tests::s3_c_engine_and_provider_allow_threads_and_refuse_process_creation'
+THREAD_RULES = (Path(__file__).resolve().parents[1]/'seccomp_program.rs').read_text().split('fn thread_argument_rules(arch: AuditArch) -> Vec<Instruction> {',1)[1].split('\n}\n',1)[0]
+plant('engine-vfork', CREATION, [edit(P+'seccomp_program.rs', THREAD_RULES, '\n    measured_argument_rules(arch)')])
+plant('engine-vfork-native', R+'s3_c_payloads_refuse_processes_keep_threads_and_reap_on_stop_and_kill', [edit(P+'seccomp_program.rs', THREAD_RULES, '\n    measured_argument_rules(arch)')], hosts=('linux',))
+plant('engine-fork-grant', R+'s3_c_payloads_refuse_processes_keep_threads_and_reap_on_stop_and_kill', [edit(P+'engine_plan.rs',
+    '            "(allow sysctl-read)",', '            "(allow sysctl-read)",\n            "(allow process-fork)",')], hosts=('darwin',))
+plant('socket-validation', 'provider::engine_plan::tests::s3_p_socket_paths_count_bytes_and_reject_nul', [edit(P+'engine_plan.rs',
+    '    if bytes.len() >= 104 {', '    if bytes.len() >= 108 {')])
+plant('socket-late-validation', 'provider::engine_plan::tests::s3_p_long_socket_refuses_before_checked_start_including_restart', [edit(P+'child.rs',
+    '        super::engine_plan::socket_path(&inputs.bind_dir)?;', '        let _ = inputs;')])
+plant('socket-ensure-validation', R+'s3_p_ensure_and_restart_refuse_long_paths_with_zero_checked_starts', [edit(P+'engine_plan.rs',
+    '    if bytes.len() >= 104 {', '    if bytes.len() >= 1024 {')])
+plant('hosted-grant', 'api::model_provider_egress::hosted_forward::s3_h_hosted_literal_listener_registry_and_refresh_forward', [edit(P+'model_plan.rs',
+    '        for path in &self.sockets {', '        for path in &self.sockets {\n            if path.ends_with("hosted.sock") { continue; }')], hosts=('darwin',))
+PLANTS[-1]['server'] = True
+plant('provider-loader-read', 'api::model_provider_egress::hosted_forward::s3_h_hosted_literal_listener_registry_and_refresh_forward', [edit(P+'model_plan.rs',
+    r'(subpath \"/usr/lib\")', r'(subpath \"/unavailable-loader\")')], hosts=('darwin',))
+PLANTS[-1]['server'] = True
+
+plant('release-refusal-ignored', 'execution::tests::coordinator_retirement_close_error_preserves_ownership_and_other_offers', [edit(M+'local_llama.rs',
+    '        if response.status() != reqwest::StatusCode::NO_CONTENT {', '        if response.status().as_u16() == 599 {')], provider=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', required=True, type=Path)
@@ -140,13 +164,15 @@ def main():
     env['ELASTOS_MODEL_PROVIDER_TEST_FREE_MEMORY'] = str(32*1024**3)
     results, baselines = [], {}
     def run(p, label):
-        command = ['cargo','test','--lib']
+        command = ['cargo','test','--offline','--lib']
         if p['provider']:
             command += ['--manifest-path', str(args.repo/'capsules/model-provider/Cargo.toml')]
         else:
-            command += ['--manifest-path', str(args.repo/'elastos/Cargo.toml'), '-p','elastos-runtime']
+            command += ['--manifest-path', str(args.repo/'elastos/Cargo.toml'), '-p','elastos-server' if p.get('server') else 'elastos-runtime']
+
+        if p.get('server'): command += ['--features','prototype-agents']
         command += [p['test'],'--','--exact','--nocapture']
-        proc = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.run(command, cwd=args.repo if p['provider'] else args.repo/'elastos', env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (args.output/(label+'.log')).write_text(proc.stdout)
         return proc.returncode, proc.stdout
     with args.lease.open('rb') as lease:
@@ -178,11 +204,12 @@ def main():
                 for path, original in originals.items():
                     path.write_bytes(original)
             print(name, results[-1]['result'], flush=True)
-        # Restore the built candidate too; the last installed test binary is
-        # then always the accepted source, even when a mutation was the last row.
+        # Rebuild restored source and recheck every baseline that passed.
         for test in baselines:
             p = next(p for p in selected if p['test']==test)
-            run(p, p['name']+'-restored')
+            code, log = run(p, p['name']+'-restored')
+            if baselines[test] and (code != 0 or '1 passed;' not in log):
+                results.append(dict(name=p['name']+'-restored', result='INVALID: restored baseline failed'))
     (args.output/'results.json').write_text(json.dumps(results,indent=2)+'\n')
     return 0 if all(r['result']=='KILLED' for r in results) else 1
 

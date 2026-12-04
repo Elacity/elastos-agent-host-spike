@@ -2480,7 +2480,6 @@ fn model_local_offer_metadata_is_accepted_under_profile() {
         "the model folder must keep its entries and bytes"
     );
 
-    assert_serving(&provider.ok(&init_request(&fixture.storage, None)));
     provider.ok(&json!({ "op": "offers_list" }));
     provider.shutdown();
 }
@@ -4067,7 +4066,6 @@ fn generated_profile_permits_hosted_and_local_descriptor_init() {
     });
     assert_serving(&provider.ok(&local.request));
     assert!(local.storage.root.join("runs").is_dir());
-    assert_serving(&provider.ok(&init_request(&local.storage, None)));
     provider.ok(&json!({ "op": "offers_list" }));
     provider.shutdown();
 }
@@ -4725,20 +4723,12 @@ fn allow_rules_trace_to_declared_rights() {
         )
     );
     let right_ids: Vec<&str> = rights.iter().map(entry_id).collect();
-    assert_eq!(right_ids, ["storage", "bound-executable", "model-gpu"]);
+    assert_eq!(right_ids, ["storage", "bound-executable"]);
     let baseline_ids: Vec<&str> = baseline.iter().map(entry_id).collect();
-    assert_eq!(
-        baseline_ids,
-        [
-            "startup-root-directory",
-            "startup-sysctl",
-            "model-launch-inputs"
-        ]
-    );
+    assert_eq!(baseline_ids, ["startup-root-directory", "startup-sysctl"]);
     let justifications = [
         "macOS model-provider executable bound as PROVIDER_EXECUTABLE: Process startup reads the root directory before `main` runs",
         "macOS model-provider executable bound as PROVIDER_EXECUTABLE: At startup the Rust runtime reads the page size to place its stack guard page.",
-        "macOS model-provider executable bound as PROVIDER_EXECUTABLE: Runtime-owned measured X1-X4 engine and private socket inputs.",
     ];
     assert_eq!(baseline.len(), justifications.len());
     for (entry, expected) in baseline.iter().zip(justifications) {

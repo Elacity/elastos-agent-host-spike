@@ -118,6 +118,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == '/release':
             reason = json.loads(body)['reason']
             assert reason in ('stop', 'idle', 'pressure', 'shutdown', 'switch', 'fault')
+            if os.path.exists(model.rsplit('.', 1)[0] + '.release-error'):
+                with open(model.rsplit('.', 1)[0] + '.release-refusals', 'a', encoding='utf-8') as events:
+                    events.write(reason + '\n')
+                self.send_error(502, 'fixture Runtime release refused')
+                return
             stop()
             with open(model.rsplit('.', 1)[0] + '.releases', 'a', encoding='utf-8') as events:
                 events.write(reason + '\n')

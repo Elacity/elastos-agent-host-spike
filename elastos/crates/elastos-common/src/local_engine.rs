@@ -491,7 +491,7 @@ mod tests {
         }
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
         let model = root.join("weights.gguf");
         std::fs::write(&model, fake_gguf(28, 1536, 12, 2, 8960, 1000)).unwrap();
         assert_eq!(
@@ -572,7 +572,7 @@ mod tests {
         }
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
         let model = root.join("weights.gguf");
         std::fs::write(&model, fake_gguf(28, 1536, 12, 2, 8960, 1000)).unwrap();
         for read in [critical_with_room, critical_without_room] {

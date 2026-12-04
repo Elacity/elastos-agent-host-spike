@@ -109,23 +109,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Both model wrappers delegate to spawn_model_checked. Keep the retired
+        // command rows at zero: a direct Command builder makes them fail. The
+        // checked OS launch sites retain their own rows below and above.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_with_engine_bundle",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
@@ -171,6 +174,41 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checked storage+Seatbelt profile",
             "P2-8",
+            1,
+        ),
+        // macos_start checks the storage root identity and spec.executable via
+        // verify_at_spawn, renders the Seatbelt plan from admitted rights, and
+        // re-execs a private pinned copy of the running elastos binary as the
+        // owner-pipe watcher.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "command",
+            "Runtime watcher re-exec; no capsule bytes",
+            "checksum",
+            "B3 S10",
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spawn()",
+            "Runtime watcher re-exec; no capsule bytes",
+            "checksum",
+            "B3 S10",
+            1,
+        ),
+        // The re-execed elastos watcher installs its own Seatbelt profile and
+        // execs /usr/bin/sandbox-exec with the Seatbelt plan and verified
+        // CheckedExecutable copy built by macos_start. watch itself does not
+        // verify the executable bytes.
+        row(
+            "elastos-runtime/src/provider/child_macos.rs",
+            "watch",
+            "command",
+            "confined provider",
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
             1,
         ),
         row(
@@ -1148,32 +1186,52 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
+            "Self::spawn_model_checked(binary, config).await?",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_confined_model_with_engine_bundle",
+            "Self::spawn_model_checked(binary, config).await?",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "super::child::start(super::child::ChildSpec {",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_model_checked",
+            "executable: binary.duplicate()",
+        ),
+        (
+            "elastos-runtime/src/provider/child.rs",
+            "start",
+            "os_entry::start_generic_child(spec)?",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "failure_record::start_generic(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "super::child::macos_start(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
+            "preexec_installer::prepare_model(&admitted, inputs, verified.exec_path())",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
             "verify_at_spawn()",
         ),
         (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Command::new(prepared.exec_path())",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Self::spawn_command(",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "verify_at_spawn()",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "command.arg(\"-p\").arg(policy).arg(prepared.exec_path())",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "Self::spawn_command(",
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spec.executable.verify_at_spawn()?",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
