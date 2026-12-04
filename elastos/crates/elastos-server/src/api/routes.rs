@@ -230,6 +230,7 @@ pub async fn launch_capsule(
     let path = std::path::Path::new(&req.path);
     reject_raw_launch_principal_id(req.principal_id.as_deref())?;
     let agents_only = agents_only.is_some_and(|Extension(AgentsOnly(enabled))| enabled);
+    let launch_grant = req.launch_grant.clone();
     let (launcher, admission, grant_name, agent_audit) = match req.agent_id.as_deref() {
         None => {
             if agents_only {
@@ -299,6 +300,10 @@ pub async fn launch_capsule(
     // A component answers at admission with a `starting` entry and its
     // session. The worker changes it to `running` on `started`, and records
     // the status and cause when the guest ends.
+    let document_uri = match (grant_name.as_deref(), launch_grant.as_deref()) {
+        (Some(name), Some(grant)) => launch_document_uri(data_dir.as_deref(), name, grant)?,
+        _ => None,
+    };
     let started = match admission {
         Some(admission) => {
             let (agent_id, owner, host_cid, launch_id, expires_at) =
@@ -322,7 +327,13 @@ pub async fn launch_capsule(
         }
         None => {
             runtime
-                .start_local_with_signer(path, vec![], launcher, grant_name.as_deref())
+                .start_local_with_signer(
+                    path,
+                    vec![],
+                    launcher,
+                    grant_name.as_deref(),
+                    document_uri,
+                )
                 .await
         }
     };
@@ -477,6 +488,20 @@ fn principal_from_capsule_name(
     )
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
     Ok(Some(principal))
+}
+
+/// The signed selection is the launch URI source; request arguments confer no authority.
+fn launch_document_uri(
+    data_dir: Option<&std::path::Path>,
+    capsule_name: &str,
+    grant: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let data_dir = data_dir.ok_or((StatusCode::BAD_REQUEST, "launch grant unavailable".into()))?;
+    let required =
+        super::gateway::require_carried_home_launch_token(data_dir, grant.trim(), &[capsule_name])
+            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    let selected = required.launch_context.selected_resource;
+    Ok(selected.contains("://").then_some(selected))
 }
 
 type LaunchGrantBinding = (Option<BridgePrincipal>, Option<String>);
@@ -1106,6 +1131,52 @@ pub(crate) mod tests {
                 .map(crate::resource_bridge::BridgePrincipal::principal_str),
             Some(context.principal_id())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_uses_only_the_signed_resource_for_its_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let context =
+            gateway::bind_device_session_grant(dir.path(), &["home", "documents"]).unwrap();
+        let uri = "localhost://home/Documents/notes.md";
+        let grant = gateway::issue_home_projection_launch_token_with_context(
+            dir.path(),
+            uri,
+            "documents",
+            &context,
+        )
+        .unwrap();
+        assert_eq!(
+            launch_document_uri(Some(dir.path()), "documents", &grant)
+                .unwrap()
+                .as_deref(),
+            Some(uri)
+        );
+        assert!(launch_document_uri(Some(dir.path()), "other-app", &grant).is_err());
+        let app_grant =
+            gateway::issue_home_launch_token_with_context(dir.path(), "documents", &context)
+                .unwrap();
+        assert_eq!(
+            launch_document_uri(Some(dir.path()), "documents", &app_grant).unwrap(),
+            None
+        );
+        assert!(launch_document_uri(None, "documents", &grant).is_err());
+        let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&grant)
+            .unwrap();
+        let at = bytes
+            .windows(b"notes.md".len())
+            .position(|it| it == b"notes.md")
+            .unwrap();
+        bytes[at] = b'x';
+        let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        assert!(launch_document_uri(Some(dir.path()), "documents", &tampered).is_err());
+        // A body URI cannot replace the signed selection.
+        assert!(serde_json::from_value::<LaunchRequest>(serde_json::json!({
+            "path": "documents", "launch_grant": grant, "uri": "localhost://home/private.md"
+        }))
+        .is_err());
     }
 
     #[cfg(unix)]

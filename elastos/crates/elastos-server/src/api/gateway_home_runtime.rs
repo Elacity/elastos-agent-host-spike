@@ -159,6 +159,7 @@ pub(super) async fn home_launch(
         &state.data_dir,
         target_summary.target.as_str(),
         &context,
+        req.query.get("uri").map(String::as_str),
     )
     .await;
     let executable_actor = target_summary
@@ -513,6 +514,7 @@ pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
+    document_uri: Option<&str>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -577,7 +579,14 @@ pub(super) async fn launch_runtime_backed_home_target(
     }
 
     Some(
-        match launch_runtime_capsule(data_dir, &runtime_capsule_dir, &manifest.name, context).await
+        match launch_runtime_capsule(
+            data_dir,
+            &runtime_capsule_dir,
+            &manifest.name,
+            context,
+            document_uri.filter(|_| target == "documents"),
+        )
+        .await
         {
             Ok(outcome) => outcome,
             Err(err) => GatewayRuntimeLaunchOutcome {
@@ -616,6 +625,7 @@ async fn launch_runtime_capsule(
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
+    document_uri: Option<&str>,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let coords = load_live_runtime_coords(data_dir)
         .await
@@ -633,7 +643,7 @@ async fn launch_runtime_capsule(
             "path": capsule_dir.display().to_string(),
             "launch_grant": issue_home_projection_launch_token_with_context(
                 data_dir,
-                capsule_name,
+                document_uri.unwrap_or(capsule_name),
                 capsule_name,
                 context,
             )?,
@@ -2610,7 +2620,8 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .is_none()
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context).await;
+        let outcome =
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None).await;
         let outcome = outcome.expect("a named launch refusal");
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.detail.as_deref(), Some("launch_name_not_walked"));
@@ -2645,7 +2656,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
