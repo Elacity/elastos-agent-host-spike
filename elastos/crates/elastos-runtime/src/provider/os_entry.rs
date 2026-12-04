@@ -1774,6 +1774,16 @@ mod tests {
         );
     }
 
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     #[test]
     fn narrower_declaration_produces_a_narrower_plan() {
         let mut authority = committed_authority("did");

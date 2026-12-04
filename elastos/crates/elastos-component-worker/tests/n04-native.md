@@ -8,7 +8,11 @@ code plus an explicit native-fixture feature. Ordinary Runtime unit tests keep
 their existing fixture requirements. Home keeps the production runner until the later execution slices.
 
 `async_engine_probe` uses the Bus v2 engine settings, an epoch thread, a compiler
-thread and a runner thread with a current-thread Tokio executor. It exercises
+thread and a runner thread with a current-thread Tokio executor. The executor
+uses task scheduling only; its I/O and timer drivers stay disabled. The epoch
+thread uses a deadline-checked timed park, using the existing Linux futex wait
+policy in place of nanosleep. Tokio `rt` supplies the probe scheduler; `macros`,
+`io-util`, `process` and `time` support the package integration tests. It exercises
 `instantiate_async`, `func_wrap_concurrent`, `run_concurrent`, a yielding import
 that returns 42, epoch cancellation of a guest loop, task abort while an import
 is pending, import-future destruction and a trap in a fresh store. The S1
@@ -78,7 +82,8 @@ with lease.open('a') as lock:
     run(['cc', '--version'])
     run(['rustc', '-Vv'])
     env = os.environ.copy()
-    env['CARGO_TARGET_DIR'] = str(repo / 'elastos/target')
+    env['CARGO_TARGET_DIR'] = env.get('CARGO_TARGET_DIR', str(repo / 'elastos/target'))
+    target_dir = (repo / 'elastos' / env['CARGO_TARGET_DIR']).resolve()
     env['CARGO_BUILD_BUILD_DIR'] = env.get('CARGO_BUILD_BUILD_DIR', str(repo / 'target-build'))
     arch = {'arm64': 'aarch64', 'aarch64': 'aarch64', 'x86_64': 'x86_64'}[platform.machine()]
     prefix = 'provider::os_entry::worker_tests::'
@@ -88,7 +93,7 @@ with lease.open('a') as lock:
         print('N04 target=' + target, flush=True)
         run(['cargo', 'build', '--locked', '--offline', '--target', target,
              '-p', 'elastos-component-worker', '--examples'], cwd=repo / 'elastos', env=env)
-        binary = repo / 'elastos/target' / target / 'debug/examples/async_engine_probe'
+        binary = target_dir / target / 'debug/examples/async_engine_probe'
         env['ELASTOS_TEST_ASYNC_PROBE'] = str(binary)
         print('probe_sha256=' + hashlib.sha256(binary.read_bytes()).hexdigest(), flush=True)
         tests = [prefix + 'async_fence::p213_async_runner_under_worker_fence',

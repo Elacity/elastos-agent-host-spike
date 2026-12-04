@@ -50,13 +50,33 @@ pub(super) fn resolv_conf_path() -> PathBuf {
     resolv_override().unwrap_or_else(|| PathBuf::from("/etc/resolv.conf"))
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 static RESOLV_SWAP_AFTER_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 static RACE_RESTART: AtomicBool = AtomicBool::new(false);
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn arm_race_restart() {
     RACE_RESTART.store(true, Ordering::SeqCst);
 }
@@ -66,12 +86,32 @@ pub(super) fn take_race_restart() -> bool {
     RACE_RESTART.swap(false, Ordering::SeqCst)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn arm_resolv_swap_after_open() {
     RESOLV_SWAP_AFTER_OPEN.store(true, Ordering::SeqCst);
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 pub(super) fn swap_resolv_after_open(path: &Path) {
     let next = path.with_extension("next");
     if next.is_file() && RESOLV_SWAP_AFTER_OPEN.swap(false, Ordering::SeqCst) {
@@ -165,12 +205,32 @@ impl ChainResolver {
         self.generation.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn restarts(&self) -> u64 {
         self.restarts.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     fn bump_generation_for_test(&self) {
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -280,7 +340,17 @@ impl ChainResolver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 fn set_resolv_override(path: Option<PathBuf>) {
     *RESOLV_OVERRIDE
         .lock()

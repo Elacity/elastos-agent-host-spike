@@ -560,12 +560,14 @@ mod tests {
             ] {
                 assert_eq!(check("socket", args), DENY, "{arch:?} socket {label}");
             }
-            for name in ["socket", "socketpair", "kill", "waitid"] {
+            // Scheduler-only Tokio needs none of the I/O driver syscalls.
+            for name in ["socket", "socketpair", "kill", "waitid", "epoll_create1", "epoll_ctl", "epoll_pwait", "eventfd2"] {
                 assert_eq!(check(name, [0; 6]), DENY, "{name}");
             }
             let forbidden: &[u32] = match arch {
-                AuditArch::X86_64 => &[57, 58, 101, 310], // fork, vfork, ptrace, process_vm_readv
-                AuditArch::Aarch64 => &[117, 270], // ptrace, process_vm_readv
+                // fork/vfork, ptrace, process_vm_readv, nanosleep, clock_nanosleep
+                AuditArch::X86_64 => &[57, 58, 101, 310, 35, 230],
+                AuditArch::Aarch64 => &[117, 270, 101, 115],
             };
             for nr in forbidden { assert_eq!(interpret(&code, *nr, [0; 6], audit), DENY); }
         }

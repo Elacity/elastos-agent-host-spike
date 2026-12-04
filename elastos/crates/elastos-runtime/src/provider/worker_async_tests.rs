@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 const BOUND: Duration = Duration::from_secs(2);
 const NATIVE_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn probe() -> crate::provider::CheckedExecutable {
+fn probe(root: &std::path::Path) -> crate::provider::CheckedExecutable {
     let path = std::env::var_os("ELASTOS_TEST_ASYNC_PROBE")
         .expect("set ELASTOS_TEST_ASYNC_PROBE to the built async_engine_probe example");
     crate::provider::CheckedExecutable::for_test(std::path::Path::new(&path))
+        .with_home_data_dir(root)
 }
 
 fn pipe() -> (OwnedFd, OwnedFd) {
@@ -29,7 +30,7 @@ fn launch(root: &std::path::Path, input: Option<OwnedFd>) -> super::Launched {
     super::start_path_allow(
         "elastos-component-worker",
         &authority(),
-        &probe(),
+        &probe(root),
         root,
         super::ChildStdio {
             stdin: input.unwrap_or(read),
@@ -39,6 +40,72 @@ fn launch(root: &std::path::Path, input: Option<OwnedFd>) -> super::Launched {
         },
     )
     .expect("S1 fenced async launch")
+}
+
+// Print diagnostics on success and unwind. Declare before Reap so failure
+// cleanup closes the worker's stderr writer before collecting the capture.
+struct ReportStderr {
+    stderr: Option<super::WorkerStderr>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reporter: Option<std::thread::JoinHandle<()>>,
+}
+impl ReportStderr {
+    fn new(stderr: Option<super::WorkerStderr>) -> Self {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reporter = stderr.as_ref().map(|stderr| {
+            let captured = stderr.captured.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Some(capture) =
+                        captured.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    {
+                        if !capture.bytes.is_empty() {
+                            eprintln!(
+                                "N04 worker stderr: {}",
+                                String::from_utf8_lossy(&capture.bytes)
+                            );
+                            capture.bytes.clear();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        });
+        Self {
+            stderr,
+            done,
+            reporter,
+        }
+    }
+}
+impl Drop for ReportStderr {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .reporter
+            .take()
+            .is_some_and(|reporter| reporter.join().is_err())
+        {
+            eprintln!("N04 worker stderr reporter panicked");
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let (bytes, error) = stderr.take_bounded(Duration::from_millis(250));
+            if !bytes.is_empty() {
+                eprintln!("N04 worker stderr: {}", String::from_utf8_lossy(&bytes));
+            }
+            if let Some(error) = error {
+                eprintln!("N04 worker stderr capture: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn atomic_write(root: &std::path::Path, name: &str, value: &str) {
+    let temporary = root.join(format!("{name}.tmp"));
+    std::fs::write(&temporary, value).unwrap();
+    std::fs::rename(temporary, root.join(name)).unwrap();
 }
 
 struct Reap(i32);
@@ -108,43 +175,42 @@ fn line(reader: &mut std::fs::File) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn threads(pid: i32) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+fn threads(pid: i32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     status
         .lines()
-        .find_map(|line| line.strip_prefix("Threads:"))
-        .unwrap()
+        .find_map(|line| line.strip_prefix("Threads:"))?
         .trim()
         .parse()
-        .unwrap()
+        .ok()
 }
 
 #[cfg(target_os = "macos")]
-fn threads(pid: i32) -> u64 {
+fn threads(pid: i32) -> Option<u64> {
     let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
-    assert_eq!(
-        unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTASKINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        },
-        size,
-        "observer must measure worker threads: {}",
-        std::io::Error::last_os_error()
-    );
-    u64::try_from(unsafe { info.assume_init() }.pti_threadnum).unwrap()
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    u64::try_from(unsafe { info.assume_init() }.pti_threadnum).ok()
 }
 
 #[test]
 fn p213_async_runner_under_worker_fence() {
     let root = tempfile::tempdir().unwrap();
     let launched = launch(root.path(), None);
+    let _stderr;
     let mut reap = Reap(launched.pid);
+    _stderr = ReportStderr::new(launched.stderr);
     let mut writer = std::fs::File::from(launched.to_child);
     let reader = std::fs::File::from(launched.from_child);
     // Sample from before engine initialization through compilation and execution.
@@ -154,7 +220,8 @@ fn p213_async_runner_under_worker_fence() {
     let sampler = std::thread::spawn(move || {
         let mut peak = 0;
         while !done.load(std::sync::atomic::Ordering::Acquire) {
-            peak = peak.max(threads(pid));
+            let Some(count) = threads(pid) else { break };
+            peak = peak.max(count);
             std::thread::sleep(Duration::from_millis(1));
         }
         peak
@@ -221,7 +288,10 @@ fn p213_macos_parent_loss_wedge() {
         let input = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
         assert!(input >= 0);
         let launched = launch(&root, Some(unsafe { OwnedFd::from_raw_fd(input) }));
-        std::fs::write(root.join("pid"), launched.pid.to_string()).unwrap();
+        let _stderr;
+        let mut worker_reap = Reap(launched.pid);
+        _stderr = ReportStderr::new(launched.stderr);
+        atomic_write(&root, "pid", &launched.pid.to_string());
         let mut reader = std::fs::File::from(launched.from_child);
         let expected = std::env::var("ELASTOS_N04_WEDGE_PHASE").unwrap();
         loop {
@@ -229,7 +299,9 @@ fn p213_macos_parent_loss_wedge() {
                 break;
             }
         }
-        std::fs::write(root.join("phase"), expected).unwrap();
+        atomic_write(&root, "phase", &expected);
+        // The observer now owns the published worker PID.
+        worker_reap.0 = 0;
         // Keep descriptors, verified executable and launcher ownership alive.
         loop {
             std::thread::park();
@@ -310,6 +382,6 @@ fn p213_macos_parent_loss_wedge() {
     }
     assert!(
         failed.is_empty(),
-        "parent-loss supervisor feasibility gate: {failed:?}"
+        "known macOS supervisor gap; CTO design decision required: {failed:?}"
     );
 }

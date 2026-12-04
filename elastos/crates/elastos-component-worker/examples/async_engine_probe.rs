@@ -1,7 +1,13 @@
 //! Test-only N04 native fixture. Protocol and commands: tests/n04-native.md.
 #[cfg(all(
     not(elastos_unsupported_os_check),
-    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
 ))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{Read, Write};
@@ -19,7 +25,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mode = [0];
     std::io::stdin().read_exact(&mut mode)?;
     #[cfg(target_os = "linux")]
-    let protected = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let protected = unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
     #[cfg(target_os = "macos")]
     let protected = unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
     assert_eq!(
@@ -55,7 +69,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .name("n04-epoch".into())
         .spawn(move || {
             while !ticker_done.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(10));
+                // A timed park uses the worker's existing futex wait authority
+                // on Linux. Recheck the deadline after a spurious wakeup.
+                let deadline = Instant::now() + Duration::from_millis(10);
+                while Instant::now() < deadline {
+                    std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
                 ticker_engine.increment_epoch();
             }
         })?;
@@ -98,10 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runner = std::thread::Builder::new()
         .name("n04-runner".into())
         .spawn(move || -> wasmtime::Result<()> {
-            // The production v2 runner owns a current-thread Tokio executor too.
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
+            // Only task scheduling is needed: callbacks yield or await Bus
+            // futures. Keep Tokio I/O and timer drivers out of this worker.
+            let rt = tokio::runtime::Builder::new_current_thread().build()?;
             rt.block_on(async move {
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let callback_calls = calls.clone();
@@ -249,7 +267,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(any(
     elastos_unsupported_os_check,
-    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))
+    not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))
 ))]
 fn main() {
     std::process::exit(1);

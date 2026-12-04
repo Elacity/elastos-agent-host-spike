@@ -388,7 +388,13 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
 
 #[cfg(all(
     feature = "worker-fence-probe",
-    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
 ))]
 #[path = "worker_async_tests.rs"]
 mod async_fence;
