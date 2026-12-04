@@ -736,11 +736,36 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn live_copy_ready(ready: &Path) -> Option<PathBuf> {
+        match fs::read_to_string(ready) {
+            Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("cannot read {}: {error}", ready.display()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_copy_ready_waits_for_complete_path() {
+        let home = tempfile::tempdir().unwrap();
+        let ready = home.path().join("copy-ready");
+        assert_eq!(live_copy_ready(&ready), None);
+        // Hold the exact create-before-write state that raced with the parent.
+        fs::write(&ready, b"").unwrap();
+        assert_eq!(live_copy_ready(&ready), None);
+        let copy = home.path().join("provider-copies/copy");
+        fs::write(&ready, copy.to_str().unwrap()).unwrap();
+        assert_eq!(live_copy_ready(&ready), Some(copy));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn live_provider_copy_survives_host_recovery_then_is_reaped() {
         use sha2::Digest as _;
         use std::io::Read as _;
         use std::os::unix::process::ExitStatusExt as _;
+        use std::time::{Duration, Instant};
 
         const CHILD_HOME: &str = "ELASTOS_TEST_LIVE_COPY_HOME";
         if let Some(home) = std::env::var_os(CHILD_HOME) {
@@ -761,7 +786,9 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .path();
-            fs::write(home.join("copy-ready"), copy_dir.to_str().unwrap()).unwrap();
+            let pending = home.join("copy-ready.tmp");
+            fs::write(&pending, copy_dir.to_str().unwrap()).unwrap();
+            fs::rename(pending, home.join("copy-ready")).unwrap();
             std::io::stdin().read_exact(&mut [0u8]).unwrap();
             return;
         }
@@ -778,20 +805,30 @@ mod tests {
             .spawn()
             .unwrap();
         let ready = home.path().join("copy-ready");
-        for _ in 0..500 {
-            if ready.exists() {
-                break;
-            }
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "copy owner exited early"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(ready.exists(), "copy owner did not become ready");
         let root = home.path().join("provider-copies");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let copy = loop {
+            if let Some(copy) = live_copy_ready(&ready) {
+                break copy;
+            }
+            let status = child.try_wait().unwrap();
+            assert!(
+                status.is_none() && Instant::now() < deadline,
+                "copy owner did not become ready: child={status:?}, root={:?}",
+                fs::read_dir(&root).map(|entries| entries.collect::<Vec<_>>())
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        let copy = PathBuf::from(fs::read_to_string(&ready).unwrap());
+        assert_eq!(
+            fs::read(copy.join("provider")).unwrap(),
+            fs::read(home.path().join("provider")).unwrap(),
+            "the ready provider copy is complete"
+        );
+        let copy_lock = fs::File::open(copy.join(".copy-live.lock")).unwrap();
+        let error =
+            FileLock::try_exclusive(copy_lock).expect_err("the ready provider owns its copy lock");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
         let lock = acquire_host_process_lock(home.path(), "serve", "fixture").unwrap();
         assert!(copy.exists(), "the live provider owns this copy");
         drop(lock);
