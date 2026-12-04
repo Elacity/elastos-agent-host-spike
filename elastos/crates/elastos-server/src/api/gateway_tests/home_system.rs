@@ -16759,12 +16759,22 @@ async fn document_launch_home_projection_opens_downloads_note() {
 #[cfg(unix)]
 #[tokio::test]
 async fn document_launch_gateway_to_resident_authorizes_and_delivers_once() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::document_launch_gateway_to_resident_authorizes_and_delivers_once",
+    ) {
+        return;
+    }
     document_launch_gateway_to_resident_case(true).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn document_launch_gateway_request_to_resident_without_network() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::document_launch_gateway_request_to_resident_without_network",
+    ) {
+        return;
+    }
     document_launch_gateway_to_resident_case(false).await;
 }
 
@@ -16775,6 +16785,10 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     use std::sync::Arc;
     use std::time::Duration;
 
+    assert!(
+        std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+        "ELASTOS_HOME_LAUNCH_TRUSTED_* env vars are process-global; run in an isolated child"
+    );
     let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let child_data_dir = dir
