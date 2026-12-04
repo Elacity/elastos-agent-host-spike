@@ -170,11 +170,13 @@ impl super::HomeGrants {
             books.remove(activation);
             return;
         }
-        if ended.len() >= super::ENDED_CAP && !ended.contains_key(activation) {
-            return;
+        // Removal follows the pipe owner's task joins. Old entries can now
+        // leave the bounded history without retaining dead books forever.
+        if ended.len() == super::ENDED_CAP {
+            ended.pop_front();
         }
         books.remove(activation);
-        ended.insert(activation.to_string(), generation);
+        ended.push_back(activation.to_string());
     }
 
     fn mark_ended(&self, activation: &str) {

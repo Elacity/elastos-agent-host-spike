@@ -5568,7 +5568,10 @@ pub(crate) mod tests {
         book.remove_activation(&capsule, generation).await;
         for rebound in [false, true] {
             if rebound {
-                book.bind_worker(&capsule).await.unwrap();
+                assert_eq!(
+                    book.bind_worker(&capsule).await,
+                    Err(crate::worker_bus::GrantDeny::Closed)
+                );
             }
             let token = ctx.capability_manager.grant(
                 &capsule,

@@ -1784,16 +1784,10 @@ async fn r4_h1_remove_holds_the_gate_against_bind() {
     assert!(!waiting.is_finished());
     grants.release_during_unbind();
     pending.await.unwrap();
-    assert!(waiting.await.unwrap().is_ok());
-    let restarted = grants.generation("ending");
-    assert!(restarted > generation);
-    assert!(grants.worker_bound("ending"));
-    grants.remove_activation("ending", generation).await;
-    assert!(grants.worker_bound("ending"));
-    assert_eq!(grants.generation("ending"), restarted);
-    grants.remove_activation("ending", restarted).await;
+    assert_eq!(waiting.await.unwrap(), Err(GrantDeny::Closed));
     assert!(!grants.worker_bound("ending"));
     assert_eq!(grants.worker_posture("ending"), WorkerPosture::Ended);
+    assert_eq!(grants.book_count_for_test(), 0);
 }
 
 #[tokio::test]
@@ -1838,18 +1832,20 @@ async fn r4_h1_ended_worker_publish_returns_no_signed_token() {
     assert!(!line.to_string().contains(&encoded));
     assert!(!runtime.can_still_validate(&token).await);
 
-    book.bind_worker(&id).await.unwrap();
-    let rebound = book.generation(&id);
+    assert_eq!(book.bind_worker(&id).await, Err(GrantDeny::Closed));
+    let next = unique("replacement-token");
+    book.bind_worker(&next).await.unwrap();
+    let rebound = book.generation(&next);
     assert!(rebound > generation);
-    let again = mint(&runtime, &id, None);
+    let again = mint(&runtime, &next, None);
     let again_encoded = again.to_base64().unwrap();
-    let hidden = super::worker_capability_line(&id, &again_encoded, &runtime, &id, 0, None)
+    let hidden = super::worker_capability_line(&next, &again_encoded, &runtime, &next, 0, None)
         .await
-        .expect("a live worker does not receive the signed token");
+        .expect("a fresh worker does not receive the signed token");
     assert!(hidden.get("token").is_none());
     assert!(!hidden.to_string().contains(&again_encoded));
     assert!(!runtime.can_still_validate(&again).await);
-    book.remove_activation(&id, rebound).await;
+    book.remove_activation(&next, rebound).await;
 }
 
 #[tokio::test]
@@ -1868,27 +1864,35 @@ async fn r4_h1_plain_guest_keeps_the_raw_token_path() {
 }
 
 #[tokio::test]
-async fn r4_h1_ended_cap_keeps_the_activation_unbound() {
+async fn r5_ended_history_releases_books_past_the_cap() {
     let grants = HomeGrants::new();
-    for index in 0..super::grants::ENDED_CAP {
+    // Exceed both the history cap and the old leaked-book allowance.
+    let runs = super::grants::ENDED_CAP + super::grants::MAX_BOOKS + 32;
+    for index in 0..runs {
         let name = format!("ended-{index}");
         grants.bind_worker(&name).await.unwrap();
         let generation = grants.generation(&name);
         grants.remove_activation(&name, generation).await;
         assert_eq!(grants.worker_posture(&name), WorkerPosture::Ended);
+        assert_eq!(grants.bind_worker(&name).await, Err(GrantDeny::Closed));
+        assert_eq!(grants.book_count_for_test(), 0);
+        assert_eq!(
+            grants.ended_count_for_test(),
+            (index + 1).min(super::grants::ENDED_CAP)
+        );
     }
-    grants.bind_worker("ended-over").await.unwrap();
-    let generation = grants.generation("ended-over");
-    grants.remove_activation("ended-over", generation).await;
-    assert_eq!(grants.worker_posture("ended-over"), WorkerPosture::Ended);
+    assert_eq!(grants.worker_posture("ended-0"), WorkerPosture::Open);
+    let oldest_retained = format!("ended-{}", runs - super::grants::ENDED_CAP);
     assert_eq!(
-        grants.bind_worker("ended-over").await,
+        grants.worker_posture(&oldest_retained),
+        WorkerPosture::Ended
+    );
+    assert_eq!(
+        grants.bind_worker(&oldest_retained).await,
         Err(GrantDeny::Closed)
     );
-    assert_eq!(grants.generation("ended-over"), generation);
-    assert_eq!(grants.book_count_for_test(), 1);
-    grants.bind_worker("ended-still-open").await.unwrap();
-    assert!(grants.worker_bound("ended-still-open"));
+    grants.bind_worker("next-fresh-worker").await.unwrap();
+    assert!(grants.worker_bound("next-fresh-worker"));
 }
 
 #[test]
@@ -2001,4 +2005,65 @@ fn r4_m2_plan_wait_held_helper_follows_its_unix_callers() {
         .map(|(_, rest)| rest)
         .expect("cfg attribute");
     assert!(attribute.starts_with("all(test, unix))]"));
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_v2_call_table_refuses_seventeenth_live_call() {
+    let home = tempfile::tempdir().unwrap();
+    let activation = unique("r5-call-cap");
+    let mut running = Vec::new();
+    for call_id in 1..=16 {
+        running.push(
+            super::start_call(home.path(), &activation, 1, call_id, false, || {
+                while !super::calls::park_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                serde_json::Value::Null
+            })
+            .unwrap(),
+        );
+    }
+    let refused = super::start_call(home.path(), &activation, 1, 17, false, || {
+        panic!("the seventeenth call must be refused before work starts")
+    });
+    assert_eq!(refused.err(), Some("full"));
+    drop(running);
+    // Joining the calls releases capacity for this same activation.
+    let next = super::start_call(home.path(), &activation, 1, 17, false, || {
+        serde_json::Value::Null
+    })
+    .unwrap();
+    assert_eq!(
+        next.recv(Duration::from_secs(2)),
+        Some(serde_json::Value::Null)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_v2_call_table_refuses_duplicate_live_call_id() {
+    let home = tempfile::tempdir().unwrap();
+    let activation = unique("r5-call-duplicate");
+    let running = super::start_call(home.path(), &activation, 1, 1, false, || {
+        while !super::calls::park_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        serde_json::Value::Null
+    })
+    .unwrap();
+    let refused = super::start_call(home.path(), &activation, 1, 1, false, || {
+        panic!("a duplicate call must be refused before work starts")
+    });
+    assert_eq!(refused.err(), Some("reserved"));
+    assert!(!running.is_cancelled());
+    drop(running);
+    let next = super::start_call(home.path(), &activation, 1, 1, false, || {
+        serde_json::Value::Null
+    })
+    .unwrap();
+    assert_eq!(
+        next.recv(Duration::from_secs(2)),
+        Some(serde_json::Value::Null)
+    );
 }

@@ -11,7 +11,7 @@ mod revoke;
 pub(crate) use publish::test_authority_guard;
 pub use publish::{authority, session_holds_token, worker_capability_line};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -162,9 +162,9 @@ pub(super) const MAX_TOMBS: usize = 4;
 
 pub struct HomeGrants {
     books: Mutex<HashMap<String, Book>>,
-    /// Activations whose worker book was removed. A later bind of a new
-    /// lifetime clears the entry. The signed token stays refused until then.
-    ended_workers: Mutex<HashMap<String, u64>>,
+    /// Recently joined worker activations, oldest first. Retained IDs remain
+    /// closed; the pipe owner uses a fresh ID for each new activation.
+    ended_workers: Mutex<VecDeque<String>>,
     gate: tokio::sync::Mutex<()>,
     full: AtomicBool,
     global_tombs: Mutex<HashSet<TokenId>>,
@@ -191,7 +191,7 @@ impl HomeGrants {
     pub fn new() -> Self {
         Self {
             books: Mutex::new(HashMap::new()),
-            ended_workers: Mutex::new(HashMap::new()),
+            ended_workers: Mutex::new(VecDeque::new()),
             gate: tokio::sync::Mutex::new(()),
             full: AtomicBool::new(false),
             global_tombs: Mutex::new(HashSet::new()),
@@ -225,10 +225,13 @@ impl HomeGrants {
             return Err(GrantDeny::Full);
         }
         let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
-        let mut ended = self
+        let ended = self
             .ended_workers
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        if ended.iter().any(|id| id == activation) {
+            return Err(GrantDeny::Closed);
+        }
         if let Some(book) = books.get_mut(activation) {
             if book.ending || book.ended || book.closed {
                 return Err(GrantDeny::Closed);
@@ -249,7 +252,6 @@ impl HomeGrants {
                     book.worker_generation = book.generation;
                 }
             }
-            ended.remove(activation);
             return Ok(());
         }
         if books.len() >= MAX_BOOKS {
@@ -260,7 +262,6 @@ impl HomeGrants {
         book.worker = true;
         book.worker_generation = generation;
         books.insert(activation.to_string(), book);
-        ended.remove(activation);
         Ok(())
     }
 
@@ -284,7 +285,7 @@ impl HomeGrants {
                 return WorkerPosture::Ended;
             }
         }
-        if ended.contains_key(activation) {
+        if ended.iter().any(|id| id == activation) {
             WorkerPosture::Ended
         } else {
             WorkerPosture::Open
@@ -318,6 +319,9 @@ impl Default for HomeGrants {
 
 #[cfg(test)]
 impl HomeGrants {
+    pub(super) fn ended_count_for_test(&self) -> usize {
+        self.ended_workers.lock().unwrap().len()
+    }
     pub(super) fn book_count_for_test(&self) -> usize {
         self.books.lock().unwrap().len()
     }
