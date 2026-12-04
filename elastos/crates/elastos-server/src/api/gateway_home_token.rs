@@ -119,7 +119,7 @@ impl HomeLaunchContext {
             || self.selected_resource.trim().is_empty()
             || self.executable_actor.trim().is_empty()
             || self.authority_actor.trim().is_empty()
-            || self.selected_resource.len() > 256
+            || self.selected_resource.len() > crate::documents::DOCUMENT_URI_MAX_BYTES
             || self.executable_actor.len() > 256
             || self.authority_actor.len() > 256
             || (self.authority_actor != self.executable_actor
@@ -1024,13 +1024,14 @@ pub(crate) fn require_internal_shell_content_open_context(
 }
 
 /// The same signed grant check as its sibling, but it hands back the typed
-/// principal a bridge may run as. Agent launches use the same constructor
+/// principal a bridge may run as and the owner-checked document selection.
+/// Agent launches use the same constructor
 /// after their narrower grant check.
 pub(crate) fn require_internal_shell_launch_grant_principal(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
     allowed_apps: &[&str],
-) -> anyhow::Result<crate::resource_bridge::BridgePrincipal> {
+) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, Option<String>)> {
     let required = require_home_launch_token_for_any_from_with_origin(
         data_dir,
         headers,
@@ -1038,8 +1039,23 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
         None,
         HomeLaunchOriginPolicy::InternalShell,
     )?;
-    Ok(crate::resource_bridge::BridgePrincipal::from_grant(
-        &required.grant,
+    let selected = required.launch_context.selected_resource;
+    let document = if selected.contains("://") {
+        if required.launch_context.executable_actor != "documents" {
+            anyhow::bail!("document_launch_actor_mismatch");
+        }
+        crate::documents::authorize_launch_uri(
+            &home_launch_auth_data_dir(data_dir),
+            required.context.principal_id(),
+            &selected,
+        )?;
+        Some(selected)
+    } else {
+        None
+    };
+    Ok((
+        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        document,
     ))
 }
 

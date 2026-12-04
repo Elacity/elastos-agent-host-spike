@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub(crate) const DOCUMENT_URI_MAX_BYTES: usize = 4096;
+
 const DOCUMENTS_SCHEMA: &str = "elastos.document/v2";
 const DOCUMENTS_DEFAULT_TITLE: &str = "Untitled";
 /// The most plain files the Documents list shows from the Documents folder.
@@ -1221,6 +1223,47 @@ impl DocumentsFolderScan<'_> {
     }
 }
 
+/// Resolve a launch selection through the owner's catalog and the same protected
+/// reads used by Documents open. Catalog names are exact; aliases and traversal
+/// confer no authority.
+pub(crate) fn authorize_launch_uri(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+) -> anyhow::Result<()> {
+    if uri.len() > DOCUMENT_URI_MAX_BYTES {
+        bail!("document_launch_uri_too_long");
+    }
+    let checked = || -> anyhow::Result<()> {
+        if uri.split('/').any(|part| part == "." || part == "..") {
+            bail!("invalid document path");
+        }
+        let summary = documents_load_summary(data_dir, principal_id)?;
+        if let Some(document) = summary
+            .documents
+            .iter()
+            .find(|document| document.document_uri == uri || document.working_copy_uri == uri)
+        {
+            documents_load_document(data_dir, principal_id, &document.doc_did)?;
+            return Ok(());
+        }
+        if summary.files.iter().any(|file| file.uri == uri) {
+            crate::library::refuse_linked_library_object(data_dir, principal_id, uri)?;
+            let root = documents_principal_root_uri(data_dir, principal_id)?;
+            let path = rooted_localhost_fs_path(
+                data_dir,
+                uri.strip_prefix("localhost://")
+                    .ok_or_else(|| anyhow!("invalid URI"))?,
+            )
+            .ok_or_else(|| anyhow!("invalid URI"))?;
+            crate::auth::read_principal_root_object(data_dir, principal_id, &root, uri, &path)?;
+            return Ok(());
+        }
+        bail!("document absent from owner catalog")
+    };
+    checked().map_err(|_| anyhow!("document_launch_uri_unauthorized"))
+}
+
 pub fn documents_load_document(
     data_dir: &Path,
     principal_id: &str,
@@ -1705,6 +1748,44 @@ mod tests {
         assert_eq!(loaded.revision, document.revision);
         assert_eq!(loaded.title, document.title);
         assert_eq!(loaded.body, document.body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_catalog_reuses_owner_open_and_refuses_links() {
+        let dir = test_home();
+        let document = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Launch")).unwrap();
+        for uri in [&document.document_uri, &document.working_copy_uri] {
+            authorize_launch_uri(dir.path(), TEST_PRINCIPAL, uri).unwrap();
+            assert_eq!(
+                authorize_launch_uri(dir.path(), "person:local:foreign", uri)
+                    .unwrap_err()
+                    .to_string(),
+                "document_launch_uri_unauthorized"
+            );
+        }
+        assert_eq!(
+            authorize_launch_uri(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &"x".repeat(DOCUMENT_URI_MAX_BYTES + 1)
+            )
+            .unwrap_err()
+            .to_string(),
+            "document_launch_uri_too_long"
+        );
+        let path = documents_body_path(dir.path(), TEST_PRINCIPAL, &document.file_name).unwrap();
+        let held = path.with_extension("held");
+        std::fs::rename(&path, &held).unwrap();
+        std::os::unix::fs::symlink(&held, &path).unwrap();
+        for uri in [&document.document_uri, &document.working_copy_uri] {
+            assert_eq!(
+                authorize_launch_uri(dir.path(), TEST_PRINCIPAL, uri)
+                    .unwrap_err()
+                    .to_string(),
+                "document_launch_uri_unauthorized"
+            );
+        }
     }
 
     #[cfg(unix)]

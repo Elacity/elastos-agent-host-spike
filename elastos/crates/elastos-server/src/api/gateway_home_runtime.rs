@@ -70,6 +70,18 @@ pub(super) async fn home_launch(
         ));
     }
 
+    if target == "documents" {
+        if let Some(uri) = req.query.get("uri").filter(|uri| !uri.trim().is_empty()) {
+            crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
+                .map_err(|err| {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({"error": err.to_string()})),
+                    )
+                })?;
+        }
+    }
+
     let mut target_summary = home_launch_target_for_platform(&state.data_dir, target, platform);
     if target_summary.is_none() || state.data_dir.join("capsules").join(target).exists() {
         ensure_home_target_package(&state.data_dir, target, target_summary.is_none())
@@ -585,6 +597,7 @@ pub(super) async fn launch_runtime_backed_home_target(
             &manifest.name,
             context,
             document_uri.filter(|_| target == "documents"),
+            |request| send_runtime_capsule_launch(data_dir, request),
         )
         .await
         {
@@ -620,12 +633,42 @@ fn materialize_source_wasm_capsule_for_runtime(
     );
 }
 
-async fn launch_runtime_capsule(
+/// Check and sign the Gateway launch request, then deliver it through the
+/// caller's transport. The HTTP caller and the in-process journey use this entry.
+pub(super) async fn launch_runtime_capsule<F, Fut>(
     data_dir: &FsPath,
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
     document_uri: Option<&str>,
+    send: F,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
+{
+    let document_uri = document_uri.filter(|uri| !uri.trim().is_empty());
+    if let Some(uri) = document_uri {
+        if capsule_name != "documents" {
+            anyhow::bail!("document_launch_actor_mismatch");
+        }
+        crate::documents::authorize_launch_uri(data_dir, context.principal_id(), uri)?;
+    }
+    let request = serde_json::json!({
+        "path": capsule_dir.display().to_string(),
+        "launch_grant": issue_home_projection_launch_token_with_context(
+            data_dir,
+            document_uri.unwrap_or(capsule_name),
+            capsule_name,
+            context,
+        )?,
+    });
+    send(request).await
+}
+
+async fn send_runtime_capsule_launch(
+    data_dir: &FsPath,
+    request: serde_json::Value,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let coords = load_live_runtime_coords(data_dir)
         .await
@@ -639,15 +682,7 @@ async fn launch_runtime_capsule(
     let response = client
         .post(format!("{}/api/capsules", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {home_token}"))
-        .json(&serde_json::json!({
-            "path": capsule_dir.display().to_string(),
-            "launch_grant": issue_home_projection_launch_token_with_context(
-                data_dir,
-                document_uri.unwrap_or(capsule_name),
-                capsule_name,
-                context,
-            )?,
-        }))
+        .json(&request)
         .send()
         .await?;
     let status = response.status();
