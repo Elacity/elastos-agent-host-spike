@@ -844,6 +844,10 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             post(gateway_home_publisher_trust::approve).layer(DefaultBodyLimit::max(8 * 1024)),
         )
         .route(
+            "/api/home/provider-bundles/uninstall",
+            post(gateway_home_publisher_trust::uninstall).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route(
             "/api/home/publisher-trust/revoke",
             post(gateway_home_publisher_trust::revoke).layer(DefaultBodyLimit::max(8 * 1024)),
         )
@@ -996,6 +1000,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/api/apps/system/agents/enable", post(agents_enable))
         .route("/api/apps/system/agents/disable", post(agents_disable))
         .route("/api/apps/system/agents/create", post(agents_create))
+        .route("/api/apps/system/agents/document", post(agents_document))
         .route("/api/apps/system/agents/retire", post(agents_retire))
         .route("/api/apps/system/agents/rename", post(agents_rename))
         .route("/api/apps/system/agents/activate", post(agents_activate))
@@ -1802,4 +1807,6 @@ mod gateway_browser_tests;
 pub(in crate::api) mod gateway_tests;
 
 #[cfg(all(test, unix))]
-pub(crate) use gateway_tests::provider_install::approve_bundle_for_start_test;
+pub(crate) use gateway_tests::provider_install::{
+    approve_bundle_for_start_test, provider_lifecycle_for_start_test,
+};
