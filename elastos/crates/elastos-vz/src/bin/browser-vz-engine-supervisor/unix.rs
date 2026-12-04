@@ -3386,7 +3386,7 @@ const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
 #[cfg(any(not(target_os = "linux"), test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
     let explicit = std::env::var("ELASTOS_DEBUGFS_BIN").map_err(|_| {
-        "Run elastos setup to save ELASTOS_DEBUGFS_BIN as one absolute debugfs executable path".to_string()
+        "Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN as one absolute debugfs executable path, then start Home again".to_string()
     })?;
     debugfs_bin_at(Path::new(&explicit))
 }
@@ -8104,7 +8104,7 @@ mod tests {
         std::env::remove_var("ELASTOS_DEBUGFS_BIN");
         assert!(find_debugfs_bin()
             .unwrap_err()
-            .contains("Run elastos setup to save ELASTOS_DEBUGFS_BIN"));
+            .contains("Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN"));
         std::env::set_var("ELASTOS_DEBUGFS_BIN", "debugfs");
         assert!(find_debugfs_bin().unwrap_err().contains("absolute"));
         let tmp = tempfile::tempdir().unwrap();

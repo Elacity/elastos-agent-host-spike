@@ -1889,6 +1889,12 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
             .any(|(at, _)| source::enclosing_fn(&code, at) == "transport_for_mode"),
         "fixed bwrap OS-tool path changed"
     );
+    let python = "trusted_program(Path::new(\"/usr/bin/python3\"))?";
+    assert!(
+        text.match_indices(python)
+            .any(|(at, _)| source::enclosing_fn(&code, at) == "setup_check"),
+        "fixed python3 OS-tool path changed"
+    );
 }
 
 fn vm_command_at(text: &str, function: &str, label: &str) -> usize {
@@ -1956,6 +1962,19 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
             "removing the {argument} TURN guard passed"
         );
     }
+    let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
+    let mut planted = clean.clone();
+    let text = planted.get_mut(linux).unwrap();
+    let fixed = "trusted_program(Path::new(\"/usr/bin/python3\"))?";
+    assert!(
+        text.contains(fixed),
+        "python3 plant needs the fixed setup path"
+    );
+    *text = text.replace(fixed, "std::path::PathBuf::from(\"python3\")");
+    assert!(
+        std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+        "bare python3 plant passed"
+    );
     for plant in [
         "for candidate in [\"/sbin/debugfs\", \"/usr/sbin/debugfs\"] { let _ = candidate; }",
         "let fallback = Path::new(\"/sbin/debugfs\");",
