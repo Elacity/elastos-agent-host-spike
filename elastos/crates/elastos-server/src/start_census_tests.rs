@@ -159,14 +159,14 @@ fn places() -> Vec<Place> {
             "spawn",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "signed installed-component start gate",
         ),
         place(
             "elastos-server/src/carrier_service.rs",
             "send_raw_blocking",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "signed installed-component start gate",
         ),
         place(
             "elastos-runtime/src/provider/bridge.rs",

@@ -1395,16 +1395,18 @@ fn real_submit(dir: &Path, owner: &str, agent: &str, now: u64) -> serde_json::Va
         "../../../../../../examples/agent-host/capsule.json"
     ))
     .unwrap();
-    assert_eq!(manifest.asks.len(), 6);
+    assert_eq!(manifest.asks.len(), 8);
     assert_eq!(
         serde_json::to_value(&manifest.asks).unwrap(),
         json!([
             {"resource": "localhost://UsersAI/self/.AppData/Agents/agent-host/*", "actions": ["write", "read"]},
             {"resource": "elastos://inspect/submit_agent_plan", "actions": ["write"]},
             {"resource": "localhost://UsersAI/self/Documents/*", "actions": ["write"]},
+            {"resource": "localhost://UsersAI/self/Documents/task.txt", "actions": ["read"]},
             {"resource": "elastos://model/offers", "actions": ["read"]},
             {"resource": "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs", "actions": ["execute"]},
-            {"resource": "elastos://model/runs/sha256/*", "actions": ["read"]}
+            {"resource": "elastos://model/runs/sha256/*", "actions": ["read"]},
+            {"resource": "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs", "actions": ["execute"]}
         ])
     );
     assert_eq!(manifest.resources.model_tokens, Some(100352));
