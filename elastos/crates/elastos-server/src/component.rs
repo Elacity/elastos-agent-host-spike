@@ -1610,6 +1610,15 @@ mod tests {
     }
 
     #[test]
+    fn v2_random_fill_guest_passes_the_product_import_gate() {
+        let source = include_str!("../../../tests/fixtures/components/v2-random.wat");
+        for len in [64, 65_536, 65_537, 131_072] {
+            let bytes = wat::parse_str(source.replace("$requested", &len.to_string())).unwrap();
+            validate_component_imports_for_contract(&bytes, ELASTOS_BUS_V2_CONTRACT).unwrap();
+        }
+    }
+
+    #[test]
     fn the_repository_fixture_is_far_under_the_parse_caps() {
         let bytes = include_bytes!(
             "../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
