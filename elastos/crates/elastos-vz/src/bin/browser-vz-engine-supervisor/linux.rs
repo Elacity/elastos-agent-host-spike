@@ -2358,10 +2358,19 @@ pub(super) mod tests {
         let handle = load_fixture(&provider, config);
         let slot = super::super::open_lifetime_lock(&provider.socket_dir.join("slot.lock"), false)
             .unwrap();
-        assert!(provider
+        // A valid script can now exec through the held, verified descriptor.
+        // Use pinned bytes whose interpreter is absent to fail at exec, after
+        // the userspace backend starts (rather than at checksum admission).
+        fs::write(
+            &provider.binary,
+            format!("#!{}\n", root.path().join("absent-interpreter").display()),
+        )
+        .unwrap();
+        let error = provider
             .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
             .await
-            .is_err());
+            .unwrap_err();
+        assert!(error.contains("No such file"), "{error}");
         assert_eq!(provider.guest_state_label(&handle).await, "Stopped");
         assert!(!super::super::try_lock_exclusive(&slot).unwrap());
         assert!(provider.release_terminal_native_vm(&handle).await);

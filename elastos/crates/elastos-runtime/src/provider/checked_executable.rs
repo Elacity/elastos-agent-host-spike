@@ -455,7 +455,7 @@ impl CheckedExecutable {
         if (after.dev(), after.ino(), after.len()) != (opened.dev(), opened.ino(), opened.len()) {
             return Err("provider executable changed during verification".into());
         }
-        if hash.finalize().as_slice() != self.digest {
+        if hash.finalize()[..] != self.digest[..] {
             return Err("provider executable differs from verified release checksum".into());
         }
         // An approved bundle asks for a private copy even when its slot is
@@ -504,7 +504,7 @@ impl CheckedExecutable {
             let mut copied_hash = Sha256::new();
             std::io::copy(&mut copy, &mut copied_hash)
                 .map_err(|e| format!("provider executable copy cannot be read: {e}"))?;
-            if copied_hash.finalize().as_slice() != self.digest {
+            if copied_hash.finalize()[..] != self.digest[..] {
                 return Err(
                     "provider executable copy differs from verified release checksum".into(),
                 );

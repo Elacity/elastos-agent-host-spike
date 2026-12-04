@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "signed_helper_fixture.rs"]
+mod signed_helper_fixture;
+
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -8315,13 +8319,17 @@ mod tests {
         let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
         let _crosvm = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
         std::env::set_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH", "0");
-        let crosvm = tmp.path().join("crosvm");
+        fs::create_dir(tmp.path().join("bin")).unwrap();
+        let crosvm = tmp.path().join("bin/crosvm");
         fs::write(
             &crosvm,
             "#!/bin/sh\nprintf 'QFI\\373\\000\\000\\000\\003' > \"$4\"\n",
         )
         .unwrap();
         fs::set_permissions(&crosvm, fs::Permissions::from_mode(0o700)).unwrap();
+        signed_helper_fixture::sign_crosvm(tmp.path());
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
         std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
         let seed = tmp.path().join("rootfs.ext4");
         fs::write(&seed, vec![0x5a; 64 * 1024]).unwrap();
@@ -8366,7 +8374,8 @@ mod tests {
         std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
         // crosvm's create_qcow2, faked: records its call, writes a v3 header.
         let calls = tmp.path().join("crosvm-calls");
-        let crosvm = tmp.path().join("crosvm");
+        fs::create_dir(tmp.path().join("bin")).unwrap();
+        let crosvm = tmp.path().join("bin/crosvm");
         fs::write(
             &crosvm,
             format!(
@@ -8376,6 +8385,9 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&crosvm, fs::Permissions::from_mode(0o700)).unwrap();
+        signed_helper_fixture::sign_crosvm(tmp.path());
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
         std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
         let seed = tmp.path().join("image-set/rootfs.ext4");
         fs::create_dir(tmp.path().join("image-set")).unwrap();
@@ -8447,6 +8459,10 @@ mod tests {
 
         // A crosvm that cannot write the overlay fails the launch and leaves none.
         fs::write(&crosvm, "#!/bin/sh\nexit 3\n").unwrap();
+        let error = prepare_launch_rootfs(&paths).unwrap_err();
+        assert!(error.contains("checksum"), "{error}");
+        assert!(!overlay.exists());
+        signed_helper_fixture::sign_crosvm(tmp.path());
         let error = prepare_launch_rootfs(&paths).unwrap_err();
         assert!(error.contains("create_qcow2 failed"), "{error}");
         assert!(!overlay.exists());

@@ -33,7 +33,7 @@ pub struct RunningVm {
 
     /// crosvm process handle
     process: Option<Child>,
-    executable: Option<std::sync::Arc<elastos_runtime::provider::PreparedExecutable>>,
+    _executable: Option<std::sync::Arc<elastos_runtime::provider::PreparedExecutable>>,
 
     /// Process ID (for signal sending)
     pid: Option<u32>,
@@ -51,7 +51,7 @@ impl RunningVm {
             status: CapsuleStatus::Loading,
             socket_path,
             process: None,
-            executable: None,
+            _executable: None,
             pid: None,
             crosvm_bin: None,
         }
@@ -190,7 +190,7 @@ impl RunningVm {
 
         self.pid = child.id();
         self.process = Some(child);
-        self.executable = Some(executable);
+        self._executable = Some(executable);
         self.status = CapsuleStatus::Running;
         self.crosvm_bin = Some(crosvm_bin.to_path_buf());
 
@@ -275,7 +275,7 @@ impl RunningVm {
         }
 
         self.process = None;
-        self.executable = None;
+        self._executable = None;
         self.pid = None;
         self.status = CapsuleStatus::Stopped;
 
@@ -302,7 +302,7 @@ impl RunningVm {
         }
 
         self.process = None;
-        self.executable = None;
+        self._executable = None;
         self.pid = None;
         self.status = CapsuleStatus::Stopped;
 

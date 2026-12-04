@@ -290,6 +290,11 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+            // Fixture metadata satisfies admission under Linux umask 002 too.
+            for name in ["sources.json", "components.json"] {
+                fs::set_permissions(root.path().join(name), fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
             let (release_platform, _) = platforms().unwrap();
             let payload = json!({"schema": "elastos.release/v1", "version": "1.0.0", "channel": "canary", "platforms": {
                 release_platform: {"components": {"sha256": hex::encode(Sha256::digest(&manifest)), "size": manifest.len()}}

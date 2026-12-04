@@ -39,6 +39,9 @@ block2 = "0.6"
 dispatch2 = "0.3"
 
 [dev-dependencies]
+# Reuse the workspace signing packages for isolated signed-release fixtures.
+elastos-identity = { path = "../elastos-identity" }
+ed25519-dalek = "3.0.0"
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3.10"
 # Used by platform-aware data-dir resolution in macOS/Linux integration tests.

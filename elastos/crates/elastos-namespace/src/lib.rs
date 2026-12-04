@@ -49,7 +49,7 @@ pub fn verify_single_block_cid(cid_text: &str, bytes: &[u8]) -> Result<(), Strin
             ))
         }
     };
-    if Sha256::digest(encoded).as_slice() != cid.hash().digest() {
+    if &Sha256::digest(encoded)[..] != cid.hash().digest() {
         return Err(format!(
             "Release metadata bytes do not match requested CID {cid_text}"
         ));
