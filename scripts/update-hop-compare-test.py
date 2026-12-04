@@ -2055,7 +2055,7 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
             # The option stays in the existing args field and is bound by the launch hash.
-            proof = observer.cli_observe_initial_home(SimpleNamespace(roots={}), self.manifest,
+            proof = observer.cli_observe_initial_home(SimpleNamespace(roots={}, observe_providers=unittest.mock.Mock()), self.manifest,
                                                       home, process, status, no_open=True)
             self.assertTrue(proof["authenticated_health"])
             with self.assertRaisesRegex(ValueError, "launch receipt differs"):
