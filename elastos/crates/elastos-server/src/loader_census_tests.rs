@@ -40,13 +40,10 @@ fn row(
 
 /// The authority input is local to the entry, not inherited from a caller's
 /// name. `none` and `checksum` document paths that later slices must gate.
-fn own_command_checks() -> &'static str {
-    #[cfg(windows)]
-    {
+fn own_command_checks(windows: bool) -> &'static str {
+    if windows {
         "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         "checksum"
     }
 }
@@ -59,16 +56,35 @@ fn home_renderer_checks(windows: bool) -> &'static str {
     }
 }
 
-fn provider_checks(windows: bool) -> &'static str {
-    if windows {
+fn provider_checks(windows: bool, function: &str) -> &'static str {
+    if windows && provider_hashes_before_refusal(function) {
+        match function {
+            "get_tunnel_bridge" | "get_site_bridge" => "verify_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6",
+            "setup_server_infrastructure_impl" => "installed component verification or local verify_provider_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6",
+            _ => "verify_installed_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6",
+        }
+    } else if windows {
         "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
     } else {
         "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6"
     }
 }
 
-fn provider_verified_when(windows: bool) -> &'static str {
-    if windows {
+fn provider_hashes_before_refusal(function: &str) -> bool {
+    !matches!(
+        function,
+        "register_inactive_custody_provider"
+            | "register_protect_provider"
+            | "register_protected_content_decrypt_provider"
+            | "register_availability_provider_plane"
+            | "register_ipfs_provider_plane_with_role"
+    )
+}
+
+fn provider_verified_when(windows: bool, function: &str) -> &'static str {
+    if windows && provider_hashes_before_refusal(function) {
+        "Windows spawn refuses after caller file open and component-manifest digest check, before signed admission"
+    } else if windows {
         "verified native providers are unsupported on Windows; refused before file open or digest check"
     } else {
         "at-every-start"
@@ -83,18 +99,19 @@ fn signed_start_root(windows: bool) -> &'static str {
     }
 }
 
-fn managed_runtime_checks() -> &'static str {
-    #[cfg(windows)]
-    {
+fn managed_runtime_checks(windows: bool) -> &'static str {
+    if windows {
         "managed Runtime process ownership is unsupported on Windows"
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         "checksum"
     }
 }
 
 fn rows() -> Vec<Row> {
+    rows_for(cfg!(windows))
+}
+
+fn rows_for(windows: bool) -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     vec![
         row(
@@ -293,7 +310,7 @@ fn rows() -> Vec<Row> {
             "return_to_home_if_requested",
             "command",
             "host process",
-            own_command_checks(),
+            own_command_checks(windows),
             "P2-8",
             1,
         ),
@@ -302,7 +319,7 @@ fn rows() -> Vec<Row> {
             "register_installed_ipfs_provider",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "register_installed_ipfs_provider"),
             "P2-8",
             1,
         ),
@@ -311,7 +328,7 @@ fn rows() -> Vec<Row> {
             "run_action",
             "command",
             "host process",
-            own_command_checks(),
+            own_command_checks(windows),
             "P2-8",
             1,
         ),
@@ -320,7 +337,7 @@ fn rows() -> Vec<Row> {
             "run_capsule_action",
             "command",
             "host process",
-            own_command_checks(),
+            own_command_checks(windows),
             "P2-8",
             1,
         ),
@@ -329,7 +346,7 @@ fn rows() -> Vec<Row> {
             "run_home_cli_renderer",
             "command",
             "host process",
-            home_renderer_checks(cfg!(windows)),
+            home_renderer_checks(windows),
             "P2-8",
             1,
         ),
@@ -338,7 +355,7 @@ fn rows() -> Vec<Row> {
             "get_content_registry_with_local_ipfs_backend",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "get_content_registry_with_local_ipfs_backend"),
             "P2-8",
             1,
         ),
@@ -347,7 +364,7 @@ fn rows() -> Vec<Row> {
             "get_operator_ipfs_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "get_operator_ipfs_bridge"),
             "P2-8",
             1,
         ),
@@ -356,7 +373,7 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "get_tunnel_bridge"),
             "P2-8",
             1,
         ),
@@ -419,7 +436,7 @@ fn rows() -> Vec<Row> {
             "register_inactive_custody_provider",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "register_inactive_custody_provider"),
             "P2-8",
             1,
         ),
@@ -428,7 +445,7 @@ fn rows() -> Vec<Row> {
             "register_protect_provider",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "register_protect_provider"),
             "P2-8",
             1,
         ),
@@ -437,7 +454,7 @@ fn rows() -> Vec<Row> {
             "register_protected_content_decrypt_provider",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "register_protected_content_decrypt_provider"),
             "P2-8",
             1,
         ),
@@ -635,7 +652,7 @@ fn rows() -> Vec<Row> {
             "ensure_managed_runtime",
             "command",
             "host process",
-            managed_runtime_checks(),
+            managed_runtime_checks(windows),
             "P2-8",
             1,
         ),
@@ -644,7 +661,7 @@ fn rows() -> Vec<Row> {
             "ensure_managed_runtime",
             "spawn()",
             "host process",
-            managed_runtime_checks(),
+            managed_runtime_checks(windows),
             "P2-8",
             1,
         ),
@@ -707,7 +724,7 @@ fn rows() -> Vec<Row> {
             "register_availability_provider_plane",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "register_availability_provider_plane"),
             "P2-8",
             1,
         ),
@@ -725,7 +742,7 @@ fn rows() -> Vec<Row> {
             "register_ipfs_provider_plane_with_role",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "register_ipfs_provider_plane_with_role"),
             "P2-8",
             1,
         ),
@@ -734,7 +751,7 @@ fn rows() -> Vec<Row> {
             "setup_server_infrastructure_impl",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "setup_server_infrastructure_impl"),
             "P2-8",
             12,
         ),
@@ -946,7 +963,7 @@ fn rows() -> Vec<Row> {
             "get_site_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "get_site_bridge"),
             "P2-8",
             1,
         ),
@@ -955,7 +972,7 @@ fn rows() -> Vec<Row> {
             "get_tunnel_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "get_tunnel_bridge"),
             "P2-8",
             1,
         ),
@@ -1045,7 +1062,7 @@ fn rows() -> Vec<Row> {
             "spawn_webspace_bridge",
             "ProviderBridge::spawn",
             "native provider",
-            provider_checks(cfg!(windows)),
+            provider_checks(windows, "spawn_webspace_bridge"),
             "P2-8",
             1,
         ),
@@ -1192,23 +1209,7 @@ fn every_executable_loader_has_an_authority_row() {
             row.check_id,
             "P2-2" | "P2-8" | "B3 S10" | "P2-10 S4"
         ));
-        assert!(matches!(
-            row.checks,
-            "CID+DID+closure"
-                | "CID+DID"
-                | "CID"
-                | "DID"
-                | "checksum"
-                | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
-                | "managed Runtime process ownership is unsupported on Windows"
-                | "admitted binary+OS gate+confined storage"
-                | "macOS by-path load, host-limited (no fd-exec); no hash check at load"
-                | "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6"
-                | "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
-                | "none"
-                | "admitted rights+checked directory+bound executable"
-                | "signed bundle+exact signed install grant+bound executable"
-        ));
+        assert!(allowed_checks(row.checks), "invalid checks: {}", row.checks);
         assert!(!row.kind.is_empty());
         let key = (row.file.to_string(), row.function.to_string(), row.call);
         assert!(listed.insert(key.clone()), "duplicate loader row: {key:?}");
@@ -1878,4 +1879,29 @@ fn a_bodiless_signature_does_not_take_the_next_body() {
     assert!(!index["bar"][0].1.contains("array_body"));
     assert!(index["array"][0].1.contains("array_body"));
     assert!(index["returned"][0].1.contains("returned_body"));
+}
+
+fn allowed_checks(checks: &str) -> bool {
+    matches!(
+        checks,
+            "CID+DID+closure"
+                | "CID+DID"
+                | "CID"
+                | "DID"
+                | "checksum"
+                | "installed release no-follow file admission is unsupported on Windows; No trusted source configured on a source Home"
+                | "managed Runtime process ownership is unsupported on Windows"
+                | "admitted binary+OS gate+confined storage"
+                | "macOS by-path load, host-limited (no fd-exec); no hash check at load"
+                | "CheckedExecutable+verify_at_spawn+signed release SHA-256; helper pins owed by P2-2 S6"
+                | "CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check; helper pins owed by P2-2 S6"
+
+                | "resolve_home_cli_renderer_program opens the renderer and reads a 64-byte header; Windows OS match refuses before signed admission"
+                | "verify_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6"
+                | "installed component verification or local verify_provider_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6"
+                | "verify_installed_component_binary opens and hashes the provider against the component manifest before CheckedExecutable+verify_at_spawn refuses on Windows; helper pins owed by P2-2 S6"
+                | "none"
+                | "admitted rights+checked directory+bound executable"
+                | "signed bundle+exact signed install grant+bound executable"
+    )
 }
