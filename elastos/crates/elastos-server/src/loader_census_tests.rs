@@ -204,7 +204,7 @@ fn rows() -> Vec<Row> {
             "watch",
             "command",
             "confined provider",
-            "admitted rights+checked directory+bound executable",
+            "none",
             "B3 S10",
             1,
         ),

@@ -206,8 +206,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "watch",
             call: "command",
             class: "n/a",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
+            trust_root: "none",
+            verified_when: "never",
             evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
             os_path: "",
         },
@@ -1895,13 +1895,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&39));
-        assert_eq!(roots.get("release-signature"), Some(&42));
+        assert_eq!(roots.get("none"), Some(&40));
+        assert_eq!(roots.get("release-signature"), Some(&41));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&44));
-        assert_eq!(roots.get("release-signature"), Some(&37));
+        assert_eq!(roots.get("none"), Some(&45));
+        assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -1910,16 +1910,16 @@ fn trust_column_counts_and_chokepoint_queue() {
     assert_eq!(roots.get("staged-cid"), Some(&8));
     assert_eq!(roots.get("running-runtime-sha256"), Some(&2));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&54));
+    assert_eq!(times.get("at-every-start"), Some(&53));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&49));
+        assert_eq!(times.get("at-every-start"), Some(&48));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&39));
+    assert_eq!(times.get("never"), Some(&40));
     assert_eq!(to_gate, 22);
 }
 
