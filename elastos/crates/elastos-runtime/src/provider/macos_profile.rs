@@ -185,6 +185,17 @@ pub(super) fn render_path_allow_profile(
 mod tests {
     #[cfg(not(elastos_unsupported_os_check))]
     use super::*;
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[test]
+    fn slice1_provider_profile_golden_includes_every_socket_slot() {
+        let admitted = super::super::rights::admit_committed(RuntimeProviderId::Model);
+        let actual = render_macos_profile(RuntimeProviderId::Model, &admitted);
+        assert_eq!(actual, include_str!("tests/model-provider-slice1.sb"));
+        assert_eq!(actual.matches("BROKER_SOCKET_").count(), 64);
+        assert_eq!(actual.matches("ENGINE_SOCKET_").count(), 64 * 3);
+    }
+
     #[cfg(not(elastos_unsupported_os_check))]
     use std::collections::BTreeSet;
 

@@ -1228,6 +1228,10 @@ pub struct ProviderAuthority {
     /// Runtime refuse a manifest that carries this field, which fails closed.
     #[serde(default)]
     pub rights: Vec<ProviderRight>,
+    /// Signed engine-only rights; absence grants no engine authority.
+    /// Omitted rights keep existing manifests' signing bytes stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_rights: Vec<ProviderRight>,
 }
 
 /// One approved confinement right in provider authority metadata.
@@ -1242,7 +1246,7 @@ pub struct ProviderRight {
 }
 
 /// The right ids the Runtime's confinement generator approves.
-pub const APPROVED_RIGHT_IDS: [&str; 3] = ["storage", "bound-executable", "model-gpu"];
+pub const APPROVED_RIGHT_IDS: [&str; 4] = ["storage", "bound-executable", "model-gpu", "engine"];
 
 impl ProviderAuthority {
     fn validate(&self) -> Result<(), String> {
@@ -1265,39 +1269,41 @@ impl ProviderAuthority {
                 return Err("provider authority audit event must not be empty".to_string());
             }
         }
-        let mut seen_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for right in &self.rights {
-            if !APPROVED_RIGHT_IDS.contains(&right.id.as_str()) {
-                return Err(format!(
-                    "provider authority right \"{}\" is not an approved right id",
-                    right.id
-                ));
-            }
-            if !seen_ids.insert(right.id.as_str()) {
-                return Err(format!(
-                    "provider authority right \"{}\" is declared more than once",
-                    right.id
-                ));
-            }
-            if right.rules.is_empty() {
-                return Err(format!(
-                    "provider authority right \"{}\" must declare its rules",
-                    right.id
-                ));
-            }
-            if right.rules.iter().any(|rule| rule.trim().is_empty()) {
-                return Err(format!(
-                    "provider authority right \"{}\" must not declare an empty rule",
-                    right.id
-                ));
-            }
-            let mut rules: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-            for rule in &right.rules {
-                if !rules.insert(rule.trim()) {
+        for rights in [&self.rights, &self.engine_rights] {
+            let mut seen_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            for right in rights {
+                if !APPROVED_RIGHT_IDS.contains(&right.id.as_str()) {
                     return Err(format!(
-                        "provider authority right \"{}\" declares the same rule more than once",
+                        "provider authority right \"{}\" is not an approved right id",
                         right.id
                     ));
+                }
+                if !seen_ids.insert(right.id.as_str()) {
+                    return Err(format!(
+                        "provider authority right \"{}\" is declared more than once",
+                        right.id
+                    ));
+                }
+                if right.rules.is_empty() {
+                    return Err(format!(
+                        "provider authority right \"{}\" must declare its rules",
+                        right.id
+                    ));
+                }
+                if right.rules.iter().any(|rule| rule.trim().is_empty()) {
+                    return Err(format!(
+                        "provider authority right \"{}\" must not declare an empty rule",
+                        right.id
+                    ));
+                }
+                let mut rules: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+                for rule in &right.rules {
+                    if !rules.insert(rule.trim()) {
+                        return Err(format!(
+                            "provider authority right \"{}\" declares the same rule more than once",
+                            right.id
+                        ));
+                    }
                 }
             }
         }
@@ -1602,6 +1608,59 @@ fn default_boot_args() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_engine_rights_default_and_malformed_rows() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        );
+        let manifest: CapsuleManifest =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        manifest.validate().unwrap();
+        let authority = manifest.authority.unwrap();
+        for (id, rules, reason) in [
+            ("unknown-engine", vec!["rule"], "unknown-engine"),
+            ("engine", vec![], "must declare its rules"),
+            ("engine", vec![" "], "empty rule"),
+            ("engine", vec!["rule", "rule"], "same rule"),
+        ] {
+            let mut changed = authority.clone();
+            changed.engine_rights = vec![ProviderRight {
+                id: id.into(),
+                rules: rules.into_iter().map(str::to_string).collect(),
+            }];
+            assert!(changed.validate().unwrap_err().contains(reason));
+        }
+        let mut duplicate = authority.clone();
+        duplicate
+            .engine_rights
+            .push(duplicate.engine_rights[0].clone());
+        assert!(duplicate.validate().unwrap_err().contains("more than once"));
+        let mut raw = serde_json::to_value(&authority).unwrap();
+        raw.as_object_mut().unwrap().remove("engine_rights");
+        let old: ProviderAuthority = serde_json::from_value(raw.clone()).unwrap();
+        assert!(old.engine_rights.is_empty());
+        raw["engine_rights"] =
+            serde_json::json!([{"id":"engine", "rules":["rule"], "linux_syscalls":"socket"}]);
+        assert!(serde_json::from_value::<ProviderAuthority>(raw)
+            .unwrap_err()
+            .to_string()
+            .contains("linux_syscalls"));
+    }
+    #[test]
+    fn manifest_engine_rights_schema_plant() {
+        let raw = serde_json::json!({
+            "reason": "engine fixture", "capabilities": [], "audit_events": [],
+            "engine_rights": [{"id": "engine", "rules": ["engine row"]}]
+        });
+        let authority: ProviderAuthority = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(authority).unwrap()["engine_rights"],
+            raw["engine_rights"]
+        );
+        assert!(APPROVED_RIGHT_IDS.contains(&"engine"));
+    }
 
     fn agent_app_fixture() -> Value {
         serde_json::json!({

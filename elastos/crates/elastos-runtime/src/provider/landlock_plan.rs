@@ -1102,6 +1102,59 @@ pub(super) fn build_path_allow_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice1_provider_landlock_golden() {
+        let executable = elf_file(None);
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../capsules/model-provider/capsule.json"
+            )))
+            .unwrap();
+        let mut authority = manifest.authority.unwrap();
+        let signed = authority.engine_rights.clone();
+        let mut extra = signed.clone();
+        extra[0].rules.push("(allow network*)".into());
+        for engine_rights in [signed, Vec::new(), extra] {
+            authority.engine_rights = engine_rights;
+            let admitted = super::super::rights::check_rights_against_runtime_templates(
+                RuntimeProviderId::Model,
+                &authority,
+                super::super::rights_table::RIGHTS,
+            )
+            .unwrap();
+            let bindings = Bindings {
+                storage_root: PathBuf::from("/provider/storage"),
+                provider_executable: PathBuf::from("/provider/executable"),
+                storage_dev: 17,
+                storage_ino: 23,
+            };
+            let plan = with_interpreter_fd(executable.as_raw_fd(), || {
+                build_for_arch(
+                    RuntimeProviderId::Model,
+                    &admitted,
+                    &bindings,
+                    LoaderArch::X86_64,
+                    5,
+                )
+                .unwrap()
+            });
+            let bytes = serde_json::to_string(&serde_json::json!({
+                "abi": plan.abi, "handled": plan.handled,
+                "rules": plan.rules.iter().map(|r| (r.0, &r.1, r.2)).collect::<Vec<_>>(),
+                "storage": [plan.storage_dev, plan.storage_ino],
+                "roots": [plan.root_dev, plan.root_ino],
+                "file_pins": plan.file_pins, "omitted": plan.omitted_libraries,
+            }))
+            .unwrap();
+            assert_eq!(
+                bytes.trim(),
+                include_str!("tests/model-provider-slice1-landlock.json").trim()
+            );
+        }
+    }
+
     use std::collections::HashMap;
     use std::os::unix::io::AsRawFd;
     use RuntimeProviderId::*;

@@ -40,6 +40,21 @@ pub(super) static RIGHTS: &[RightRow] = &[
     },
 ];
 
+/// Engine admission owns this row; provider resolution keeps its existing dictionary.
+pub(super) static ENGINE_RIGHTS: &[RightRow] = &[
+    RightRow {
+        id: "engine",
+        rules: &[
+            r#"(allow process-exec (literal (param "ENGINE_COPY")))"#,
+            r#"(allow file-read* (subpath (param "ENGINE_LIB_DIR")))"#,
+            r#"(allow file-read* (literal (param "ENGINE_WEIGHT")))"#,
+            r#"(allow file-read* file-write* (subpath (param "ENGINE_BIND")))"#,
+            r#"(allow network-bind (literal (param "ENGINE_BIND")))"#,
+        ],
+        linux_syscalls: "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept4",
+    },
+];
+
 const DID_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
 const WALLET_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
 const MODEL_RIGHT_IDS: &[&str] = &["storage", "bound-executable", "model-gpu"];
@@ -172,8 +187,38 @@ mod tests {
     use elastos_common::{CapsuleManifest, APPROVED_RIGHT_IDS};
 
     #[test]
+    fn signed_engine_row_is_byte_equal_and_separate_from_three_provider_rows() {
+        let manifest: CapsuleManifest = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        )))
+        .unwrap();
+        let authority = manifest.authority.unwrap();
+        assert_eq!(authority.rights.len(), 3);
+        assert_eq!(authority.engine_rights.len(), 1);
+        let row = ENGINE_RIGHTS.iter().find(|row| row.id == "engine").unwrap();
+        assert_eq!(authority.engine_rights[0].id, row.id);
+        assert_eq!(authority.engine_rights[0].rules, row.rules);
+        assert_eq!(row.linux_syscalls, "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept4");
+        for provider in [
+            RuntimeProviderId::Did,
+            RuntimeProviderId::Wallet,
+            RuntimeProviderId::Model,
+            RuntimeProviderId::Localhost,
+            RuntimeProviderId::Object,
+            RuntimeProviderId::Chain,
+        ] {
+            assert!(!provider.rights().contains(&"engine"));
+        }
+    }
+
+    #[test]
     fn manifest_ids_and_rules_equal_runtime_table() {
-        let table_ids: Vec<_> = RIGHTS.iter().map(|row| row.id).collect();
+        let table_ids: Vec<_> = RIGHTS
+            .iter()
+            .chain(ENGINE_RIGHTS)
+            .map(|row| row.id)
+            .collect();
         for (name, provider) in [
             ("did-provider", RuntimeProviderId::Did),
             ("wallet-provider", RuntimeProviderId::Wallet),

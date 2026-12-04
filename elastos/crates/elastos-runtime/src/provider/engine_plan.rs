@@ -1,0 +1,178 @@
+//! Engine-only plan construction. Runtime supplies the selected offer's weight.
+//! These plans have no launcher in this slice; the provider keeps its current fence.
+use super::rights::{admit_engine, AdmittedRights};
+use elastos_common::ProviderAuthority;
+use std::{
+    collections::BTreeSet,
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+};
+
+pub struct EngineInputs {
+    pub copy: PathBuf,
+    pub lib_dir: PathBuf,
+    pub weight: PathBuf,
+    pub bind_dir: PathBuf,
+}
+
+/// One filesystem decision, ready for the later engine installer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnginePathRule {
+    pub name: &'static str,
+    pub path: PathBuf,
+    pub access: u64,
+}
+
+/// Create only this engine's bind directory; existing directories pass the same check.
+pub fn ensure_bind_dir(path: &Path) -> Result<(), String> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(format!("engine start refused: ENGINE_BIND: {err}")),
+    }
+    let meta = checked_path("ENGINE_BIND", path, true)?;
+    if meta.mode() & 0o7777 != 0o700 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err("engine start refused: ENGINE_BIND requires owner mode 0700".into());
+    }
+    Ok(())
+}
+
+fn checked_path(name: &str, path: &Path, directory: bool) -> Result<fs::Metadata, String> {
+    let refused = || {
+        format!(
+            "engine start refused: {name} requires a canonical {}",
+            if directory {
+                "directory"
+            } else {
+                "regular file"
+            }
+        )
+    };
+    let meta = fs::symlink_metadata(path).map_err(|_| refused())?;
+    if meta.file_type().is_symlink()
+        || (directory && !meta.is_dir())
+        || (!directory && !meta.is_file())
+        || fs::canonicalize(path).map_err(|_| refused())? != path
+    {
+        return Err(refused());
+    }
+    Ok(meta)
+}
+
+fn checked_inputs(inputs: &EngineInputs, expected_weight: &Path) -> Result<(), String> {
+    if inputs.weight != expected_weight {
+        return Err("engine start refused: ENGINE_WEIGHT differs from the selected offer".into());
+    }
+    checked_path("ENGINE_COPY", &inputs.copy, false)?;
+    checked_path("ENGINE_WEIGHT", &inputs.weight, false)?;
+    checked_path("ENGINE_LIB_DIR", &inputs.lib_dir, true)?;
+    for entry in fs::read_dir(&inputs.lib_dir)
+        .map_err(|err| format!("engine start refused: ENGINE_LIB_DIR: {err}"))?
+    {
+        let entry = entry.map_err(|err| format!("engine start refused: ENGINE_LIB_DIR: {err}"))?;
+        checked_path("ENGINE_LIB_DIR copy", &entry.path(), false)?;
+    }
+    ensure_bind_dir(&inputs.bind_dir)
+}
+
+fn bindings(inputs: &EngineInputs) -> [(&'static str, &Path); 4] {
+    [
+        ("ENGINE_COPY", &inputs.copy),
+        ("ENGINE_LIB_DIR", &inputs.lib_dir),
+        ("ENGINE_WEIGHT", &inputs.weight),
+        ("ENGINE_BIND", &inputs.bind_dir),
+    ]
+}
+
+fn literal(path: &Path) -> Result<String, String> {
+    let path = path
+        .to_str()
+        .filter(|path| !path.contains(['"', '\\', '\n', '\r', '\0']))
+        .ok_or("engine start refused: unrepresentable plan path")?;
+    Ok(format!("\"{path}\""))
+}
+
+fn engine_row(admitted: &AdmittedRights) -> &super::rights_table::RightRow {
+    admitted.rows()[0]
+}
+
+/// Render the engine row and the baseline measured by the checked-copy spike.
+pub fn render_macos(
+    authority: &ProviderAuthority,
+    inputs: &EngineInputs,
+    expected_weight: &Path,
+) -> Result<String, String> {
+    let admitted = admit_engine(authority)?;
+    checked_inputs(inputs, expected_weight)?;
+    let mut lines = vec![
+        "(version 1)".into(),
+        "(deny default)".into(),
+        "(deny network*)".into(),
+    ];
+    for rule in engine_row(&admitted).rules {
+        let mut rule = (*rule).to_string();
+        for (name, path) in bindings(inputs) {
+            rule = rule.replace(&format!("(param \"{name}\")"), &literal(path)?);
+        }
+        lines.push(rule);
+    }
+    lines.extend(
+        [
+            r#"(allow file-read* (subpath "/usr/lib") (subpath "/System/Library"))"#,
+            r#"(allow file-read* file-write-data (literal "/dev/null"))"#,
+            r#"(allow file-read* (literal "/dev/urandom"))"#,
+            "(allow sysctl-read)",
+            "(allow process-fork)",
+        ]
+        .map(str::to_string),
+    );
+    let mut ancestors = BTreeSet::new();
+    for (_, path) in bindings(inputs) {
+        ancestors.extend(path.ancestors().skip(1));
+    }
+    for ancestor in ancestors {
+        lines.push(format!(
+            "(allow file-read-metadata (literal {}))",
+            literal(ancestor)?
+        ));
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
+/// Map only the admitted engine row. Kernel installation belongs to cutover.
+pub fn build_landlock(
+    authority: &ProviderAuthority,
+    inputs: &EngineInputs,
+    expected_weight: &Path,
+) -> Result<Vec<EnginePathRule>, String> {
+    let admitted = admit_engine(authority)?;
+    checked_inputs(inputs, expected_weight)?;
+    let row = engine_row(&admitted);
+    let mut rules = Vec::new();
+    for (name, path) in bindings(inputs) {
+        let access = match name {
+            "ENGINE_COPY" => 1,                // EXECUTE
+            "ENGINE_LIB_DIR" => 4 | 8,         // READ_FILE | READ_DIR
+            "ENGINE_WEIGHT" => 4,              // READ_FILE
+            "ENGINE_BIND" => 4 | 2 | (1 << 9), // READ_FILE | WRITE_FILE | MAKE_SOCK
+            _ => unreachable!("Runtime-owned engine binding"),
+        };
+        if row
+            .rules
+            .iter()
+            .any(|rule| rule.contains(&format!("(param \"{name}\")")))
+        {
+            rules.push(EnginePathRule {
+                name,
+                path: path.to_path_buf(),
+                access,
+            });
+        }
+    }
+    Ok(rules)
+}
+
+#[cfg(test)]
+#[path = "tests/engine_plan.rs"]
+mod tests;

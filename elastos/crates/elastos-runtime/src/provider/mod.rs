@@ -22,6 +22,8 @@ mod checked_executable;
 #[cfg(unix)]
 pub mod child;
 pub mod dispatch;
+#[cfg(unix)]
+pub mod engine_plan;
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(

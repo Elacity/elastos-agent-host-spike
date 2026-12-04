@@ -6505,6 +6505,34 @@ int main(void) {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn model_provider_starts_when_the_signed_engine_row_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = build_confined_probe(temp.path(), Path::new(""), "ok");
+        let mut authority = committed_authority("model");
+        authority.engine_rights.clear();
+        assert_eq!(
+            super::super::rights::admit_engine(&authority)
+                .err()
+                .unwrap(),
+            "engine start refused: signed engine right is missing"
+        );
+        let confined = ProviderBridge::spawn_confined(
+            "model-provider",
+            &authority,
+            &CheckedExecutable::for_test(&binary),
+            &temp.path().join("model-root"),
+            ProviderConfig::default(),
+        )
+        .await
+        .unwrap();
+        let pid = fork_pid(confined.bridge());
+        assert!(!pid_gone(pid), "provider must remain alive after Init");
+        confined.bridge().shutdown().await.unwrap();
+        assert_pid_reaped(pid, "provider without engine rights");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn confined_start_answers_init_over_its_own_pipes() {
         let temp = tempfile::tempdir().unwrap();
         let binary = build_confined_probe(temp.path(), Path::new(""), "ok");
