@@ -8011,10 +8011,79 @@ mod tests {
 
     #[test]
     fn turn_program_requires_absolute_path() {
+        // Isolate cwd, environment and private stdin from the parallel test runner.
+        const CHILD: &str = "ELASTOS_TEST_TURN_ABSOLUTE_PATH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let program = root.path().join("turnserver");
+            fs::write(&program, "#!/bin/sh\nexit 17\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let request = root.path().join("request");
+            fs::write(&request, b"{}").unwrap();
+            fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::turn_program_requires_absolute_path",
+                    "--nocapture",
+                ])
+                .current_dir(root.path())
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", root.path())
+                .stdin(File::open(request).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        fs::write(root.join("kernel"), b"fixture").unwrap();
+        fs::write(root.join("rootfs"), b"fixture").unwrap();
+        let paths = LaunchPaths {
+            verified_rootfs: None,
+            kernel_path: root.join("kernel"),
+            rootfs_path: root.join("rootfs"),
+            initramfs_path: None,
+            state_dir: root.join("state"),
+            rootfs_cache_dir: root.join("cache"),
+            session_dir: root.join("session"),
+            socket_dir: root.join("socket"),
+            control_socket_path: root.join("socket/control.sock"),
+            runtime_stream_path: root.join("runtime.sock"),
+            control_port: DEFAULT_CONTROL_PORT,
+            memory_mib: 2048,
+            vcpu_count: 2,
+        };
+        let transport = transport_fixture('a');
+        let expected = "ELASTOS_BROWSER_VM_TURN_PROGRAM must be an absolute executable path";
         for value in ["turnserver", "./turnserver", "../turnserver"] {
-            assert!(require_absolute_turn_program(Path::new(value)).unwrap_err().contains("absolute"));
+            std::env::set_var("ELASTOS_BROWSER_VM_TURN_PROGRAM", value);
+            assert_eq!(
+                require_absolute_turn_program(Path::new(value)).unwrap_err(),
+                expected
+            );
+            let error = match LaunchTurn::start(&paths, &transport) {
+                Ok(_) => panic!("relative TURN program started: {value}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.message, expected, "LaunchTurn::start: {value}");
+            assert!(error.child_absent);
+            assert_eq!(
+                preflight_vz_launch(&paths, &transport, true).unwrap_err(),
+                expected,
+                "preflight_vz_launch: {value}"
+            );
         }
         assert!(require_absolute_turn_program(Path::new("/host/turnserver")).is_ok());
+        assert!(!paths.session_dir.exists());
+        assert!(!paths.socket_dir.exists());
     }
 
     #[cfg(target_os = "linux")]

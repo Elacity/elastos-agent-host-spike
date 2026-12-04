@@ -45,8 +45,17 @@ test("source setup upgrades an old config and keeps the saved path on repeat set
   setup();
   const read = () => JSON.parse(fs.readFileSync(file)).adapters[0].supervisor.env.ELASTOS_DEBUGFS_BIN;
   assert.equal(read(), tool);
+  // A saved explicit path has priority over the first fresh-discovery candidate.
+  const savedTool = path.join(data, "saved-debugfs");
+  fs.writeFileSync(savedTool, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  execFileSync(process.execPath, [path.join(import.meta.dirname, "browser-source-home-config.mjs"),
+    "--data-dir", data, "--platform", "darwin-arm64"], {
+      env: { ELASTOS_DEBUGFS_BIN: savedTool }, stdio: "pipe"
+    });
+  assert.equal(read(), savedTool);
+  assert.ok(fs.existsSync(tool), "the first discovery candidate stays available");
   setup();
-  assert.equal(read(), tool);
+  assert.equal(read(), savedTool);
 });
 
 test("source setup refuses an unavailable explicit tool before replacing old config", t => {

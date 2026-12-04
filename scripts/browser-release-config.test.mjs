@@ -88,6 +88,8 @@ test("Mac Browser transport lasts as long as the Home launch token, not ten minu
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "browser-release-ttl-"));
   const config = (ttl) => {
     const data = path.join(temp, String(ttl ?? "default"));
+    fs.mkdirSync(path.join(data, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(data, "bin/debugfs"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     const env = { ELASTOS_BROWSER_VM_PYTHON: path.join(data, "bin/python3") };
     if (ttl !== undefined) env.ELASTOS_BROWSER_VZ_TRANSPORT_TTL_SECS = String(ttl);
     execFileSync(process.execPath, [path.join(root, "scripts/browser-source-home-config.mjs"),

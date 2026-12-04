@@ -1849,6 +1849,16 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
         "crosvm stop regained a bare-name fallback"
     );
     let unix = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    for (function, argument) in [
+        ("start", "program"),
+        ("preflight_vz_launch", "turn_program"),
+    ] {
+        let body = choose(&index, function, unix).unwrap();
+        assert!(
+            body.contains(&format!("require_absolute_turn_program(&{argument})?")),
+            "{function} lost its TURN absolute-path guard"
+        );
+    }
     let finder = choose(&index, "find_debugfs_bin", unix).unwrap();
     assert!(finder.contains(".map_err("));
     assert!(finder.contains("debugfs_bin_at(Path::new(&explicit))"));
@@ -1935,6 +1945,17 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
         "crosvm fallback plant passed"
     );
     let file = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    for argument in ["program", "turn_program"] {
+        let mut planted = clean.clone();
+        let text = planted.get_mut(file).unwrap();
+        let guard = format!("require_absolute_turn_program(&{argument})?;");
+        assert!(text.contains(&guard));
+        *text = text.replace(&guard, "");
+        assert!(
+            std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+            "removing the {argument} TURN guard passed"
+        );
+    }
     for plant in [
         "for candidate in [\"/sbin/debugfs\", \"/usr/sbin/debugfs\"] { let _ = candidate; }",
         "let fallback = Path::new(\"/sbin/debugfs\");",
