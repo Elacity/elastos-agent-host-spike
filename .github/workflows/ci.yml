@@ -208,10 +208,12 @@ jobs:
             cargo-audit audit --db "$db" --file "../$lock" || failed=1
             echo "::endgroup::"
           done
-          # The whole-file rule from before round 5. Cargo records the off
-          # libp2p-carrier feature in elastos/Cargo.lock, including
-          # curve25519-dalek 4.1.3, so this check fails until that record leaves.
-          # RUSTSEC-2026-0620 is not ignored.
+          # Reject any tracked Cargo.lock that records curve25519-dalek below
+          # 5.1.0 (affected by RUSTSEC-2026-0620, which is not ignored). This
+          # rule checks whole lock files, including optional features:
+          # libp2p-carrier is still off by default, and elastos/Cargo.lock pins
+          # libp2p 0.57.1, libp2p-identity 0.3.1, libp2p-noise 0.47.0, and
+          # curve25519-dalek 5.1.0.
           for lock in "${locks[@]}"; do
             if grep -A1 '^name = "curve25519-dalek"$' "../$lock" | grep -qE '^version = "([0-4]\.|5\.0\.)'; then
               echo "::error file=$lock::curve25519-dalek older than 5.1.0 is affected by RUSTSEC-2026-0620; use >= 5.1.0"
@@ -753,11 +755,12 @@ jobs:
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: cargo test --locked -p elastos-server --lib --features prototype-agents
-      # libp2p-carrier is off by default. Enabling it pulls curve25519-dalek 4.1.3
-      # (RUSTSEC-2026-0620) through libp2p-identity 0.2.14 and libp2p-noise. The
-      # feature stays off until libp2p supports a fixed curve25519-dalek. The
-      # workspace lock records those crates, and the default resolve does not
-      # include curve25519-dalek 4.1.x. This step tests the feature on its own.
+      # libp2p-carrier is still off by default (installed startup retains Iroh),
+      # so the default workspace test run above does not compile it.
+      # elastos/Cargo.lock pins libp2p 0.57.1, libp2p-identity 0.3.1,
+      # libp2p-noise 0.47.0, and curve25519-dalek 5.1.0. This step checks the
+      # feature on its own by running the locked elastos-server `carrier` and
+      # `provider_claims` unit tests with `--features libp2p-carrier`.
       - name: cargo test libp2p-carrier
         working-directory: elastos
         run: |
