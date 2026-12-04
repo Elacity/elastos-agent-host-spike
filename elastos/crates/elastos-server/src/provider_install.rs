@@ -474,6 +474,23 @@ pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option
 pub(crate) struct SchemeGrant {
     pub request: InstallRequest,
     pub granted_by_principal_id: String,
+    pub replaced_bundle_cid: Option<String>,
+}
+
+impl SchemeGrant {
+    pub(crate) fn allows_owner(&self, owner: &str) -> bool {
+        [
+            Some(self.request.bundle_cid.as_str()),
+            self.replaced_bundle_cid.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|cid| {
+            !cid.trim().is_empty()
+                && !cid.contains(':')
+                && owner.starts_with(&format!("capsule:{cid}:"))
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -493,10 +510,38 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
             return Ok((SchemeGrantLookup::Ambiguous, false));
         }
         verify_signed_grant(data, cid, grant).context("provider_install_approval_invalid")?;
+        let replaced_bundle_cid = match store
+            .replacements
+            .get(cid)
+            .map(String::as_str)
+            .filter(|old| *old != cid && !store.replacements.contains_key(*old))
+            .and_then(|old| store.grants.get(old).map(|g| (old, g)))
+            .filter(|(_, g)| g.request.scheme.eq_ignore_ascii_case(scheme))
+        {
+            Some((old, old_grant)) => {
+                anyhow::ensure!(
+                    old_grant.request.publisher_did == grant.request.publisher_did,
+                    "provider_install_approval_invalid"
+                );
+                verify_signed_grant(data, old, old_grant)
+                    .context("provider_install_approval_invalid")?;
+                Some(old.to_owned())
+            }
+            None => None,
+        };
+        let scheme_grants = store
+            .grants
+            .values()
+            .filter(|g| g.request.scheme.eq_ignore_ascii_case(scheme))
+            .count();
+        if scheme_grants > 1 + usize::from(replaced_bundle_cid.is_some()) {
+            return Ok((SchemeGrantLookup::Ambiguous, false));
+        }
         Ok((
             SchemeGrantLookup::Unique(SchemeGrant {
                 request: grant.request.clone(),
                 granted_by_principal_id: grant.granted_by_principal_id.clone(),
+                replaced_bundle_cid,
             }),
             false,
         ))
@@ -1522,14 +1567,13 @@ pub async fn start_approved_provider_bundle(
     let launch_id = LAUNCH_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| anyhow::anyhow!("provider launch ids exhausted"))?;
-    // The registry transfers this slot atomically under its existing owner.
-    // The launch id fences the predecessor's exit watcher from the successor.
-    let owner = predecessor
-        .map(|entry| entry.owner.clone())
-        .unwrap_or_else(|| ClaimOwner::Capsule {
-            name: cid.clone(),
-            instance: launch_id.to_string(),
-        });
+    // The registry transfers this slot atomically from the predecessor owner
+    // to the successor bundle, fencing any stale predecessor exit watcher.
+    let prior_owner = predecessor.map(|entry| entry.owner.clone());
+    let owner = ClaimOwner::Capsule {
+        name: cid.clone(),
+        instance: launch_id.to_string(),
+    };
     let storage_root = data_dir.join(format!("provider-{cid}"));
     let config = ProviderConfig {
         base_path: storage_root.to_string_lossy().into_owned(),
@@ -1547,7 +1591,7 @@ pub async fn start_approved_provider_bundle(
     let exit_watch = bridge.clone_exit_watch().await;
     if let Err(error) = provider_claims::register_capsule(
         registry,
-        &owner,
+        (&owner, prior_owner.as_ref()),
         Arc::new(CapsuleProvider::with_elastos_namespace(
             bridge.clone(),
             &scheme,

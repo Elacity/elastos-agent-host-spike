@@ -6563,6 +6563,12 @@ int main(void) {
         assert!(install::pending(&home.data()).unwrap().is_empty());
         install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
         assert_ne!(probe(&registry).await, pid);
+        assert!(registry
+            .get_with_owner("example")
+            .await
+            .unwrap()
+            .0
+            .starts_with(&format!("capsule:{new}:")));
         stop(&home.runtime, &registry, &new).await.unwrap();
     }
     // This also runs without OS confinement: refusal must preserve the signed
@@ -6741,6 +6747,12 @@ int main(void) {
             }
             wait_replacement_settled(&home, &new).await;
             assert_ne!(probe(&registry).await, pid);
+            assert!(registry
+                .get_with_owner("example")
+                .await
+                .unwrap()
+                .0
+                .starts_with(&format!("capsule:{new}:")));
             install::with_store(&home.data(), false, |s| {
                 assert!(!s.grants.contains_key(&old));
                 assert!(s.grants.contains_key(&new));

@@ -760,6 +760,23 @@ fn bundle_namespace(name: &str) -> bool {
 
 type SchemeClaim = (String, Arc<dyn Provider>);
 
+#[derive(Clone, Copy, Debug)]
+pub enum ClaimReplace<'a> {
+    Never,
+    Own,
+    Holder(&'a str),
+}
+
+impl From<bool> for ClaimReplace<'_> {
+    fn from(replace_own: bool) -> Self {
+        if replace_own {
+            Self::Own
+        } else {
+            Self::Never
+        }
+    }
+}
+
 /// Registry of providers
 pub struct ProviderRegistry {
     /// Map of normalized scheme -> owner and provider
@@ -940,13 +957,14 @@ impl ProviderRegistry {
         }
     }
 
-    /// Claim every scheme atomically; replacement requires the same owner.
+    /// Claim every scheme atomically; replacement requires the named holder.
     pub async fn register(
         &self,
         owner: &str,
         provider: Arc<dyn Provider>,
-        replace_own: bool,
+        replace: impl Into<ClaimReplace<'_>>,
     ) -> Result<(), ProviderError> {
+        let replace = replace.into();
         Self::refused_scheme(provider.as_ref())?;
         let schemes: Vec<String> = provider
             .schemes()
@@ -957,6 +975,7 @@ impl ProviderRegistry {
         let mut seen = std::collections::HashSet::new();
         for scheme in &schemes {
             if owner.trim().is_empty()
+                || matches!(replace, ClaimReplace::Holder(h) if h.trim().is_empty())
                 || scheme.trim().is_empty()
                 || scheme != scheme.trim()
                 || !seen.insert(scheme)
@@ -966,7 +985,12 @@ impl ProviderRegistry {
                 )));
             }
             if let Some((held, _)) = providers.get(scheme) {
-                if !replace_own || held != owner {
+                let allowed = match replace {
+                    ClaimReplace::Never => false,
+                    ClaimReplace::Own => held == owner,
+                    ClaimReplace::Holder(prior) => held == prior,
+                };
+                if !allowed {
                     return Err(ProviderError::PermissionDenied(format!(
                         "scheme '{scheme}' is held by '{held}'"
                     )));

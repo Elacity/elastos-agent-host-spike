@@ -1779,7 +1779,7 @@ async fn third_party_provider_proxy(
             format!("provider {scheme} is not running"),
         );
     };
-    if !owner.starts_with(&format!("capsule:{}:", grant.request.bundle_cid)) {
+    if !grant.allows_owner(&owner) {
         return provider_proxy_json_error(
             StatusCode::FORBIDDEN,
             "provider_bundle_mismatch",

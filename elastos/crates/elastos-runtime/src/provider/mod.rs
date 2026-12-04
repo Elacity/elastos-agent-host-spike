@@ -79,12 +79,12 @@ pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 pub use checked_executable::recover_verified_copies;
 pub use checked_executable::CheckedExecutable;
 pub use registry::{
-    decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
-    Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError,
-    ProviderInvocation, ProviderInvocationTransport, ProviderProgress, ProviderRegistration,
-    ProviderRegistry, ProviderStreamOptions, ProviderStreamRead, ProviderStreamSession,
-    ProviderTransfer, ResourceAction, ResourceResponse, RESERVED_RUNTIME_PROVIDER_TARGETS,
-    RESERVED_SCHEMES, RESERVED_SUB_NAMES,
+    decode_provider_stream_payload, scheme_is_reserved, ClaimReplace, EntryType,
+    LocalIpfsCapacityObservation, Provider, ProviderByteRange, ProviderCarrierInvoker,
+    ProviderCarrierRoute, ProviderError, ProviderInvocation, ProviderInvocationTransport,
+    ProviderProgress, ProviderRegistration, ProviderRegistry, ProviderStreamOptions,
+    ProviderStreamRead, ProviderStreamSession, ProviderTransfer, ResourceAction, ResourceResponse,
+    RESERVED_RUNTIME_PROVIDER_TARGETS, RESERVED_SCHEMES, RESERVED_SUB_NAMES,
 };
 
 // Re-export for use by external provider implementations

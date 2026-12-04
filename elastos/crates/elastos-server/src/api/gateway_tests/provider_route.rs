@@ -7,6 +7,7 @@ use crate::provider_install::{self as install, InstallRequest};
 const THIRD_PARTY_SCHEME: &str = "example";
 const THIRD_PARTY_APP: &str = "example-app";
 const SECOND_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+const THIRD_CID: &str = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
 
 struct RecordingProvider {
     scheme: &'static str,
@@ -174,6 +175,16 @@ impl RouteHome {
             .await
             .unwrap();
         calls
+    }
+
+    async fn withdraw_recording_provider(&self, cid: &str, scheme: &str) {
+        let owner = ClaimOwner::Capsule {
+            name: cid.to_string(),
+            instance: format!("bundle:{cid}"),
+        };
+        provider_claims::unregister(&self.registry, &owner, scheme)
+            .await
+            .unwrap();
     }
 
     async fn post_provider(
@@ -587,6 +598,162 @@ async fn update_window_pair_answers_as_one_claim() {
         assert_eq!(body["data"]["op"], op);
     }
     assert_eq!(calls.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn update_window_accepts_only_replacement_pair_and_settles_to_successor() {
+    let home = RouteHome::new();
+    let app_token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+
+    let successor = InstallRequest {
+        bundle_cid: SECOND_CID.to_string(),
+        publisher_did: "did:key:publisher".to_string(),
+        scheme: THIRD_PARTY_SCHEME.to_string(),
+        operations: vec!["quote".to_string(), "status".to_string()],
+        asks: Vec::new(),
+        rights: vec!["storage".to_string()],
+    };
+    install::with_store(home.dir.path(), false, |store| {
+        store
+            .pending
+            .insert(SECOND_CID.to_string(), successor.clone());
+        store
+            .replacements
+            .insert(SECOND_CID.to_string(), TEST_CIDV1.to_string());
+        Ok(((), true))
+    })
+    .unwrap();
+
+    // Before Inbox approval, a staged successor is not yet an approved bundle.
+    let pending_calls = home
+        .register_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    let (pending_status, pending_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(pending_status, StatusCode::FORBIDDEN, "{pending_body}");
+    assert_eq!(pending_body["code"], "provider_bundle_mismatch");
+    assert!(pending_calls.lock().await.is_empty());
+    home.withdraw_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+
+    let step_request = serde_json::to_value(&successor).unwrap();
+    let step = step_up_token_for_app_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        &home.inbox_token,
+        install::APPROVE,
+        &step_request,
+    );
+    let approve_request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/apps/inbox/actions")
+        .header("x-elastos-home-token", &home.inbox_token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "action_id": format!("provider-install-approve:{SECOND_CID}"),
+                "step_up_token": step,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let approve_response = home.app.clone().oneshot(approve_request).await.unwrap();
+    assert_eq!(approve_response.status(), StatusCode::OK);
+
+    // During the update window, a third unrelated bundle is refused.
+    let third_calls = home
+        .register_recording_provider(THIRD_CID, THIRD_PARTY_SCHEME)
+        .await;
+    for op in ["quote", "status"] {
+        let (status, body) = home
+            .post_json(
+                THIRD_PARTY_SCHEME,
+                op,
+                &app_token,
+                json!({ "pair": "ELA/USDC" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{op}: {body}");
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], "provider_bundle_mismatch");
+    }
+    assert!(third_calls.lock().await.is_empty());
+    home.withdraw_recording_provider(THIRD_CID, THIRD_PARTY_SCHEME)
+        .await;
+
+    // The successor bundle of the recorded replacement pair is accepted.
+    let second_calls = home
+        .register_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    for op in ["quote", "status"] {
+        let (status, body) = home
+            .post_json(
+                THIRD_PARTY_SCHEME,
+                op,
+                &app_token,
+                json!({ "pair": "ELA/USDC" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{op}: {body}");
+        assert_eq!(body["status"], "ok");
+    }
+    assert_eq!(second_calls.lock().await.len(), 2);
+
+    // A tampered or cross-publisher predecessor record in the pair fails closed.
+    let saved_predecessor = install::with_store(home.dir.path(), false, |store| {
+        let saved = store.grants[TEST_CIDV1].clone();
+        store.grants.get_mut(TEST_CIDV1).unwrap().signed_approval = None;
+        Ok((saved, true))
+    })
+    .unwrap();
+    let (unsigned_status, unsigned_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(unsigned_status, StatusCode::FORBIDDEN, "{unsigned_body}");
+    assert_eq!(unsigned_body["code"], "provider_not_granted");
+
+    install::with_store(home.dir.path(), false, |store| {
+        let mut forged = saved_predecessor.clone();
+        forged.request.publisher_did = "did:key:other".to_string();
+        let mut event = forged.signed_approval.take().unwrap();
+        event.reason = serde_json::to_string(&forged.request)?;
+        forged.signed_approval = Some(install::sign_decision(home.dir.path(), event)?);
+        store.grants.insert(TEST_CIDV1.to_string(), forged);
+        Ok(((), true))
+    })
+    .unwrap();
+    let (publisher_status, publisher_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(publisher_status, StatusCode::FORBIDDEN, "{publisher_body}");
+    assert_eq!(publisher_body["code"], "provider_not_granted");
+
+    // Once the update settles, successor continues answering and predecessor is refused.
+    install::with_store(home.dir.path(), false, |store| {
+        store.grants.remove(TEST_CIDV1);
+        store.replacements.remove(SECOND_CID);
+        Ok(((), true))
+    })
+    .unwrap();
+    let (settled_status, settled_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(settled_status, StatusCode::OK, "{settled_body}");
+
+    home.withdraw_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    let retired_calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    let (retired_status, retired_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(retired_status, StatusCode::FORBIDDEN, "{retired_body}");
+    assert_eq!(retired_body["code"], "provider_bundle_mismatch");
+    assert!(retired_calls.lock().await.is_empty());
 }
 
 #[tokio::test]
