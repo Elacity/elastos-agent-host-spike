@@ -3,33 +3,173 @@
 // read of a grant the presenting app holds, and that read is a blob: URL.
 // Nothing here builds a script, a link, or a byte URL.
 
-// What each panel last painted, and the picture URLs that paint showed.
+// What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
 
-export function paintFrame(root, frame, readImage) {
+export function paintFrame(root, frame, readImage, press) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
+  const revision =
+    frame && Number.isSafeInteger(frame.revision) && frame.revision >= 0
+      ? frame.revision
+      : 0;
   // The same document from the same app is not painted again, so focus and
-  // a screen reader's place stay where they were.
+  // a screen reader's place stay where they were. Keep revision and press
+  // current so a button press never sends a stale revision.
   const seen = app + "\n" + JSON.stringify(nodes);
   const last = painted.get(root);
-  if (last && last.seen === seen) return;
-  if (last) for (const url of last.urls) forgetUrl(url);
-  const urls = [];
-  painted.set(root, { seen, urls });
+  if (last && last.seen === seen) {
+    last.revision = revision;
+    last.press = press;
+    if (nodes.length === 0) root.setAttribute("hidden", "");
+    else root.removeAttribute("hidden");
+    return;
+  }
+  if ((last && last.app !== app) || app === "") clearStatus(root, doc);
+  const activeEl = doc && doc.activeElement ? doc.activeElement : null;
+  const activeAction =
+    activeEl &&
+    activeEl.dataset &&
+    typeof activeEl.dataset.action === "string" &&
+    containsNode(root, activeEl)
+      ? activeEl.dataset.action
+      : null;
   if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
-  target.replaceChildren();
+  const canReuse = Boolean(
+    last &&
+      last.app === app &&
+      last.target === target &&
+      last.readImage === readImage &&
+      Array.isArray(last.items),
+  );
+  const reused = new Set();
+  const nextItems = [];
+  const urls = [];
+  // Inside a named region the app's headings start below Home's own h2.
+  const shift = app === "" ? 0 : 2;
+  for (let i = 0; i < nodes.length; i += 1) {
+    const block = nodes[i];
+    const key = JSON.stringify(block);
+    const oldItem = canReuse && i < last.items.length ? last.items[i] : null;
+    if (oldItem && oldItem.key === key && target.children[i] === oldItem.el) {
+      reused.add(oldItem);
+      nextItems.push(oldItem);
+      for (const url of oldItem.urls) urls.push(url);
+    } else {
+      const blockUrls = [];
+      const read = { readImage, app, urls: blockUrls, shift, root };
+      const el = paintBlock(doc, block, read);
+      nextItems.push({ key, el, urls: blockUrls });
+      for (const url of blockUrls) urls.push(url);
+    }
+  }
+  if (last) {
+    if (Array.isArray(last.items)) {
+      for (const oldItem of last.items) {
+        if (!reused.has(oldItem)) {
+          for (const url of oldItem.urls) forgetUrl(url);
+        }
+      }
+    } else if (Array.isArray(last.urls)) {
+      for (const url of last.urls) forgetUrl(url);
+    }
+  }
+  painted.set(root, {
+    seen,
+    app,
+    revision,
+    press,
+    readImage,
+    target,
+    items: nextItems,
+    urls,
+  });
   box(target);
   if (target !== root) box(root);
-  // Inside a named region the app's headings start below Home's own h2.
-  const read = { readImage, app, urls, shift: app === "" ? 0 : 2 };
-  for (const block of nodes) {
-    target.appendChild(paintBlock(doc, block, read));
+  if (
+    canReuse &&
+    typeof target.insertBefore === "function" &&
+    typeof target.removeChild === "function"
+  ) {
+    for (let i = 0; i < nextItems.length; i += 1) {
+      const desired = nextItems[i].el;
+      const current = target.children[i];
+      if (current === desired) continue;
+      if (current) {
+        target.insertBefore(desired, current);
+        target.removeChild(current);
+      } else {
+        target.appendChild(desired);
+      }
+    }
+    while (target.children.length > nextItems.length) {
+      target.removeChild(target.children[target.children.length - 1]);
+    }
+  } else {
+    target.replaceChildren();
+    for (const item of nextItems) {
+      target.appendChild(item.el);
+    }
   }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
+  if (activeAction !== null) {
+    const nowActive = doc && doc.activeElement ? doc.activeElement : null;
+    const stillFocused =
+      nowActive &&
+      containsNode(root, nowActive) &&
+      nowActive.dataset &&
+      nowActive.dataset.action === activeAction &&
+      nowActive.disabled !== true;
+    if (!stillFocused) {
+      const match = findActionButton(target, activeAction);
+      if (match && match.disabled !== true && typeof match.focus === "function") {
+        match.focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
+function containsNode(ancestor, node) {
+  if (!ancestor || !node) return false;
+  if (typeof ancestor.contains === "function") return ancestor.contains(node);
+  if (ancestor === node) return true;
+  if (Array.isArray(ancestor.children)) {
+    for (const child of ancestor.children) {
+      if (containsNode(child, node)) return true;
+    }
+  }
+  return false;
+}
+
+function findActionButton(node, action) {
+  if (!node || !node.children) return null;
+  for (const child of node.children) {
+    const tag = String(child.tagName || child.tag || "").toLowerCase();
+    if (tag === "button" && child.dataset && child.dataset.action === action) {
+      return child;
+    }
+    const nested = findActionButton(child, action);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function statusNode(root, doc, explicit) {
+  if (explicit) return explicit;
+  if (!doc || typeof doc.getElementById !== "function") return null;
+  const id =
+    typeof root.getAttribute === "function"
+      ? root.getAttribute("aria-describedby")
+      : root["aria-describedby"];
+  return doc.getElementById(id || "home-v2-frame-status");
+}
+
+function clearStatus(root, doc, explicit) {
+  const el = statusNode(root, doc, explicit);
+  if (el) el.textContent = "";
 }
 
 function forgetUrl(url) {
@@ -103,6 +243,26 @@ function paintBlock(doc, block, read) {
   }
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "button") {
+    const button = spans(doc.createElement("button"), block.spans, doc);
+    button.type = "button";
+    button.setAttribute("type", "button");
+    button.dataset.action = String(block.action == null ? "" : block.action);
+    button.disabled = block.disabled === true;
+    if (typeof button.addEventListener === "function") {
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        const state = painted.get(read.root);
+        if (!state || typeof state.press !== "function") return;
+        state.press({
+          app: state.app,
+          revision: state.revision,
+          action: button.dataset.action,
+        });
+      });
+    }
+    return button;
+  }
   return spans(doc.createElement("p"), [], doc);
 }
 
@@ -155,10 +315,70 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const deadlineMs = options.deadlineMs == null ? 1500 : options.deadlineMs;
   let failures = 0;
   let busy = false;
+  let again = false;
+  let lastApp = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const hidden = () => {
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
   };
+  const setStatus = (message) => {
+    const el = statusNode(root, root && root.ownerDocument, options.status);
+    if (el) el.textContent = message;
+  };
+  const repoll = () => {
+    if (hidden()) return;
+    if (busy) {
+      again = true;
+      return;
+    }
+    tick();
+  };
+  const handlePress =
+    typeof options.press === "function"
+      ? async (payload) => {
+          const currentApp = () =>
+            root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+          if (!payload || !payload.app || currentApp() !== payload.app) return;
+          try {
+            const answer = await Promise.resolve(options.press(payload));
+            if (currentApp() !== payload.app) return;
+            const status =
+              answer && typeof answer.status === "number"
+                ? answer.status
+                : answer && answer.ok
+                  ? 204
+                  : 0;
+            const rawText =
+              answer && typeof answer.text === "function"
+                ? await answer.text().catch(() => "")
+                : answer && typeof answer.text === "string"
+                  ? answer.text
+                  : "";
+            const text = rawText.trim();
+            if (status === 204 || (answer && answer.ok)) {
+              setStatus("");
+              repoll();
+              return;
+            }
+            if (status === 409) {
+              const lower = text.toLowerCase();
+              if (lower.includes("revision")) {
+                setStatus("This document changed; it will refresh.");
+                repoll();
+                return;
+              }
+              if (lower.includes("already pressed")) {
+                setStatus("That button was already pressed.");
+                return;
+              }
+            }
+            setStatus(text || "Could not complete that action. Try again.");
+          } catch {
+            if (currentApp() !== payload.app) return;
+            setStatus("Could not reach Home. Try again.");
+          }
+        }
+      : undefined;
   const tick = async () => {
     if (hidden() || busy) return;
     busy = true;
@@ -168,6 +388,10 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     // app while the read is in flight drops the late answer, so its blocks
     // and its picture reads stay under the app that started them.
     const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+    if (app !== lastApp) {
+      lastApp = app;
+      setStatus("");
+    }
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
@@ -181,15 +405,22 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app) return;
-      paintFrame(root, frame, options.readImage);
+      paintFrame(root, frame, options.readImage, handlePress);
     } catch {
       failures += 1;
-      if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
+      if (failures >= 2) {
+        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress);
+      }
     } finally {
       clearDeadline(timer);
       busy = false;
+      if (again && !hidden()) {
+        again = false;
+        tick();
+      }
     }
   };
+  if (typeof options.onRefresh === "function") options.onRefresh(repoll);
   tick();
   const poll = schedulePoll(tick, intervalMs);
   if (typeof document !== "undefined" && typeof options.hidden !== "function") {

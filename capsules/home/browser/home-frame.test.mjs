@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { paintFrame, startHomeFrame } from "./home-frame.js";
 
-function element(tag) {
-  return {
+function element(tag, doc = null) {
+  const listeners = new Map();
+  const node = {
     tag,
+    ownerDocument: doc,
     textContent: "",
     children: [],
     style: {},
@@ -13,36 +15,92 @@ function element(tag) {
     alt: "",
     src: "",
     id: "",
+    type: "",
+    disabled: false,
     dataset: {},
+    focusCalls: [],
     appendChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
       this.children.push(child);
       return child;
     },
+    insertBefore(child, ref) {
+      const existing = this.children.indexOf(child);
+      if (existing !== -1) this.children.splice(existing, 1);
+      if (ref == null) {
+        this.children.push(child);
+        return child;
+      }
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      if (
+        node.ownerDocument &&
+        node.ownerDocument.activeElement &&
+        child.contains(node.ownerDocument.activeElement)
+      ) {
+        node.ownerDocument.activeElement = null;
+      }
+      return child;
+    },
+    contains(target) {
+      if (this === target) return true;
+      return this.children.some((child) => child.contains(target));
+    },
     replaceChildren() {
+      if (
+        node.ownerDocument &&
+        node.ownerDocument.activeElement &&
+        this.children.some((child) => child.contains(node.ownerDocument.activeElement))
+      ) {
+        node.ownerDocument.activeElement = null;
+      }
       this.children.length = 0;
     },
     setAttribute(name, value) {
       this[name] = value;
     },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this, name) ? this[name] : null;
+    },
     removeAttribute(name) {
       delete this[name];
     },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    click() {
+      if (this.disabled) return;
+      for (const fn of listeners.get("click") || []) fn({ target: this });
+    },
+    focus(options) {
+      if (this.disabled) return;
+      this.focusCalls.push(options);
+      if (node.ownerDocument) node.ownerDocument.activeElement = this;
+    },
   };
+  return node;
 }
 
 function root() {
-  const panel = element("section");
-  panel.ownerDocument = { createElement: (tag) => element(tag) };
-  panel.replaceChildren = () => {
-    panel.children.length = 0;
+  const byId = new Map();
+  const doc = {
+    activeElement: null,
+    createElement: (tag) => element(tag, doc),
+    getElementById: (id) => byId.get(id) || null,
+    registerElement: (el) => {
+      if (el && el.id) byId.set(el.id, el);
+      return el;
+    },
   };
-  panel.setAttribute = (name, value) => {
-    panel[name] = value;
-  };
-  panel.removeAttribute = (name) => {
-    delete panel[name];
-  };
-  return panel;
+  return element("section", doc);
 }
 
 function texts(node) {
@@ -419,4 +477,236 @@ test("a frame that answers after an app switch is dropped", async () => {
   } finally {
     clearInterval(timer);
   }
+});
+
+test("button blocks render as native buttons with action, spans and disabled state", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  panel.id = "home-v2-frame";
+  paintFrame(panel, {
+    revision: 3,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [
+          { style: "strong", text: "Save" },
+          { style: "plain", text: " draft" },
+        ],
+        disabled: false,
+      },
+      {
+        kind: "button",
+        action: "delete",
+        spans: [{ style: "plain", text: "Delete" }],
+        disabled: true,
+      },
+    ],
+  });
+  const body = panel.children[1];
+  const saveButton = body.children[0];
+  const deleteButton = body.children[1];
+  assert.equal(saveButton.tag, "button");
+  assert.equal(saveButton.type, "button");
+  assert.equal(saveButton.dataset.action, "save");
+  assert.equal(saveButton.disabled, false);
+  assert.equal(saveButton["aria-label"], undefined);
+  assert.equal(texts(saveButton).join(""), "Save draft");
+  assert.deepEqual(
+    saveButton.children.map((child) => child.tag),
+    ["strong", "span"],
+  );
+  assert.equal(deleteButton.tag, "button");
+  assert.equal(deleteButton.type, "button");
+  assert.equal(deleteButton.dataset.action, "delete");
+  assert.equal(deleteButton.disabled, true);
+  assert.equal(deleteButton["aria-label"], undefined);
+  assert.equal(texts(deleteButton).join(""), "Delete");
+});
+
+test("pressing a button posts app, revision and action and skips disabled buttons", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  const presses = [];
+  paintFrame(
+    panel,
+    {
+      revision: 7,
+      nodes: [
+        {
+          kind: "button",
+          action: "save",
+          spans: [{ style: "plain", text: "Save" }],
+          disabled: false,
+        },
+        {
+          kind: "button",
+          action: "locked",
+          spans: [{ style: "plain", text: "Locked" }],
+          disabled: true,
+        },
+      ],
+    },
+    undefined,
+    (payload) => presses.push(payload),
+  );
+  const body = panel.children[1];
+  body.children[0].click();
+  body.children[1].click();
+  assert.deepEqual(presses, [{ app: "docs-v2", revision: 7, action: "save" }]);
+});
+
+test("a 409 revision refusal shows status and immediately repolls, and already-pressed reports status", async () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  panel.id = "home-v2-frame";
+  panel.setAttribute("aria-describedby", "home-v2-frame-status");
+  // Give the status line its id before registering it, as the fake document indexes by id.
+  const status = element("p", panel.ownerDocument);
+  status.id = "home-v2-frame-status";
+  panel.ownerDocument.registerElement(status);
+
+  let reads = 0;
+  let revision = 7;
+  const presses = [];
+  const answers = [
+    { ok: false, status: 409, text: "the frame revision is stale" },
+    { ok: false, status: 409, text: "the button was already pressed" },
+    { ok: true, status: 204, text: "" },
+  ];
+  const timer = startHomeFrame(
+    panel,
+    async () => {
+      reads += 1;
+      return {
+        revision,
+        nodes: [
+          {
+            kind: "button",
+            action: "save",
+            spans: [{ style: "plain", text: "Save" }],
+            disabled: false,
+          },
+        ],
+      };
+    },
+    60_000,
+    {
+      press: async (payload) => {
+        presses.push(payload);
+        const next = answers.shift();
+        if (next.status === 409 && next.text.includes("revision")) {
+          revision = 8;
+        }
+        return next;
+      },
+    },
+  );
+  const until = async (done) => {
+    const start = Date.now();
+    while (!done()) {
+      if (Date.now() - start > 1000) throw new Error("timed out waiting for frame condition");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await until(() => reads >= 1 && panel.children.length === 2);
+    const button = panel.children[1].children[0];
+    button.click();
+    await until(() => status.textContent === "This document changed; it will refresh." && reads >= 2);
+    assert.deepEqual(presses, [{ app: "docs-v2", revision: 7, action: "save" }]);
+
+    // After repoll, revision advanced to 8 without replacing the button.
+    button.click();
+    await until(() => status.textContent === "That button was already pressed.");
+    assert.deepEqual(presses[1], { app: "docs-v2", revision: 8, action: "save" });
+
+    // A 204 clears status and triggers an immediate repoll.
+    const readsBeforeOk = reads;
+    button.click();
+    await until(() => status.textContent === "" && reads > readsBeforeOk);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("focus stays on the pressed action across in-place repaints", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  paintFrame(panel, {
+    revision: 1,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 1" }] },
+    ],
+  });
+  const body = panel.children[1];
+  const originalButton = body.children[0];
+  originalButton.focus();
+  assert.equal(panel.ownerDocument.activeElement, originalButton);
+
+  // Unchanged button stays the exact same DOM node when a sibling changes.
+  paintFrame(panel, {
+    revision: 2,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 2" }] },
+    ],
+  });
+  assert.equal(body.children[0], originalButton);
+  assert.equal(panel.ownerDocument.activeElement, originalButton);
+  assert.equal(texts(body.children[1]).join(""), "Draft 2");
+
+  // When the focused button itself changes, focus restores to the matching action with preventScroll.
+  paintFrame(panel, {
+    revision: 3,
+    nodes: [
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 3" }] },
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save again" }],
+        disabled: false,
+      },
+    ],
+  });
+  const movedButton = body.children[1];
+  assert.notEqual(movedButton, originalButton);
+  assert.equal(panel.ownerDocument.activeElement, movedButton);
+  assert.deepEqual(movedButton.focusCalls, [{ preventScroll: true }]);
+});
+
+test("a new revision with identical nodes updates the press revision without repainting", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  const presses = [];
+  const press = (payload) => presses.push(payload);
+  const nodes = [
+    {
+      kind: "button",
+      action: "save",
+      spans: [{ style: "plain", text: "Save" }],
+      disabled: false,
+    },
+  ];
+  paintFrame(panel, { revision: 7, nodes }, undefined, press);
+  const body = panel.children[1];
+  const button = body.children[0];
+  button.focus();
+
+  paintFrame(panel, { revision: 9, nodes: JSON.parse(JSON.stringify(nodes)) }, undefined, press);
+  assert.equal(body.children[0], button, "identical nodes are not repainted");
+  assert.equal(panel.ownerDocument.activeElement, button);
+  button.click();
+  assert.deepEqual(presses, [{ app: "docs-v2", revision: 9, action: "save" }]);
 });

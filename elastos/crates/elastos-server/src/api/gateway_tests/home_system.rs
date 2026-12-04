@@ -587,6 +587,69 @@ async fn home_press_requires_home_authority_and_preserves_press_refusals() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn home_frame_route_returns_the_press_revision() {
+    use elastos_compute::ComputeProvider;
+
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        old,
+        current,
+    } = press_fixture(dir.path(), &owner.principal_id).await;
+    assert!(current > old && current > 0);
+    let secret = "frame-revision-attach";
+    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(runtime, secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+
+    let app_query = format!("app={}", handle.id.0);
+    let (status, body) = frame_body(&app, &owner.home_token, &app_query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let frame: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(frame["revision"], json!(current), "{body}");
+    assert_eq!(frame["nodes"][0]["kind"], "button", "{body}");
+    assert_eq!(frame["nodes"][0]["action"], "save", "{body}");
+
+    let press_revision = frame["revision"].as_u64().unwrap();
+    let press_payload = json!({
+        "app": handle.id.0,
+        "revision": press_revision,
+        "action": "save",
+    });
+    let (press_status, press_answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &press_payload,
+    )
+    .await;
+    assert_eq!(press_status, StatusCode::NO_CONTENT, "{press_answer}");
+
+    let (empty_status, empty_body) = frame_body(&app, &owner.home_token, "app=").await;
+    assert_eq!(empty_status, StatusCode::OK, "{empty_body}");
+    let empty_frame: serde_json::Value = serde_json::from_str(&empty_body).unwrap();
+    assert_eq!(empty_frame["revision"], json!(0), "{empty_body}");
+    assert_eq!(empty_frame["nodes"], json!([]), "{empty_body}");
+
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    let (stopped_status, stopped_body) = frame_body(&app, &owner.home_token, &app_query).await;
+    assert_eq!(stopped_status, StatusCode::OK, "{stopped_body}");
+    let stopped_frame: serde_json::Value = serde_json::from_str(&stopped_body).unwrap();
+    assert_eq!(stopped_frame["revision"], json!(0), "{stopped_body}");
+    assert_eq!(stopped_frame["nodes"], json!([]), "{stopped_body}");
+
+    runtime_task.abort();
+    let _ = runtime_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn home_press_refuses_guest_app_and_foreign_origin_before_runtime_access() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());

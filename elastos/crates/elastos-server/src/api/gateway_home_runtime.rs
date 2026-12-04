@@ -295,6 +295,10 @@ pub(in crate::api) fn capsule_icon_variants(
         .collect()
 }
 
+fn home_attach_kind(typed_frame: bool) -> String {
+    if typed_frame { "typed-frame" } else { "iframe" }.to_string()
+}
+
 pub(super) fn home_targets(data_dir: &std::path::Path) -> Vec<HomeTargetSummary> {
     let catalog = capsule_catalog_summary(data_dir);
     home_targets_from_catalog(&catalog)
@@ -310,13 +314,17 @@ pub(super) fn home_targets_from_catalog(
         .filter(|capsule| capsule.role != CapsuleRole::Shell)
         .filter(|capsule| is_home_visible_target(&capsule.name))
         .filter_map(|capsule| {
+            let typed_frame = crate::api::browser_capsules::is_typed_frame_contract(
+                capsule.runtime_abi.as_ref(),
+                capsule.bus_contract.as_deref(),
+            );
             Some(HomeTargetSummary {
                 target: capsule.launch_target.clone()?,
                 window_policy: capsule.window_policy,
                 title: capsule.title.clone(),
                 description: capsule.description.clone(),
                 route: capsule.route.clone()?,
-                attach_kind: "iframe".to_string(),
+                attach_kind: home_attach_kind(typed_frame),
                 role: capsule.role.clone(),
                 target_kind: if capsule.role == CapsuleRole::Content {
                     HomeTargetKind::Object
@@ -388,7 +396,7 @@ fn home_browser_targets(
                 description: app_shell_description(&app.name, app.description),
                 icon: capsule_icon_variants(&app.name, &app.entrypoint, app.icon.as_deref()),
                 target: app.name,
-                attach_kind: "iframe".to_string(),
+                attach_kind: home_attach_kind(app.typed_frame),
                 role: app.role,
                 target_kind: HomeTargetKind::App,
                 viewer: None,
@@ -2777,5 +2785,217 @@ mod tests {
         assert!(query_pairs
             .iter()
             .any(|(key, value)| key == "capsule" && value == "documents"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_launch_reports_typed_frame_for_a_component_target() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(data_dir.join("config.toml"), "dev_mode = true\n").unwrap();
+
+        let typed_dir = data_dir.join("capsules/typed-docs");
+        std::fs::create_dir_all(&typed_dir).unwrap();
+        std::fs::write(
+            typed_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "elastos.capsule/v1",
+                "name": "typed-docs",
+                "version": "0.1.0",
+                "description": "Typed frame fixture",
+                "author": "elastos",
+                "role": "app",
+                "type": "wasm",
+                "runtime_abi": "elastos.component/v1",
+                "bus_contract": elastos_common::ELASTOS_BUS_V2_CONTRACT,
+                "wit_world_sha256": elastos_common::elastos_bus_v2_wit_sha256(),
+                "execution": "component",
+                "entrypoint": "typed-docs.wasm"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(typed_dir.join("typed-docs.wasm"), b"\0asm").unwrap();
+
+        let v1_dir = data_dir.join("capsules/v1-app");
+        std::fs::create_dir_all(v1_dir.join("browser")).unwrap();
+        std::fs::write(
+            v1_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "elastos.capsule/v1",
+                "name": "v1-app",
+                "version": "0.1.0",
+                "description": "Bus v1 fixture",
+                "author": "elastos",
+                "role": "app",
+                "type": "wasm",
+                "runtime_abi": "elastos.component/v1",
+                "bus_contract": elastos_common::ELASTOS_BUS_V1_CONTRACT,
+                "wit_world_sha256": elastos_common::elastos_bus_v1_wit_sha256(),
+                "execution": "component",
+                "entrypoint": "v1-app.wasm"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(v1_dir.join("v1-app.wasm"), b"\0asm").unwrap();
+        std::fs::write(v1_dir.join("browser/index.html"), "<!doctype html>").unwrap();
+
+        let web_dir = data_dir.join("capsules/web-app");
+        std::fs::create_dir_all(web_dir.join("browser")).unwrap();
+        std::fs::write(
+            web_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "elastos.capsule/v1",
+                "name": "web-app",
+                "version": "0.1.0",
+                "description": "Web projection fixture",
+                "author": "elastos",
+                "role": "app",
+                "type": "wasm",
+                "runtime_abi": "elastos.runtime-projection/v1",
+                "bus_contract": "elastos.runtime-projection/v1",
+                "execution": "web-projection",
+                "projections": ["web"],
+                "entrypoint": "browser/index.html"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(web_dir.join("browser/index.html"), "<!doctype html>").unwrap();
+
+        std::fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec_pretty(&json!({
+                "external": {
+                    "typed-docs": { "install_path": "capsules/typed-docs", "platforms": {} },
+                    "v1-app": { "install_path": "capsules/v1-app", "platforms": {} },
+                    "web-app": { "install_path": "capsules/web-app", "platforms": {} }
+                },
+                "capsules": {},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let targets = home_targets(data_dir);
+        let attach_of = |name: &str| {
+            targets
+                .iter()
+                .find(|target| target.target == name)
+                .map(|target| target.attach_kind.as_str())
+        };
+        assert_eq!(attach_of("typed-docs"), Some("typed-frame"));
+        assert_eq!(attach_of("v1-app"), Some("iframe"));
+        assert_eq!(attach_of("web-app"), Some("iframe"));
+
+        let fake_runtime = Router::new()
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({ "version": env!("ELASTOS_VERSION") })) }),
+            )
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(json!({ "token": "shell-typed-frame" })) }),
+            )
+            .route(
+                "/api/capsules",
+                post(|| async {
+                    Json(json!({
+                        "id": "wasm-typed-docs-instance",
+                        "name": "typed-docs",
+                        "status": "running"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let runtime_task = tokio::spawn(async move {
+            axum::serve(listener, fake_runtime).await.unwrap();
+        });
+        let coords_path = crate::runtime_control::home_runtime_coord_path(data_dir);
+        std::fs::write(
+            &coords_path,
+            serde_json::to_vec_pretty(&json!({
+                "api_url": api_url,
+                "attach_secret": "typed-frame-secret",
+                "pid": std::process::id(),
+                "runtime_kind": crate::runtime_control::RUNTIME_KIND_OPERATOR,
+                "binary_sha256": "",
+                "policy_sha256": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let context = bind_device_session_grant(data_dir, &[HOME_CAPSULE_ID]).unwrap();
+        let home_token =
+            issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, &context).unwrap();
+        let state = GatewayState {
+            provider_registry: None,
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            identity_manager: Arc::new(OnceLock::new()),
+            cache_dir: data_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        };
+        let app = gateway_router_with_api_url(state, "http://localhost:61180".to_string());
+
+        let launch_target = |target: &'static str| {
+            let app = app.clone();
+            let home_token = home_token.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/apps/home/launch")
+                            .header("host", "localhost:61180")
+                            .header("origin", "http://localhost:61180")
+                            .header("sec-fetch-site", "same-origin")
+                            .header("referer", "http://localhost:61180/home/")
+                            .header("x-elastos-home-token", home_token)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(json!({ "target": target }).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (status, body)
+            }
+        };
+
+        let (status, typed) = launch_target("typed-docs").await;
+        assert_eq!(status, StatusCode::OK, "{typed}");
+        assert_eq!(typed["attach_kind"], "typed-frame");
+        assert_eq!(typed["launch_status"], "launched");
+        assert_eq!(typed["capsule_id"], "wasm-typed-docs-instance");
+
+        let (status, web) = launch_target("web-app").await;
+        assert_eq!(status, StatusCode::OK, "{web}");
+        assert_eq!(web["attach_kind"], "iframe");
+
+        let (status, v1) = launch_target("v1-app").await;
+        assert_eq!(status, StatusCode::OK, "{v1}");
+        assert_eq!(v1["attach_kind"], "iframe");
+
+        runtime_task.abort();
     }
 }

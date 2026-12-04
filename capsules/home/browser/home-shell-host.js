@@ -13,6 +13,7 @@ import {
   HOME_SHELL_HOST_ID,
   SYSTEM_APP_ID,
   homeActiveShellName,
+  homeAuthorityToken,
   hasHomeAuthorityToken,
   clearHomeAuthorityToken,
   shellState,
@@ -227,12 +228,25 @@ async function launchWalletConnectorFromTrustedSource(context, target) {
 }
 
 let shownV2App = "";
+let refreshV2Frame = null;
+const homeV2Frame = document.getElementById("home-v2-frame");
+const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
 function showV2App(id) {
-  shownV2App = typeof id === "string" ? id : "";
+  const next = typeof id === "string" ? id : "";
+  const changed = next !== shownV2App;
+  shownV2App = next;
   if (!homeV2Frame) return;
-  if (shownV2App) homeV2Frame.dataset.app = shownV2App;
-  else delete homeV2Frame.dataset.app;
+  if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+  if (shownV2App) {
+    homeV2Frame.dataset.app = shownV2App;
+    homeV2Frame.hidden = false;
+    if (typeof refreshV2Frame === "function") refreshV2Frame();
+  } else {
+    delete homeV2Frame.dataset.app;
+    homeV2Frame.hidden = true;
+    if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+  }
 }
 
 function retireLaunchedAppContext(homeToken) {
@@ -600,10 +614,16 @@ async function launchHomeTarget(target, query = {}) {
       launchedAppContexts.get(token).pickerOwner = pickerOwner;
     }
   }
-  // A component app draws in the v2 frame. An iframe launch, a renewal, and
-  // a launch with no capsule id leave the frame that is already showing.
-  // Closing that app clears it.
-  if (launched?.attach_kind === "component" && capsuleId) showV2App(capsuleId);
+  // A typed-frame app draws in the v2 frame without an iframe window. An
+  // iframe launch, a renewal, and a launch with no capsule id leave the frame
+  // that is already showing.
+  if (
+    launched?.attach_kind === "typed-frame" &&
+    capsuleId &&
+    (!launched.launch_status || launched.launch_status === "launched")
+  ) {
+    showV2App(capsuleId);
+  }
   return launched;
 }
 
@@ -2956,13 +2976,29 @@ function scheduleHomeEventPoll(delayMs) {
   );
 }
 
-const homeV2Frame = document.getElementById("home-v2-frame");
+async function pressHomeV2Frame({ app, revision, action }) {
+  const headers = { "content-type": "application/json" };
+  if (homeAuthorityToken) headers["x-elastos-home-token"] = homeAuthorityToken;
+  const response = await fetch("/api/apps/home/press", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ app, revision, action }),
+  });
+  const text = response.status === 204 ? "" : await response.text().catch(() => "");
+  return { ok: response.ok, status: response.status, text };
+}
+
 if (homeV2Frame) {
   startHomeFrame(homeV2Frame, (signal) => {
     const app = homeV2Frame.dataset.app || "";
-    if (!app) return Promise.resolve({ nodes: [] });
+    if (!app) return Promise.resolve({ revision: 0, nodes: [] });
     return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
   }, 2000, {
+    press: pressHomeV2Frame,
+    status: homeV2FrameStatus,
+    onRefresh: (repoll) => {
+      refreshV2Frame = repoll;
+    },
     setInterval: (callback, delay) => window.setInterval(callback, delay),
     setTimeout: (callback, delay) => window.setTimeout(callback, delay),
     clearTimeout: (timer) => window.clearTimeout(timer),

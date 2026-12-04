@@ -1434,12 +1434,12 @@ pub(super) async fn home_v2_frame(
         return (StatusCode::FORBIDDEN, "guest session").into_response();
     }
     let app = query.app.unwrap_or_default();
-    let nodes = if app.is_empty() || app.len() > 128 {
-        Vec::new()
+    let (revision, nodes) = if app.is_empty() || app.len() > 128 {
+        (0, Vec::new())
     } else {
         managed_frame_nodes(&state.data_dir, &context, &app).await
     };
-    Json(serde_json::json!({ "nodes": nodes })).into_response()
+    Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
 }
 
 /// Home submits a press as its verified principal through an attach shell.
@@ -1778,7 +1778,7 @@ fn frame_coords(data_dir: &std::path::Path) -> Option<crate::runtime_control::Ru
 }
 
 enum FrameAnswer {
-    Nodes(Vec<serde_json::Value>),
+    Frame(u64, Vec<serde_json::Value>),
     Unauthorized,
     Other,
 }
@@ -1808,52 +1808,53 @@ async fn ask_resident_frame(
     if !response.status().is_success() {
         return FrameAnswer::Other;
     }
-    FrameAnswer::Nodes(accepted_frame_nodes(&frame_bytes(response).await))
+    let (revision, nodes) = accepted_frame_nodes(&frame_bytes(response).await);
+    FrameAnswer::Frame(revision, nodes)
 }
 
-/// The managed Runtime's stored nodes for this session's principal. A down
-/// Runtime, a stopped app, or a bad answer is an empty node list. A poll
-/// reuses the shell it already holds. A 401 attaches once more. A connection
-/// error does not attach. A dead pid or a coords file that fails the private
-/// read sends nothing.
+/// The managed Runtime's stored revision and nodes for this session's
+/// principal. A down Runtime, a stopped app, or a bad answer is revision 0
+/// with an empty node list. A poll reuses the shell it already holds. A 401
+/// attaches once more. A connection error does not attach. A dead pid or a
+/// coords file that fails the private read sends nothing.
 async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     app: &str,
-) -> Vec<serde_json::Value> {
+) -> (u64, Vec<serde_json::Value>) {
     let Some(coords) = frame_coords(data_dir) else {
-        return Vec::new();
+        return (0, Vec::new());
     };
     let principal = context.principal_id();
     let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
     else {
-        return Vec::new();
+        return (0, Vec::new());
     };
     match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-        FrameAnswer::Nodes(nodes) => nodes,
-        FrameAnswer::Other => Vec::new(),
+        FrameAnswer::Frame(revision, nodes) => (revision, nodes),
+        FrameAnswer::Other => (0, Vec::new()),
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let Some((client, shell)) =
                 frame_shell(&coords.api_url, &coords.attach_secret, context).await
             else {
-                return Vec::new();
+                return (0, Vec::new());
             };
             match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-                FrameAnswer::Nodes(nodes) => nodes,
+                FrameAnswer::Frame(revision, nodes) => (revision, nodes),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-                    Vec::new()
+                    (0, Vec::new())
                 }
-                FrameAnswer::Other => Vec::new(),
+                FrameAnswer::Other => (0, Vec::new()),
             }
         }
     }
 }
 
-fn accepted_frame_nodes(bytes: &[u8]) -> Vec<serde_json::Value> {
+fn accepted_frame_nodes(bytes: &[u8]) -> (u64, Vec<serde_json::Value>) {
     elastos_compute::providers::bus2_ui::accept_frame(bytes, crate::component::V2_FRAME_ANSWER_MAX)
-        .map(|frame| frame.nodes)
+        .map(|frame| (frame.revision, frame.nodes))
         .unwrap_or_default()
 }
 
