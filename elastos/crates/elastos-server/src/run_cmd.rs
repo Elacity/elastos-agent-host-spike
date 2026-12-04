@@ -75,7 +75,7 @@ pub async fn run_capsule(
         );
     }
 
-    let capsule_dir = resolve_capsule_dir(path, cid).await?;
+    let capsule_dir = resolve_capsule_dir(path, cid.clone()).await?;
     // A pinned Component manifest has keys the legacy manifest reader does
     // not know. Select this path by its type and ABI; staged admission reads
     // and verifies the complete manifest before anything runs.
@@ -83,7 +83,7 @@ pub async fn run_capsule(
         return if dev_unsigned_component {
             run_unsigned_development_component(&capsule_dir, capsule_args).await
         } else {
-            run_staged_component(&capsule_dir, capsule_args).await
+            run_staged_component(&capsule_dir, capsule_args, cid.as_deref(), None).await
         };
     }
     if dev_unsigned_component {
@@ -106,7 +106,12 @@ pub async fn run_capsule(
                 anyhow::bail!("Native provider '{}' is launched only through trusted Runtime components; capsule manifests grant no native execution", manifest.name);
             }
             elastos_common::CapsuleType::MicroVM => {
-                return run_microvm_via_operator_runtime(manifest, &capsule_args).await;
+                return run_microvm_via_operator_runtime(
+                    &capsule_dir,
+                    &capsule_args,
+                    cid.as_deref(),
+                )
+                .await;
             }
             elastos_common::CapsuleType::Wasm => {
                 if !manifest.is_component_capsule() {
@@ -115,7 +120,8 @@ pub async fn run_capsule(
                         manifest.name
                     );
                 }
-                return run_staged_component(&capsule_dir, capsule_args).await;
+                return run_staged_component(&capsule_dir, capsule_args, cid.as_deref(), None)
+                    .await;
             }
             elastos_common::CapsuleType::Data => {
                 let data_dir = crate::default_data_dir();
@@ -123,13 +129,26 @@ pub async fn run_capsule(
                 let _host_lock =
                     elastos_server::host_lock::acquire_host_process_lock(&data_dir, "run", &addr)?;
                 let runtime = crate::create_runtime(data_dir.join("storage")).await?;
-                return crate::serve_web_capsule(runtime, capsule_dir, &addr, true, Some(20)).await;
+                return crate::serve_web_capsule(
+                    runtime,
+                    capsule_dir,
+                    &addr,
+                    true,
+                    Some(20),
+                    cid.as_deref(),
+                )
+                .await;
             }
             _ => {}
         }
     }
 
     let runtime = crate::create_runtime(crate::default_data_dir().join("storage")).await?;
+    if let Some(requested) = cid.as_deref() {
+        runtime
+            .admit_content_folder(&capsule_dir, requested)
+            .await?;
+    }
     let handle = runtime.run_local(&capsule_dir, capsule_args).await?;
 
     match handle.manifest.capsule_type {
@@ -234,6 +253,10 @@ async fn resolve_capsule_dir(
     cid: Option<String>,
 ) -> anyhow::Result<PathBuf> {
     if let Some(cid) = cid {
+        #[cfg(test)]
+        if let Some(folder) = tests::CID_FOLDER.with_borrow_mut(Option::take) {
+            return Ok(folder);
+        }
         tracing::info!("Running capsule from CID: {}", cid);
         let content_registry = crate::get_content_registry().await?;
         return elastos_server::content::prepare_capsule_from_content_provider(
@@ -285,10 +308,35 @@ async fn is_component_bundle(capsule_dir: &Path) -> anyhow::Result<bool> {
     )
 }
 
-async fn run_staged_component(capsule_dir: &Path, capsule_args: Vec<String>) -> anyhow::Result<()> {
-    let data_dir = crate::default_data_dir();
-    let runtime = Arc::new(crate::create_runtime(data_dir.join("storage")).await?);
-    configure_component_bridge(&runtime, &data_dir);
+pub(crate) async fn run_staged_component(
+    capsule_dir: &Path,
+    capsule_args: Vec<String>,
+    expected_cid: Option<&str>,
+    served: Option<(PathBuf, Arc<crate::Runtime>)>,
+) -> anyhow::Result<()> {
+    // `elastos serve` is already the runtime and holds the host lock. Its
+    // Component uses the in-process bridge. A client attach would block on
+    // that lock, so only a separate `elastos run` installs one.
+    let from_serve = served.is_some();
+    #[cfg(test)]
+    let injected = if from_serve {
+        None
+    } else {
+        tests::COMPONENT_HOME.with_borrow_mut(Option::take)
+    };
+    #[cfg(not(test))]
+    let injected: Option<(PathBuf, Arc<crate::Runtime>)> = None;
+    let (data_dir, runtime) = match served.or(injected) {
+        Some(home) => home,
+        None => {
+            let data = crate::default_data_dir();
+            let runtime = Arc::new(crate::create_runtime(data.join("storage")).await?);
+            (data, runtime)
+        }
+    };
+    if !from_serve {
+        configure_component_bridge(&runtime, &data_dir);
+    }
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
     let (handle, _) = elastos_server::stage_cmd::run_staged_folder(
@@ -296,6 +344,7 @@ async fn run_staged_component(capsule_dir: &Path, capsule_args: Vec<String>) -> 
         &data_dir,
         capsule_dir,
         capsule_args,
+        expected_cid,
     )
     .await
     .map_err(|error| match error {
@@ -304,7 +353,11 @@ async fn run_staged_component(capsule_dir: &Path, capsule_args: Vec<String>) -> 
         ),
         other => other.into(),
     })?;
-    eprintln!("[run] Component capsule '{}' exited", handle.manifest.name);
+    let label = if from_serve { "serve" } else { "run" };
+    eprintln!(
+        "[{label}] Component capsule '{}' exited",
+        handle.manifest.name
+    );
     Ok(())
 }
 
@@ -339,11 +392,28 @@ async fn operator_runtime_coords() -> anyhow::Result<crate::runtime_control::Run
         .ok_or_else(|| anyhow::anyhow!(crate::runtime_control::OPERATOR_RUNTIME_REQUIRED_MESSAGE))
 }
 
+async fn microvm_launch_manifest(
+    data: &Path,
+    folder: &Path,
+    expected_cid: Option<&str>,
+) -> anyhow::Result<elastos_common::CapsuleManifest> {
+    let manifest = crate::Runtime::admit_home_folder_cid(data, folder, expected_cid).await?;
+    anyhow::ensure!(
+        manifest.capsule_type == elastos_common::CapsuleType::MicroVM,
+        "Capsule '{}' is not a MicroVM",
+        manifest.name
+    );
+    Ok(manifest)
+}
+
 #[cfg(unix)]
 async fn run_microvm_via_operator_runtime(
-    manifest: &elastos_common::CapsuleManifest,
+    capsule_dir: &Path,
     capsule_args: &[String],
+    expected_cid: Option<&str>,
 ) -> anyhow::Result<()> {
+    let manifest =
+        microvm_launch_manifest(&crate::default_data_dir(), capsule_dir, expected_cid).await?;
     let coords = operator_runtime_coords().await?;
     eprintln!("[run] Attaching to runtime at {}", coords.api_url);
 
@@ -393,14 +463,335 @@ async fn run_microvm_via_operator_runtime(
 
 #[cfg(windows)]
 async fn run_microvm_via_operator_runtime(
-    _manifest: &elastos_common::CapsuleManifest,
+    capsule_dir: &Path,
     _capsule_args: &[String],
+    expected_cid: Option<&str>,
 ) -> anyhow::Result<()> {
+    microvm_launch_manifest(&crate::default_data_dir(), capsule_dir, expected_cid).await?;
     Err(elastos_server::supervisor::MicroVmUnavailable.into())
 }
 
 #[cfg(test)]
 mod tests {
+    type ComponentHome = (PathBuf, Arc<crate::Runtime>);
+
+    thread_local! {
+        pub(super) static CID_FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        pub(super) static COMPONENT_HOME: std::cell::RefCell<Option<ComponentHome>> = const { std::cell::RefCell::new(None) };
+    }
+    #[cfg(unix)]
+    fn quiet_component() -> Vec<u8> {
+        wat::parse_str(
+            r#"(component
+              (import "elastos:bus/types@1.0.0" (instance $types
+                (type $error (variant
+                  (case "denied" string) (case "not-found" string) (case "invalid" string)
+                  (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+                (export "bus-error" (type (eq $error)))))
+              (alias export $types "bus-error" (type $bus-error))
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "run") (result i32) (i32.const 0)))
+              (core instance $i (instantiate $m))
+              (func $run (result (result (error $bus-error)))
+                (canon lift (core func $i "run") (memory $i "memory")))
+              (instance $lifecycle (export "run" (func $run)))
+              (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
+        )
+        .expect("component text")
+    }
+
+    #[cfg(unix)]
+    async fn cid_component(staged: bool, dev_mode: bool) {
+        use ed25519_dalek::Signer as _;
+        use sha2::Digest as _;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("source");
+        std::fs::create_dir(&folder).unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+        let manifest = serde_json::json!({
+            "schema":"elastos.capsule/v1", "version":"0.1.0", "name":"cid-component", "role":"app", "type":"wasm",
+            "runtime_abi":"elastos.component/v1", "bus_contract":elastos_common::ELASTOS_BUS_V1_CONTRACT,
+            "wit_world_sha256":elastos_common::elastos_bus_v1_wit_sha256(), "execution":"component", "projections":["cli"], "entrypoint":"app.component.wasm"
+        });
+        assert!(manifest.get("signature").is_none());
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(folder.join("app.component.wasm"), quiet_component()).unwrap();
+        let requested = elastos_server::stage_cmd::bundle_cid(&folder).unwrap();
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(elastos_compute::providers::ComponentProvider::new());
+        let runtime = Arc::new(crate::Runtime::with_providers_and_component(
+            storage,
+            vec![],
+            Some(component.clone()),
+        ));
+        // Even this explicit dev Home leaves --cid Components on the signed store path.
+        runtime
+            .configure_capsule_admission(
+                home.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                dev_mode,
+            )
+            .await
+            .unwrap();
+        if staged {
+            let cid = elastos_server::stage_cmd::bundle_cid(&folder).unwrap();
+            let mut hash = sha2::Sha256::new();
+            hash.update(b"elastos.capsule.bundle.v1\0");
+            hash.update(cid.as_bytes());
+            let signature = serde_json::json!({"schema":"elastos.capsule.bundle-signature/v1", "cid":cid, "signer_did":elastos_identity::encode_did_key(&key.verifying_key()).unwrap(), "signature":hex::encode(key.sign(&hash.finalize()).to_bytes())});
+            let file = home.path().join("signature.json");
+            std::fs::write(&file, serde_json::to_vec(&signature).unwrap()).unwrap();
+            elastos_server::stage_cmd::stage_bundle(&runtime, home.path(), &folder, &file)
+                .await
+                .unwrap();
+        }
+        CID_FOLDER.with_borrow_mut(|slot| *slot = Some(folder));
+        COMPONENT_HOME
+            .with_borrow_mut(|slot| *slot = Some((home.path().to_path_buf(), runtime.clone())));
+        let result =
+            super::run_capsule(None, Some(requested), Vec::new(), None, false, Vec::new()).await;
+        if staged {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("bundle_missing"));
+        }
+        assert_eq!(
+            component
+                .call_bus_hostcall_for_test("{}", "unknown", None)
+                .unwrap_err(),
+            "Component has no admitted bridge ceiling"
+        );
+        CID_FOLDER.with_borrow(|slot| assert!(slot.is_none()));
+        COMPONENT_HOME.with_borrow(|slot| assert!(slot.is_none()));
+        if !staged {
+            assert!(runtime.list_capsules().await.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cid_component_without_a_staged_signature_is_refused_in_dev_mode() {
+        cid_component(false, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cid_component_with_only_its_bundle_signature_runs() {
+        cid_component(true, false).await;
+        cid_component(true, true).await;
+    }
+
+    /// `elastos run --cid` refuses a Bus v2 component before load. The folder
+    /// stands in for the content resolver; the refusal is the real `--cid` branch.
+    #[tokio::test]
+    async fn run_cid_refuses_a_bus_v2_component_before_load() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("capsule.json"),
+            r#"{"type":"wasm","runtime_abi":"elastos.component/v1","bus_contract":"elastos:bus@2.0.0"}"#,
+        )
+        .unwrap();
+        CID_FOLDER.with_borrow_mut(|slot| *slot = Some(dir.path().to_path_buf()));
+        let error = super::run_capsule(
+            None,
+            Some("local-test-cid".into()),
+            Vec::new(),
+            None,
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), crate::runtime::BOUNDED_V2_REFUSAL);
+        CID_FOLDER.with_borrow(|slot| assert!(slot.is_none()));
+    }
+
+    /// A content provider that returns some other staged component must not
+    /// run that component under the CID the person asked for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cid_component_refuses_a_folder_whose_cid_is_not_the_one_requested() {
+        use ed25519_dalek::Signer as _;
+        use sha2::Digest as _;
+        let home = tempfile::tempdir().unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+        let write = |name: &str| {
+            let folder = home.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let manifest = serde_json::json!({
+                "schema":"elastos.capsule/v1", "version":"0.1.0", "name":name, "role":"app", "type":"wasm",
+                "runtime_abi":"elastos.component/v1", "bus_contract":elastos_common::ELASTOS_BUS_V1_CONTRACT,
+                "wit_world_sha256":elastos_common::elastos_bus_v1_wit_sha256(), "execution":"component",
+                "projections":["cli"], "entrypoint":"app.component.wasm"
+            });
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(folder.join("app.component.wasm"), quiet_component()).unwrap();
+            folder
+        };
+        let asked = write("asked");
+        let other = write("other");
+        let storage = Arc::new(
+            elastos_storage::providers::LocalFSProvider::new(home.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let runtime = Arc::new(crate::Runtime::with_providers_and_component(
+            storage,
+            vec![],
+            Some(Arc::new(
+                elastos_compute::providers::ComponentProvider::new(),
+            )),
+        ));
+        runtime
+            .configure_capsule_admission(
+                home.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                true,
+            )
+            .await
+            .unwrap();
+        let cid = elastos_server::stage_cmd::bundle_cid(&other).unwrap();
+        let mut hash = sha2::Sha256::new();
+        hash.update(b"elastos.capsule.bundle.v1\0");
+        hash.update(cid.as_bytes());
+        let signature = serde_json::json!({
+            "schema":"elastos.capsule.bundle-signature/v1",
+            "cid":cid,
+            "signer_did":elastos_identity::encode_did_key(&key.verifying_key()).unwrap(),
+            "signature":hex::encode(key.sign(&hash.finalize()).to_bytes())
+        });
+        let file = home.path().join("signature.json");
+        std::fs::write(&file, serde_json::to_vec(&signature).unwrap()).unwrap();
+        elastos_server::stage_cmd::stage_bundle(&runtime, home.path(), &other, &file)
+            .await
+            .unwrap();
+        let requested = elastos_server::stage_cmd::bundle_cid(&asked).unwrap();
+        CID_FOLDER.with_borrow_mut(|slot| *slot = Some(other));
+        COMPONENT_HOME
+            .with_borrow_mut(|slot| *slot = Some((home.path().to_path_buf(), runtime.clone())));
+        let error = super::run_capsule(None, Some(requested), Vec::new(), None, false, Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("differs from requested"),
+            "{error}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_data_unsigned_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::Unsigned).await;
+        let result = crate::web_capsule_roots(&f.runtime, &f.folder, None)
+            .await
+            .map(|(manifest, _, _)| manifest);
+        f.check(Case::Unsigned, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_data_wrongly_signed_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::WrongSigner).await;
+        let result = crate::web_capsule_roots(&f.runtime, &f.folder, None)
+            .await
+            .map(|(manifest, _, _)| manifest);
+        f.check(Case::WrongSigner, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_data_dependency_broken_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::BrokenDependency).await;
+        let result = crate::web_capsule_roots(&f.runtime, &f.folder, None)
+            .await
+            .map(|(manifest, _, _)| manifest);
+        f.check(Case::BrokenDependency, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_data_good_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::Good).await;
+        let result = crate::web_capsule_roots(&f.runtime, &f.folder, None)
+            .await
+            .map(|(manifest, _, _)| manifest);
+        f.check(Case::Good, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_data_cid_unrecorded_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::Unrecorded).await;
+        let result = crate::web_capsule_roots(&f.runtime, &f.folder, None)
+            .await
+            .map(|(manifest, _, _)| manifest);
+        f.check(Case::Unrecorded, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_microvm_unsigned_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unsigned).await;
+        let result = microvm_launch_manifest(f.home.path(), &f.folder, None).await;
+        f.check(Case::Unsigned, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_microvm_wrongly_signed_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::WrongSigner).await;
+        let result = microvm_launch_manifest(f.home.path(), &f.folder, None).await;
+        f.check(Case::WrongSigner, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_microvm_dependency_broken_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::BrokenDependency).await;
+        let result = microvm_launch_manifest(f.home.path(), &f.folder, None).await;
+        f.check(Case::BrokenDependency, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_microvm_good_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Good).await;
+        let result = microvm_launch_manifest(f.home.path(), &f.folder, None).await;
+        f.check(Case::Good, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_microvm_cid_unrecorded_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        let result = microvm_launch_manifest(f.home.path(), &f.folder, None).await;
+        f.check(Case::Unrecorded, result).await;
+    }
+
     use super::*;
 
     #[tokio::test]

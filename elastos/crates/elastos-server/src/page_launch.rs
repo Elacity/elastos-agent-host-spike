@@ -246,7 +246,7 @@ impl Runtime {
     ) -> Result<Opened, OpenRefusal> {
         let person = Some(principal);
         // The one walk budget of every start by CID, as `run_by_bundle` hands it over.
-        let budget = crate::bundle_admission::BUNDLE_WALK_BUDGET;
+        let budget = crate::bundle_admission::PAGE_WALK_BUDGET;
         let started = self
             .start_by_bundle(data_dir, cid, Vec::new(), person, budget, |_| {})
             .await
@@ -377,5 +377,26 @@ impl Runtime {
         }
         .repeat(32);
         kept.insert(old.to_string(), new_launch);
+    }
+}
+
+#[cfg(test)]
+mod walk_budget_tests {
+    #[test]
+    fn page_opens_keep_the_original_total_byte_cap() {
+        assert_eq!(
+            crate::bundle_admission::PAGE_WALK_BUDGET.max_total_bytes,
+            64 * 1024 * 1024
+        );
+        let source = include_str!("page_launch.rs");
+        let start = source.split("async fn start_and_fill(").nth(1).unwrap();
+        let call = [".start_by", "_bundle("].concat();
+        let code = start.split(call.as_str()).next().unwrap();
+        let budget = [
+            "let budget = crate::bundle_admission::PAGE_",
+            "WALK_BUDGET;",
+        ]
+        .concat();
+        assert!(code.contains(&budget));
     }
 }

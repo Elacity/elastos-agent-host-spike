@@ -122,3 +122,6 @@ pub mod provider_claims;
 pub mod provider_claims_tests;
 
 pub mod config_file;
+
+#[cfg(all(test, unix))]
+mod folder_entry_tests;

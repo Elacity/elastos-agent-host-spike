@@ -1462,6 +1462,7 @@ async fn an_installed_name_resolve_cannot_admit_is_refused_by_name() {
         .await
         .unwrap();
     write_platform_cache_metadata(row.info(), &dest).unwrap();
+    record_installed_capsule_folder(&home.data, &dest);
     let error = ensure_capsule_component_for_home_launch(&home.data, "stranger")
         .await
         .expect_err("a name resolve could not admit was treated as installed")
@@ -2190,6 +2191,9 @@ async fn install_row(
     if receipts {
         write_platform_cache_metadata(row.info(), &dest).unwrap();
     }
+    // Cache markers change the walk. The ledger names the folder after them,
+    // which is what an install records once the bytes are in place.
+    record_installed_capsule_folder(&home.data, &dest);
     row
 }
 
@@ -2697,7 +2701,7 @@ async fn a_signed_archive_over_the_bundle_budget_uses_its_declared_size() {
         &[("payload.bin", b"tool")],
     );
     archive.resize(
-        crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes as usize + 1,
+        crate::bundle_admission::RELEASE_FILE_WALK_BUDGET.max_total_bytes as usize + 1,
         0,
     );
     let (home, admission, _) =
@@ -2706,10 +2710,12 @@ async fn a_signed_archive_over_the_bundle_budget_uses_its_declared_size() {
     // An explicit bundle CID still walks the unpacked files. Padding in its
     // signed archive belongs to archive admission, not the file-byte walk.
     let opened = crate::release_closure::Session::new(&home.data, None)
-        .open(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET)
+        .open(&row, crate::bundle_admission::RELEASE_FILE_WALK_BUDGET)
         .await
         .unwrap();
-    assert!(opened.report.bytes < crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes);
+    assert!(
+        opened.report.bytes < crate::bundle_admission::RELEASE_FILE_WALK_BUDGET.max_total_bytes
+    );
     verify_installed_release_capsule(
         &home.data,
         "large-archive",

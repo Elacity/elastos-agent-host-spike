@@ -1099,10 +1099,13 @@ pub const COMPUTED_BY_THE_LAB: &str = "Kubo v0.40.1 profile, computed by the lab
 pub const CLAIM_SCOPE_HEADING: &str = "## Claim scope\n";
 
 /// The gate README's "Claim scope" states, as written (white space aside):
-/// what must happen before the lab CID may be called anything more.
-pub const KUBO_GATE: &str = "No offline Kubo cross-check has been run (Kubo v0.40.1, the same \
-     profile flags, hash-only import, no network). Until one prints the same value as a \
-     committed pin, the lab CID is not called equal to the Runtime's CID or to Kubo's output.";
+/// the offline Kubo 0.40.1 cross-check of the three balanced-file pins, and
+/// the limit that the lab CID is not called equal to the Runtime's CID or to
+/// Kubo's output.
+pub const KUBO_GATE: &str = "On 4 Dec 2026 an offline Kubo 0.40.1 cross-check (the same \
+     profile flags, hash-only import, no network) printed the three balanced-file pins. \
+     The lab CID is not called equal to the Runtime's CID or to Kubo's output. Every \
+     other pin is still computed by the lab alone.";
 
 /// Words that would claim the lab CID equals the Runtime's CID or Kubo's
 /// output, in lowercase. No lane doc and no file under `src/` holds one, in

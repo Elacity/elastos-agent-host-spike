@@ -251,7 +251,7 @@ enum UnsignedCapsules {
     Refused(Option<PathBuf>),
 }
 
-/// A folder start of a component refuses a requirement: that closure is the
+/// A checked folder start refuses a requirement: that closure is the
 /// by-CID start's and the install's. An admitted launch already walked its
 /// closure, so the loader does not refuse the requirement again.
 pub(crate) fn component_folder_requires_refusal(
@@ -264,15 +264,14 @@ pub(crate) fn component_folder_requires_refusal(
     manifest
         .requires
         .first()
-        .filter(|_| manifest.is_component_capsule())
         .map(|requirement| format!("bundle_requirement_unpinned: {}", requirement.name))
 }
 
-/// A component folder start outside dev mode, as the folder gate's one walk
-/// read it: the manifest that walk read from `capsule.json`, the CID that
-/// names the bytes, the entrypoint bytes from that same walk, and the data dir
-/// whose by-CID store may accept the CID. `None` for the data dir is a Runtime
-/// with no configured Home store.
+/// One admitted folder walk. Release closure uses the remaining budget and
+/// the Home that recorded it; all types use its manifest and entrypoint.
+/// The CID names the walked bytes on every platform, and the data dir is the
+/// Home whose by-CID store may accept that CID. `None` for the data dir is a
+/// Runtime with no configured Home store.
 struct FolderStart {
     manifest: CapsuleManifest,
     manifest_bytes: Vec<u8>,
@@ -281,6 +280,128 @@ struct FolderStart {
     cid: LabCid,
     entrypoint: Vec<u8>,
     data_dir: Option<PathBuf>,
+}
+
+/// Admit every checked folder type by its one walk and this Home's install
+/// record or verified by-CID slot. Dev Homes keep their explicit unsigned
+/// mode. A caller that names a CID still gets the walk: that mode relaxes
+/// the signature, not the CID the caller asked for.
+fn admit_folder_start(
+    unsigned: &UnsignedCapsules,
+    verifier: &SignatureVerifier,
+    path: &Path,
+    expected_cid: Option<&str>,
+    before_walk: impl FnOnce(&Path),
+    after_walk: impl FnOnce(&CheckedBundle),
+) -> Result<Option<FolderStart>> {
+    // An unnamed local folder on a dev Home is the unsigned start. `elastos
+    // serve --cid` and `elastos share open` name a CID and fetch by sub-path,
+    // so that name is checked below even when signatures are relaxed.
+    let dev_allowed = matches!(unsigned, UnsignedCapsules::Allowed);
+    if dev_allowed && expected_cid.is_none() {
+        return Ok(None);
+    }
+    let data_dir = match unsigned {
+        UnsignedCapsules::Allowed => None,
+        UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
+        UnsignedCapsules::Refused(dir) => dir.clone(),
+    };
+    before_walk(path);
+    let walked = bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
+        .map_err(|refusal| {
+            let microvm = elastos_common::capsule_manifest_file::read(&path.join("capsule.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<CapsuleManifest>(&bytes).ok())
+                .filter(|manifest| manifest.capsule_type == CapsuleType::MicroVM);
+            if let Some(manifest) = microvm {
+                return ElastosError::InvalidManifest(format!(
+                    "MicroVM capsule '{}' cannot use signed folder admission: it requires regular files within the 512 MiB, 4096-entry walk limit: {refusal}",
+                    manifest.name
+                ));
+            }
+
+            ElastosError::InvalidManifest(format!(
+                "Folder {} is not a bundle a folder start accepts: {}",
+                path.display(),
+                refusal
+            ))
+        })?;
+    #[cfg(unix)]
+    let left = bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
+    let bundle = walked.bundle;
+    after_walk(&bundle);
+    let manifest_bytes = bundle
+        .entry("capsule.json")
+        .ok_or_else(|| {
+            ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
+        })?
+        .to_vec();
+    let manifest: CapsuleManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        ElastosError::InvalidManifest(format!("Failed to parse capsule.json: {}", e))
+    })?;
+    manifest.validate().map_err(ElastosError::InvalidManifest)?;
+    let entrypoint = bundle
+        .entry(&manifest.entrypoint)
+        .ok_or_else(|| {
+            ElastosError::InvalidManifest(format!(
+                "Capsule '{}' entrypoint '{}' is not a file of its bundle",
+                manifest.name, manifest.entrypoint
+            ))
+        })?
+        .to_vec();
+    let cid = bundle.cid();
+    // The slot walk below reads a second copy, up to the same folder budget.
+    drop(bundle);
+    // A requested name that is not this walk is refused before the Home's
+    // record is read. Every non-dev folder then matches that walk to the
+    // install ledger or a verified by-CID slot. A signature over the manifest
+    // and entrypoint does not stand in for that match.
+    if let Some(expected) = expected_cid {
+        if expected != cid.to_string() {
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}': fetched folder CID {cid} differs from requested {expected}",
+                manifest.name
+            )));
+        }
+    }
+    // A dev Home that named a CID has matched it. The signature check stays
+    // the unsigned one: this start still carries no folder record.
+    if dev_allowed {
+        return Ok(None);
+    }
+    let recorded = data_dir
+        .as_deref()
+        .and_then(|data| crate::setup::recorded_install_cid(data, path))
+        .is_some_and(|recorded| recorded == cid.to_string());
+    let staged = || {
+        let data = data_dir.as_deref()?;
+        let slot = bundle_admission::bundle_slot(data, &cid);
+        let stored = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET).ok()?;
+        if stored.cid() != cid {
+            return None;
+        }
+        bundle_admission::check_bundle_signature(
+            &bundle_admission::bundle_signature_path(data, &cid),
+            &cid,
+            verifier,
+        )
+        .ok()
+    };
+    if !recorded && staged().is_none() {
+        return Err(ElastosError::InvalidManifest(format!(
+            "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
+            manifest.name, cid
+        )));
+    }
+    Ok(Some(FolderStart {
+        manifest,
+        manifest_bytes,
+        #[cfg(unix)]
+        left,
+        cid,
+        entrypoint,
+        data_dir,
+    }))
 }
 
 /// The signer that admitted a capsule: the trusted key that verified it, the
@@ -2696,6 +2817,45 @@ impl Runtime {
         Ok(())
     }
 
+    /// Stage checks the root and its store-only closure against one trust read.
+    pub(crate) async fn check_staged_bundle(
+        &self,
+        file: &Path,
+        bundle: &CheckedBundle,
+        left: Budget,
+        data_dir: &Path,
+    ) -> std::result::Result<AcceptedSignature, BundleRefusal> {
+        let verifier = self.signature_verifier.read().await;
+        let cid = bundle.cid();
+        let accepted = bundle_admission::check_bundle_signature(file, &cid, &verifier)?;
+        // The provider surface is judged before the closure. A field that
+        // surface refuses is the refusal, including when a requirement is
+        // also unpinned.
+        if bundle
+            .entry("capsule.json")
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .is_some_and(|manifest| manifest["role"] == "provider")
+        {
+            let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
+            if admitted.kind != BundleKind::Provider {
+                return Err(bundle_admission::misplaced(
+                    admitted.kind,
+                    Some(BundleKind::Provider),
+                ));
+            }
+        }
+        bundle_admission::judge_release_closure(
+            &cid.to_string(),
+            bundle.manifest_name(),
+            bundle.entry("capsule.json").expect("walked manifest"),
+            &verifier,
+            left,
+            data_dir,
+            bundle_admission::RequirementRelease::UnpinnedRefused,
+        )?;
+        Ok(accepted)
+    }
+
     /// Check a bundle's signature file against the keys this Home trusts:
     /// the same verifier, with the same keys, as every other admission here.
     pub async fn check_bundle_signature(
@@ -4159,15 +4319,20 @@ impl Runtime {
             }
         };
 
-        // A component folder start outside dev mode makes one walk of the
-        // folder here. The manifest the checks below, the gate and the load
-        // use is the `capsule.json` that walk read, never a second read of
-        // the file. Dev mode walks nothing and keeps the manifest read above.
-        let folder_start = if manifest.is_component_capsule() && !admitted_launch {
-            self.walk_folder_start(path, before_folder_walk, after_folder_walk)
-                .await?
-        } else {
+        // Every checked folder type uses the manifest from one admitted walk.
+        let mut folder_start = if admitted_launch {
             None
+        } else {
+            let verifier = self.signature_verifier.read().await;
+            let unsigned = self.unsigned_capsules.read().await;
+            admit_folder_start(
+                &unsigned,
+                &verifier,
+                path,
+                None,
+                before_folder_walk,
+                after_folder_walk,
+            )?
         };
         if let Some(start) = &folder_start {
             manifest = start.manifest.clone();
@@ -4215,18 +4380,12 @@ impl Runtime {
         // import check and the compiler below all use these same bytes: the
         // walked ones for an admitted launch, and the ones the folder gate's
         // one walk read otherwise outside dev mode.
-        #[cfg(unix)]
-        let folder_left = folder_start.as_ref().map(|start| start.left);
-        let (folder_cid, folder_data_dir) = match &folder_start {
-            Some(start) => (Some(start.cid), start.data_dir.clone()),
-            None => (None, None),
-        };
         // `dev_unsigned` marks the one case with no walk: a dev mode folder
         // start. Its load is the dev-only one, not the checked one.
         let (admitted_bytes, dev_unsigned) = if manifest.is_component_capsule() {
-            match (walked, folder_start) {
+            match (walked, folder_start.as_mut()) {
                 (Some(bytes), _) => (Some(bytes), false),
-                (None, Some(start)) => (Some(start.entrypoint), false),
+                (None, Some(start)) => (Some(std::mem::take(&mut start.entrypoint)), false),
                 (None, None) => (
                     Some(crate::component::read_admitted_entrypoint(path, &manifest).await?),
                     true,
@@ -4241,63 +4400,22 @@ impl Runtime {
             (None, false)
         };
 
-        // Verify signature if verifier is configured
         let signer = self
-            .verify_capsule_signature(
-                &manifest,
+            .verify_folder_start(
                 path,
-                admitted_bytes.as_deref(),
-                Some(&manifest_bytes),
+                (&manifest, &manifest_bytes),
+                admitted_bytes.as_deref().or_else(|| {
+                    folder_start
+                        .as_ref()
+                        .map(|start| start.entrypoint.as_slice())
+                }),
+                folder_start.as_ref(),
+                admitted_launch,
             )
             .await?;
-        // A release folder resolves its dependencies against the installed release.
-        // Other folder starts keep the pinned-bundle admission rule.
-        #[cfg(unix)]
-        let closed_release = if let (Some(data), Some(cid), Some(left)) =
-            (folder_data_dir.as_deref(), folder_cid, folder_left)
-        {
-            let pins = crate::setup::installed_launch_release_pins(data)
-                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-            if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
-                bundle_admission::judge_release_closure(
-                    &cid.to_string(),
-                    &manifest.name,
-                    &manifest_bytes,
-                    &pins
-                        .trust()
-                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
-                    left,
-                    data,
-                    bundle_admission::RequirementRelease::Pins(&pins),
-                )
-                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        #[cfg(not(unix))]
-        let closed_release = false;
-        if let Some(text) =
-            component_folder_requires_refusal(admitted_launch || closed_release, &manifest)
-        {
-            return Err(ElastosError::InvalidManifest(text));
-        }
         if let Some(bytes) = &admitted_bytes {
             crate::component::validate_component_imports_for_manifest(bytes, &manifest)
                 .map_err(ElastosError::InvalidManifest)?;
-        }
-
-        // A folder start outside dev mode starts only a component whose walk
-        // CID is one this Home already admitted: a by-CID slot staged from a
-        // signed bundle, or the CID the Home's own install record holds for
-        // this folder. The signature check above names the signer; this names
-        // the bytes.
-        if let Some(cid) = folder_cid {
-            self.accept_folder_start(path, &manifest, &cid, folder_data_dir.as_deref())
-                .await?;
         }
 
         // A manifest that declares an agent runs only through a launch that
@@ -4343,6 +4461,10 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
+        let (folder_cid, folder_data_dir) = match &folder_start {
+            Some(start) => (Some(start.cid), start.data_dir.clone()),
+            None => (None, None),
+        };
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
             self.bind_component_context(
@@ -4384,116 +4506,6 @@ impl Runtime {
             )));
         }
         component.load_admitted(bytes, manifest).await
-    }
-
-    /// The one walk a component folder start outside dev mode makes. In dev
-    /// mode it returns `None`, and the caller reads the entrypoint as before.
-    /// The walk is the staging walk under the staging budget; the manifest it
-    /// read from `capsule.json` and the entrypoint bytes it read are what the
-    /// caller checks and loads, so nothing reads the folder again.
-    async fn walk_folder_start(
-        &self,
-        path: &Path,
-        before_walk: impl FnOnce(&Path),
-        after_walk: impl FnOnce(&CheckedBundle),
-    ) -> Result<Option<FolderStart>> {
-        let data_dir = {
-            let admission = self.unsigned_capsules.read().await;
-            match &*admission {
-                UnsignedCapsules::Allowed => return Ok(None),
-                UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
-                UnsignedCapsules::Refused(dir) => dir.clone(),
-            }
-        };
-        before_walk(path);
-        let walked = bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
-            .map_err(|refusal| {
-                ElastosError::InvalidManifest(format!(
-                    "Folder {} is not a bundle a folder start accepts: {}",
-                    path.display(),
-                    refusal
-                ))
-            })?;
-        #[cfg(unix)]
-        let left =
-            bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
-        let bundle = walked.bundle;
-        after_walk(&bundle);
-        let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
-            ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
-        })?;
-        let manifest: CapsuleManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
-            ElastosError::InvalidManifest(format!("Failed to parse capsule.json: {}", e))
-        })?;
-        manifest.validate().map_err(ElastosError::InvalidManifest)?;
-        if !manifest.is_component_capsule() {
-            return Err(ElastosError::InvalidManifest(format!(
-                "Capsule '{}' changed while its folder was walked: its manifest is no longer a component manifest",
-                manifest.name
-            )));
-        }
-        let entrypoint = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
-            ElastosError::InvalidManifest(format!(
-                "Capsule '{}' entrypoint '{}' is not a file of its bundle",
-                manifest.name, manifest.entrypoint
-            ))
-        })?;
-        Ok(Some(FolderStart {
-            manifest,
-            manifest_bytes: manifest_bytes.to_vec(),
-            #[cfg(unix)]
-            left,
-            cid: bundle.cid(),
-            entrypoint: entrypoint.to_vec(),
-            data_dir,
-        }))
-    }
-
-    /// Whether this Home already admitted the walk CID of a component folder
-    /// start: the CID its own install record holds for the folder's canonical
-    /// path and this walk, or a by-CID slot staged from a bundle that passes
-    /// the one bundle signature check.
-    async fn accept_folder_start(
-        &self,
-        path: &Path,
-        manifest: &CapsuleManifest,
-        cid: &LabCid,
-        data_dir: Option<&Path>,
-    ) -> Result<()> {
-        let recorded = data_dir
-            .and_then(|data_dir| crate::setup::recorded_install_cid(data_dir, path))
-            .is_some_and(|recorded| recorded == cid.to_string());
-        if !recorded {
-            match data_dir {
-                Some(data_dir) if self.by_cid_slot_accepts(data_dir, cid).await => {}
-                _ => {
-                    return Err(ElastosError::InvalidManifest(format!(
-                        "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
-                        manifest.name, cid
-                    )))
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
-    /// bytes recompute to it and whose signature passes this Home's check.
-    async fn by_cid_slot_accepts(&self, data_dir: &Path, cid: &LabCid) -> bool {
-        let slot = bundle_admission::bundle_slot(data_dir, cid);
-        let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
-            return false;
-        };
-        if bundle.cid() != *cid {
-            return false;
-        }
-        let verifier = self.signature_verifier.read().await;
-        bundle_admission::check_bundle_signature(
-            &bundle_admission::bundle_signature_path(data_dir, cid),
-            cid,
-            &verifier,
-        )
-        .is_ok()
     }
 
     /// Start the bundle that the Home at `data_dir` holds under the name
@@ -5586,9 +5598,10 @@ impl Runtime {
         let verifier = self.signature_verifier.read().await;
 
         if verifier.trusted_key_count() == 0 {
-            return Err(ElastosError::InvalidManifest(
-                "Capsule signature verification has no trusted keys configured".into(),
-            ));
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}': signature verification has no trusted keys configured",
+                manifest.name
+            )));
         }
 
         // Hash the entrypoint: the bytes already read for a component, the file otherwise.
@@ -5632,9 +5645,10 @@ impl Runtime {
                 &content_hash,
                 &pinned_keys,
             ) else {
-                return Err(ElastosError::InvalidManifest(
-                    "Capsule signature verification failed".into(),
-                ));
+                return Err(ElastosError::InvalidManifest(format!(
+                    "Capsule '{}': signature verification failed",
+                    manifest.name
+                )));
             };
             let did = crate::crypto::encode_did_key(&key)
                 .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
@@ -5643,24 +5657,164 @@ impl Runtime {
 
         // Verify signature; the matched trusted key names the signer.
         let Some(key) = verifier.verify_capsule(manifest, &content_hash)? else {
-            return Err(ElastosError::InvalidManifest(
-                "Capsule signature verification failed".into(),
-            ));
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}': signature verification failed",
+                manifest.name
+            )));
         };
         if matches!(
             &*self.unsigned_capsules.read().await,
             UnsignedCapsules::InstalledRelease(_)
         ) && !pinned_keys.contains(&key)
         {
-            return Err(ElastosError::InvalidManifest(
-                "Capsule signature verification failed for the installed publisher".into(),
-            ));
+            return Err(ElastosError::InvalidManifest(format!(
+                "Capsule '{}': signature verification failed for the installed publisher",
+                manifest.name
+            )));
         }
         let did = crate::crypto::encode_did_key(&key)
             .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
 
         tracing::info!("Capsule signature verified successfully by {}", did);
         Ok(Signer::Key { did })
+    }
+
+    /// Use the target Home's trust policy for a supervisor or CLI folder start.
+    pub async fn admit_home_folder(data: &Path, path: &Path) -> Result<CapsuleManifest> {
+        Self::admit_home_folder_cid(data, path, None).await
+    }
+
+    /// Admit `path` on `data`'s Home. `expected_cid` is the CID a `--cid`
+    /// caller asked for; the walked folder must be that CID and a recorded
+    /// install or a verified by-CID slot.
+    pub async fn admit_home_folder_cid(
+        data: &Path,
+        path: &Path,
+        expected_cid: Option<&str>,
+    ) -> Result<CapsuleManifest> {
+        let storage =
+            Arc::new(elastos_storage::providers::LocalFSProvider::new(data.join("storage")).await?);
+        let runtime = Self::with_providers_and_component(storage, Vec::new(), None);
+        let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(data);
+        runtime
+            .configure_capsule_admission(data, &config.trusted_keys, config.dev_mode)
+            .await?;
+        runtime.admit_folder_expected(path, expected_cid).await
+    }
+
+    /// Admit a folder before an external VM or web loader uses its manifest.
+    pub async fn admit_folder(&self, path: &Path) -> Result<CapsuleManifest> {
+        self.admit_folder_expected(path, None).await
+    }
+
+    /// Check a materialized content folder against the CID the caller requested.
+    pub async fn admit_content_folder(&self, path: &Path, cid: &str) -> Result<CapsuleManifest> {
+        self.admit_folder_expected(path, Some(cid)).await
+    }
+
+    async fn admit_folder_expected(
+        &self,
+        path: &Path,
+        expected: Option<&str>,
+    ) -> Result<CapsuleManifest> {
+        let start = {
+            let verifier = self.signature_verifier.read().await;
+            let unsigned = self.unsigned_capsules.read().await;
+            admit_folder_start(&unsigned, &verifier, path, expected, |_| {}, |_| {})?
+        };
+        let dev_bytes;
+        let (manifest, bytes) = match &start {
+            Some(start) => (start.manifest.clone(), start.manifest_bytes.as_slice()),
+            None => {
+                dev_bytes =
+                    elastos_common::capsule_manifest_file::read(&path.join("capsule.json"))?;
+                let manifest: CapsuleManifest =
+                    serde_json::from_slice(&dev_bytes).map_err(|error| {
+                        ElastosError::InvalidManifest(format!("Folder {}: {error}", path.display()))
+                    })?;
+                manifest.validate().map_err(ElastosError::InvalidManifest)?;
+                (manifest, dev_bytes.as_slice())
+            }
+        };
+        check_entrypoint_file(path, &manifest.entrypoint).await?;
+        self.verify_folder_start(
+            path,
+            (&manifest, bytes),
+            start.as_ref().map(|start| start.entrypoint.as_slice()),
+            start.as_ref(),
+            false,
+        )
+        .await
+        .map_err(|error| {
+            ElastosError::InvalidManifest(format!("Capsule '{}': {error}", manifest.name))
+        })?;
+        if manifest.agent.is_some() {
+            return Err(ElastosError::InvalidManifest(
+                crate::agent_admission::NO_LAUNCHER.into(),
+            ));
+        }
+        Ok(manifest)
+    }
+
+    async fn verify_folder_start(
+        &self,
+        path: &Path,
+        manifest_input: (&CapsuleManifest, &[u8]),
+        entrypoint: Option<&[u8]>,
+        folder_start: Option<&FolderStart>,
+        admitted_launch: bool,
+    ) -> Result<Signer> {
+        let (manifest, manifest_bytes) = manifest_input;
+        let signer = self
+            .verify_capsule_signature(manifest, path, entrypoint, Some(manifest_bytes))
+            .await?;
+        // A release folder resolves its dependencies against the installed release.
+        // Other folder starts keep the pinned-bundle admission rule.
+        #[cfg(unix)]
+        let closed_release = if let (Some(data), Some(cid), Some(left)) = folder_start
+            .map(|start| (start.data_dir.as_deref(), Some(start.cid), Some(start.left)))
+            .unwrap_or_default()
+        {
+            let pins = crate::setup::installed_launch_release_pins(data)
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+            if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+                bundle_admission::judge_release_closure(
+                    &cid.to_string(),
+                    &manifest.name,
+                    manifest_bytes,
+                    &pins
+                        .trust()
+                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+                    left,
+                    data,
+                    bundle_admission::RequirementRelease::Pins(&pins),
+                )
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let closed_release = false;
+        if let Some(text) = component_folder_requires_refusal(
+            admitted_launch
+                || closed_release
+                || (folder_start.is_none()
+                    && !manifest.is_component_capsule()
+                    && matches!(
+                        *self.unsigned_capsules.read().await,
+                        UnsignedCapsules::Allowed
+                    )),
+            manifest,
+        ) {
+            return Err(ElastosError::InvalidManifest(text));
+        }
+        #[cfg(not(unix))]
+        let _ = folder_start;
+        Ok(signer)
     }
 
     /// Stop a running capsule
@@ -6128,6 +6282,29 @@ pub(crate) mod tests {
             hold_planted_host_panic as fn(),
             release_planted_host_panic as fn()
         ));
+    }
+
+    /// The walked folder and the by-CID slot are each up to the folder budget.
+    /// Admission copies the manifest and entrypoint out, then drops the walked
+    /// bytes before it walks the slot.
+    #[test]
+    fn admit_folder_start_drops_the_walked_bundle_before_the_slot_walk() {
+        let source = include_str!("runtime.rs");
+        let start = source
+            .find("fn admit_folder_start(")
+            .expect("admit_folder_start");
+        let body = &source[start..];
+        let body = &body[..body
+            .find("\n/// The signer that admitted")
+            .expect("next item")];
+        let dropped = body.find("drop(bundle)").expect("walked bundle is dropped");
+        let slot = body
+            .find(&["checked_bundle_within", "(&slot"].concat())
+            .expect("slot walk");
+        assert!(
+            dropped < slot,
+            "the walked bundle is still held across the slot walk"
+        );
     }
 
     #[tokio::test]
@@ -7763,6 +7940,8 @@ pub(crate) mod tests {
         install(&release_dir);
         std::fs::write(release_dir.join(".elastos-cid"), cid).unwrap();
         std::fs::write(release_dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
+        #[cfg(unix)]
+        crate::setup::write_install_cid(&home.data, &release_dir, &release_dir).unwrap();
         let local_dir = home.data.join("local").join(&name);
         install(&local_dir);
 
@@ -8412,6 +8591,48 @@ pub(crate) mod tests {
         assert_eq!(signer, Signer::Key { did });
     }
 
+    /// A dev-mode source Home admits a fetched folder only when the walk's
+    /// CID is the one the caller asked for. The signature stays the unsigned
+    /// dev-mode check: the folder has no install record and no by-CID slot.
+    #[tokio::test]
+    async fn a_dev_mode_home_admits_a_fetched_folder_only_for_its_own_cid() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "dev_mode = true\n").unwrap();
+        let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(home.path());
+        assert!(config.dev_mode, "the Home is a dev-mode source Home");
+        let folder = home.path().join("fetched");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": "fetched-folder",
+                "version": "0.1.0",
+                "role": "content",
+                "type": "data",
+                "entrypoint": "payload.bin"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(folder.join("payload.bin"), b"fetched bytes").unwrap();
+        let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+        let other = format!("{cid}x");
+
+        let refused = Runtime::admit_home_folder_cid(home.path(), &folder, Some(&other))
+            .await
+            .expect_err("a different CID is refused");
+        let refused = refused.to_string();
+        assert!(refused.contains("differs from requested"), "{refused}");
+        assert!(refused.contains(&cid), "{refused}");
+        assert!(refused.contains(&other), "{refused}");
+
+        let admitted = Runtime::admit_home_folder_cid(home.path(), &folder, Some(&cid))
+            .await
+            .expect("the walked CID is admitted");
+        assert_eq!(admitted.name, "fetched-folder");
+    }
+
     /// A folder whose bytes changed after its install does not recompute to
     /// the recorded CID, so the gate refuses it.
     #[tokio::test]
@@ -8644,6 +8865,354 @@ pub(crate) mod tests {
         (runtime, temp_dir, dir, loads)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn source_home_admits_the_shipped_viewer_with_requirements() {
+        let (runtime, _temp, _dir, _) = entrypoint_fixture(true).await;
+        let viewer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/gba-emulator");
+        let manifest = runtime.admit_folder(&viewer).await.unwrap();
+        assert_eq!(manifest.name, "gba-emulator");
+        assert!(!manifest.requires.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_folder_unsigned() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        for kind in ["microvm", "data"] {
+            let f = Fixture::new(kind, Case::Unsigned).await;
+            f.check(
+                Case::Unsigned,
+                f.runtime.admit_folder(&f.folder).await.map_err(Into::into),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_folder_wrongly_signed() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        for kind in ["microvm", "data"] {
+            let f = Fixture::new(kind, Case::WrongSigner).await;
+            f.check(
+                Case::WrongSigner,
+                f.runtime.admit_folder(&f.folder).await.map_err(Into::into),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_folder_dependency_broken() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        for kind in ["microvm", "data"] {
+            let f = Fixture::new(kind, Case::BrokenDependency).await;
+            f.check(
+                Case::BrokenDependency,
+                f.runtime.admit_folder(&f.folder).await.map_err(Into::into),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_folder_good() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        for kind in ["microvm", "data"] {
+            let f = Fixture::new(kind, Case::Good).await;
+            f.check(
+                Case::Good,
+                f.runtime.admit_folder(&f.folder).await.map_err(Into::into),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_folder_cid_unrecorded() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        for kind in ["microvm", "data"] {
+            let f = Fixture::new(kind, Case::Unrecorded).await;
+            std::fs::write(
+                f.home.path().join("components.json"),
+                br#"{"external":{},"capsules":{},"profiles":{}}"#,
+            )
+            .unwrap();
+            crate::installed_release::tests::sign_test_install(f.home.path());
+            f.runtime
+                .configure_capsule_admission(f.home.path(), &[], true)
+                .await
+                .unwrap();
+            f.check(
+                Case::Unrecorded,
+                f.runtime.admit_folder(&f.folder).await.map_err(Into::into),
+            )
+            .await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shipped_size_microvm_passes_folder_admission_and_starts() {
+        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
+        let (runtime, home, folder, loads) = entrypoint_fixture(false).await;
+        // Measured ubuntu-base rootfs: 411 MiB. Include its manifest in the walk.
+        let payload = vec![0; 431_013_888];
+        let mut manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap()).unwrap();
+        sign_capsule(
+            &SigningKey::from_bytes(&[42; 32]),
+            &mut manifest,
+            &hash_content(&payload),
+        )
+        .unwrap();
+        std::fs::write(folder.join("rootfs.ext4"), &payload).unwrap();
+        drop(payload);
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let budget = elastos_bundle_identity::Budget {
+            max_total_bytes: 64 * 1024 * 1024,
+            ..bundle_admission::BUNDLE_WALK_BUDGET
+        };
+        assert!(bundle_admission::walk_folder(&folder, budget)
+            .unwrap_err()
+            .to_string()
+            .contains("bundle_walk_over_budget"));
+        crate::setup::write_install_cid(home.path(), &folder, &folder).unwrap();
+        assert_eq!(
+            runtime.admit_folder(&folder).await.unwrap().name,
+            "entrypoint-kind"
+        );
+        let handle = runtime.run_local(&folder, Vec::new()).await.unwrap();
+        assert_eq!(handle.manifest.name, "entrypoint-kind");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        runtime.stop(&handle).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_oversized_microvm_is_refused_by_name_before_load() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Good).await;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(f.folder.join("payload.bin"))
+            .unwrap();
+        file.set_len(bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes + 1)
+            .unwrap();
+        drop(file);
+        for result in [
+            f.runtime.admit_folder(&f.folder).await.map(|_| ()),
+            f.runtime.run_local(&f.folder, Vec::new()).await.map(|_| ()),
+        ] {
+            let text = result.unwrap_err().to_string();
+            assert!(
+                text.contains("MicroVM capsule 'folder-entry' cannot use signed folder admission"),
+                "{text}"
+            );
+            assert!(
+                text.contains("512 MiB") && text.contains("bundle_walk_over_budget"),
+                "{text}"
+            );
+        }
+        assert!(f.runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    async fn non_component_entry(
+        runtime: &Runtime,
+        dir: &Path,
+        entry: usize,
+    ) -> Result<Option<Signer>> {
+        match entry {
+            0 => runtime.run_local(dir, Vec::new()).await.map(|_| None),
+            1 => runtime
+                .run_local_with_signer(dir, Vec::new(), None)
+                .await
+                .map(|(_, signer)| Some(signer)),
+            2 => runtime
+                .start_local_with_signer(dir, Vec::new(), None, None)
+                .await
+                .map(|(_, signer)| Some(signer)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn non_component_refused(
+        runtime: &Runtime,
+        dir: &Path,
+        loads: &AtomicUsize,
+        reason: &str,
+    ) {
+        for entry in 0..3 {
+            let error = non_component_entry(runtime, dir, entry)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "entry {entry}: {error}");
+            assert!(
+                error.contains("entrypoint-kind") || error.contains("needed"),
+                "entry {entry}: {error}"
+            );
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    async fn install_entrypoint_fixture(runtime: &Runtime, data: &Path, dir: &Path) {
+        rewrite_non_component(dir, Some(0x71), false);
+        std::fs::write(
+            data.join("components.json"),
+            br#"{"external":{},"capsules":{},"profiles":{}}"#,
+        )
+        .unwrap();
+        crate::installed_release::tests::sign_test_install(data);
+        // An installed release owns admission even when the saved dev flag is true.
+        runtime
+            .configure_capsule_admission(data, &[], true)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_component_folder_changed_after_install_is_refused_at_every_entry() {
+        let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
+        install_entrypoint_fixture(&runtime, temp.path(), &dir).await;
+        std::fs::write(dir.join("sidecar.bin"), b"installed asset").unwrap();
+        crate::setup::record_install_cid(temp.path(), &dir, &dir);
+        assert_eq!(
+            runtime.admit_folder(&dir).await.unwrap().name,
+            "entrypoint-kind"
+        );
+        std::fs::write(dir.join("sidecar.bin"), b"changed asset").unwrap();
+        non_component_refused(&runtime, &dir, &loads, "is not installed").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_component_folder_with_no_install_record_is_refused_at_every_entry() {
+        let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
+        install_entrypoint_fixture(&runtime, temp.path(), &dir).await;
+        non_component_refused(&runtime, &dir, &loads, "is not installed").await;
+    }
+
+    #[cfg(unix)]
+    fn rewrite_non_component(dir: &Path, signer: Option<u8>, requires: bool) {
+        let path = dir.join("capsule.json");
+        let mut manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest.signature = None;
+        if requires {
+            manifest.requires =
+                serde_json::from_value(serde_json::json!([{"name":"needed","kind":"capsule"}]))
+                    .unwrap();
+        }
+        if let Some(seed) = signer {
+            let key = elastos_runtime::signature::SigningKey::from_bytes(&[seed; 32]);
+            elastos_runtime::signature::sign_capsule(
+                &key,
+                &mut manifest,
+                &hash_content(b"vm image bytes"),
+            )
+            .unwrap();
+        }
+        std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(dir.join("rootfs.ext4"), b"vm image bytes").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_component_folder_with_a_requirement_is_refused_before_load() {
+        let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
+        rewrite_non_component(&dir, Some(42), true);
+        crate::setup::record_install_cid(temp.path(), &dir, &dir);
+        non_component_refused(
+            &runtime,
+            &dir,
+            &loads,
+            "bundle_requirement_unpinned: needed",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_component_folder_signed_by_an_untrusted_key_is_refused_before_load() {
+        let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
+        rewrite_non_component(&dir, Some(9), false);
+        crate::setup::record_install_cid(temp.path(), &dir, &dir);
+        non_component_refused(&runtime, &dir, &loads, "verification failed").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unsigned_non_component_folder_is_refused_before_load() {
+        let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
+        rewrite_non_component(&dir, None, false);
+        crate::setup::record_install_cid(temp.path(), &dir, &dir);
+        non_component_refused(&runtime, &dir, &loads, "is unsigned").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_good_non_component_folder_starts_at_every_entry() {
+        let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
+        install_entrypoint_fixture(&runtime, temp.path(), &dir).await;
+        crate::setup::record_install_cid(temp.path(), &dir, &dir);
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[0x71; 32]);
+        let did = elastos_identity::encode_did_key(&key.verifying_key()).unwrap();
+        for entry in 0..3 {
+            let signer = non_component_entry(&runtime, &dir, entry).await.unwrap();
+            if entry != 0 {
+                assert_eq!(signer, Some(Signer::Key { did: did.clone() }));
+            }
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_component_folder_accepted_by_its_staged_slot_starts() {
+        let (runtime, temp, dir, loads) = entrypoint_fixture(false).await;
+        std::fs::write(dir.join("rootfs.ext4"), b"vm image bytes").unwrap();
+        // The copy has no install receipt. The verified by-CID slot is the
+        // match that admits it.
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[42; 32]);
+        let cid = crate::stage_cmd::bundle_cid(&dir).unwrap();
+        let signature = temp.path().join("offered.sig.json");
+        std::fs::write(
+            &signature,
+            crate::bundle_admission::tests::signed(&cid, &key),
+        )
+        .unwrap();
+        crate::stage_cmd::stage_bundle(&runtime, temp.path(), &dir, &signature)
+            .await
+            .unwrap();
+        let copy = temp.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        for file in ["capsule.json", "rootfs.ext4"] {
+            std::fs::copy(dir.join(file), copy.join(file)).unwrap();
+        }
+        let did = elastos_identity::encode_did_key(&key.verifying_key()).unwrap();
+        for entry in 0..3 {
+            let signer = non_component_entry(&runtime, &copy, entry).await.unwrap();
+            if entry != 0 {
+                assert_eq!(signer, Some(Signer::Key { did: did.clone() }));
+            }
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+    }
+
     #[tokio::test]
     async fn a_regular_entrypoint_and_a_link_inside_the_capsule_folder_are_launched() {
         let (runtime, _temp, dir, loads) = entrypoint_fixture(true).await;
@@ -8720,11 +9289,14 @@ pub(crate) mod tests {
             let error = launch_with_a_pipe_entrypoint(&runtime, &dir)
                 .await
                 .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "Invalid manifest: Entrypoint rootfs.ext4 is not a regular file",
-                "dev_mode {dev_mode}"
-            );
+            // A signature-enforcing Home refuses the FIFO from the folder walk,
+            // before the entrypoint is opened. Dev mode skips that walk.
+            let expected = if dev_mode {
+                "Invalid manifest: Entrypoint rootfs.ext4 is not a regular file"
+            } else {
+                "Invalid manifest: MicroVM capsule 'entrypoint-kind' cannot use signed folder admission: it requires regular files within the 512 MiB, 4096-entry walk limit: bundle_walk_not_regular_file: rootfs.ext4 is a FIFO: the lab CID covers only regular files and never follows a link"
+            };
+            assert_eq!(error.to_string(), expected, "dev_mode {dev_mode}");
             assert_eq!(loads.load(Ordering::SeqCst), 0, "dev_mode {dev_mode}");
         }
     }
@@ -8748,6 +9320,9 @@ pub(crate) mod tests {
             )
             .unwrap();
             std::fs::write(dir.join(&manifest.entrypoint), entrypoint).unwrap();
+            // The install record is outside the folder, so the walk stays
+            // the bytes just written. The signer check is the refusal.
+            crate::setup::record_install_cid(dir.parent().unwrap(), dir, dir);
             runtime.run_local(dir, Vec::new()).await
         }
 
@@ -8787,25 +9362,50 @@ pub(crate) mod tests {
         };
         let dir = temp_dir.path().join("foreign-vm");
 
-        let error = launch(&runtime, &dir, &manifest, entrypoint)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("is unsigned"), "{error}");
         let foreign = elastos_runtime::signature::SigningKey::from_bytes(&[9; 32]);
-        let error = launch(&runtime, &dir, &signed_by(&foreign), entrypoint)
+        let unsigned = launch(&runtime, &dir, &manifest, entrypoint)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("verification failed"), "{error}");
-        let error = launch(&runtime, &dir, &signed_by(&trusted), b"changed image")
+        let foreign_error = launch(&runtime, &dir, &signed_by(&foreign), entrypoint)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("verification failed"), "{error}");
-        assert_eq!(loads.load(Ordering::SeqCst), 0);
-
-        launch(&runtime, &dir, &signed_by(&trusted), entrypoint)
+        let changed = launch(&runtime, &dir, &signed_by(&trusted), b"changed image")
             .await
-            .unwrap();
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
+            .unwrap_err();
+        // The ledger is a Unix file. On Windows the record cannot be written,
+        // so every folder is refused for the missing CID match and the
+        // provider still does not load.
+        #[cfg(unix)]
+        {
+            assert!(unsigned.to_string().contains("is unsigned"), "{unsigned}");
+            assert!(
+                foreign_error.to_string().contains("verification failed"),
+                "{foreign_error}"
+            );
+            assert!(
+                changed.to_string().contains("verification failed"),
+                "{changed}"
+            );
+            assert_eq!(loads.load(Ordering::SeqCst), 0);
+            launch(&runtime, &dir, &signed_by(&trusted), entrypoint)
+                .await
+                .unwrap();
+            assert_eq!(loads.load(Ordering::SeqCst), 1);
+        }
+        #[cfg(not(unix))]
+        {
+            for error in [&unsigned, &foreign_error, &changed] {
+                assert!(error.to_string().contains("is not installed"), "{error}");
+            }
+            let trusted_error = launch(&runtime, &dir, &signed_by(&trusted), entrypoint)
+                .await
+                .unwrap_err();
+            assert!(
+                trusted_error.to_string().contains("is not installed"),
+                "{trusted_error}"
+            );
+            assert_eq!(loads.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

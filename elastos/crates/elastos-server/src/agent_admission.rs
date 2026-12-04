@@ -596,6 +596,9 @@ pub(crate) mod tests {
         std::fs::write(dir.join(&manifest.entrypoint), ENTRYPOINT).unwrap();
         std::fs::write(dir.join(".elastos-cid"), AGENT_HOST_CID).unwrap();
         std::fs::write(dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
+        // A signed release install records the walked folder CID. The start
+        // check reads that receipt before it reads the publisher signature.
+        crate::setup::write_install_cid(&home.data, &dir, &dir).unwrap();
         home
     }
 

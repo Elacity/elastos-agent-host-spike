@@ -60,24 +60,38 @@ pub const TRUST_INPUT_LINE: &str = "Trust follows the fingerprint you approved."
 ///   longer one. It is a bound, not a promise: the store's own folder comes
 ///   before a bundle's path, so a path near the limit can still be too long
 ///   to write there, and that bundle is then not staged.
-/// - 4,096 entries and 64 MiB of file bytes. The walk holds every file byte
-///   it reads, and that is its largest holding, so 64 MiB bounds that part.
+/// - 4,096 entries and 512 MiB of file bytes. The walk holds every file byte
+///   it reads, and that is its largest holding, so 512 MiB bounds that part.
 ///   It is not a bound on all the memory a walk takes: the entries' paths
 ///   and the folder listings come on top (bounded by the entry and path
 ///   limits: 4,096 paths of at most 1,024 bytes), and so do the blocks the
 ///   encoder builds to name the files, which grow with the same entries.
-///   The largest example bundle today is under 1 MiB.
+///   Shipped MicroVM folders fit under 512 MiB. Manifests retain a separate cap.
 pub const BUNDLE_WALK_BUDGET: Budget = Budget {
     max_entries: 4_096,
-    max_total_bytes: 64 * 1024 * 1024,
+    max_total_bytes: 512 * 1024 * 1024,
     max_depth: 16,
     max_path_bytes: 1_024,
 };
 
 const _: () = assert!(
     BUNDLE_WALK_BUDGET.max_total_bytes
-        <= elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES
+        >= elastos_common::capsule_manifest_file::MAX_CAPSULE_MANIFEST_BYTES
 );
+/// Page opens keep their original total file memory bound across the closure.
+pub(crate) const PAGE_WALK_BUDGET: Budget = Budget {
+    max_total_bytes: 64 * 1024 * 1024,
+    ..BUNDLE_WALK_BUDGET
+};
+
+/// A release artifact or source-home fetch with no declared size keeps the
+/// original 64 MiB file walk. Folder admission uses [`BUNDLE_WALK_BUDGET`].
+#[cfg(unix)]
+pub(crate) const RELEASE_FILE_WALK_BUDGET: Budget = Budget {
+    max_total_bytes: 64 * 1024 * 1024,
+    ..BUNDLE_WALK_BUDGET
+};
+
 /// The most bundles one start by CID takes in: the one asked for and every
 /// bundle pinned below it, each counted once however many pins reach it.
 pub const CLOSURE_MAX_MEMBERS: usize = 16;
@@ -477,7 +491,6 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
         Refusal::BadPathPart { .. } => "bundle_walk_bad_path_part",
         Refusal::FileAndDirectory { .. } => "bundle_walk_file_and_directory",
         Refusal::FileOverChunkLimit { .. } => "bundle_walk_file_over_chunk_limit",
-        Refusal::FileOverLeafLimit { .. } => "bundle_walk_file_over_leaf_limit",
         Refusal::DirectoryOverBlockLimit { .. } => "bundle_walk_directory_over_block_limit",
         Refusal::Changed { .. } => "bundle_walk_changed",
         Refusal::Unreadable { .. } => "bundle_walk_unreadable",
@@ -731,7 +744,6 @@ pub(crate) async fn verify_release_artifact_closure_async(
 }
 
 /// Requirements of a root already walked. `budget` is what the root walk left.
-#[cfg(unix)]
 pub(crate) fn judge_release_closure(
     root_pin: &str,
     root_name: &str,
@@ -2174,7 +2186,7 @@ pub(crate) mod tests {
             BUNDLE_WALK_BUDGET,
             Budget {
                 max_entries: 4_096,
-                max_total_bytes: 67_108_864,
+                max_total_bytes: 536_870_912,
                 max_depth: 16,
                 max_path_bytes: 1_024,
             }

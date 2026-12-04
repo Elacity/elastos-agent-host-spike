@@ -2207,6 +2207,12 @@ fn component_install_state_for_name(
         return InstallState::Stale(reason);
     }
 
+    #[cfg(unix)]
+    if !matches!(installed_release_source(data_dir), Ok(None))
+        && recorded_install_cid(data_dir, &install_root).is_none()
+    {
+        return InstallState::Stale("capsule requires a verified install CID receipt".into());
+    }
     let Some(entry) = manifest.capsules.get(name) else {
         return base;
     };
@@ -2976,6 +2982,7 @@ pub(crate) async fn ensure_local_model_engine(
     }
     extract_from_tarball(data_dir, &bytes, &bundle, &row)?;
     write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle)?;
+    record_installed_capsule_folder(data_dir, &bundle);
     verified_local_model_engine(data_dir, &manifest)
 }
 
@@ -4114,7 +4121,9 @@ async fn prepare_selected_component_prerequisites(
             let row = admission.row(name, info)?;
             line.track(async {
                 download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Setup).await?;
-                write_cache_metadata(manifest, Some(info), platform, name, &dest)
+                write_cache_metadata(manifest, Some(info), platform, name, &dest)?;
+                record_installed_capsule_folder(data_dir, &dest);
+                Ok(())
             })
             .await?;
             line.done();
@@ -6239,11 +6248,13 @@ async fn extract_release_tarball(
                 },
             };
             // The root walk's report reduces the same budget used by every
-            // dependency. Publication follows only the complete closure check.
+            // dependency. An artifact with no declared size keeps the 64 MiB
+            // file walk; folder admission is a separate, larger budget.
+            // Publication follows only the complete closure check.
             crate::bundle_admission::verify_bundle_closure_async(
                 &extracted,
                 &trust,
-                crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                crate::bundle_admission::RELEASE_FILE_WALK_BUDGET,
                 Some(store),
                 crate::bundle_admission::RequirementRelease::from_pins(pins, records_absent),
                 fetch,
@@ -6284,6 +6295,9 @@ async fn extract_release_tarball(
         {
             atomic_write_file(&crate::release_closure::archive_path(data_dir, row)?, data)?;
         }
+        // The caller writes cache markers after this returns, and those
+        // markers change the walk. The caller records the ledger once, after
+        // the markers, so a crash here leaves no row and repair installs again.
         return Ok(());
     }
     anyhow::ensure!(extracted.is_file(), "extract_path not found in tarball");
@@ -6725,6 +6739,45 @@ pub(crate) mod tests {
             "external":external, "capsules":{}, "profiles":{}
         }))
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_capsule_without_an_install_cid_is_stale_until_verified_again() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        std::fs::write(f.folder.join(CACHED_CID_FILE), "legacy-archive").unwrap();
+        let manifest: ComponentsManifest = serde_json::from_value(serde_json::json!({
+            "external": {"folder-entry": {"install_path":"capsules/folder-entry", "platforms":{"*":{}}}},
+            "capsules": {"folder-entry": {"cid":"legacy-archive","sha256":""}}, "profiles":{}
+        })).unwrap();
+        let component = &manifest.external["folder-entry"];
+        let state = || {
+            component_install_state_for_name(
+                &manifest,
+                f.home.path(),
+                "folder-entry",
+                component,
+                component.platforms.get("*"),
+            )
+        };
+        assert_eq!(
+            state(),
+            InstallState::Installed,
+            "source Home keeps its cache rule"
+        );
+        std::fs::write(
+            f.home.path().join("components.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        crate::installed_release::tests::sign_test_install(f.home.path());
+        assert_eq!(
+            state(),
+            InstallState::Stale("capsule requires a verified install CID receipt".into())
+        );
+        write_install_cid(f.home.path(), &f.folder, &f.folder).unwrap();
+        assert_eq!(state(), InstallState::Installed);
     }
 
     #[test]
@@ -13627,18 +13680,20 @@ pub(crate) mod tests {
     #[test]
     fn a_legacy_root_and_dependency_share_one_walk_budget() {
         let home = crate::installed_release::tests::Fixture::new();
-        let cid = stage_dependency(&home.data, &vec![b'd'; 10 * 1024 * 1024], 71);
+        let cid = stage_dependency(&home.data, &vec![b'd'; 32 * 1024 * 1024], 71);
         let manifest = serde_json::json!({
             "schema":"elastos.capsule/v1", "name":"root", "version":"0.1.0",
             "role":"content", "type":"data", "projections":["content"],
             "entrypoint":"payload.bin",
             "requires":[{"name":"pinned-dep", "kind":"capsule", "cid":cid}]
         });
-        let payload = vec![b'r'; 30 * 1024 * 1024];
+        let half = crate::bundle_admission::RELEASE_FILE_WALK_BUDGET.max_total_bytes as usize / 2;
+        let payload = vec![b'r'; half - 8 * 1024 * 1024];
         let bytes = pack_manifest(
             &manifest,
             &[("payload.bin", &payload), ("second.bin", &payload)],
         );
+        drop(payload);
         let row = extract_row(&bytes);
         let dest = home.data.join("capsules/root");
         let error = extract_from_tarball(&home.data, &bytes, &dest, &row).unwrap_err();
@@ -13653,7 +13708,10 @@ pub(crate) mod tests {
     fn an_artifact_without_a_declared_size_keeps_the_walk_budget() {
         let data = tempfile::tempdir().unwrap();
         let payload =
-            vec![0u8; crate::bundle_admission::BUNDLE_WALK_BUDGET.max_total_bytes as usize + 1];
+            vec![
+                0u8;
+                crate::bundle_admission::RELEASE_FILE_WALK_BUDGET.max_total_bytes as usize + 1
+            ];
         let bytes = pack_manifest(&home_manifest(), &[("payload.bin", &payload)]);
         let row = extract_row(&bytes);
         let dest = data.path().join("capsules/home");
@@ -13685,7 +13743,7 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        // Two files, each under the lab's one-file-root leaf limit, whose
+        // Two regular files whose
         // total is one byte past the admission budget. The lab names bytes
         // with no admission budget, so the test names the dependency the way
         // the lab does, through the server's own budgeted walk raised past

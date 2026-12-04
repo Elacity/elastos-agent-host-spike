@@ -3306,8 +3306,9 @@ pub const CID_NOT_ON_THIS_HOME: &str =
 
 /// Materialize a published capsule through the content availability contract.
 ///
-/// Data capsules must carry `_elastos_object.json`; that manifest is the file
-/// list and integrity contract above the low-level block backend.
+/// `elastos publish` adds `_elastos_object.json` to the directory it hashes.
+/// Every published type except MicroVM is written from that list, including
+/// the object manifest itself, so the folder a later walk sees is that CID.
 pub async fn prepare_capsule_from_content_provider(
     registry: &ProviderRegistry,
     cid: &str,
@@ -3352,14 +3353,11 @@ pub async fn prepare_capsule_from_content_provider(
                 "MicroVM capsule opens still require the explicit operator path until content availability supports streamed large-object materialization"
             );
         }
-        elastos_common::CapsuleType::Data => {
+        // Publish hashes `_elastos_object.json` and every listed file into the
+        // CID. Web, Wasm, and the other directory types use that same list.
+        _ => {
             materialize_data_capsule(registry, cid, &manifest, &manifest_bytes, &capsule_dir)
                 .await?;
-        }
-        _ => {
-            let entrypoint_bytes =
-                fetch_bytes_via_provider(registry, cid, Some(&manifest.entrypoint)).await?;
-            write_materialized_file(&capsule_dir, &manifest.entrypoint, &entrypoint_bytes).await?;
         }
     }
 
@@ -10359,6 +10357,8 @@ fn sort_directory_entries(files: &mut [Value]) -> Result<(), ProviderError> {
     Ok(())
 }
 
+/// Write every file `_elastos_object.json` lists, then the object manifest.
+/// Data, Web, Wasm, and the other published directory types share this list.
 async fn materialize_data_capsule(
     registry: &ProviderRegistry,
     cid: &str,
@@ -10371,7 +10371,7 @@ async fn materialize_data_capsule(
             .await
             .map_err(|err| {
                 anyhow::anyhow!(
-                    "published data capsule {cid} is missing {OBJECT_MANIFEST_PATH}; republish it through content availability: {err}"
+                    "published capsule {cid} is missing {OBJECT_MANIFEST_PATH}; republish it through content availability: {err}"
                 )
             })?;
     let object_manifest = parse_content_object_manifest(cid, &object_manifest_bytes)?;
@@ -10396,13 +10396,13 @@ async fn materialize_data_capsule(
     }
 
     if !saw_capsule_manifest {
-        anyhow::bail!("published data capsule {cid} object manifest is missing capsule.json");
+        anyhow::bail!("published capsule {cid} object manifest is missing capsule.json");
     }
 
     let entrypoint_path = capsule_dir.join(&manifest.entrypoint);
     if !entrypoint_path.is_file() {
         anyhow::bail!(
-            "Data capsule entrypoint '{}' missing after content materialization from CID {}",
+            "Capsule entrypoint '{}' missing after content materialization from CID {}",
             manifest.entrypoint,
             cid
         );
@@ -16294,6 +16294,132 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    async fn cid_data_admission(case: crate::folder_entry_tests::Case, installed: bool) {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", case).await;
+        if installed {
+            let mut manifest: elastos_common::CapsuleManifest =
+                serde_json::from_slice(&std::fs::read(f.folder.join("capsule.json")).unwrap())
+                    .unwrap();
+            let payload = std::fs::read(f.folder.join("payload.bin")).unwrap();
+            elastos_runtime::signature::sign_capsule(
+                &ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]),
+                &mut manifest,
+                &elastos_runtime::signature::hash_content(&payload),
+            )
+            .unwrap();
+            std::fs::write(
+                f.folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                f.home.path().join("components.json"),
+                br#"{"external":{},"capsules":{},"profiles":{}}"#,
+            )
+            .unwrap();
+            crate::installed_release::tests::sign_test_install(f.home.path());
+            f.runtime
+                .configure_capsule_admission(f.home.path(), &[], true)
+                .await
+                .unwrap();
+        }
+        let capsule = std::fs::read(f.folder.join("capsule.json")).unwrap();
+        let payload = std::fs::read(f.folder.join("payload.bin")).unwrap();
+        let object = ContentObjectManifest {
+            schema: OBJECT_MANIFEST_SCHEMA.to_string(),
+            kind: "share".to_string(),
+            content_digest: "sha256:test".to_string(),
+            files: vec![
+                object_file("capsule.json", &capsule),
+                object_file("payload.bin", &payload),
+            ],
+            links: Vec::new(),
+            object_did: None,
+            publisher_did: None,
+        };
+        let object = serde_json::to_vec(&object).unwrap();
+        std::fs::write(f.folder.join(OBJECT_MANIFEST_PATH), &object).unwrap();
+        // The object file is part of the walked CID. A case that should be
+        // admitted records that CID; an unrecorded case leaves the slot empty.
+        if !matches!(case, Case::Unrecorded) {
+            f.store_folder();
+        }
+        let requested = crate::stage_cmd::bundle_cid(&f.folder).unwrap();
+        let (_data, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        {
+            let mut files = ipfs.cat_files.lock().await;
+            files.insert("capsule.json".into(), capsule);
+            files.insert("payload.bin".into(), payload);
+            files.insert(OBJECT_MANIFEST_PATH.into(), object);
+        }
+        let folder = prepare_capsule_from_content_provider(&registry, &requested)
+            .await
+            .unwrap();
+        f.check(
+            case,
+            f.runtime
+                .admit_content_folder(&folder, &requested)
+                .await
+                .map_err(Into::into),
+        )
+        .await;
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_unsigned_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::Unsigned, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_wrongly_signed_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::WrongSigner, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_dependency_broken_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::BrokenDependency, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_good_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::Good, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_and_serve_cid_data_unrecorded_folder() {
+        cid_data_admission(crate::folder_entry_tests::Case::Unrecorded, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetched_data_without_a_cid_match_is_refused_on_an_installed_release_home() {
+        cid_data_admission(crate::folder_entry_tests::Case::Unrecorded, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetched_data_must_match_the_requested_cid_even_if_it_has_a_valid_slot() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("data", Case::Good).await;
+        let error = f
+            .runtime
+            .admit_content_folder(&f.folder, TEST_CID)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("differs from requested"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn content_prepare_data_capsule_materializes_verified_manifest_files() {
         let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
@@ -16344,6 +16470,116 @@ mod tests {
         );
         assert!(capsule_dir.join(OBJECT_MANIFEST_PATH).is_file());
         std::fs::remove_dir_all(capsule_dir).unwrap();
+    }
+
+    /// `elastos publish` then `elastos run --cid` / `serve --cid` walks the
+    /// materialized folder. Web and Wasm must carry `_elastos_object.json`
+    /// and every listed file, including one that is not the entrypoint.
+    #[tokio::test]
+    async fn content_prepare_wasm_and_web_materialize_the_object_manifest_and_listed_files() {
+        let styles = b"body{color:canvastext}\n".to_vec();
+        for (name, capsule_json, entry_path, entry_bytes) in [
+            (
+                "guest-wasm",
+                serde_json::json!({
+                    "schema": elastos_common::SCHEMA_V1,
+                    "version": "0.1.0",
+                    "name": "guest-wasm",
+                    "role": "app",
+                    "type": "wasm",
+                    "entrypoint": "guest.wasm"
+                }),
+                "guest.wasm",
+                b"\0asm-fixture".to_vec(),
+            ),
+            (
+                "guest-web",
+                serde_json::json!({
+                    "schema": elastos_common::SCHEMA_V1,
+                    "version": "0.1.0",
+                    "name": "guest-web",
+                    "role": "app",
+                    "type": "web-projection",
+                    "runtime_abi": "elastos.runtime-projection/v1",
+                    "bus_contract": "elastos.runtime-projection/v1",
+                    "execution": "web-projection",
+                    "projections": ["web"],
+                    "entrypoint": "browser/index.html"
+                }),
+                "browser/index.html",
+                b"<!doctype html><title>guest</title>".to_vec(),
+            ),
+        ] {
+            let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+            let capsule_bytes = serde_json::to_vec(&capsule_json).unwrap();
+            let extra_path = "assets/note.txt";
+            let object_manifest = ContentObjectManifest {
+                schema: OBJECT_MANIFEST_SCHEMA.to_string(),
+                kind: "capsule".to_string(),
+                content_digest: "sha256:test".to_string(),
+                files: vec![
+                    object_file("capsule.json", &capsule_bytes),
+                    object_file(entry_path, &entry_bytes),
+                    object_file(extra_path, &styles),
+                ],
+                links: Vec::new(),
+                object_did: None,
+                publisher_did: None,
+            };
+            let object_manifest_bytes = serde_json::to_vec(&object_manifest).unwrap();
+            {
+                let mut cat_files = ipfs.cat_files.lock().await;
+                cat_files.insert("capsule.json".to_string(), capsule_bytes);
+                cat_files.insert(
+                    OBJECT_MANIFEST_PATH.to_string(),
+                    object_manifest_bytes.clone(),
+                );
+                cat_files.insert(entry_path.to_string(), entry_bytes.clone());
+                cat_files.insert(extra_path.to_string(), styles.clone());
+            }
+            let capsule_dir = prepare_capsule_from_content_provider(&registry, TEST_CID)
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                std::fs::read(capsule_dir.join(entry_path)).unwrap(),
+                entry_bytes,
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read(capsule_dir.join(extra_path)).unwrap(),
+                styles,
+                "{name} keeps a file that is not the entrypoint"
+            );
+            assert_eq!(
+                std::fs::read(capsule_dir.join(OBJECT_MANIFEST_PATH)).unwrap(),
+                object_manifest_bytes,
+                "{name}"
+            );
+            std::fs::remove_dir_all(capsule_dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn content_prepare_wasm_without_the_object_manifest_is_refused() {
+        let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        let capsule_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": elastos_common::SCHEMA_V1,
+            "version": "0.1.0",
+            "name": "guest-wasm",
+            "role": "app",
+            "type": "wasm",
+            "entrypoint": "guest.wasm"
+        }))
+        .unwrap();
+        {
+            let mut cat_files = ipfs.cat_files.lock().await;
+            cat_files.insert("capsule.json".to_string(), capsule_bytes);
+            cat_files.insert("guest.wasm".to_string(), b"\0asm-fixture".to_vec());
+        }
+        let error = prepare_capsule_from_content_provider(&registry, TEST_CID)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(OBJECT_MANIFEST_PATH), "{error}");
     }
 
     #[tokio::test]

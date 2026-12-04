@@ -1,9 +1,9 @@
 //! The lane makes one claim about the lab CID, and it stays narrow (P12):
-//! "Kubo v0.40.1 profile, computed by the lab". No Kubo is installed on this
-//! Mac and no Kubo has computed a pin, so until an offline Kubo cross-check
-//! prints the same value as a committed pin, no lane doc or code calls the
-//! lab CID equal to the Runtime's CID or to Kubo's output. The scan reads the
-//! files themselves, so it never passes on an empty read and never skips.
+//! "Kubo v0.40.1 profile, computed by the lab". On 4 Dec 2026 an offline
+//! Kubo 0.40.1 cross-check printed the three balanced-file pins. The lab CID
+//! is not called equal to the Runtime's CID or to Kubo's output, and every
+//! other pin is still computed by the lab alone. The scan reads the files
+//! themselves, so it never passes on an empty read and never skips.
 mod common;
 
 use common::*;

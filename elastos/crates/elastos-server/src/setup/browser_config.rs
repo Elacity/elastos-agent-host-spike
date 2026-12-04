@@ -78,6 +78,7 @@ pub(super) async fn ensure_host_components(
                 super::download_component(data, &admitted_row, &dest, context).await?;
                 // The receipts let the next open use these bytes without the writer.
                 super::write_platform_cache_metadata(admitted_row.info(), &dest)?;
+                super::record_installed_capsule_folder(data, &dest);
             }
             super::ensure_bundle_executable_link(data, row.name, row.info)?;
         }

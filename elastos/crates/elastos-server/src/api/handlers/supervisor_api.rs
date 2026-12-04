@@ -522,19 +522,20 @@ mod tests {
             let capsule_dir = data_dir.join("capsules").join(name);
             std::fs::create_dir_all(&capsule_dir).unwrap();
             std::fs::write(capsule_dir.join(".elastos-cid"), format!("{cid}\n")).unwrap();
-            std::fs::write(
-                capsule_dir.join("capsule.json"),
-                serde_json::json!({
-                    "schema": "elastos.capsule/v1",
-                    "name": name,
-                    "version": "0.1.0",
-                    "role": role,
-                    "type": "microvm",
-                    "entrypoint": "rootfs.ext4"
-                })
-                .to_string(),
-            )
-            .unwrap();
+            let mut manifest = serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": name,
+                "version": "0.1.0",
+                "role": role,
+                "type": "microvm",
+                "entrypoint": "rootfs.ext4"
+            });
+            if role == "provider" {
+                let resource = "elastos://provider-test/*";
+                manifest["provides"] = serde_json::Value::String(resource.to_string());
+                manifest["authority"] = crate::supervisor::provider_authority(resource);
+            }
+            crate::supervisor::sign_and_record_microvm_folder(data_dir, &capsule_dir, manifest);
         }
 
         let mut capsules = std::collections::HashMap::new();

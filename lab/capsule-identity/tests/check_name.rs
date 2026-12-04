@@ -187,20 +187,24 @@ fn check_name_uses_the_single_naming_path() {
     );
     assert_eq!(code.matches("raw_leaf(").count(), 4, "raw_leaf");
     // One file rule: file_node makes a file's node from its bytes, and only
-    // it calls file_root, which alone builds a file root block.
+    // it calls file_root, whose levels use file_parent as the one block builder.
     let node = library_item(&code, "fn file_node(");
     for (call, count) in [("raw_leaf(", 1), ("file_root(", 1), ("naming_hash(", 1)] {
         assert_eq!(node.matches(call).count(), count, "{call}\n{node}");
     }
     assert_eq!(code.matches("file_root(").count(), 2, "file_root");
     let root = library_item(&code, "fn file_root(");
-    for (call, count) in [
-        ("raw_leaf(", 1),
-        ("file_root_block(", 1),
-        ("naming_hash(", 2),
-        ("cid_bytes(DAG_PB_CODEC", 1),
-    ] {
+    for (call, count) in [("raw_leaf(", 1), ("file_parent(", 1), ("naming_hash(", 1)] {
         assert_eq!(root.matches(call).count(), count, "{call}\n{root}");
+    }
+    assert_eq!(
+        root.matches(".chunks(MAX_FILE_LINKS).map(file_parent)")
+            .count(),
+        1
+    );
+    let parent = library_item(&code, "fn file_parent(");
+    for call in ["file_root_block(", "naming_hash(", "cid_bytes(DAG_PB_CODEC"] {
+        assert_eq!(parent.matches(call).count(), 1, "{call}\n{parent}");
     }
     assert_eq!(code.matches("file_root_block(").count(), 2);
     assert_eq!(code.matches("FILE_TYPE").count(), 2, "FILE_TYPE");

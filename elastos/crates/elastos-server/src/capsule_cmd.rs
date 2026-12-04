@@ -105,6 +105,20 @@ fn load_capsule_manifest(
     Ok(manifest)
 }
 
+async fn admitted_capsule_manifest(
+    data: &Path,
+    folder: &Path,
+    name: &str,
+) -> anyhow::Result<elastos_common::CapsuleManifest> {
+    let manifest = crate::Runtime::admit_home_folder(data, folder).await?;
+    anyhow::ensure!(
+        manifest.name == name,
+        "launch_name_not_walked: requested '{name}', walked '{}'",
+        manifest.name
+    );
+    Ok(manifest)
+}
+
 pub(crate) struct ScopedTerminalEnv {
     cols_prev: Option<std::ffi::OsString>,
     rows_prev: Option<std::ffi::OsString>,
@@ -287,6 +301,7 @@ pub async fn run_capsule(
         .await;
     }
 
+    admitted_capsule_manifest(&default_data_dir(), &capsule_dir, &name).await?;
     let launch = supervisor_post(
         &client,
         &coords.api_url,
@@ -319,6 +334,51 @@ pub async fn run_capsule(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capsule_cmd_microvm_unsigned_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unsigned).await;
+        let result = admitted_capsule_manifest(f.home.path(), &f.folder, "folder-entry").await;
+        f.check(Case::Unsigned, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capsule_cmd_microvm_wrongly_signed_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::WrongSigner).await;
+        let result = admitted_capsule_manifest(f.home.path(), &f.folder, "folder-entry").await;
+        f.check(Case::WrongSigner, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capsule_cmd_microvm_dependency_broken_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::BrokenDependency).await;
+        let result = admitted_capsule_manifest(f.home.path(), &f.folder, "folder-entry").await;
+        f.check(Case::BrokenDependency, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capsule_cmd_microvm_good_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Good).await;
+        let result = admitted_capsule_manifest(f.home.path(), &f.folder, "folder-entry").await;
+        f.check(Case::Good, result).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capsule_cmd_microvm_cid_unrecorded_folder() {
+        use crate::folder_entry_tests::{Case, Fixture};
+        let f = Fixture::new("microvm", Case::Unrecorded).await;
+        let result = admitted_capsule_manifest(f.home.path(), &f.folder, "folder-entry").await;
+        f.check(Case::Unrecorded, result).await;
+    }
+
     use super::*;
 
     #[test]

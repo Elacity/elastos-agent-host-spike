@@ -4,8 +4,8 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::Path;
 
-/// The largest manifest admitted before a bundle check. The bundle walk has
-/// an independent 64 MiB byte budget and asserts it fits this limit.
+/// The largest manifest admitted by either a direct read or a bundle walk.
+/// File payloads have their own, larger bundle byte budget.
 pub const MAX_CAPSULE_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {

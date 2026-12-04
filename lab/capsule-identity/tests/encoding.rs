@@ -193,31 +193,35 @@ fn file_over_one_leaf_has_the_pinned_cid() {
 }
 
 #[test]
-fn file_of_174_leaves_is_named_and_one_byte_more_is_refused() {
-    // 174 leaves of 262144 bytes (45613056 bytes) is the most one file root
-    // links (`max-file-links`). One byte more needs a 175th leaf and so a
-    // second tree level, which the lab refuses. In memory: no folder.
-    let limit = 174 * 262_144;
-    assert_eq!(limit, 45_613_056);
-    let mut file = vec![0; limit];
-    let named = encode_entries(&[entry("full.bin", &file)])
-        .unwrap_or_else(|refusal| panic!("174 leaves: {refusal}"));
-    assert!(named.to_string().starts_with("bafybei"), "{named}");
-
-    file.push(0);
-    let refusal = encode_entries(&[entry("full.bin", &file)])
-        .expect_err("a file of 175 leaves must be refused");
-    assert_eq!(
-        refusal,
-        Refusal::FileOverLeafLimit {
+fn balanced_file_levels_match_offline_kubo_pins() {
+    // Kubo 0.40.1: add --only-hash --wrap-with-directory --cid-version=1
+    // --raw-leaves --chunker=size-262144 --trickle=false --max-file-links=174.
+    // Zero bytes in full.bin: the old boundary, its first byte over, and the
+    // measured shipped rootfs size. The partial group of one keeps its parent.
+    for (length, pin) in [
+        (
+            45_613_056,
+            "bafybeifthin7pmpxs7kbkip3j3c6llpeblwiegm2j74qwkkyzdw5fjo23e",
+        ),
+        (
+            45_613_057,
+            "bafybeig5caqmvy5cbf52fmp3lgubujlphdqtnqknuv2lq4na4ow3f5w3i4",
+        ),
+        (
+            431_013_888,
+            "bafybeigev4l6hzppbqtzkyeysmmghelgryrc5fwhirs64c7o6jpobrqp3u",
+        ),
+    ] {
+        let file = BundleEntry {
             path: "full.bin".into(),
-            length: 45_613_057
-        }
-    );
-    assert_eq!(
-        refusal.to_string(),
-        "full.bin is 45613057 bytes, over the 174-leaf limit of one file root (45613056 bytes): the lab names no deeper file tree"
-    );
+            content: vec![0; length],
+        };
+        assert_eq!(
+            encode_entries(&[file]).unwrap().to_string(),
+            pin,
+            "{length} bytes"
+        );
+    }
 }
 
 #[test]
