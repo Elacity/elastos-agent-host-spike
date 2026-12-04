@@ -775,17 +775,21 @@ impl Supervisor {
     /// Ensure a capsule artifact is locally available. Downloads if missing.
     async fn ensure_capsule(&self, name: &str) -> Result<PathBuf> {
         let capsule_dir = self.capsules_dir.join(name);
-        if cached_capsule_matches(&capsule_dir, registry_entry(&self.registry, name)?) {
-            return Ok(capsule_dir);
-        }
-
-        // On a Home with a signed release the entry comes from that release after
-        // its capsule records are admitted, and the writer is held until the new
-        // capsule replaces the cache.
-        let admitted = crate::setup::admit_installed_components(
+        // Admit the installed release before any cache is trusted. Receipt
+        // files are not a signed record. A release that predates records
+        // requires an update, and the refusal names this capsule. The writer
+        // stays held until a missing capsule replaces the cache.
+        let admitted = match crate::setup::admit_installed_components(
             &self.data_dir,
             crate::setup::FirstPartyCarrierContext::Runtime,
-        )?;
+        ) {
+            Ok(admitted) => admitted,
+            Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                let sentence = error.to_string();
+                return Err(error.context(format!("capsule '{name}': {sentence}")));
+            }
+            Err(error) => return Err(error),
+        };
         let entry = registry_entry(
             admitted
                 .as_ref()
@@ -3087,6 +3091,133 @@ mod tests {
         assert!(!bundle.exists());
         server.close().await;
         assert_eq!(serving.await.unwrap(), 0);
+    }
+
+    /// A pre-records Home still has a registry capsule and a cache whose
+    /// `.elastos-cid` and `.elastos-artifact-sha256` match that registry.
+    /// The bytes under those receipts are not the signed archive. Ensure,
+    /// launch, the launch plan, and the shell requests all refuse that
+    /// capsule by name and leave the cache where it was.
+    #[tokio::test]
+    async fn a_pre_records_home_refuses_a_cached_legacy_capsule_with_intact_receipts() {
+        let name = "legacy-carrier";
+        let cid = TEST_SUPERVISOR_CID;
+        let sha = "ab".repeat(32);
+        let mut home = crate::installed_release::tests::Fixture::new();
+        std::fs::write(
+            home.data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {},
+                "capsules": {name: {"cid": cid, "sha256": sha, "size": 1}},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        home.bind_components();
+        let release = std::fs::read(elastos_common::localhost::publisher_release_manifest_path(
+            &home.data,
+        ))
+        .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&release).unwrap();
+        assert!(
+            envelope["payload"].get("capsule_records").is_none(),
+            "a pre-records release listed capsule records"
+        );
+
+        let cache = home.data.join("capsules").join(name);
+        std::fs::create_dir_all(&cache).unwrap();
+        let capsule_json = serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": name,
+            "version": "0.1.0",
+            "role": "provider",
+            "type": "microvm",
+            "entrypoint": "rootfs.ext4",
+            "provides": "elastos://legacy/*",
+            "permissions": {"host_process": true}
+        }))
+        .unwrap();
+        let tampered = b"tampered payload under intact receipts";
+        std::fs::write(cache.join("capsule.json"), &capsule_json).unwrap();
+        std::fs::write(cache.join(name), b"tampered-carrier-binary").unwrap();
+        std::fs::write(cache.join("payload.bin"), tampered).unwrap();
+        std::fs::write(cache.join(CACHED_CID_FILE), format!("{cid}\n")).unwrap();
+        std::fs::write(cache.join(CACHED_ARTIFACT_SHA_FILE), format!("{sha}\n")).unwrap();
+        let registry: ComponentsManifest =
+            serde_json::from_slice(&std::fs::read(home.data.join("components.json")).unwrap())
+                .unwrap();
+        let supervisor = Supervisor::new(home.data.clone(), registry);
+
+        let refuse = |error: anyhow::Error| {
+            assert!(
+                error.is::<crate::capsule_record::UpdateRequired>(),
+                "{error:#}"
+            );
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("capsule 'legacy-carrier': ")
+                    && text.contains(
+                        "update required: this Home's release predates signed capsule records"
+                    ),
+                "{text}"
+            );
+        };
+        refuse(supervisor.ensure_capsule(name).await.unwrap_err());
+        refuse(supervisor.load_capsule_manifest(name).await.unwrap_err());
+        refuse(supervisor.resolve_launch_plan(name).await.unwrap_err());
+        refuse(
+            supervisor
+                .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None)
+                .await
+                .unwrap_err(),
+        );
+
+        for request in [
+            SupervisorRequest::EnsureCapsule { name: name.into() },
+            SupervisorRequest::LaunchCapsule {
+                name: name.into(),
+                guest_payload: serde_json::json!({}),
+                interactive: false,
+                capsule_args: Vec::new(),
+                principal_id: None,
+            },
+        ] {
+            let response = supervisor.handle_request(request).await;
+            assert_eq!(response.status, "error");
+            let text = response.error.unwrap_or_default();
+            assert!(
+                text.contains("capsule 'legacy-carrier': ")
+                    && text.contains(
+                        "update required: this Home's release predates signed capsule records"
+                    ),
+                "{text}"
+            );
+            assert!(response.handle.is_none() && response.path.is_none());
+        }
+        assert!(supervisor.running.read().await.is_empty());
+        assert_eq!(
+            std::fs::read(cache.join("capsule.json")).unwrap(),
+            capsule_json
+        );
+        assert_eq!(
+            std::fs::read(cache.join(name)).unwrap(),
+            b"tampered-carrier-binary"
+        );
+        assert_eq!(std::fs::read(cache.join("payload.bin")).unwrap(), tampered);
+        assert_eq!(
+            std::fs::read_to_string(cache.join(CACHED_CID_FILE))
+                .unwrap()
+                .trim(),
+            cid
+        );
+        assert_eq!(
+            std::fs::read_to_string(cache.join(CACHED_ARTIFACT_SHA_FILE))
+                .unwrap()
+                .trim(),
+            sha
+        );
     }
 
     /// A registry names an external tool's install path outside the support
