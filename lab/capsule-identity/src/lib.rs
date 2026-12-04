@@ -18,9 +18,10 @@
 //! `capsules/ipfs-provider/src/directory_hash.rs` sends them: CIDv1, sha2-256,
 //! raw leaves, chunker `size-262144`, no inline, no HAMT shard below its
 //! threshold. The lab CID follows the
-//! Kubo v0.40.1 profile, computed by the lab: no Kubo has computed any pin,
-//! so until an offline Kubo cross-check prints the same value as a committed
-//! pin, it is not called equal to the Runtime's CID or to Kubo's output.
+//! Kubo v0.40.1 profile, computed by the lab. On 4 Dec 2026 an offline
+//! Kubo 0.40.1 cross-check printed the three balanced-file pins. The lab
+//! CID is not called equal to the Runtime's CID or to Kubo's output.
+//! Every other pin is still computed by the lab alone.
 //! This crate runs no Kubo and pins only the non-sharded subset of that
 //! profile, with balanced file trees:
 //!

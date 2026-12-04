@@ -7283,9 +7283,11 @@ pub(crate) mod tests {
         );
 
         // The production sites that build a bridge principal or hand one to a
-        // bridge. Staged and explicit development Component CLI starts install
-        // their attached hostcall in run_cmd::configure_component_bridge;
-        // Runtime holds each admitted manifest ceiling before that call runs.
+        // bridge. `elastos run` of a staged or development Component installs
+        // its attached hostcall in run_cmd::configure_component_bridge.
+        // `elastos serve` of a Component keeps the in-process bridge from
+        // set_provider_registry. Runtime holds each admitted manifest ceiling
+        // before the guest runs.
         // `BridgeContext` and the two constructors are pinned above.
         for (needle, expected) in [
             (

@@ -702,13 +702,12 @@ B2 (Anders, 26 Oct)", added by task 026, whose citations are at that revision's 
   and `lab/capsule-identity/tests/cross_implementation.rs:127` `fn readme_python_recomputes_every_lab_cid_pin() {`
 - Archive hashes stay delivery checks: the lab names the bundle's files, not the Runtime's archive,
   `lab/capsule-identity/README.md:1200` `a delivery check of those archive bytes, not this CID.`
-- Not shown: the value is not checked against Kubo, which is not on this Mac:
-  `lab/capsule-identity/README.md:39` `directories. This crate runs no Kubo, and no Kubo is installed on this Mac.`
-  No Kubo has computed any of the pinned values. Every pin comes from the lab code and a `python3 -I`
+- Not shown: this crate runs no Kubo. On 4 Dec 2026 an offline Kubo 0.40.1
+  cross-check printed the three balanced-file pins. Every other pin comes from the lab code and a `python3 -I`
   recomputation of README's byte rules (the Python block that `readme_python_recomputes_every_lab_cid_pin`,
-  cited above, runs), not from Kubo:
-  `lab/capsule-identity/README.md:1221` `Kubo itself (none is installed on this Mac). The outside check is the`
-  and `lab/capsule-identity/README.md:1222` `README's Python block, written from the byte rules: the committed test`
+  cited above, runs):
+  `lab/capsule-identity/README.md` Claim scope, `On 4 Dec 2026 an offline Kubo 0.40.1 cross-check`
+  and `README's Python block, written from the byte rules: the committed test`
   Only the single-block, non-sharded subset of the profile is pinned:
   `lab/capsule-identity/README.md:40` `The tests pin only the single-block, non-sharded subset of that profile: one`
   The pins are reproduced on one Mac only, so no construction rule is frozen.
@@ -947,7 +946,7 @@ At `c641bcff2` the value was a framed SHA-256 stream printed `lab-cid:sha256:`
 (`lab/capsule-identity/src/lib.rs:73` `pub const LAB_CID_PREFIX: &str = "lab-cid:sha256:";` at that commit).
 It is not the Runtime's CID: the Runtime names a release archive, and that archive's hash and CID stay delivery
 checks (`lab/capsule-identity/README.md:1200` `a delivery check of those archive bytes, not this CID.`).
-No Kubo computed any pin: each comes from the lab code and README's Python rule, which a committed test runs with
+On 4 Dec 2026 an offline Kubo 0.40.1 cross-check printed the three balanced-file pins. Every other pin comes from the lab code and README's Python rule, which a committed test runs with
 `python3 -I`
 (`lab/capsule-identity/tests/cross_implementation.rs:127` `fn readme_python_recomputes_every_lab_cid_pin() {`).
 

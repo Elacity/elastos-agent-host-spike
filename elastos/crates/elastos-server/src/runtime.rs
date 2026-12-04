@@ -337,20 +337,28 @@ fn admit_folder_start(
     let left = bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
     let bundle = walked.bundle;
     after_walk(&bundle);
-    let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
-        ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
-    })?;
-    let manifest: CapsuleManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+    let manifest_bytes = bundle
+        .entry("capsule.json")
+        .ok_or_else(|| {
+            ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
+        })?
+        .to_vec();
+    let manifest: CapsuleManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
         ElastosError::InvalidManifest(format!("Failed to parse capsule.json: {}", e))
     })?;
     manifest.validate().map_err(ElastosError::InvalidManifest)?;
-    let entrypoint = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
-        ElastosError::InvalidManifest(format!(
-            "Capsule '{}' entrypoint '{}' is not a file of its bundle",
-            manifest.name, manifest.entrypoint
-        ))
-    })?;
+    let entrypoint = bundle
+        .entry(&manifest.entrypoint)
+        .ok_or_else(|| {
+            ElastosError::InvalidManifest(format!(
+                "Capsule '{}' entrypoint '{}' is not a file of its bundle",
+                manifest.name, manifest.entrypoint
+            ))
+        })?
+        .to_vec();
     let cid = bundle.cid();
+    // The slot walk below reads a second copy, up to the same folder budget.
+    drop(bundle);
     // A requested name that is not this walk is refused before the Home's
     // record is read. Every non-dev folder then matches that walk to the
     // install ledger or a verified by-CID slot. A signature over the manifest
@@ -394,12 +402,12 @@ fn admit_folder_start(
     }
     Ok(Some(FolderStart {
         manifest,
-        manifest_bytes: manifest_bytes.to_vec(),
+        manifest_bytes,
         #[cfg(unix)]
         left,
         #[cfg(unix)]
         cid,
-        entrypoint: entrypoint.to_vec(),
+        entrypoint,
         #[cfg(unix)]
         data_dir,
     }))
@@ -6191,6 +6199,29 @@ pub(crate) mod tests {
             hold_planted_host_panic as fn(),
             release_planted_host_panic as fn()
         ));
+    }
+
+    /// The walked folder and the by-CID slot are each up to the folder budget.
+    /// Admission copies the manifest and entrypoint out, then drops the walked
+    /// bytes before it walks the slot.
+    #[test]
+    fn admit_folder_start_drops_the_walked_bundle_before_the_slot_walk() {
+        let source = include_str!("runtime.rs");
+        let start = source
+            .find("fn admit_folder_start(")
+            .expect("admit_folder_start");
+        let body = &source[start..];
+        let body = &body[..body
+            .find("\n/// The signer that admitted")
+            .expect("next item")];
+        let dropped = body.find("drop(bundle)").expect("walked bundle is dropped");
+        let slot = body
+            .find(&["checked_bundle_within", "(&slot"].concat())
+            .expect("slot walk");
+        assert!(
+            dropped < slot,
+            "the walked bundle is still held across the slot walk"
+        );
     }
 
     #[tokio::test]

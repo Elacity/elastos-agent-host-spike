@@ -3520,8 +3520,8 @@
       "edits": [
         {
           "file": "../../lab/capsule-identity/src/lib.rs",
-          "old": "//! Kubo v0.40.1 profile, computed by the lab: no Kubo has computed any pin,\n",
-          "new": "//! Kubo v0.40.1 profile: no Kubo has computed any pin,\n"
+          "old": "//! Kubo v0.40.1 profile, computed by the lab. On 4 Dec 2026 an offline\n",
+          "new": "//! Kubo v0.40.1 profile. On 4 Dec 2026 an offline\n"
         }
       ],
       "tests": [

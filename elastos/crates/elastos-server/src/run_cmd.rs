@@ -83,7 +83,7 @@ pub async fn run_capsule(
         return if dev_unsigned_component {
             run_unsigned_development_component(&capsule_dir, capsule_args).await
         } else {
-            run_staged_component(&capsule_dir, capsule_args, cid.as_deref()).await
+            run_staged_component(&capsule_dir, capsule_args, cid.as_deref(), None).await
         };
     }
     if dev_unsigned_component {
@@ -120,7 +120,8 @@ pub async fn run_capsule(
                         manifest.name
                     );
                 }
-                return run_staged_component(&capsule_dir, capsule_args, cid.as_deref()).await;
+                return run_staged_component(&capsule_dir, capsule_args, cid.as_deref(), None)
+                    .await;
             }
             elastos_common::CapsuleType::Data => {
                 let data_dir = crate::default_data_dir();
@@ -311,12 +312,21 @@ pub(crate) async fn run_staged_component(
     capsule_dir: &Path,
     capsule_args: Vec<String>,
     expected_cid: Option<&str>,
+    served: Option<(PathBuf, Arc<crate::Runtime>)>,
 ) -> anyhow::Result<()> {
+    // `elastos serve` is already the runtime and holds the host lock. Its
+    // Component uses the in-process bridge. A client attach would block on
+    // that lock, so only a separate `elastos run` installs one.
+    let from_serve = served.is_some();
     #[cfg(test)]
-    let injected = tests::COMPONENT_HOME.with_borrow_mut(Option::take);
+    let injected = if from_serve {
+        None
+    } else {
+        tests::COMPONENT_HOME.with_borrow_mut(Option::take)
+    };
     #[cfg(not(test))]
     let injected: Option<(PathBuf, Arc<crate::Runtime>)> = None;
-    let (data_dir, runtime) = match injected {
+    let (data_dir, runtime) = match served.or(injected) {
         Some(home) => home,
         None => {
             let data = crate::default_data_dir();
@@ -324,7 +334,9 @@ pub(crate) async fn run_staged_component(
             (data, runtime)
         }
     };
-    configure_component_bridge(&runtime, &data_dir);
+    if !from_serve {
+        configure_component_bridge(&runtime, &data_dir);
+    }
     let _term_env = crate::capsule_cmd::ScopedTerminalEnv::capture();
     let _saved_termios = crate::runtime_control::enable_host_raw_mode_pub();
     let (handle, _) = elastos_server::stage_cmd::run_staged_folder(
@@ -341,7 +353,11 @@ pub(crate) async fn run_staged_component(
         ),
         other => other.into(),
     })?;
-    eprintln!("[run] Component capsule '{}' exited", handle.manifest.name);
+    let label = if from_serve { "serve" } else { "run" };
+    eprintln!(
+        "[{label}] Component capsule '{}' exited",
+        handle.manifest.name
+    );
     Ok(())
 }
 
