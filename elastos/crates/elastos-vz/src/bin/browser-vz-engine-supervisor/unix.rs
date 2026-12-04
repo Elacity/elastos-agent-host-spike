@@ -7615,18 +7615,35 @@ mod tests {
 
         runtime_client.write_all(b"pong").unwrap();
         runtime_client.shutdown(Shutdown::Write).unwrap();
+        let close_deadline = Instant::now() + event_timeout;
 
         let mut response = [0_u8; 4];
-        guest_client.read_exact(&mut response).unwrap();
+        guest_client
+            .read_exact(&mut response)
+            .expect("VZ egress bridge should forward pong within 60s after Runtime EOF");
         assert_eq!(&response, b"pong");
+        guest_client
+            .set_read_timeout(Some(
+                close_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|remaining| !remaining.is_zero())
+                    .expect("VZ egress bridge exhausted its 60s close bound while forwarding pong"),
+            ))
+            .unwrap();
         let mut eof = [0_u8; 1];
-        assert_eq!(guest_client.read(&mut eof).unwrap(), 0);
+        assert_eq!(
+            guest_client
+                .read(&mut eof)
+                .expect("VZ egress bridge should deliver guest EOF within 60s after Runtime EOF"),
+            0
+        );
         // Wait for both real events: guest EOF above, then bridge completion.
-        // Leave scheduling headroom for a loaded host at each blocking wait;
-        // the bridge's I/O polling interval is not a thread completion bound.
+        // The 250ms I/O poll is not a thread completion bound on a loaded host.
+        // Keep the existing scheduling headroom, with one monotonic deadline
+        // so successive waits cannot extend the bound on a real hang.
         done_rx
-            .recv_timeout(event_timeout)
-            .expect("VZ egress bridge should close after Runtime EOF");
+            .recv_timeout(close_deadline.saturating_duration_since(Instant::now()))
+            .expect("VZ egress bridge should finish both copy workers within 60s after Runtime EOF; guest EOF was received");
 
         let (guest_to_runtime, runtime_to_guest) = bridge.join().unwrap().unwrap();
         assert_eq!(guest_to_runtime, 0);
