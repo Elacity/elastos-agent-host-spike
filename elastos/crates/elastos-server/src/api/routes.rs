@@ -300,7 +300,8 @@ pub async fn launch_capsule(
     let path = std::path::Path::new(&req.path);
     reject_raw_launch_principal_id(req.principal_id.as_deref())?;
     let agents_only = agents_only.is_some_and(|Extension(AgentsOnly(enabled))| enabled);
-    let (launcher, admission, grant_name, agent_audit) = match req.agent_id.as_deref() {
+    let (launcher, admission, grant_name, document_uri, agent_audit) = match req.agent_id.as_deref()
+    {
         None => {
             if agents_only {
                 return Err((
@@ -308,13 +309,13 @@ pub async fn launch_capsule(
                     "this runtime launches a stored agent".to_string(),
                 ));
             }
-            let (launcher, grant_name) = principal_from_launch_request(
+            let (launcher, grant_name, document_uri) = principal_from_launch_request(
                 data_dir.as_deref(),
                 path,
                 req.principal_id,
                 req.launch_grant,
             )?;
-            (launcher, None, grant_name, None)
+            (launcher, None, grant_name, document_uri, None)
         }
         Some(agent_id) => {
             let data_dir = data_dir.as_deref().ok_or((
@@ -359,7 +360,7 @@ pub async fn launch_capsule(
                 launch_id,
                 expires_at,
             );
-            (Some(launcher), Some(admission), None, Some(audit))
+            (Some(launcher), Some(admission), None, None, Some(audit))
         }
     };
     // An admitted agent launch starts through the one entry that may hand the
@@ -392,7 +393,13 @@ pub async fn launch_capsule(
         }
         None => {
             runtime
-                .start_local_with_signer(path, vec![], launcher, grant_name.as_deref())
+                .start_local_with_signer(
+                    path,
+                    vec![],
+                    launcher,
+                    grant_name.as_deref(),
+                    document_uri,
+                )
                 .await
         }
     };
@@ -521,12 +528,12 @@ fn principal_from_capsule_name(
     data_dir: Option<&std::path::Path>,
     capsule_name: &str,
     launch_grant: Option<String>,
-) -> Result<Option<crate::resource_bridge::BridgePrincipal>, (StatusCode, String)> {
+) -> Result<(Option<BridgePrincipal>, Option<String>), (StatusCode, String)> {
     let Some(grant) = launch_grant
         .map(|grant| grant.trim().to_string())
         .filter(|grant| !grant.is_empty())
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let data_dir = data_dir.ok_or((
         StatusCode::BAD_REQUEST,
@@ -540,16 +547,16 @@ fn principal_from_capsule_name(
         )
     })?;
     headers.insert("x-elastos-home-token", header_value);
-    let principal = super::gateway::require_internal_shell_launch_grant_principal(
+    let (principal, document) = super::gateway::require_internal_shell_launch_grant_principal(
         data_dir,
         &headers,
         &[capsule_name],
     )
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-    Ok(Some(principal))
+    Ok((Some(principal), document))
 }
 
-type LaunchGrantBinding = (Option<BridgePrincipal>, Option<String>);
+type LaunchGrantBinding = (Option<BridgePrincipal>, Option<String>, Option<String>);
 
 fn principal_from_launch_request(
     data_dir: Option<&std::path::Path>,
@@ -587,8 +594,8 @@ fn principal_from_launch_request(
         }
     }
     let capsule_name = walked.manifest.name;
-    let principal = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
-    Ok((principal, Some(capsule_name)))
+    let (principal, document) = principal_from_capsule_name(data_dir, &capsule_name, launch_grant)?;
+    Ok((principal, Some(capsule_name), document))
 }
 
 /// The body of `DELETE /api/capsules/:id`: an optional reason (M1-R A10-R).
@@ -1107,7 +1114,21 @@ pub(crate) mod tests {
         let principal =
             principal_from_launch_request(Some(dir.path()), &capsule_dir, None, None).unwrap();
 
-        assert_eq!(principal, (None, Some("chat-wasm".to_string())));
+        assert_eq!(principal, (None, Some("chat-wasm".to_string()), None));
+    }
+
+    #[test]
+    fn document_launch_whitespace_grant_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let capsule = write_test_capsule(dir.path(), "documents");
+        assert!(serde_json::from_value::<LaunchRequest>(serde_json::json!({
+            "path": "documents", "uri": "localhost://Users/foreign/Documents/secret.md"
+        }))
+        .is_err());
+        assert_eq!(
+            principal_from_launch_request(None, &capsule, None, Some(" \t ".into())).unwrap(),
+            (None, Some("documents".into()), None)
+        );
     }
 
     #[test]
@@ -1165,10 +1186,11 @@ pub(crate) mod tests {
             gateway::issue_home_launch_token_with_context(dir.path(), "chat-wasm", &context)
                 .unwrap();
 
-        let (principal, name) =
+        let (principal, name, document) =
             principal_from_launch_request(Some(dir.path()), &capsule_dir, None, Some(grant))
                 .unwrap();
         assert_eq!(name.as_deref(), Some("chat-wasm"));
+        assert!(document.is_none());
 
         assert_eq!(
             principal
