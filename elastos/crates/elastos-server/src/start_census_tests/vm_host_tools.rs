@@ -57,7 +57,8 @@ pub(crate) const COMMANDS: &[HostCommand] = &[
         function: "backend_command",
         label: "host command #1",
         expression: "Command::new(sandbox)",
-        os_path: "/usr/bin/bwrap",
+        // bwrap executes the backend; its digest is still owed by slice 4.
+        os_path: "",
     },
     HostCommand {
         file: "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",

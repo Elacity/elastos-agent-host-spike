@@ -2,6 +2,8 @@
 use std::fs;
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -655,6 +657,11 @@ fn migrate_debugfs(
             &data.join("config/browser-engine-adapter.json"),
             &serde_json::to_vec_pretty(existing)?,
         )?;
+        #[cfg(unix)]
+        fs::set_permissions(
+            data.join("config/browser-engine-adapter.json"),
+            fs::Permissions::from_mode(0o600),
+        )?;
     }
     Ok(())
 }
@@ -863,6 +870,11 @@ mod tests {
         let file = data.join("config/browser-engine-adapter.json");
         fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
         migrate_debugfs(data, &mut old, &[tool.to_str().unwrap()]).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let upgraded: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(
             upgraded["adapters"][0]["supervisor"]["env"]["ELASTOS_DEBUGFS_BIN"],

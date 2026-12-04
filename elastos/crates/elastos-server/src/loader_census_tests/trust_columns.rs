@@ -1891,11 +1891,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Archive extraction now uses the Rust tar reader; its host-process row is gone.
     // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
     assert_eq!(columns.len(), 127);
-    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
+    assert_eq!(roots.get("fixed-os-tool"), Some(&5));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&5));
     assert_eq!(classes.get("n/a"), Some(&60));
-    assert_eq!(classes.get("os-tool"), Some(&8));
-    assert_eq!(classes.get("other"), Some(&49));
+    assert_eq!(classes.get("os-tool"), Some(&7));
+    assert_eq!(classes.get("other"), Some(&50));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&5));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&11));
@@ -1907,12 +1907,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&63));
+        assert_eq!(roots.get("none"), Some(&64));
         assert_eq!(roots.get("release-signature"), Some(&32));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&68));
+        assert_eq!(roots.get("none"), Some(&69));
         assert_eq!(roots.get("release-signature"), Some(&27));
     }
     assert_eq!(
@@ -1930,8 +1930,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&63));
-    assert_eq!(to_gate, 43);
+    assert_eq!(times.get("never"), Some(&64));
+    assert_eq!(to_gate, 44);
 }
 
 #[test]

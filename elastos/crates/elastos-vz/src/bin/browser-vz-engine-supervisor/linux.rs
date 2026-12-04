@@ -256,13 +256,26 @@ fn setup_mode<'a>(
 fn transport_for_mode(mode: Option<&str>) -> Result<Transport, String> {
     match mode {
         Some("kernel-vsock") => Ok(Transport::Kernel),
-        Some("userspace-vsock") => Ok(Transport::Userspace {
-            binary: super::env_path("ELASTOS_BROWSER_VM_VHOST_DEVICE_VSOCK_BIN")
-                .unwrap_or_else(|| super::browser_data_dir().join("bin/vhost-device-vsock")),
-            sandbox: trusted_program(Path::new("/usr/bin/bwrap"))?,
-        }),
+        Some("userspace-vsock") => {
+            let binary = super::env_path("ELASTOS_BROWSER_VM_VHOST_DEVICE_VSOCK_BIN")
+                .unwrap_or_else(|| super::browser_data_dir().join("bin/vhost-device-vsock"));
+            require_absolute_vsock_binary(&binary)?;
+            Ok(Transport::Userspace {
+                binary,
+                sandbox: trusted_program(Path::new("/usr/bin/bwrap"))?,
+            })
+        }
         _ => Err("Browser host setup must select kernel-vsock or userspace-vsock".into()),
     }
+}
+
+fn require_absolute_vsock_binary(binary: &Path) -> Result<(), String> {
+    if !binary.is_absolute() {
+        return Err(
+            "ELASTOS_BROWSER_VM_VHOST_DEVICE_VSOCK_BIN requires an absolute executable path".into(),
+        );
+    }
+    Ok(())
 }
 
 fn setup_check() -> Result<(), String> {
@@ -849,6 +862,7 @@ fn backend_command(vm: &Vm, state_dir: &Path) -> Result<Option<Command>, String>
     let Transport::Userspace { binary, sandbox } = &vm.transport else {
         return Ok(None);
     };
+    require_absolute_vsock_binary(binary)?;
     let sockets = vm.socket_dir.join("u");
     fs::create_dir(&sockets).map_err(|e| e.to_string())?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
@@ -1526,6 +1540,35 @@ pub(super) mod tests {
                 .into();
         vm.network_disabled = true;
         (provider, vm)
+    }
+
+    #[test]
+    fn vsock_backend_requires_absolute_binary_path() {
+        for path in [
+            "vhost-device-vsock",
+            "bin/vhost-device-vsock",
+            "./backend",
+            "",
+        ] {
+            assert!(require_absolute_vsock_binary(Path::new(path))
+                .unwrap_err()
+                .contains("requires an absolute executable path"));
+        }
+        assert!(
+            require_absolute_vsock_binary(Path::new("/opt/elastos/bin/vhost-device-vsock")).is_ok()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let (provider, config) = fixture(root.path());
+        let handle = load_fixture(&provider, config);
+        let mut vms = provider.vms.lock().unwrap();
+        let vm = Arc::get_mut(vms.get_mut(&handle.id.0).unwrap()).unwrap();
+        vm.transport = Transport::Userspace {
+            binary: "relative-backend".into(),
+            sandbox: "/usr/bin/bwrap".into(),
+        };
+        let error = backend_command(vm, &root.path().join("state/test-vm")).unwrap_err();
+        assert!(error.contains("requires an absolute executable path"));
+        assert!(!vm.socket_dir.join("u").exists());
     }
 
     fn load_fixture(provider: &CrosvmBrowserProvider, config: VmConfig) -> CapsuleHandle {

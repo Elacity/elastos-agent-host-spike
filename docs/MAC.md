@@ -95,7 +95,8 @@ Setup uses these paths directly. Install e2fsprogs with `brew install e2fsprogs`
 and run setup again if all locations are absent. Source setup uses the same
 locations and also accepts an explicit absolute executable `ELASTOS_DEBUGFS_BIN`.
 Runtime uses the saved path for each launch. Existing local Home configurations
-receive the saved path during setup or upgrade.
+receive the saved path when you run `elastos setup`. After an upgrade, run
+`elastos setup` before opening Browser if the configuration needs this path.
 
 The Browser capsule is VM-backed on Mac. A clean Browser setup needs these
 artifacts in the source-home data dir before Browser VM proof can be claimed:
