@@ -3,15 +3,19 @@ import {
   homeAuthorityToken,
   fetchJson,
   setHomeAuthorityToken,
-} from "./shell-core.js?v=home-wallpaper-20261030b";
+} from "./shell-core.js?v=home-owner-launch-r1";
 
 export { setHomeAuthorityToken };
-import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-publisher-trust-r3";
+import { createPublisherTrustPrompt, publisherTrustPost } from "./home-publisher-trust.js?v=home-owner-launch-r1";
 // The passkey ceremony binds to the Home token presented at step-up begin. A
 // session refresh while the prompt is open rotates the current token, so the
 // card captures it before the ceremony and presents the captured token on the
 // approve request; Home accepts the prior same-session token there.
 let publisherTrustStepUpHomeToken = "";
+let authExpiredHandler = null;
+export function setHomeAuthExpiredHandler(handler) {
+  authExpiredHandler = typeof handler === "function" ? handler : null;
+}
 const publisherTrustPostJson = publisherTrustPost(fetchJson);
 const publisherTrustPrompt = createPublisherTrustPrompt({
   document,
@@ -26,6 +30,17 @@ const publisherTrustPrompt = createPublisherTrustPrompt({
   },
   schedule: (callback, delay) => window.setInterval(callback, delay),
   unschedule: (timer) => window.clearInterval(timer),
+  fetchJson,
+  onAuthExpired: () => {
+    clearHomeAuthorityToken();
+    if (authExpiredHandler) {
+      authExpiredHandler();
+      return;
+    }
+    if (unlockPanel) {
+      showHomeUnlock(null, { presentation: "prompt" }).catch(() => {});
+    }
+  },
 });
 import { ownerRecoveryCommand } from "./owner-recovery-command.js?v=home-update-20261003a";
 

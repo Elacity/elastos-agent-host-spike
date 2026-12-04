@@ -796,3 +796,325 @@ async fn stage_data(stager: &Runtime, root: &Path, manifest: Value) -> String {
         .unwrap();
     cid
 }
+
+async fn post_home_json(
+    app: &Router,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, String) {
+    let mut request = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri(path)
+        .header(CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        request = request.header("x-elastos-home-token", token);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    (status, text)
+}
+
+/// Drives the exact HTTP sequence the Home panel sends through the real gateway
+/// owner gate and child Runtime, without client-side stubs.
+#[tokio::test]
+async fn home_owner_panel_trust_launch_and_frame_passes_real_gateway_owner_gate() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(root.path());
+    let guest = passkey_authority_with_name_role(
+        root.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let agent = agent_home_token(root.path());
+    let owner_context = home_launch_token_context_from_parts(
+        root.path(),
+        &owner.principal_id,
+        &owner.session_id,
+        Some(&owner.proof_binding_id),
+        &owner.grant_id,
+    )
+    .unwrap();
+    let expired_owner =
+        issue_expired_home_launch_token_with_context(root.path(), HOME_CAPSULE_ID, &owner_context)
+            .unwrap();
+    approve(root.path(), false);
+    std::fs::write(
+        root.path().join("components.json"),
+        r#"{"external":{},"capsules":{},"profiles":{}}"#,
+    )
+    .unwrap();
+    let signer = load_existing_gateway_runtime_did(root.path()).unwrap();
+    let _child = ChildHome(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD, "--nocapture"])
+            .env("ELASTOS_RESIDENT_ROUTE_FIXTURE", root.path())
+            .env(HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV, root.path())
+            .env(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, &signer)
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if load_live_runtime_coords(root.path()).await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("child ready");
+
+    let stager = Runtime::with_providers_and_component(
+        Arc::new(
+            LocalFSProvider::new(root.path().join("stage-storage"))
+                .await
+                .unwrap(),
+        ),
+        vec![],
+        None,
+    );
+    stager
+        .configure_capsule_admission(
+            root.path(),
+            &[hex::encode(key(139).verifying_key().to_bytes())],
+            false,
+        )
+        .await
+        .unwrap();
+    let cid = stage(&stager, root.path(), "panel-resident", true).await;
+    let reserved_cid = stage(&stager, root.path(), "home", true).await;
+    let publisher_did = did(&key(139).verifying_key());
+    let app = gateway_router(test_state(root.path()));
+
+    // Before approval, even the real owner is refused by live bundle trust.
+    let (status, text) = post_home_json(
+        &app,
+        "/api/apps/home/launch/resident",
+        Some(&owner.home_token),
+        json!({"cid": cid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.starts_with("bundle_trust_set_empty:"), "{text}");
+
+    // The real gateway owner gate refuses guest, agent, expired, and anonymous callers.
+    for token in [
+        Some(guest.home_token.as_str()),
+        Some(agent.as_str()),
+        Some(expired_owner.as_str()),
+        None,
+    ] {
+        let (status, text) = post_home_json(
+            &app,
+            "/api/apps/home/launch/resident",
+            token,
+            json!({"cid": cid}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    }
+    let (status, text) = post_home_json(
+        &app,
+        "/api/home/publisher-trust/waiting",
+        Some(&guest.home_token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    let wrong_referer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/apps/home/launch/resident")
+                .header(HOST, "localhost:61180")
+                .header("origin", "http://localhost:61180")
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", "http://localhost:61180/apps/other/")
+                .header("x-elastos-home-token", &owner.home_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"cid": cid}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_referer.status(), StatusCode::FORBIDDEN);
+
+    // Owner requests publisher trust, approves with a fresh passkey step-up, and lists trusted publishers.
+    let secret = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg";
+    let (status, text) = post_home_json(
+        &app,
+        "/api/home/publisher-trust/request",
+        Some(&owner.home_token),
+        json!({
+            "requester_secret": secret,
+            "did": publisher_did,
+            "app_name": "panel-resident",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let req_body: Value = serde_json::from_str(&text).unwrap();
+    let request_id = req_body["request_id"].as_str().unwrap().to_string();
+    let fingerprint = req_body["fingerprint"].as_str().unwrap().to_string();
+
+    let (status, text) = post_home_json(
+        &app,
+        "/api/home/publisher-trust/waiting",
+        Some(&owner.home_token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let wait_body: Value = serde_json::from_str(&text).unwrap();
+    let requests = wait_body["requests"].as_array().unwrap();
+    let trusted = wait_body["trusted_publishers"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(trusted.len(), 0);
+
+    let step_up = issue_passkey_step_up_token_for_test(
+        root.path(),
+        &owner.home_token,
+        HOME_CAPSULE_ID,
+        "home.publisher-trust.approve",
+        &json!({
+            "request_id": request_id,
+            "did": publisher_did,
+            "fingerprint": fingerprint,
+        }),
+    )
+    .unwrap();
+    let (status, text) = post_home_json(
+        &app,
+        "/api/home/publisher-trust/approve",
+        Some(&owner.home_token),
+        json!({"request_id": request_id, "step_up_token": step_up}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    let (status, text) = post_home_json(
+        &app,
+        "/api/home/publisher-trust/waiting",
+        Some(&owner.home_token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let after_wait: Value = serde_json::from_str(&text).unwrap();
+    let trusted = after_wait["trusted_publishers"].as_array().unwrap();
+    assert_eq!(trusted.len(), 1);
+
+    // Owner launches the staged resident and reads its frame through the real gateway.
+    let (status, text) = post_home_json(
+        &app,
+        "/api/apps/home/launch/resident",
+        Some(&owner.home_token),
+        json!({"cid": cid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let launched: Value = serde_json::from_str(&text).unwrap();
+    let id = launched["id"].as_str().unwrap();
+    assert_eq!(launched["name"], "panel-resident");
+    assert_eq!(launched["session_id"], id);
+    assert!(launched.get("resident_id").is_none());
+    assert!(launched.get("token").is_none());
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(
+                    test_browser_request("localhost:61180", "http://localhost:61180")
+                        .uri(format!("/api/apps/home/frame?app={id}"))
+                        .header("x-elastos-home-token", &owner.home_token)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let has_text = body["nodes"].as_array().is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    let text = node["text"].as_str().unwrap_or_default();
+                    node["kind"] == "text" && text.contains("v2-resident!")
+                })
+            });
+            if has_text {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("owner reads resident text node through gateway");
+
+    // Guest cannot read the owner's resident frame.
+    let guest_frame = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .uri(format!("/api/apps/home/frame?app={id}"))
+                .header("x-elastos-home-token", &guest.home_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(guest_frame.status(), StatusCode::FORBIDDEN);
+
+    // Reserved-name policy returns 403 resident_name_reserved while leaving the owner signed in.
+    let (status, text) = post_home_json(
+        &app,
+        "/api/apps/home/launch/resident",
+        Some(&owner.home_token),
+        json!({"cid": reserved_cid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert_eq!(text, "resident_name_reserved");
+    let (status, text) = post_home_json(
+        &app,
+        "/api/home/publisher-trust/waiting",
+        Some(&owner.home_token),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    // Undo approval removes trust so future starts fail closed.
+    let (status, text) = post_home_json(
+        &app,
+        "/api/home/publisher-trust/revoke",
+        Some(&owner.home_token),
+        json!({"did": publisher_did}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text) = post_home_json(
+        &app,
+        "/api/apps/home/launch/resident",
+        Some(&owner.home_token),
+        json!({"cid": cid}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.starts_with("bundle_trust_set_empty:"), "{text}");
+}

@@ -91,7 +91,9 @@ export async function fetchJson(url, init) {
     || url === "/api/home/cli-mint/waiting"
     || url === "/api/home/cli-mint/begin"
     || url === "/api/home/cli-mint/approve"
-    || url === "/api/home/cli-mint/cancel";
+    || url === "/api/home/cli-mint/cancel"
+    || url === "/api/apps/home/launch/resident"
+    || url.startsWith("/api/apps/home/frame?app=");
   const authorityHeaders = requiresHomeAuthority && homeAuthorityToken
     ? { "x-elastos-home-token": homeAuthorityToken }
     : {};

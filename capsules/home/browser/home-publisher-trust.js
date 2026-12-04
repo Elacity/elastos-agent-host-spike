@@ -2,7 +2,15 @@ const BASE = "/api/home/publisher-trust";
 const OPERATION = "home.publisher-trust.approve";
 
 // Dependencies keep this Home-only UI testable without a browser or a passkey device.
-export function createPublisherTrustPrompt({ document, post, stepUp, schedule, unschedule }) {
+export function createPublisherTrustPrompt({
+  document,
+  post,
+  stepUp,
+  schedule,
+  unschedule,
+  fetchJson,
+  onAuthExpired,
+}) {
   const panel = document.querySelector("#home-publisher-trust-prompt");
   const title = document.querySelector("#home-publisher-trust-title");
   const copy = document.querySelector("#home-publisher-trust-copy");
@@ -11,12 +19,25 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
   const dismiss = document.querySelector("#home-publisher-trust-dismiss");
   const manage = document.querySelector("#home-publisher-trust-manage");
   const instructions = document.querySelector("#home-publisher-trust-instructions");
+  const didInput = document.querySelector("#home-publisher-trust-did");
+  const appInput = document.querySelector("#home-publisher-trust-app");
+  const ask = document.querySelector("#home-publisher-trust-ask");
+  const requestForm = document.querySelector("#home-publisher-trust-request");
+  const cidInput = document.querySelector("#home-publisher-trust-cid");
+  const startButton = document.querySelector("#home-publisher-trust-start");
+  const result = document.querySelector("#home-publisher-trust-result");
+  const frame = document.querySelector("#home-publisher-trust-frame");
+  const refreshFrame = document.querySelector("#home-publisher-trust-refresh");
+  const launchBox = document.querySelector("#home-publisher-trust-launch");
   let timer = null;
   let busy = false;
   let generation = 0;
   let shown = "";
   let dismissed = "";
   let previousFocus = null;
+  let trustedCount = 0;
+  let residentId = "";
+  let hadOwnerSession = false;
   const message = (text) => { status.textContent = text; status.hidden = !text; };
   const hide = () => {
     message("");
@@ -25,6 +46,10 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     if (previousFocus?.isConnected) previousFocus.focus();
     previousFocus = null;
   };
+  function expireAuth() {
+    stop();
+    if (typeof onAuthExpired === "function") onAuthExpired();
+  }
   function button(parent, label, action) {
     const node = document.createElement("button");
     node.type = "button";
@@ -47,11 +72,24 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
         shown = "";
       }
     } catch (error) {
+      if (current === generation && error.stage && error.status === 401) {
+        expireAuth();
+        return;
+      }
       if (current === generation) {
-        const detail = error.message || "Home could not save your answer.";
-        message(/publisher request (is not waiting|unavailable)/.test(detail)
-          ? "This publisher request ended. Start it again in your terminal."
-          : `${detail} Try again or cancel.`);
+        const detail = error.message || "";
+        if (error.stage === "launch") {
+          message(/resident_name_reserved/.test(detail)
+            ? "This CID cannot start because its app name is reserved by Home."
+            : "This CID cannot start. Check the staged app and try again.");
+        } else if (error.stage === "frame") {
+          message(`Home could not read the resident frame: ${detail || "request failed."} Use Refresh to try again.`);
+        } else {
+          const fallback = detail || "Home could not save your answer.";
+          message(/publisher request (is not waiting|unavailable)/.test(fallback)
+            ? "This publisher request ended. Request it again in Home."
+            : `${fallback} Try again or cancel.`);
+        }
       }
     } finally {
       busy = false;
@@ -83,11 +121,13 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
     try {
       const data = await post("waiting", {});
       if (current !== generation || busy) return;
+      hadOwnerSession = true;
       if (shown.startsWith("error:")) message("");
       const requests = data.requests || [];
       const trusted = data.trusted_publishers || [];
+      trustedCount = trusted.length;
       const key = JSON.stringify([requests, trusted]);
-      if (manage) manage.hidden = !(requests.length || trusted.length);
+      if (manage) manage.hidden = false;
       if (!open && (key === shown || key === dismissed)) return;
       shown = key;
       dismissed = "";
@@ -134,7 +174,13 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
         } else if (restoreRowFocus) (rows.querySelector("button") || dismiss).focus();
       } else hide();
     } catch (error) {
-      if (current === generation && (error.status === 401 || error.status === 403)) { stop(); return; }
+      if (current === generation && (error.status === 401 || error.status === 403)) {
+        const expired = error.status === 401
+          || (hadOwnerSession && !/admin passkey required|human Home owner/i.test(error.message || ""));
+        if (expired) expireAuth();
+        else stop();
+        return;
+      }
       if (current === generation) {
         const detail = `${error.message || "Home is unavailable."} Home will try again.`;
         const key = `error:${detail}`;
@@ -152,22 +198,156 @@ export function createPublisherTrustPrompt({ document, post, stepUp, schedule, u
       }
     }
   }
+  function requesterSecretBytes() {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    let raw = "";
+    for (const byte of bytes) raw += String.fromCharCode(byte);
+    return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function launchState(name) {
+    launchBox?.setAttribute("data-state", name);
+  }
+  function showText(node, text) {
+    if (!node) return;
+    node.hidden = !text;
+    node.textContent = text;
+  }
+  function frameNodeText(node) {
+    if (!node || typeof node !== "object") return "";
+    const parts = [];
+    if (Array.isArray(node.spans)) {
+      const inline = node.spans
+        .map((span) => (typeof span?.text === "string" ? span.text : ""))
+        .join("");
+      if (inline) parts.push(inline);
+    }
+    if (typeof node.text === "string" && node.text) parts.push(node.text);
+    if (node.kind === "image" && typeof node.resource === "string" && node.resource) {
+      parts.push(`[image: ${node.resource}]`);
+    }
+    if (Array.isArray(node.items)) {
+      for (const item of node.items) {
+        const text = frameNodeText(item);
+        if (text) parts.push(text);
+      }
+    }
+    if (Array.isArray(node.blocks)) {
+      for (const child of node.blocks) {
+        const text = frameNodeText(child);
+        if (text) parts.push(text);
+      }
+    }
+    return parts.join("\n");
+  }
+  function frameText(body) {
+    const lines = [];
+    for (const node of Array.isArray(body?.nodes) ? body.nodes : []) {
+      const text = frameNodeText(node);
+      if (text) lines.push(text);
+    }
+    return lines.join("\n");
+  }
+  async function stagedFetch(stage, url, init) {
+    try {
+      return await fetchJson(url, init);
+    } catch (error) {
+      error.stage = stage;
+      throw error;
+    }
+  }
+  async function readFrame(active) {
+    const body = await stagedFetch("frame", "/api/apps/home/frame?app=" + encodeURIComponent(residentId));
+    if (!active()) return "";
+    const text = frameText(body);
+    showText(frame, text);
+    if (text) launchState("frame");
+    return text;
+  }
+  function signedOut() {
+    if (timer !== null) return false;
+    message("Sign in to Home.");
+    return true;
+  }
+  requestForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    ask?.click();
+  });
+  ask?.addEventListener("click", () => {
+    if (signedOut() || busy) return;
+    run(async () => {
+      const did = didInput?.value.trim() ?? "";
+      const appName = appInput?.value.trim() ?? "";
+      if (!did || !appName) return "Enter the signer DID and the app name.";
+      const secret = requesterSecretBytes();
+      await post("request", { requester_secret: secret, did, app_name: appName });
+      return "Compare the full DID and the fingerprint with the signing result, then approve.";
+    });
+  });
+  startButton?.addEventListener("click", () => {
+    if (signedOut() || busy) return;
+    run(async (active) => {
+      if (!trustedCount) return "Approve the publisher before starting a staged app.";
+      const cid = cidInput?.value.trim() ?? "";
+      if (!cid) return "Enter the staged app CID.";
+      const body = await stagedFetch("launch", "/api/apps/home/launch/resident", {
+        method: "POST",
+        body: JSON.stringify({ cid }),
+      });
+      if (!active()) return "";
+      const id = typeof body?.id === "string" ? body.id.trim() : "";
+      if (!id || /[\u0000-\u001f]/.test(id)) {
+        const error = new Error("invalid resident response");
+        error.stage = "launch";
+        error.status = 400;
+        throw error;
+      }
+      residentId = id;
+      showText(frame, "");
+      showText(result, `Resident ${id}`);
+      launchState("result");
+      const text = await readFrame(active);
+      if (!active()) return "";
+      return text ? "The app frame is showing." : "Resident started. Use Refresh for its frame.";
+    });
+  });
+  refreshFrame?.addEventListener("click", () => {
+    if (signedOut() || busy) return;
+    run(async (active) => {
+      if (!residentId) return "Start a staged app first.";
+      const text = await readFrame(active);
+      if (!active()) return "";
+      return text ? "Frame updated." : "The frame has no text yet. Use Refresh to try again.";
+    });
+  });
+  launchState("start");
   manage?.addEventListener("click", () => { if (!busy) refresh(true); });
   dismiss?.addEventListener("click", () => { if (!busy) { dismissed = shown; hide(); } });
   panel?.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !busy) { dismissed = shown; hide(); }
     if (event.key !== "Tab") return;
-    const controls = [...panel.querySelectorAll("button")].filter((node) => !node.disabled);
+    const controls = [...panel.querySelectorAll("button, input")].filter((node) => !node.disabled && !node.hidden);
     const first = controls[0];
     const last = controls.at(-1);
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+    if (!first) return;
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   });
   function stop() {
     generation += 1;
     if (timer !== null) unschedule(timer);
     timer = null;
+    hadOwnerSession = false;
+    trustedCount = 0;
+    residentId = "";
     shown = dismissed = "";
+    if (didInput) didInput.value = "";
+    if (appInput) appInput.value = "";
+    if (cidInput) cidInput.value = "";
+    showText(result, "");
+    showText(frame, "");
+    launchState("start");
+    rows?.replaceChildren();
     if (manage) manage.hidden = true;
     if (panel) { message(""); hide(); }
   }
