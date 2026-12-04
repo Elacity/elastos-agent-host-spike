@@ -139,6 +139,8 @@ pub(super) async fn append_inbox_requests(
             notifications.unread_count += 1;
             notifications.attention_count += 1;
         }
+        let data_dir = &state.data_dir;
+        append_provider_grant_notifications(data_dir, context.principal_id(), notifications);
     }
     append_wallet_approval_notifications(notifications, wallet_approvals);
     let (home_asks, agent_asks) = live_pending(&state.data_dir).await;
@@ -577,6 +579,61 @@ pub(super) fn append_runtime_capability_notifications(
     }
 }
 
+fn append_provider_grant_notifications(
+    data_dir: &std::path::Path,
+    principal_id: &str,
+    notifications: &mut HomeNotificationsSummary,
+) {
+    let entries = match crate::provider_grants::pending_cards(data_dir, principal_id) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(%error, "provider grant requests could not be read");
+            return;
+        }
+    };
+    for record in entries {
+        let created_at = match record.state {
+            crate::provider_grants::ProviderGrantStatus::Requested { requested_at, .. } => {
+                requested_at
+            }
+            _ => 0,
+        };
+        let body = if record.reason.is_empty() {
+            format!(
+                "{} asks {} to run {} on {} ({} access).",
+                record.executable_actor,
+                record.provider_capsule,
+                record.operation,
+                record.resource,
+                record.action
+            )
+        } else {
+            format!(
+                "{} asks {} to run {} on {} ({} access): {}",
+                record.executable_actor,
+                record.provider_capsule,
+                record.operation,
+                record.resource,
+                record.action,
+                record.reason
+            )
+        };
+        let binding = crate::provider_grants::step_up_request_value(&record);
+        let prefix = crate::provider_grants::APPROVE_PREFIX;
+        push_capability_card(
+            notifications,
+            format!("provider-grant-request:{}", record.request_id),
+            &record.action,
+            body,
+            format!("{prefix}{}", record.request_id),
+            created_at,
+        );
+        if let Some(card) = notifications.entries.last_mut() {
+            card.request_binding = Some(binding);
+        }
+    }
+}
+
 fn capability_request_title(action: &str) -> String {
     match action {
         "read" => "Read access request".to_string(),
@@ -711,6 +768,21 @@ async fn dispatch_inbox_action(
     }
     if let Some(cid) = action_id.strip_prefix("provider-install-deny:") {
         return provider_install_answer(state, launch, cid, false, None);
+    }
+    if let Some(request_id) = action_id.strip_prefix(crate::provider_grants::APPROVE_PREFIX) {
+        return provider_grant_answer(
+            state,
+            launch,
+            request_id,
+            true,
+            action.step_up_token.as_deref(),
+        );
+    }
+    if let Some(request_id) = action_id.strip_prefix(crate::provider_grants::DENY_PREFIX) {
+        return provider_grant_answer(state, launch, request_id, false, None);
+    }
+    if let Some(request_id) = action_id.strip_prefix(crate::provider_grants::REVOKE_PREFIX) {
+        return provider_grant_revoke(state, launch, request_id);
     }
     let data_dir = &state.data_dir;
     // Entries one account owns, such as its direct messages, change only for
@@ -1558,6 +1630,73 @@ fn provider_install_answer(state: &GatewayState, launch: &RequiredHomeLaunchToke
         }
     }
     Ok(format!("Install request {decision}."))
+}
+
+pub(super) fn provider_grant_owner(
+    data: &std::path::Path,
+    launch: &RequiredHomeLaunchToken,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        launch.launch_context.executable_actor == INBOX_CAPSULE_ID
+            && launch.context.root().kind() == Some(crate::auth::PrincipalKind::Human),
+        "admin passkey required for provider grant"
+    );
+    ensure_admin_context(data, &launch.context)
+}
+
+fn provider_grant_answer(
+    state: &GatewayState,
+    launch: &RequiredHomeLaunchToken,
+    request_id: &str,
+    approve: bool,
+    token: Option<&str>,
+) -> anyhow::Result<String> {
+    let data = &state.data_dir;
+    provider_grant_owner(data, launch)?;
+    crate::provider_grants::decide_pending_grant(
+        data,
+        launch.context.principal_id(),
+        launch.context.proof_binding_id.clone(),
+        request_id,
+        approve,
+        |record, step_request| {
+            provider_grant_owner(data, launch)?;
+            if record.approval == elastos_common::AffordanceApprovalMode::User {
+                let step_token =
+                    token
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("fresh passkey step-up required for provider grant")
+                        })?;
+                consume_passkey_step_up_token(
+                    data,
+                    step_token,
+                    launch,
+                    180,
+                    crate::provider_grants::APPROVE_OPERATION,
+                    step_request,
+                )?;
+                provider_grant_owner(data, launch)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(if approve {
+        "Provider grant approved.".to_string()
+    } else {
+        "Provider grant denied.".to_string()
+    })
+}
+
+fn provider_grant_revoke(
+    state: &GatewayState,
+    launch: &RequiredHomeLaunchToken,
+    request_id: &str,
+) -> anyhow::Result<String> {
+    let data = &state.data_dir;
+    provider_grant_owner(data, launch)?;
+    crate::provider_grants::revoke_grant(data, launch.context.principal_id(), request_id)?;
+    Ok("Provider grant revoked.".to_string())
 }
 
 #[cfg(test)]

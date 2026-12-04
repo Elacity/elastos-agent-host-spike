@@ -235,6 +235,12 @@ async fn passkey_step_up_begin_inner(
         let stored = crate::provider_install::pending_step_up_request(&state.data_dir, cid)?;
         anyhow::ensure!(input.request == stored, "passkey step-up install request changed");
         stored
+    } else if operation == crate::provider_grants::APPROVE_OPERATION {
+        super::gateway_inbox::provider_grant_owner(&state.data_dir, &launch)?;
+        let request_id = input.request["request_id"].as_str().context("provider grant request is not pending")?;
+        let stored = crate::provider_grants::pending_step_up_request(&state.data_dir, launch.context.principal_id(), request_id)?;
+        anyhow::ensure!(input.request == stored, "passkey step-up provider grant request changed");
+        stored
     } else {
         input.request
     };

@@ -1614,36 +1614,24 @@ pub(super) async fn gateway_library_events_stream(
 }
 
 fn is_builtin_provider_scheme(scheme: &str) -> bool {
-    matches!(
-        scheme,
-        "documents" | "object" | "chain" | "net" | "inspect" | "model"
-    ) || elastos_runtime::provider::scheme_is_reserved(scheme)
+    crate::provider_grants::is_reserved_or_builtin_scheme(scheme)
 }
 
-fn parse_provider_proxy_request(
-    body: &Bytes,
+pub(in crate::api::gateway) enum ThirdPartyDispatchInput<'a> {
+    Bytes(&'a Bytes),
+    Value(&'a serde_json::Value),
+}
+
+fn validate_provider_proxy_object(
+    request: serde_json::Value,
 ) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
-    let request = if body.is_empty() {
-        serde_json::json!({})
-    } else {
-        match serde_json::from_slice::<serde_json::Value>(body) {
-            Ok(value) if value.is_object() => value,
-            Ok(_) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid_provider_request",
-                    "provider request body must be a JSON object".to_string(),
-                ));
-            }
-            Err(err) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid_provider_request",
-                    err.to_string(),
-                ));
-            }
-        }
-    };
+    if !request.is_object() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_provider_request",
+            "provider request body must be a JSON object".to_string(),
+        ));
+    }
     if let Some(field) = provider_proxy_runtime_metadata_field(&request) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1652,6 +1640,126 @@ fn parse_provider_proxy_request(
         ));
     }
     Ok(request)
+}
+
+fn parse_provider_proxy_request(
+    body: &Bytes,
+) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+    let request = if body.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice::<serde_json::Value>(body).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_provider_request",
+                err.to_string(),
+            )
+        })?
+    };
+    validate_provider_proxy_object(request)
+}
+
+pub(in crate::api::gateway) async fn dispatch_third_party_provider(
+    state: &GatewayState,
+    principal_id: &str,
+    scheme: &str,
+    op: &str,
+    input: ThirdPartyDispatchInput<'_>,
+    require_install_grant: bool,
+    expected_claim_owner: Option<&str>,
+) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme.is_empty() || scheme.trim() != scheme || is_builtin_provider_scheme(&scheme) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "provider_grant_out_of_ceiling",
+            format!("provider {scheme} is not a third-party provider scheme"),
+        ));
+    }
+    match crate::provider_install::grant_for_scheme(&state.data_dir, &scheme) {
+        Ok(crate::provider_install::SchemeGrantLookup::Unique(grant)) => {
+            if principal_id != grant.granted_by_principal_id {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "provider_grant_principal_mismatch",
+                    "launch token principal does not match the provider install grant owner"
+                        .to_string(),
+                ));
+            }
+            if matches!(op, "init" | "shutdown")
+                || !grant.request.operations.iter().any(|item| item == op)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "provider_operation_not_declared",
+                    format!("provider {scheme} does not declare operation {op}"),
+                ));
+            }
+        }
+        Ok(crate::provider_install::SchemeGrantLookup::None) => {
+            if require_install_grant {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "provider_not_granted",
+                    format!("provider {scheme} has no active install grant"),
+                ));
+            }
+            if matches!(op, "init" | "shutdown") {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "provider_operation_not_declared",
+                    format!("provider {scheme} does not declare operation {op}"),
+                ));
+            }
+        }
+        Ok(crate::provider_install::SchemeGrantLookup::Ambiguous) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "provider_grant_ambiguous",
+                format!("provider {scheme} has multiple install grants"),
+            ));
+        }
+        Err(err) => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "provider_not_granted",
+                err.to_string(),
+            ));
+        }
+    }
+    let mut request = match input {
+        ThirdPartyDispatchInput::Bytes(body) => parse_provider_proxy_request(body)?,
+        ThirdPartyDispatchInput::Value(value) => validate_provider_proxy_object(value.clone())?,
+    };
+    request["op"] = serde_json::Value::String(op.to_string());
+    let Some(registry) = state.provider_registry.as_ref().cloned() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_running",
+            format!("provider {scheme} is not running"),
+        ));
+    };
+    if let Some(expected_owner) = expected_claim_owner {
+        let live_owner = crate::provider_claims::claim_owner(&registry, &scheme)
+            .await
+            .and_then(|owner| owner.canonical_key().ok());
+        if live_owner.as_deref() != Some(expected_owner) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "grant_not_granted",
+                "provider claim changed or is no longer active".to_string(),
+            ));
+        }
+    }
+    match registry.send_raw(&scheme, &request).await {
+        Ok(value) => Ok(value),
+        Err(elastos_runtime::provider::ProviderError::NoProvider(_)) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_running",
+            format!("provider {scheme} is not running"),
+        )),
+        Err(err) => Err((StatusCode::BAD_GATEWAY, "provider_error", err.to_string())),
+    }
 }
 
 fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str) -> Vec<String> {
@@ -1714,66 +1822,19 @@ async fn third_party_provider_proxy(
             return provider_proxy_json_error(StatusCode::FORBIDDEN, code, message);
         }
     };
-    let grant = match crate::provider_install::grant_for_scheme(&state.data_dir, &scheme) {
-        Ok(crate::provider_install::SchemeGrantLookup::Unique(grant)) => grant,
-        Ok(crate::provider_install::SchemeGrantLookup::None) => {
-            return provider_proxy_json_error(
-                StatusCode::FORBIDDEN,
-                "provider_not_granted",
-                format!("provider {scheme} has no active install grant"),
-            );
-        }
-        Ok(crate::provider_install::SchemeGrantLookup::Ambiguous) => {
-            return provider_proxy_json_error(
-                StatusCode::CONFLICT,
-                "provider_grant_ambiguous",
-                format!("provider {scheme} has multiple install grants"),
-            );
-        }
-        Err(err) => {
-            return provider_proxy_json_error(
-                StatusCode::FORBIDDEN,
-                "provider_not_granted",
-                err.to_string(),
-            );
-        }
-    };
-    if required.context.principal_id() != grant.granted_by_principal_id {
-        return provider_proxy_json_error(
-            StatusCode::FORBIDDEN,
-            "provider_grant_principal_mismatch",
-            "launch token principal does not match the provider install grant owner",
-        );
-    }
-    if matches!(op.as_str(), "init" | "shutdown") || !grant.request.operations.contains(&op) {
-        return provider_proxy_json_error(
-            StatusCode::FORBIDDEN,
-            "provider_operation_not_declared",
-            format!("provider {scheme} does not declare operation {op}"),
-        );
-    }
-    let mut request = match parse_provider_proxy_request(&body) {
-        Ok(request) => request,
-        Err((status, code, message)) => return provider_proxy_json_error(status, code, message),
-    };
-    request["op"] = serde_json::Value::String(op);
-    let Some(registry) = state.provider_registry.as_ref().cloned() else {
-        return provider_proxy_json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider_not_running",
-            format!("provider {scheme} is not running"),
-        );
-    };
-    match registry.send_raw(&scheme, &request).await {
+    match dispatch_third_party_provider(
+        &state,
+        required.context.principal_id(),
+        &scheme,
+        &op,
+        ThirdPartyDispatchInput::Bytes(&body),
+        true,
+        None,
+    )
+    .await
+    {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(elastos_runtime::provider::ProviderError::NoProvider(_)) => provider_proxy_json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider_not_running",
-            format!("provider {scheme} is not running"),
-        ),
-        Err(err) => {
-            provider_proxy_json_error(StatusCode::BAD_GATEWAY, "provider_error", err.to_string())
-        }
+        Err((status, code, message)) => provider_proxy_json_error(status, code, message),
     }
 }
 

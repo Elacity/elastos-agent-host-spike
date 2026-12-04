@@ -1250,6 +1250,8 @@ mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
 #[cfg(unix)]
+mod provider_grants;
+#[cfg(unix)]
 pub(crate) mod provider_install;
 #[cfg(unix)]
 mod provider_route;

@@ -2711,7 +2711,7 @@ pub(crate) fn manifest_allows_resource(
 /// one it has always been, to the letter: other code matches on it. Under
 /// asks it names the action as well, because the action may be what is
 /// missing.
-fn manifest_denied_response(
+pub(crate) fn manifest_denied_response(
     manifest_capabilities: &[AuthorityBound],
     resource: &str,
     action: &str,

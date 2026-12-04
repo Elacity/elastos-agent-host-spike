@@ -1,15 +1,81 @@
 //! Server policy owns provider claim identities; the registry owns atomic mutation.
 use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub use elastos_runtime::provider::RESERVED_SCHEMES;
 
-#[derive(Clone, Debug)]
+type LiveClaimMap = HashMap<String, Vec<(Weak<dyn Provider>, ClaimOwner)>>;
+
+fn live_claims() -> &'static Mutex<LiveClaimMap> {
+    static LIVE_CLAIMS: OnceLock<Mutex<LiveClaimMap>> = OnceLock::new();
+    LIVE_CLAIMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_live_claim(schemes: &[&str], provider: &Arc<dyn Provider>, owner: &ClaimOwner) {
+    let mut claims = live_claims()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    claims.retain(|_, entries| {
+        entries.retain(|(weak, _)| weak.strong_count() > 0);
+        !entries.is_empty()
+    });
+    for scheme in schemes {
+        let normalized = scheme.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        let entries = claims.entry(normalized).or_default();
+        entries.retain(|(weak, _)| {
+            weak.upgrade()
+                .is_some_and(|held| !Arc::ptr_eq(&held, provider))
+        });
+        entries.push((Arc::downgrade(provider), owner.clone()));
+    }
+}
+
+fn withdraw_live_claim(scheme: &str, prior: Option<&Arc<dyn Provider>>) {
+    let mut claims = live_claims()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let normalized = scheme.trim().to_ascii_lowercase();
+    if let (Some(prior), Some(entries)) = (prior, claims.get_mut(&normalized)) {
+        entries.retain(|(weak, _)| {
+            weak.upgrade()
+                .is_some_and(|held| !Arc::ptr_eq(&held, prior))
+        });
+    }
+    claims.retain(|_, entries| {
+        entries.retain(|(weak, _)| weak.strong_count() > 0);
+        !entries.is_empty()
+    });
+}
+
+pub(crate) async fn claim_owner(registry: &ProviderRegistry, scheme: &str) -> Option<ClaimOwner> {
+    if scheme.is_empty() || scheme.trim() != scheme {
+        return None;
+    }
+    let normalized = scheme.to_ascii_lowercase();
+    let live = registry.get(&normalized).await?;
+    let claims = live_claims()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    claims.get(&normalized)?.iter().find_map(|(weak, owner)| {
+        let held = weak.upgrade()?;
+        Arc::ptr_eq(&held, &live).then(|| owner.clone())
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClaimOwner {
     Builtin(&'static str),
     Capsule { name: String, instance: String },
 }
 impl ClaimOwner {
+    pub(crate) fn canonical_key(&self) -> Result<String, ProviderError> {
+        self.key()
+    }
+
     fn key(&self) -> Result<String, ProviderError> {
         match self {
             Self::Builtin(name) => Ok(format!("builtin:{name}")),
@@ -29,7 +95,11 @@ pub async fn register_builtin(
 ) -> Result<(), ProviderError> {
     let owner = ClaimOwner::Builtin(name);
     let schemes = provider.schemes();
+    let retained = Arc::clone(&provider);
     let result = registry.register(&owner.key()?, provider, false).await;
+    if result.is_ok() {
+        record_live_claim(&schemes, &retained, &owner);
+    }
     audit(&owner, &schemes, false, result)
 }
 pub async fn replace_builtin(
@@ -39,7 +109,11 @@ pub async fn replace_builtin(
 ) -> Result<(), ProviderError> {
     let owner = ClaimOwner::Builtin(name);
     let schemes = provider.schemes();
+    let retained = Arc::clone(&provider);
     let result = registry.register(&owner.key()?, provider, true).await;
+    if result.is_ok() {
+        record_live_claim(&schemes, &retained, &owner);
+    }
     audit(&owner, &schemes, false, result)
 }
 pub async fn register_capsule(
@@ -48,6 +122,7 @@ pub async fn register_capsule(
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
     let schemes = provider.schemes();
+    let retained = Arc::clone(&provider);
     let result = async {
         if !matches!(owner, ClaimOwner::Capsule { .. }) {
             return Err(ProviderError::PermissionDenied(
@@ -65,6 +140,9 @@ pub async fn register_capsule(
         registry.register(&owner.key()?, provider, true).await
     }
     .await;
+    if result.is_ok() {
+        record_live_claim(&schemes, &retained, owner);
+    }
     audit(owner, &schemes, false, result)
 }
 
@@ -73,7 +151,11 @@ pub async fn unregister(
     owner: &ClaimOwner,
     scheme: &str,
 ) -> Result<(), ProviderError> {
+    let prior = registry.get(scheme).await;
     let result = async { registry.unregister(&owner.key()?, scheme).await }.await;
+    if result.is_ok() {
+        withdraw_live_claim(scheme, prior.as_ref());
+    }
     audit(owner, &[scheme], true, result)
 }
 

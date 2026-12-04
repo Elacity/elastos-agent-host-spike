@@ -21,6 +21,7 @@ pub(super) use read_model::{
     CapsuleInterfaceRegistryResponse,
 };
 
+const CAPSULE_INTERFACE_ASK_RESULT_SCHEMA: &str = "elastos.capsules.ask-result/v1";
 const CAPSULE_INTERFACE_INVOKE_RESULT_SCHEMA: &str = "elastos.capsules.invoke-result/v1";
 
 #[cfg(unix)]
@@ -247,6 +248,148 @@ pub(super) async fn capsule_contract_audit(
     }
 }
 
+pub(super) async fn capsule_interface_ask(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<CapsuleInterfaceAskRequest>,
+) -> Response {
+    let resolved = match resolve_capsule_affordance_target(
+        &state.data_dir,
+        &request.capsule,
+        &request.interface,
+        &request.method,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return capsule_ask_error(
+                &request.capsule,
+                &request.interface,
+                &request.method,
+                StatusCode::BAD_REQUEST,
+                "affordance_not_declared",
+                &err.to_string(),
+            );
+        }
+    };
+
+    let allowed_apps = match resolved.role {
+        CapsuleRole::Provider => installed_app_capsule_names(&state.data_dir),
+        CapsuleRole::App if resolved.capsule != HOME_CAPSULE_ID => vec![resolved.capsule.clone()],
+        _ => {
+            return capsule_ask_error(
+                &resolved.capsule,
+                &resolved.interface_id,
+                &resolved.method.id,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "only app capsules may request provider grants",
+            );
+        }
+    };
+    if allowed_apps.is_empty() {
+        return capsule_ask_error(
+            &resolved.capsule,
+            &resolved.interface_id,
+            &resolved.method.id,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "no installed app capsule is available",
+        );
+    }
+    let allowed_refs = allowed_apps.iter().map(String::as_str).collect::<Vec<_>>();
+    let (caller_app, context) = match require_home_launch_token_for_any_app_context(
+        &state.data_dir,
+        &headers,
+        &allowed_refs,
+    ) {
+        Ok(value) => value,
+        Err(err) => {
+            return capsule_ask_error(
+                &resolved.capsule,
+                &resolved.interface_id,
+                &resolved.method.id,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                &err.to_string(),
+            );
+        }
+    };
+
+    match crate::provider_grants::request_grant(crate::provider_grants::AskGrantInput {
+        data_dir: &state.data_dir,
+        registry: state.provider_registry.as_deref(),
+        principal_id: context.principal_id(),
+        executable_actor: &caller_app,
+        target_capsule: &resolved.capsule,
+        target_role: &resolved.role,
+        interface_id: &resolved.interface_id,
+        method: &resolved.method,
+        reason: &request.reason,
+    })
+    .await
+    {
+        Ok(record) => Json(serde_json::json!({
+            "schema": CAPSULE_INTERFACE_ASK_RESULT_SCHEMA,
+            "status": "requested",
+            "request_id": record.request_id,
+            "capsule": record.target_capsule,
+            "app": record.executable_actor,
+            "provider": record.provider_capsule,
+            "interface": record.interface,
+            "method": record.method,
+            "resource": record.resource,
+            "operation": record.operation,
+            "action": record.action,
+            "approval": record.approval,
+        }))
+        .into_response(),
+        Err(crate::provider_grants::ProviderGrantRefusal::ManifestDenied(denied)) => {
+            let code = denied["code"]
+                .as_str()
+                .unwrap_or("manifest_capability_denied");
+            let message = denied["message"]
+                .as_str()
+                .unwrap_or("capsule manifest capability denied");
+            capsule_ask_error(
+                &resolved.capsule,
+                &resolved.interface_id,
+                &resolved.method.id,
+                StatusCode::FORBIDDEN,
+                code,
+                message,
+            )
+        }
+        Err(crate::provider_grants::ProviderGrantRefusal::OutOfCeiling(message)) => {
+            capsule_ask_error(
+                &resolved.capsule,
+                &resolved.interface_id,
+                &resolved.method.id,
+                StatusCode::FORBIDDEN,
+                "provider_grant_out_of_ceiling",
+                &message,
+            )
+        }
+        Err(crate::provider_grants::ProviderGrantRefusal::BadRequest(code, message)) => {
+            capsule_ask_error(
+                &resolved.capsule,
+                &resolved.interface_id,
+                &resolved.method.id,
+                StatusCode::BAD_REQUEST,
+                code,
+                &message,
+            )
+        }
+        Err(crate::provider_grants::ProviderGrantRefusal::Internal(message)) => capsule_ask_error(
+            &resolved.capsule,
+            &resolved.interface_id,
+            &resolved.method.id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "grant_store_unavailable",
+            &message,
+        ),
+    }
+}
+
 pub(super) async fn capsule_interface_invoke(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -265,11 +408,31 @@ pub(super) async fn capsule_interface_invoke(
         }
     };
 
-    let allowed_app = resolved.capsule.clone();
+    let third_party_candidate = static_capsule_method_binding(&resolved.method)
+        .runtime_binding
+        .is_none()
+        && crate::provider_grants::is_third_party_provider_candidate(
+            &resolved.role,
+            &resolved.method,
+        );
+    let allowed_apps = if third_party_candidate {
+        installed_app_capsule_names(&state.data_dir)
+    } else {
+        vec![resolved.capsule.clone()]
+    };
+    if allowed_apps.is_empty() {
+        return capsule_invoke_request_error(
+            &request,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "no installed app capsule is available",
+        );
+    }
+    let allowed_refs = allowed_apps.iter().map(String::as_str).collect::<Vec<_>>();
     let (caller_app, context) = match require_home_launch_token_for_any_app_context(
         &state.data_dir,
         &headers,
-        &[allowed_app.as_str()],
+        &allowed_refs,
     ) {
         Ok(value) => value,
         Err(err) => {
@@ -332,8 +495,139 @@ pub(super) async fn capsule_interface_invoke(
         );
     }
 
-    let runtime_binding = match (binding.summary.executable, binding.runtime_binding) {
-        (true, Some(runtime_binding)) => runtime_binding,
+    let (output, runtime_binding) = match (binding.summary.executable, binding.runtime_binding) {
+        (true, Some(runtime_binding)) => {
+            let output = match dispatch_capsule_affordance(
+                &state,
+                &context,
+                &request,
+                runtime_binding,
+                &resolved,
+                &headers,
+                owner.as_ref().map(|extension| &extension.0),
+            )
+            .await
+            {
+                Ok(output) => output,
+                Err((status, code, message)) => {
+                    let _ = append_provider_effect_audit(
+                        &state.data_dir,
+                        ProviderEffectAuditInput {
+                            capsule_id: &resolved.capsule,
+                            event_type: "capsule.affordance.failed",
+                            principal_id: context.principal_id(),
+                            session_id: context.session_id(),
+                            request_id,
+                            result: "failed",
+                            reason: &message,
+                        },
+                    );
+                    return capsule_invoke_error(&resolved, request_id, status, code, &message);
+                }
+            };
+            (output, Some(runtime_binding))
+        }
+        _ if third_party_candidate => {
+            let authorized = match crate::provider_grants::authorize(
+                crate::provider_grants::AuthorizeInvokeInput {
+                    data_dir: &state.data_dir,
+                    registry: state.provider_registry.as_deref(),
+                    principal_id: context.principal_id(),
+                    executable_actor: &caller_app,
+                    target_capsule: &resolved.capsule,
+                    target_role: &resolved.role,
+                    interface_id: &resolved.interface_id,
+                    method: &resolved.method,
+                },
+            )
+            .await
+            {
+                Ok(authorized) => authorized,
+                Err(message) => {
+                    let _ = append_provider_effect_audit(
+                        &state.data_dir,
+                        ProviderEffectAuditInput {
+                            capsule_id: &resolved.capsule,
+                            event_type: "capsule.affordance.failed",
+                            principal_id: context.principal_id(),
+                            session_id: context.session_id(),
+                            request_id,
+                            result: "failed",
+                            reason: &message,
+                        },
+                    );
+                    return capsule_invoke_error(
+                        &resolved,
+                        request_id,
+                        StatusCode::FORBIDDEN,
+                        "grant_not_granted",
+                        &message,
+                    );
+                }
+            };
+            let output = match super::gateway_provider_proxy::dispatch_third_party_provider(
+                &state,
+                context.principal_id(),
+                &authorized.scheme,
+                &authorized.operation,
+                super::gateway_provider_proxy::ThirdPartyDispatchInput::Value(&request.input),
+                authorized.requires_install_grant,
+                Some(&authorized.claim_owner),
+            )
+            .await
+            {
+                Ok(output) => output,
+                Err((status, code, message)) => {
+                    let _ = append_provider_effect_audit(
+                        &state.data_dir,
+                        ProviderEffectAuditInput {
+                            capsule_id: &resolved.capsule,
+                            event_type: "capsule.affordance.failed",
+                            principal_id: context.principal_id(),
+                            session_id: context.session_id(),
+                            request_id,
+                            result: "failed",
+                            reason: &message,
+                        },
+                    );
+                    return capsule_invoke_error(&resolved, request_id, status, code, &message);
+                }
+            };
+            if let Err(message) =
+                crate::provider_grants::authorize(crate::provider_grants::AuthorizeInvokeInput {
+                    data_dir: &state.data_dir,
+                    registry: state.provider_registry.as_deref(),
+                    principal_id: context.principal_id(),
+                    executable_actor: &caller_app,
+                    target_capsule: &resolved.capsule,
+                    target_role: &resolved.role,
+                    interface_id: &resolved.interface_id,
+                    method: &resolved.method,
+                })
+                .await
+            {
+                let _ = append_provider_effect_audit(
+                    &state.data_dir,
+                    ProviderEffectAuditInput {
+                        capsule_id: &resolved.capsule,
+                        event_type: "capsule.affordance.failed",
+                        principal_id: context.principal_id(),
+                        session_id: context.session_id(),
+                        request_id,
+                        result: "failed",
+                        reason: &message,
+                    },
+                );
+                return capsule_invoke_error(
+                    &resolved,
+                    request_id,
+                    StatusCode::FORBIDDEN,
+                    "grant_not_granted",
+                    &message,
+                );
+            }
+            (output, None)
+        }
         _ => {
             let approval_required = binding.summary.state == "approval-required";
             let status = if approval_required {
@@ -366,40 +660,14 @@ pub(super) async fn capsule_interface_invoke(
             return capsule_invoke_error(&resolved, request_id, status, code, message);
         }
     };
-    let output = match dispatch_capsule_affordance(
-        &state,
-        &context,
-        &request,
-        runtime_binding,
-        &resolved,
-        &headers,
-        owner.as_ref().map(|extension| &extension.0),
-    )
-    .await
-    {
-        Ok(output) => output,
-        Err((status, code, message)) => {
-            let _ = append_provider_effect_audit(
-                &state.data_dir,
-                ProviderEffectAuditInput {
-                    capsule_id: &resolved.capsule,
-                    event_type: "capsule.affordance.failed",
-                    principal_id: context.principal_id(),
-                    session_id: context.session_id(),
-                    request_id,
-                    result: "failed",
-                    reason: &message,
-                },
-            );
-            return capsule_invoke_error(&resolved, request_id, status, code, &message);
-        }
-    };
 
     // Async catalog/provider reads retain the same admitted caller and method.
     if matches!(
         runtime_binding,
-        RuntimeCapsuleAffordanceBinding::CatalogList
-            | RuntimeCapsuleAffordanceBinding::ModelPreparation
+        Some(
+            RuntimeCapsuleAffordanceBinding::CatalogList
+                | RuntimeCapsuleAffordanceBinding::ModelPreparation
+        )
     ) {
         let current = require_home_launch_token_for_any_app_context(
             &state.data_dir,
@@ -482,13 +750,36 @@ fn capsule_catalog_allowed_apps(data_dir: &std::path::Path) -> Vec<String> {
     allowed.into_iter().collect()
 }
 
+fn installed_app_capsule_names(data_dir: &std::path::Path) -> Vec<String> {
+    capsule_catalog_summary(data_dir)
+        .capsules
+        .into_iter()
+        .filter(|capsule| capsule.role == CapsuleRole::App && capsule.name != HOME_CAPSULE_ID)
+        .map(|capsule| capsule.name)
+        .collect()
+}
+
 fn resolve_capsule_affordance(
     data_dir: &std::path::Path,
     request: &CapsuleInterfaceInvokeRequest,
 ) -> anyhow::Result<ResolvedCapsuleAffordance> {
-    let capsule_name = request.capsule.trim();
-    let interface_id = request.interface.trim();
-    let method_id = request.method.trim();
+    resolve_capsule_affordance_target(
+        data_dir,
+        &request.capsule,
+        &request.interface,
+        &request.method,
+    )
+}
+
+fn resolve_capsule_affordance_target(
+    data_dir: &std::path::Path,
+    capsule: &str,
+    interface: &str,
+    method: &str,
+) -> anyhow::Result<ResolvedCapsuleAffordance> {
+    let capsule_name = capsule.trim();
+    let interface_id = interface.trim();
+    let method_id = method.trim();
     if capsule_name.is_empty() || interface_id.is_empty() || method_id.is_empty() {
         anyhow::bail!("capsule, interface, and method are required");
     }
@@ -512,6 +803,7 @@ fn resolve_capsule_affordance(
 
     Ok(ResolvedCapsuleAffordance {
         capsule: capsule.name.clone(),
+        role: capsule.role.clone(),
         interface_id: interface.id.clone(),
         method: method.clone(),
     })
@@ -891,6 +1183,39 @@ fn capsule_invoke_request_error(
         .into_response()
 }
 
+fn capsule_ask_error(
+    capsule: &str,
+    interface: &str,
+    method: &str,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "schema": CAPSULE_INTERFACE_ASK_RESULT_SCHEMA,
+            "status": "error",
+            "code": code,
+            "message": message,
+            "capsule": capsule,
+            "interface": interface,
+            "method": method,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CapsuleInterfaceAskRequest {
+    capsule: String,
+    interface: String,
+    method: String,
+    #[serde(default)]
+    reason: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CapsuleInterfaceInvokeRequest {
@@ -917,6 +1242,7 @@ struct CapsuleInterfaceInvokeResponse {
 #[derive(Debug)]
 struct ResolvedCapsuleAffordance {
     capsule: String,
+    role: CapsuleRole,
     interface_id: String,
     method: CapsuleAffordanceDescriptor,
 }
@@ -2210,6 +2536,7 @@ mod tests {
     fn capsule_affordance_policy_rejects_high_risk_without_approval_binding() {
         let resolved = ResolvedCapsuleAffordance {
             capsule: "wallet".to_string(),
+            role: CapsuleRole::App,
             interface_id: "elastos.wallet.payment".to_string(),
             method: CapsuleAffordanceDescriptor {
                 id: "payment.send".to_string(),

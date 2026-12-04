@@ -298,6 +298,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             CATALOG,
+            "capsule_interface_ask",
+            "require_home_launch_token_for_any_app_context",
+            1,
+            "app-grant:list not resolved: counted; active app asks; Home refused",
+        ),
+        row(
+            CATALOG,
             "capsule_interface_invoke",
             "require_home_launch_token_for_any_app_context",
             2,

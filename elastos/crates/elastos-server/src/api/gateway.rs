@@ -1317,6 +1317,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/api/capsules/catalog", get(capsule_catalog))
         .route("/api/capsules/interfaces", get(capsule_interfaces))
         .route("/api/capsules/contracts/audit", get(capsule_contract_audit))
+        .route("/api/capsules/interfaces/ask", post(capsule_interface_ask))
         .route(
             "/api/capsules/interfaces/invoke",
             post(capsule_interface_invoke).layer(Extension(
