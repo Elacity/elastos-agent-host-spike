@@ -32,7 +32,6 @@ use elastos_common::ProviderAuthority;
 pub(crate) fn approved_right_template(id: &str) -> Option<&'static [&'static str]> {
     rights_table::RIGHTS
         .iter()
-        .chain(rights_table::ENGINE_RIGHTS)
         .find(|row| row.id == id)
         .map(|row| row.rules)
 }
@@ -275,6 +274,7 @@ mod tests {
 
     #[test]
     fn engine_row_is_explicit_and_provider_grants_stay_separate() {
+        assert!(approved_right_template("engine").is_none());
         let mut authority = committed_authority("model");
         let admitted = admit_engine(&authority).unwrap();
         assert_eq!(admitted.rows().len(), 1);

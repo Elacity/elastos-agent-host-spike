@@ -80,6 +80,11 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
     let engine = render_macos(&authority, &inputs, &inputs.weight).unwrap();
     let linux = build_landlock(&authority, &inputs, &inputs.weight).unwrap();
     assert_ne!(provider, engine);
+    assert!(engine.contains(&format!(
+        "(allow network-bind (literal {}))",
+        literal(&inputs.bind_dir.join("engine.sock")).unwrap()
+    )));
+    assert!(!engine.contains("(param "));
     assert_eq!(provider, include_str!("model-provider-slice1.sb"));
     for name in [
         "STORAGE_ROOT",
@@ -112,6 +117,7 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "(allow process-fork)",
         "(subpath \"/usr/lib\")",
         "(subpath \"/System/Library\")",
+        "(allow file-read-data (literal \"/\"))",
         "(literal \"/dev/urandom\")",
         "file-write-data (literal \"/dev/null\")",
         "file-read-metadata",
@@ -182,6 +188,103 @@ fn bind_directory_is_created_0700_and_0755_is_refused() {
             .unwrap_err()
             .contains("ENGINE_BIND requires owner mode 0700"));
     }
+}
+
+#[test]
+fn writable_bind_parent_is_refused_before_directory_creation() {
+    let (temp, mut inputs) = fixture();
+    let parent = fs::canonicalize(temp.path()).unwrap().join("parent");
+    fs::create_dir(&parent).unwrap();
+    inputs.bind_dir = parent.join("bind");
+    for mode in [0o777, 0o775] {
+        fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+        for result in [
+            render_macos(&authority(), &inputs, &inputs.weight).map(|_| ()),
+            build_landlock(&authority(), &inputs, &inputs.weight).map(|_| ()),
+        ] {
+            assert!(result.unwrap_err().contains("ENGINE_BIND parent"));
+        }
+        assert!(!inputs.bind_dir.exists());
+    }
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    render_macos(&authority(), &inputs, &inputs.weight).unwrap();
+    // Check every ancestor, even when the immediate parent is protected.
+    let nested = inputs.bind_dir.join("nested");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(ensure_bind_dir(&nested)
+        .unwrap_err()
+        .contains("ENGINE_BIND parent"));
+    assert!(!nested.exists());
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+// Runs on every macOS test run (CI and the lab Macs), like the other sandbox-exec rows.
+#[cfg(target_os = "macos")]
+#[test]
+fn host_engine_plan_binds_only_its_fixed_socket() {
+    use std::{os::unix::net::UnixListener, process::Command};
+    let (_temp, inputs) = fixture();
+    fs::copy(std::env::current_exe().unwrap(), &inputs.copy).unwrap();
+    let profile = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
+    let socket = inputs.bind_dir.join("engine.sock");
+    let second = inputs.bind_dir.join("second.sock");
+    let outside = inputs.bind_dir.parent().unwrap().join("outside.sock");
+    let helper = "provider::engine_plan::tests::host_bind_probe";
+    for (path, allowed) in [(&socket, true), (&second, false), (&outside, false)] {
+        // Control proves each target is bindable without Seatbelt.
+        drop(UnixListener::bind(path).unwrap_or_else(|err| {
+            panic!("host control bind {path:?} failed before sandbox-exec: {err}")
+        }));
+        fs::remove_file(path).unwrap();
+        // Give the outside target file permission only, so its refusal proves
+        // network-bind confinement rather than a missing file-write grant.
+        let probe_profile = if path == &outside {
+            format!(
+                "{profile}(allow file-read* file-write* (literal {}))\n",
+                literal(&outside).unwrap()
+            )
+        } else {
+            profile.clone()
+        };
+        let output = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &probe_profile])
+            .arg(&inputs.copy)
+            .args(["--exact", helper, "--nocapture"])
+            .env("ELASTOS_ENGINE_BIND_PROBE", path)
+            .env(
+                "ELASTOS_ENGINE_BIND_ALLOWED",
+                if allowed { "1" } else { "0" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Seatbelt bind probe {path:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("engine bind probe passed"));
+        assert_eq!(path.exists(), allowed);
+        if allowed {
+            fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn host_bind_probe() {
+    // Child of host_engine_plan_binds_only_its_fixed_socket: does nothing unless that test runs it.
+    let Some(path) = std::env::var_os("ELASTOS_ENGINE_BIND_PROBE") else {
+        return;
+    };
+    let result = std::os::unix::net::UnixListener::bind(path);
+    if std::env::var("ELASTOS_ENGINE_BIND_ALLOWED").unwrap() == "1" {
+        drop(result.unwrap());
+    } else {
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+    }
+    eprintln!("engine bind probe passed");
 }
 
 #[test]

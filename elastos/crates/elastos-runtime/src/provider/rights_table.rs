@@ -49,7 +49,7 @@ pub(super) static ENGINE_RIGHTS: &[RightRow] = &[
             r#"(allow file-read* (subpath (param "ENGINE_LIB_DIR")))"#,
             r#"(allow file-read* (literal (param "ENGINE_WEIGHT")))"#,
             r#"(allow file-read* file-write* (subpath (param "ENGINE_BIND")))"#,
-            r#"(allow network-bind (literal (param "ENGINE_BIND")))"#,
+            r#"(allow network-bind (literal (param "ENGINE_SOCKET")))"#,
         ],
         linux_syscalls: "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept4",
     },

@@ -26,6 +26,16 @@ pub struct EnginePathRule {
 
 /// Create only this engine's bind directory; existing directories pass the same check.
 pub fn ensure_bind_dir(path: &Path) -> Result<(), String> {
+    // Root-owned sticky ancestors (for example /private/tmp) protect each
+    // owned child. Other ancestors must keep writes with their trusted owner.
+    for parent in path.ancestors().skip(1) {
+        let meta = checked_path("ENGINE_BIND parent", parent, true)?;
+        let trusted_owner = meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() };
+        let protected = meta.mode() & 0o022 == 0 || (meta.uid() == 0 && meta.mode() & 0o1000 != 0);
+        if !trusted_owner || !protected {
+            return Err("engine start refused: ENGINE_BIND parent requires trusted ownership and protected writes".into());
+        }
+    }
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -115,11 +125,18 @@ pub fn render_macos(
         for (name, path) in bindings(inputs) {
             rule = rule.replace(&format!("(param \"{name}\")"), &literal(path)?);
         }
+        rule = rule.replace(
+            "(param \"ENGINE_SOCKET\")",
+            &literal(&inputs.bind_dir.join("engine.sock"))?,
+        );
         lines.push(rule);
     }
     lines.extend(
         [
             r#"(allow file-read* (subpath "/usr/lib") (subpath "/System/Library"))"#,
+            // dyld reads the root directory before the image starts. The
+            // checked-copy spike grants this literal and no path under it.
+            r#"(allow file-read-data (literal "/"))"#,
             r#"(allow file-read* file-write-data (literal "/dev/null"))"#,
             r#"(allow file-read* (literal "/dev/urandom"))"#,
             "(allow sysctl-read)",

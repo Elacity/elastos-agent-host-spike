@@ -50,7 +50,7 @@
           "(allow file-read* (subpath (param \"ENGINE_LIB_DIR\")))",
           "(allow file-read* (literal (param \"ENGINE_WEIGHT\")))",
           "(allow file-read* file-write* (subpath (param \"ENGINE_BIND\")))",
-          "(allow network-bind (literal (param \"ENGINE_BIND\")))"
+          "(allow network-bind (literal (param \"ENGINE_SOCKET\")))"
         ]
       }
     ]
