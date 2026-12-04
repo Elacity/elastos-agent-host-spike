@@ -332,6 +332,12 @@
   "registration": [
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/carrier.rs",
+      "function": "start_in_process",
+      "label": "register_sub_provider"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/collaboration_direct_messages.rs",
       "function": "new",
       "label": "register_sub_provider"
