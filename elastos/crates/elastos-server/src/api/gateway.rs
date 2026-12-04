@@ -1676,6 +1676,7 @@ fn inbox_error_response(err: anyhow::Error) -> Response {
         || text == crate::collaboration_release_network::COMMUNITY_LEFT_DETAIL
         || text.contains("the asking session has ended")
         || text.contains("the grant was already given")
+        || text.contains("provider_scheme_held")
     {
         StatusCode::CONFLICT
     } else if text.contains("service access request delivery failed") {

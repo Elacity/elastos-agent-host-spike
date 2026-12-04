@@ -6288,6 +6288,7 @@ int main(void) {
         install::with_store(&home.data(), false, |s| {
             let mut filler = s.grants[&old].clone();
             filler.request.bundle_cid = "filler".into();
+            filler.request.scheme = "filler1".into();
             filler.signed_approval = None;
             filler.granted_by_principal_id.clear();
             s.grants.insert("filler".into(), filler);
@@ -6302,10 +6303,11 @@ int main(void) {
             serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
         let mut pending_authority: elastos_common::ProviderAuthority =
             serde_json::from_value(manifest["authority"].clone()).unwrap();
+        pending_authority.capabilities[0].resource = "elastos://pending/*".into();
         pending_authority.capabilities[0].operations = vec!["get".into()];
         let pending_surface = crate::bundle_admission::BundleAuthoritySurface {
             needs: serde_json::from_value(manifest["asks"].clone()).unwrap(),
-            provides: Some("elastos://example/*".into()),
+            provides: Some("elastos://pending/*".into()),
             authority: Some(pending_authority),
         };
         install::record_staged_provider(
@@ -7498,11 +7500,42 @@ int main(void) {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn plant_legacy_signed_grant(home: &Home, holder_cid: &str, legacy_cid: &str) {
+        install::with_store(&home.data(), false, |store| {
+            let request = store
+                .pending
+                .remove(legacy_cid)
+                .expect("pending legacy bundle");
+            let mut legacy = store.grants[holder_cid].clone();
+            legacy.request = request;
+            legacy.granted_at = legacy.granted_at.saturating_add(10);
+            let mut event = legacy.signed_approval.take().expect("holder approval");
+            event.challenge_id = Some(legacy_cid.to_string());
+            event.reason = serde_json::to_string(&legacy.request)?;
+            legacy.signed_approval = Some(install::sign_decision(&home.data(), event)?);
+            store.grants.insert(legacy_cid.to_string(), legacy);
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_start_routes_confined_and_withdraws_on_stop_crash_and_restart() {
         let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
+        let mut foreign = provider_manifest();
+        foreign["name"] = "foreign-provider".into();
+        foreign["description"] = "A distinct signed bundle with the same scheme".into();
+        foreign["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let bytes =
+            fs::read(bundle_slot(&home.data(), &cid.parse().unwrap()).join(ENTRYPOINT)).unwrap();
+        let source = home.bundle("foreign", &foreign.to_string(), &bytes);
+        let other_cid = home.stage(&source, &key(144)).await;
         approve(&home, &cid).await;
+        plant_legacy_signed_grant(&home, &cid, &other_cid);
         let registry = Arc::new(ProviderRegistry::new());
         let data = home.data();
         let (first, second) = tokio::join!(
@@ -7532,17 +7565,6 @@ int main(void) {
             .registration_for_uri("example://probe")
             .await
             .is_none());
-        let mut foreign = provider_manifest();
-        foreign["name"] = "foreign-provider".into();
-        foreign["description"] = "A distinct signed bundle with the same scheme".into();
-        foreign["authority"]["rights"] = serde_json::json!([{
-            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
-        }]);
-        let bytes =
-            fs::read(bundle_slot(&home.data(), &cid.parse().unwrap()).join(ENTRYPOINT)).unwrap();
-        let source = home.bundle("foreign", &foreign.to_string(), &bytes);
-        let other_cid = home.stage(&source, &key(144)).await;
-        approve(&home, &other_cid).await;
         let error = start(&home.runtime, &registry, &home.data(), &other_cid)
             .await
             .unwrap_err();
@@ -8116,6 +8138,203 @@ int main(void) {
         );
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         assert!(!registry.has_provider("example").await);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn second_scheme_claim_refused_at_start_while_older_holder_serves() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, cid_a) = fixture(true).await;
+        let publisher_a = key(144);
+        let publisher_b = key(145);
+        trust(&home, &[&publisher_a, &publisher_b]).await;
+
+        let mut contender = provider_manifest();
+        contender["name"] = "legacy-contender".into();
+        contender["description"] = "A second publisher claiming the same scheme".into();
+        contender["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable",
+            "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let bytes =
+            fs::read(bundle_slot(&home.data(), &cid_a.parse().unwrap()).join(ENTRYPOINT)).unwrap();
+        let source_b = home.bundle("legacy-contender", &contender.to_string(), &bytes);
+        let cid_b = home.stage(&source_b, &publisher_b).await;
+
+        approve(&home, &cid_a).await;
+
+        // Once A holds the scheme, a fresh third claim is refused at staging before persist.
+        let mut late = contender.clone();
+        late["name"] = "late-contender".into();
+        let source_c = home.bundle("late-contender", &late.to_string(), &bytes);
+        let cid_c = bundle_cid(&source_c).unwrap();
+        let sig_c = home.dir.path().join("late-contender.sig.json");
+        fs::write(&sig_c, signed(&cid_c, &publisher_b)).unwrap();
+        let stage_err = stage_bundle(&home.runtime, &home.data(), &source_c, &sig_c)
+            .await
+            .unwrap_err();
+        assert!(
+            stage_err.to_string().contains("provider_scheme_held"),
+            "{stage_err}"
+        );
+        assert!(!bundle_slot(&home.data(), &cid_c.parse().unwrap()).exists());
+        assert!(!bundle_signature_path(&home.data(), &cid_c.parse().unwrap()).exists());
+
+        plant_legacy_signed_grant(&home, &cid_a, &cid_b);
+
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid_b, "provider_scheme_held").await;
+
+        start(&home.runtime, &registry, &home.data(), &cid_a)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+
+        let again = start(&home.runtime, &registry, &home.data(), &cid_b)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{again:#}").contains("provider_scheme_already_running"),
+            "{again:#}"
+        );
+        assert_eq!(probe(&registry).await, pid);
+        stop(&home.runtime, &registry, &cid_a).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn same_publisher_update_still_allowed() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, cid_a) = fixture(true).await;
+        approve(&home, &cid_a).await;
+
+        let cid_a2 = update(&home, &cid_a, "example", true).await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update example");
+        approve(&home, &cid_a2).await;
+
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&cid_a));
+            assert!(store.grants.contains_key(&cid_a2));
+            assert_eq!(store.replacements.get(&cid_a2), Some(&cid_a));
+            Ok(((), false))
+        })
+        .unwrap();
+        let install::SchemeGrantLookup::Unique(grant) =
+            install::grant_for_scheme(&home.data(), "example").unwrap()
+        else {
+            panic!("approved update pair must count as one claim");
+        };
+        assert_eq!(grant.request.bundle_cid, cid_a2);
+        assert_eq!(grant.request.operations, ["get", "put"]);
+
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &cid_a2)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+
+        let app_name = "update-claim-app";
+        let components_path = home.data().join("components.json");
+        let mut components = fs::read(&components_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({"external": {}, "capsules": {}, "profiles": {}}));
+        components["external"][app_name] = serde_json::json!({
+            "install_path": format!("capsules/{app_name}"),
+            "platforms": {}
+        });
+        fs::write(
+            &components_path,
+            serde_json::to_vec_pretty(&components).unwrap(),
+        )
+        .unwrap();
+        let app_dir = home.data().join("capsules").join(app_name);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": app_name,
+                "version": "0.1.0",
+                "description": "App exercising an approved provider update pair",
+                "author": "lab",
+                "role": "app",
+                "type": "wasm",
+                "entrypoint": format!("{app_name}.wasm"),
+                "asks": [{"resource": "elastos://example/put", "actions": ["write"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(app_dir.join(format!("{app_name}.wasm")), b"\0asm").unwrap();
+
+        let owner = &crate::auth::load_auth_state(&home.data())
+            .unwrap()
+            .principals[0];
+        let now = crate::auth::now_ts();
+        let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:fedcba9876543210fedcba9876543210".to_string(),
+            session_id: "auth:fedcba9876543210fedcba9876543210".to_string(),
+            principal_id: owner.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + 3600,
+            apps: vec![app_name.to_string()],
+        };
+        crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
+        let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+            provider_registry: Some(Arc::clone(&registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data().join("cache"),
+            data_dir: home.data(),
+        });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/provider/example/put")
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", owner_token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"key":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["status"], "ok");
+        let content: Vec<u8> = body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        let child_pid: libc::pid_t = u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap();
+        assert_eq!(child_pid, pid);
+
+        stop(&home.runtime, &registry, &cid_a2).await.unwrap();
     }
 }
 

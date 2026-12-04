@@ -394,8 +394,20 @@ async fn duplicate_grant_refused() {
     let app_token = home.install_declaring_app();
     home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
         .await;
-    home.approve_scheme(SECOND_CID, THIRD_PARTY_SCHEME, &["quote"])
-        .await;
+    // S7 blocks new duplicate approvals; legacy duplicate grants remain 409 until uninstall.
+    install::with_store(home.dir.path(), false, |store| {
+        let mut legacy = store.grants[TEST_CIDV1].clone();
+        legacy.request.bundle_cid = SECOND_CID.to_string();
+        legacy.request.publisher_did = "did:key:legacy".to_string();
+        legacy.granted_at = legacy.granted_at.saturating_add(1);
+        let mut event = legacy.signed_approval.take().unwrap();
+        event.challenge_id = Some(SECOND_CID.to_string());
+        event.reason = serde_json::to_string(&legacy.request)?;
+        legacy.signed_approval = Some(install::sign_decision(home.dir.path(), event)?);
+        store.grants.insert(SECOND_CID.to_string(), legacy);
+        Ok(((), true))
+    })
+    .unwrap();
     let calls = home
         .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
         .await;
@@ -407,6 +419,100 @@ async fn duplicate_grant_refused() {
     assert_eq!(body["status"], "error");
     assert_eq!(body["code"], "provider_grant_ambiguous");
     assert!(calls.lock().await.is_empty());
+
+    install::uninstall_provider_bundle(home.dir.path(), SECOND_CID)
+        .await
+        .unwrap();
+    let (ok_status, ok_body) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "quote",
+            &app_token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn update_window_pair_answers_as_one_claim() {
+    let home = RouteHome::new();
+    let app_token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+
+    let successor = InstallRequest {
+        bundle_cid: SECOND_CID.to_string(),
+        publisher_did: "did:key:publisher".to_string(),
+        scheme: THIRD_PARTY_SCHEME.to_string(),
+        operations: vec!["quote".to_string(), "status".to_string()],
+        asks: Vec::new(),
+        rights: vec!["storage".to_string()],
+    };
+    install::with_store(home.dir.path(), false, |store| {
+        store
+            .pending
+            .insert(SECOND_CID.to_string(), successor.clone());
+        store
+            .replacements
+            .insert(SECOND_CID.to_string(), TEST_CIDV1.to_string());
+        Ok(((), true))
+    })
+    .unwrap();
+    let step_request = serde_json::to_value(&successor).unwrap();
+    let step = step_up_token_for_app_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        &home.inbox_token,
+        install::APPROVE,
+        &step_request,
+    );
+    let approve_request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/apps/inbox/actions")
+        .header("x-elastos-home-token", &home.inbox_token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "action_id": format!("provider-install-approve:{SECOND_CID}"),
+                "step_up_token": step,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let approve_response = home.app.clone().oneshot(approve_request).await.unwrap();
+    assert_eq!(approve_response.status(), StatusCode::OK);
+
+    // Predecessor and successor grants coexist until the background watcher settles.
+    install::with_store(home.dir.path(), false, |store| {
+        assert!(store.grants.contains_key(TEST_CIDV1));
+        assert!(store.grants.contains_key(SECOND_CID));
+        assert_eq!(
+            store.replacements.get(SECOND_CID).map(String::as_str),
+            Some(TEST_CIDV1)
+        );
+        Ok(((), false))
+    })
+    .unwrap();
+
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    for op in ["quote", "status"] {
+        let (status, body) = home
+            .post_json(
+                THIRD_PARTY_SCHEME,
+                op,
+                &app_token,
+                json!({ "pair": "ELA/USDC" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{op}: {body}");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["data"]["op"], op);
+    }
+    assert_eq!(calls.lock().await.len(), 2);
 }
 
 #[tokio::test]

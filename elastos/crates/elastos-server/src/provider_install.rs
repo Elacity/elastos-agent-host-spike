@@ -338,7 +338,9 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
-            anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
+            anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed");
+            anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
+            return Ok((persist()?, false));
         }
         let prior = name.and_then(|name| {
             store.grants.iter().find_map(|(old_cid, grant)| {
@@ -351,6 +353,7 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
             verify_saved_approval(data, &grant.request, &grant)?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
+            anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
             let mut delta = added_asks(&request, &grant.request);
             delta.rights = added_rights(surface, &previous_surface);
             if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
@@ -364,6 +367,8 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
                 return Ok((persist()?, true));
             }
             store.update_cards.insert(cid.into(), delta);
+        } else {
+            anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -405,6 +410,66 @@ pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with
 #[rustfmt::skip]
 pub(crate) fn pending_step_up_request(data: &Path, cid: &str) -> anyhow::Result<serde_json::Value> { with_store(data, false, |s| Ok((serde_json::to_value(s.pending.get(cid).context("provider install request is not pending")?)?, false))) }
 
+fn claims<'a>(store: &'a Store, scheme: &str) -> Vec<(&'a str, &'a Grant)> {
+    store
+        .grants
+        .iter()
+        .filter(|(cid, grant)| {
+            grant.request.scheme.eq_ignore_ascii_case(scheme)
+                && !store.replacements.iter().any(|(new, old)| {
+                    new != *cid
+                        && old == *cid
+                        && store
+                            .grants
+                            .get(new)
+                            .is_some_and(|g| g.request.scheme.eq_ignore_ascii_case(scheme))
+                })
+        })
+        .map(|(cid, grant)| (cid.as_str(), grant))
+        .collect()
+}
+
+pub(crate) fn claim_age(store: &Store, scheme: &str, cid: &str) -> Option<u64> {
+    let mut age: Option<u64> = None;
+    let mut current = Some(cid);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(step) = current.filter(|step| seen.insert(*step)) {
+        if let Some(grant) = store
+            .grants
+            .get(step)
+            .filter(|g| g.request.scheme.eq_ignore_ascii_case(scheme))
+        {
+            age = Some(age.map_or(grant.granted_at, |min| min.min(grant.granted_at)));
+        }
+        current = store.replacements.get(step).map(String::as_str);
+    }
+    age
+}
+
+pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option<String> {
+    let prior = store
+        .replacements
+        .get(&request.bundle_cid)
+        .map(String::as_str);
+    let age = claim_age(store, &request.scheme, &request.bundle_cid);
+    let rank = (
+        age.is_none(),
+        age.unwrap_or(u64::MAX),
+        request.bundle_cid.as_str(),
+    );
+    claims(store, &request.scheme)
+        .into_iter()
+        .filter(|(cid, _)| *cid != request.bundle_cid && Some(*cid) != prior)
+        .map(|(cid, _)| {
+            let other = claim_age(store, &request.scheme, cid);
+            ((other.is_none(), other.unwrap_or(u64::MAX), cid), cid)
+        })
+        .filter(|(other_rank, _)| *other_rank < rank)
+        // Name the owner: the oldest outranking claim, not whichever one the map yields first.
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, cid)| cid.to_owned())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SchemeGrant {
     pub request: InstallRequest,
@@ -420,10 +485,7 @@ pub(crate) enum SchemeGrantLookup {
 
 pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<SchemeGrantLookup> {
     with_store(data, false, |store| {
-        let mut matches = store
-            .grants
-            .iter()
-            .filter(|(_, grant)| grant.request.scheme.eq_ignore_ascii_case(scheme));
+        let mut matches = claims(store, scheme).into_iter();
         let Some((cid, grant)) = matches.next() else {
             return Ok((SchemeGrantLookup::None, false));
         };
@@ -561,6 +623,7 @@ mod tests {
     fn provider_install_stage_reserves_existing_grants_and_all_pending_approvals() {
         let dir = tempfile::tempdir().unwrap();
         let mut large = request();
+        large.scheme = "other12".into();
         large.operations = vec!["x".repeat(230_000)];
         with_store(dir.path(), true, |store| {
             store.grants.insert(
@@ -852,6 +915,152 @@ mod tests {
             assert!(pending(dir.path()).is_err());
             fs::write(&record, &good).unwrap();
         }
+    }
+
+    #[test]
+    fn scheme_conflict_enforces_age_replacement_inheritance_and_cid_ties() {
+        let req = |cid: &str, scheme: &str| InstallRequest {
+            bundle_cid: cid.into(),
+            publisher_did: format!("did:key:{cid}"),
+            scheme: scheme.into(),
+            operations: vec!["get".into()],
+            asks: vec![],
+            rights: vec![],
+        };
+        let grant = |cid: &str, scheme: &str, granted_at: u64| Grant {
+            request: req(cid, scheme),
+            granted_by_principal_id: "owner".into(),
+            proof_binding_id: "proof".into(),
+            granted_at,
+            signed_approval: None,
+        };
+
+        // Older grant owns regardless of CID order; ungranted requests lose even at u64::MAX.
+        let mut store = empty();
+        store
+            .grants
+            .insert("z-older".into(), grant("z-older", "example", 10));
+        store
+            .grants
+            .insert("a-newer".into(), grant("a-newer", "example", 20));
+        assert_eq!(scheme_conflict(&store, &req("z-older", "example")), None);
+        assert_eq!(
+            scheme_conflict(&store, &req("a-newer", "example")),
+            Some("z-older".into())
+        );
+        assert_eq!(
+            scheme_conflict(&store, &req("000-ungranted", "example")),
+            Some("z-older".into())
+        );
+        assert_eq!(
+            scheme_conflict(&store, &req("000-ungranted", "EXAMPLE")),
+            Some("z-older".into())
+        );
+        assert_eq!(
+            scheme_conflict(&store, &req("000-ungranted", "other")),
+            None
+        );
+
+        let mut max_store = empty();
+        max_store
+            .grants
+            .insert("z-max".into(), grant("z-max", "example", u64::MAX));
+        assert_eq!(
+            scheme_conflict(&max_store, &req("a-ungranted", "example")),
+            Some("z-max".into())
+        );
+
+        // Equal grant times break ties by lower CID.
+        let mut tied = empty();
+        tied.grants
+            .insert("cid-a".into(), grant("cid-a", "example", 15));
+        tied.grants
+            .insert("cid-b".into(), grant("cid-b", "example", 15));
+        assert_eq!(scheme_conflict(&tied, &req("cid-a", "example")), None);
+        assert_eq!(
+            scheme_conflict(&tied, &req("cid-b", "example")),
+            Some("cid-a".into())
+        );
+
+        // Successors inherit predecessor age along the same-scheme replacement chain,
+        // drop their predecessor as a separate claim, and bound cyclic replacement walks.
+        let mut chain = empty();
+        chain.grants.insert("v1".into(), grant("v1", "example", 5));
+        chain
+            .grants
+            .insert("foreign".into(), grant("foreign", "example", 20));
+        chain.replacements.insert("v2".into(), "v1".into());
+        assert_eq!(scheme_conflict(&chain, &req("v2", "example")), None);
+        chain.grants.insert("v2".into(), grant("v2", "example", 30));
+        assert_eq!(scheme_conflict(&chain, &req("v2", "example")), None);
+        assert_eq!(
+            scheme_conflict(&chain, &req("foreign", "example")),
+            Some("v2".into())
+        );
+        assert_eq!(claims(&chain, "example").len(), 2);
+
+        // A replacement from another scheme never inherits seniority onto a held scheme.
+        chain
+            .grants
+            .insert("other-v1".into(), grant("other-v1", "harmless", 1));
+        chain
+            .replacements
+            .insert("hijack-v2".into(), "other-v1".into());
+        assert_eq!(
+            scheme_conflict(&chain, &req("hijack-v2", "example")),
+            Some("v2".into())
+        );
+
+        let mut cyclic = empty();
+        cyclic.grants.insert("c1".into(), grant("c1", "example", 9));
+        cyclic.replacements.insert("c1".into(), "c2".into());
+        cyclic.replacements.insert("c2".into(), "c1".into());
+        assert_eq!(claim_age(&cyclic, "example", "c1"), Some(9));
+    }
+
+    #[tokio::test]
+    async fn stage_refuses_second_claim_preserving_holder_store_and_reclaims_after_uninstall() {
+        let holder = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        let contender = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let dir = tempfile::tempdir().unwrap();
+        let mut holder_req = request();
+        holder_req.bundle_cid = holder.into();
+        with_store(dir.path(), true, |store| {
+            store.grants.insert(
+                holder.into(),
+                Grant {
+                    request: holder_req,
+                    granted_by_principal_id: "owner".into(),
+                    proof_binding_id: "proof".into(),
+                    granted_at: 10,
+                    signed_approval: None,
+                },
+            );
+            Ok(((), true))
+        })
+        .unwrap();
+        let before = fs::read(path(dir.path())).unwrap();
+        let error = stage_provider(
+            dir.path(),
+            contender,
+            "did:key:contender",
+            &surface(),
+            None,
+            || -> anyhow::Result<()> { panic!("refused second claim reached persist") },
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("provider_scheme_held"),
+            "{error}"
+        );
+        assert_eq!(fs::read(path(dir.path())).unwrap(), before);
+        assert!(pending(dir.path()).unwrap().is_empty());
+
+        uninstall_provider_bundle(dir.path(), holder).await.unwrap();
+        record_staged_provider(dir.path(), contender, "did:key:contender", &surface()).unwrap();
+        let staged = pending(dir.path()).unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].bundle_cid, contender);
     }
 }
 
@@ -1148,6 +1357,10 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
         anyhow::ensure!(
             grant.request == *expected,
             "provider_install_grant_mismatch"
+        );
+        anyhow::ensure!(
+            scheme_conflict(store, expected).is_none(),
+            "provider_scheme_held"
         );
         verify_signed_grant(data, &expected.bundle_cid, grant)
             .context("provider_install_approval_invalid")?;
@@ -1663,6 +1876,7 @@ async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>
             if let Some(old) = old {
                 if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await { healthy = false; tracing::warn!(%error, "Provider update stop refused"); continue; }
                 if let Err(error) = with_store(data_dir, false, |s| {
+                    if let Some(age) = s.grants.get(&cid).and_then(|g| claim_age(s, &g.request.scheme, &cid)) { if let Some(g) = s.grants.get_mut(&cid) { g.granted_at = age; } }
                     s.grants.remove(&old); s.replacements.remove(&cid); s.update_cards.remove(&cid); Ok(((), true))
                 }) { healthy = false; tracing::warn!(%error, "Provider update record could not be settled"); }
             }
