@@ -40,6 +40,16 @@ pub(crate) struct LaunchableBrowserCapsule {
     pub entrypoint: String,
     /// Capsule-relative icon directory as declared in the manifest.
     pub icon: Option<String>,
+    /// True only for Bus v2 component capsules attached as a Home typed frame.
+    pub typed_frame: bool,
+}
+
+pub(in crate::api) fn is_typed_frame_contract(
+    runtime_abi: Option<&elastos_common::CapsuleRuntimeAbi>,
+    bus_contract: Option<&str>,
+) -> bool {
+    runtime_abi == Some(&elastos_common::CapsuleRuntimeAbi::ElastosComponentV1)
+        && bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
 }
 
 #[derive(Clone, Debug)]
@@ -498,18 +508,39 @@ pub(super) fn list_launchable_browser_capsules_for(
         if manifest.name == "browser" && !crate::setup::browser_available(platform) {
             continue;
         }
-        let Ok(capsule) = resolve_browser_capsule(data_dir, &manifest.name) else {
-            continue;
+        let manifest_typed_frame = manifest.is_component_capsule()
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+            );
+        let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
+            Ok(capsule) => capsule.manifest,
+            Err(_) if manifest_typed_frame && manifest.role != CapsuleRole::Shell => {
+                let Some(dir) = installed_active_capsule_dir(data_dir, &manifest.name) else {
+                    continue;
+                };
+                if !dir.join(&manifest.entrypoint).is_file() {
+                    continue;
+                }
+                manifest
+            }
+            Err(_) => continue,
         };
+        let typed_frame = manifest.is_component_capsule()
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+            );
         capsules.insert(
-            capsule.manifest.name.clone(),
+            manifest.name.clone(),
             LaunchableBrowserCapsule {
-                name: capsule.manifest.name,
-                window_policy: capsule.manifest.window_policy,
-                description: capsule.manifest.description,
-                role: capsule.manifest.role,
-                entrypoint: capsule.manifest.entrypoint,
-                icon: capsule.manifest.icon,
+                name: manifest.name,
+                window_policy: manifest.window_policy,
+                description: manifest.description,
+                role: manifest.role,
+                entrypoint: manifest.entrypoint,
+                icon: manifest.icon,
+                typed_frame,
             },
         );
     }

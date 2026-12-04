@@ -1891,6 +1891,7 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
       if (pendingWindowLaunches.get(key) === pending) pendingWindowLaunches.delete(key);
     }
   }
+  if (!entry) return null;
   if (shellState.windows.get(entry.id) !== entry) throw new Error("App window was closed");
   if (!options.restoredPlacement) focusWindow(entry.id);
   if (targetId === SYSTEM_APP_ID && Object.keys(options.query || {}).length > 0) {
@@ -1918,6 +1919,16 @@ async function createBrowserTargetWindow(targetId, options = {}) {
     ? { ...options.authorizedLaunch }
     : await requireWindowHooks().launchTarget(targetId, launchQuery);
   launched.title = canonicalTargetTitle(launched.target, launched.title);
+  if (launched.attach_kind === "typed-frame") {
+    if (launchDidFail(launched)) {
+      throw new Error(
+        typeof launched.launch_detail === "string" && launched.launch_detail.trim() !== ""
+          ? launched.launch_detail.trim()
+          : `launch status: ${launched.launch_status}`,
+      );
+    }
+    return null;
+  }
   if (launched.attach_kind !== "iframe") {
     throw new Error(`unsupported attach kind: ${launched.attach_kind || "unknown"}`);
   }

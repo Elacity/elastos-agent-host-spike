@@ -980,3 +980,89 @@ html[data-home-shell-hint="alternate"] .active-shell-root[hidden] {
 .home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > .home-publisher-manage {
   display: none;
 }
+
+#home-v2-frame {
+  position: fixed;
+  left: 50%;
+  top: calc(env(safe-area-inset-top, 0px) + 56px);
+  z-index: 196000;
+  width: min(760px, calc(100% - 24px));
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 168px);
+  overflow-y: auto;
+  padding: 20px 24px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel-strong);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  transform: translateX(-50%);
+}
+
+#home-v2-frame[hidden],
+.home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > #home-v2-frame,
+.home-host-shell:has(> .home-unlock:not([hidden]), .shell-host-recovery:not([hidden]), > .home-prompt:not([hidden])) > #home-v2-frame-status {
+  display: none;
+}
+
+#home-v2-frame > h2 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+#home-v2-frame button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  margin: 8px 8px 0 0;
+  padding: 0 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+#home-v2-frame button:hover:not(:disabled) {
+  border-color: var(--brand-border);
+  background: var(--brand-ring);
+}
+
+#home-v2-frame button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+#home-v2-frame button:focus-visible {
+  outline: 2px solid var(--brand-focus);
+  outline-offset: 3px;
+}
+
+#home-v2-frame-status {
+  position: fixed;
+  left: 50%;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
+  z-index: 196001;
+  margin: 0;
+  max-width: min(760px, calc(100% - 24px));
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-strong);
+  box-shadow: var(--shadow-soft);
+  color: var(--brand-strong);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  transform: translateX(-50%);
+}
+
+#home-v2-frame-status:empty,
+#home-v2-frame-status[hidden] {
+  display: none;
+}
