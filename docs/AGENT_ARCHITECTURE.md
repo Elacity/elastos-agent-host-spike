@@ -463,7 +463,7 @@ folder, without a second Home start. Off stops it. It serves only a stored agent
 
 A15-R needs the owner to approve the exact plan an agent proposes, and the Runtime — not the agent — to decide which plan it is. The first clause rests on the plan card: the owner approves or denies that card, and the approval is bound to the agent, the running instance, and the exact step. The second clause rests on the Runtime choosing the stored plan by its request id and refusing a plan the agent names for itself.
 
-The plane writes two things in the Home data folder: `agent-runtime-coords.json`, and an empty `agent-runtime-storage/` folder. It writes nothing else of Home's. Its grants, asks, and revocations stay in memory. Home's own writer still appends the signed history and still writes the agent file.
+The plane owns two paths in the Home data folder: `agent-runtime-coords.json` and an empty `agent-runtime-storage/` folder. Its grants, asks, revocations, and recent capability audit events stay in memory. The attach-secret shell can read at most 1000 recent audit events through `GET /api/audit`; guest and Home app sessions receive an authority refusal. This bounded view starts fresh with the plane. Home's own writer still appends the signed history and still writes the agent file.
 
 When a run ends, its asks are settled, its grants are revoked on the agent
 Runtime's own store, its plan admission is dropped, and each pending plan is

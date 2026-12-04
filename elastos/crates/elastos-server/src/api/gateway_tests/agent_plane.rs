@@ -733,6 +733,7 @@ async fn agent_runtime_refuses_every_non_agent_start() {
     let plane = home.plane().await;
     let token = plane.token().await;
     let client = reqwest::Client::new();
+    assert!(!home.data.join("agent-capability-audit.jsonl").exists());
     let post = |path: &str, body: Value| {
         let client = client.clone();
         let url = format!("{}{path}", plane.url);
@@ -773,12 +774,12 @@ async fn agent_runtime_refuses_every_non_agent_start() {
         "/api/capability/request",
         "/api/capability/requests",
         "/api/capability/revoke-all",
-        "/api/audit",
         "/api/test/create-session",
     ] {
         let (status, text) = post(path, json!({})).await;
         assert_eq!(status.as_u16(), 404, "{path} {status} {text}");
     }
+    assert_eq!(post("/api/audit", json!({})).await.0.as_u16(), 405);
     let (status, text) = post(
         "/api/capability/grant",
         json!({"request_id": "missing-ask"}),
@@ -826,6 +827,80 @@ async fn agent_runtime_refuses_every_non_agent_start() {
         .await
         .unwrap();
     assert_eq!(anonymous.status().as_u16(), 401);
+    // One past the memory cap. The route returns the newest thousand and
+    // writes no audit file. A guest session is refused by the same gate.
+    let (_pending, manager, _) = plane
+        .runtime()
+        .instance_authority_plane()
+        .expect("the plane set its instance authority");
+    let audit = manager.audit_log();
+    for index in 0..1_001 {
+        audit.capability_grant(
+            &elastos_runtime::capability::token::TokenId::new(),
+            "capsule:audit-bound",
+            &elastos_runtime::capability::ResourceId::new(format!("localhost://audit/{index}")),
+            elastos_runtime::capability::Action::Read,
+            None,
+        );
+    }
+    assert_eq!(audit.event_count(), 1000);
+    assert!(!home.data.join("agent-capability-audit.jsonl").exists());
+    for (bearer, expected) in [
+        (Some(token.as_str()), 200),
+        (Some(app_token), 403),
+        (None, 401),
+    ] {
+        let mut request = client.get(format!(
+            "{}/api/audit?limit=100000&type=capability_grant",
+            plane.url
+        ));
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status.as_u16(), expected, "{text}");
+        if expected == 200 {
+            let body: Value = serde_json::from_str(&text).unwrap();
+            let events = body["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1000, "{text}");
+            assert_eq!(body["total_in_memory"], json!(1000), "{text}");
+            assert_eq!(
+                events[0]["resource"],
+                json!("localhost://audit/1000"),
+                "{text}"
+            );
+            assert_eq!(
+                events[999]["resource"],
+                json!("localhost://audit/1"),
+                "{text}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["type"] == "capability_grant"),
+                "{text}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["resource"] != "localhost://audit/0"),
+                "{text}"
+            );
+        }
+        if expected == 403 {
+            assert!(text.contains("Home app session"), "{text}");
+        }
+    }
+    assert!(!home.data.join("agent-capability-audit.jsonl").exists());
+    assert_eq!(
+        crate::api::agent_plane::shell_refusal(&elastos_runtime::session::Session::new(
+            elastos_runtime::session::SessionType::Capsule,
+            Some("guest-vm".into()),
+        )),
+        Some("a guest session is refused")
+    );
     let listed = client
         .get(format!("{}/api/capsules", plane.url))
         .header("authorization", format!("Bearer {token}"))

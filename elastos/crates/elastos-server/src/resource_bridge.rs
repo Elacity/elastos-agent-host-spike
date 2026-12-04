@@ -10734,6 +10734,10 @@ pub(crate) mod tests {
                     actions: Some(vec![elastos_common::AskAction::Write]),
                 },
                 elastos_common::AuthorityBound {
+                    resource: "localhost://UsersAI/self/Documents/task.txt".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
                     resource: "elastos://model/offers".to_string(),
                     actions: Some(vec![elastos_common::AskAction::Read]),
                 },
@@ -10744,6 +10748,10 @@ pub(crate) mod tests {
                 elastos_common::AuthorityBound {
                     resource: "elastos://model/runs/sha256/*".to_string(),
                     actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Execute]),
                 },
             ]
         );
