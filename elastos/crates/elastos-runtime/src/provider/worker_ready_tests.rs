@@ -141,6 +141,271 @@ fn worker_stderr_drains_large_output_with_capture_kept_or_dropped() {
 ))]
 mod native {
     use super::*;
+    struct PipeEndId {
+        dev: libc::dev_t,
+        ino: libc::ino_t,
+        mark: libc::c_int,
+    }
+
+    fn pipe_stat(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let stat = unsafe { stat.assume_init() };
+        Some((stat.st_dev, stat.st_ino))
+    }
+
+    /// Mark this open-file description so a later `pipe` that reuses the inode
+    /// is not counted. macOS recycles pipe inodes while other tests run.
+    /// `F_SETNOSIGPIPE` is 73 and `F_GETNOSIGPIPE` is 74; this libc does not
+    /// export them for macOS. A dup shares the mark. A new pipe does not.
+    fn claim_pipe_end(fd: i32) -> libc::c_int {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            const SET_NOSIGPIPE: libc::c_int = 73;
+            assert_eq!(libc::fcntl(fd, SET_NOSIGPIPE, 1), 0);
+            1
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let size = libc::fcntl(fd, libc::F_SETPIPE_SZ, 8192);
+            assert!(size > 0, "the pipe end could not be marked");
+            size
+        }
+    }
+
+    fn pipe_mark(fd: i32) -> libc::c_int {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            const GET_NOSIGPIPE: libc::c_int = 74;
+            libc::fcntl(fd, GET_NOSIGPIPE)
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::fcntl(fd, libc::F_GETPIPE_SZ)
+        }
+    }
+
+    fn capture_pipe_end(fd: i32) -> PipeEndId {
+        let mark = claim_pipe_end(fd);
+        let (dev, ino) = pipe_stat(fd).unwrap();
+        PipeEndId { dev, ino, mark }
+    }
+
+    fn pipe_end_counts(ids: &[PipeEndId; 2]) -> [usize; 2] {
+        let mut counts = [0; 2];
+        for entry in std::fs::read_dir("/dev/fd").unwrap() {
+            let name = entry.unwrap().file_name();
+            let Some(fd) = name.to_str().and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            let Some((dev, ino)) = pipe_stat(fd) else {
+                continue;
+            };
+            let mark = pipe_mark(fd);
+            for (index, id) in ids.iter().enumerate() {
+                if id.dev == dev && id.ino == ino && id.mark == mark {
+                    counts[index] += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    async fn admitted_channel() -> (Confined, libc::pid_t, [PipeEndId; 2]) {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("channel.c");
+        let binary = temp.path().join("channel");
+        std::fs::write(
+            &source,
+            r#"#include <unistd.h>
+#include <string.h>
+int main(void) {
+    char verified[25];
+    size_t got = 0;
+    while (got < sizeof(verified)) {
+        ssize_t n = read(0, verified + got, sizeof(verified) - got);
+        if (n <= 0) return 1;
+        got += (size_t)n;
+    }
+    if (memcmp(verified, "{\"op\":\"launch_verified\"}\n", 25)) return 2;
+    if (write(1, "{\"ready\":true}\n", 15) != 15) return 3;
+    char byte;
+    while (read(0, &byte, 1) == 1) {
+        if (write(1, &byte, 1) != 1) return 4;
+    }
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("cc")
+            .args(["-Wall", "-Werror", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"one admitted child one channel", "capabilities":[], "audit_events":[], "rights":[]
+        })).unwrap();
+        let stdio = ProviderBridge::protocol_pipes().unwrap();
+        let ids = [
+            capture_pipe_end(stdio.to_child.as_raw_fd()),
+            capture_pipe_end(stdio.from_child.as_raw_fd()),
+        ];
+        let before = pipe_end_counts(&ids);
+        assert!(before.iter().all(|count| *count >= 1));
+        let launched = crate::provider::os_entry::start_path_allow(
+            "elastos-component-worker",
+            &authority,
+            &CheckedExecutable::for_test(&binary),
+            temp.path(),
+            stdio,
+        )
+        .unwrap();
+        let pid = launched.pid;
+        let mut bridge = ProviderBridge::bridge_from_launch(launched).unwrap();
+        bridge.tail.worker = true;
+        bridge.worker_ready(INIT_TIMEOUT).await.unwrap();
+        assert_eq!(
+            pipe_end_counts(&ids),
+            [1, 1],
+            "one Home end per pipe after one launch"
+        );
+        (Confined::from_ready_worker(bridge), pid, ids)
+    }
+
+    fn assert_reaped(pid: libc::pid_t) {
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    // This pipe-only regression can run inside a sandbox that refuses a nested
+    // OS fence. The admitted-child tests below retain the native launch gate.
+    #[tokio::test]
+    async fn p213_pipe_transfer_ownership() {
+        use tokio::io::AsyncReadExt;
+        let stdio = ProviderBridge::protocol_pipes().unwrap();
+        let ids = [
+            capture_pipe_end(stdio.to_child.as_raw_fd()),
+            capture_pipe_end(stdio.from_child.as_raw_fd()),
+        ];
+        let mut input = tokio::fs::File::from_std(std::fs::File::from(stdio.stdin));
+        let mut output = tokio::fs::File::from_std(std::fs::File::from(stdio.stdout));
+        let peer = tokio::spawn(async move {
+            let mut verified = [0; 25];
+            input.read_exact(&mut verified).await.unwrap();
+            assert_eq!(&verified, b"{\"op\":\"launch_verified\"}\n");
+            output.write_all(b"{\"ready\":true}\n").await.unwrap();
+            output.flush().await.unwrap();
+        });
+        let mut bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::fs::File::from_std(std::fs::File::from(
+                stdio.from_child,
+            ))),
+            tokio::fs::File::from_std(std::fs::File::from(stdio.to_child)),
+        );
+        bridge.tail.worker = true;
+        bridge.worker_ready(INIT_TIMEOUT).await.unwrap();
+        peer.await.unwrap();
+        assert_eq!(pipe_end_counts(&ids), [1, 1]);
+        let confined = Confined::from_ready_worker(bridge);
+        let WorkerChannel { io, _owner: bridge } = confined.into_worker_channel().unwrap();
+        assert_eq!(pipe_end_counts(&ids), [1, 1]);
+        drop(io);
+        assert_eq!(
+            pipe_end_counts(&ids),
+            [0, 0],
+            "the bridge retains zero ends after take"
+        );
+        drop(bridge);
+    }
+
+    #[tokio::test]
+    async fn p213_one_admitted_child_one_channel() {
+        use tokio::io::AsyncReadExt;
+        let (confined, pid, ids) = admitted_channel().await;
+        let mut channel = confined.into_worker_channel().unwrap();
+        assert_eq!(pipe_end_counts(&ids), [1, 1]);
+        assert_eq!(
+            channel
+                ._owner
+                .fork
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .pid()
+                .get(),
+            pid
+        );
+        channel.write_all(b"one channel").await.unwrap();
+        channel.flush().await.unwrap();
+        let mut echoed = [0; 11];
+        tokio::time::timeout(INIT_TIMEOUT, channel.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echoed, b"one channel");
+        drop(channel);
+        assert_reaped(pid);
+        assert_eq!(pipe_end_counts(&ids), [0, 0]);
+
+        // Cancellation before the synchronous transfer runs still owns Confined.
+        let (confined, pid, ids) = admitted_channel().await;
+        let transfer = async move { confined.into_worker_channel() };
+        drop(transfer);
+        assert_reaped(pid);
+        assert_eq!(pipe_end_counts(&ids), [0, 0]);
+
+        // Dropping the new owner before its first read/write has the same cleanup.
+        let (confined, pid, ids) = admitted_channel().await;
+        drop(confined.into_worker_channel().unwrap());
+        assert_reaped(pid);
+        assert_eq!(pipe_end_counts(&ids), [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn p213_bridge_retains_zero_ends_after_take() {
+        let (confined, pid, ids) = admitted_channel().await;
+        let WorkerChannel { io, _owner: bridge } = confined.into_worker_channel().unwrap();
+        drop(io);
+        assert_eq!(
+            pipe_end_counts(&ids),
+            [0, 0],
+            "the live bridge must retain zero pipe ends"
+        );
+        drop(bridge);
+        assert_reaped(pid);
+    }
+
+    #[tokio::test]
+    async fn p213_shared_bridge_refuses_channel_transfer() {
+        let (confined, pid, ids) = admitted_channel().await;
+        let shared = confined.bridge().clone();
+        assert!(matches!(
+            confined.into_worker_channel(),
+            Err(BridgeError::Refused(_))
+        ));
+        assert_eq!(pipe_end_counts(&ids), [1, 1]);
+        drop(shared);
+        assert_reaped(pid);
+        assert_eq!(pipe_end_counts(&ids), [0, 0]);
+    }
+
     // Native replacement rows also prove ownership of the failed child and the
     // macOS copy. They require sandbox-exec on Mac or Landlock/seccomp on Linux.
     async fn native_ready_failure(body: &str, expected: &str) {

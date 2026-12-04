@@ -115,4 +115,7 @@
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
 # -13: merged main (2 Dec 23:40); measured after the merge.
 # Merged confined worker, approved bundle start, and provider-fence supervision; measured 14,197 code lines on 3 Dec 2026.
-14197
+# +54: N05 hands a ready worker's pipe ends to one consuming channel after Ready.
+# The bridge keeps the child owner and reaper and keeps neither pipe end.
+# Measured 5 Dec 2026.
+14251
