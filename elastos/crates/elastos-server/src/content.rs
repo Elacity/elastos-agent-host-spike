@@ -688,7 +688,7 @@ impl ContentOperatorAlertSink {
     }
 
     async fn deliver(&self, alert: &Value) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| format!("operator alert client build failed: {err}"))?;
@@ -983,7 +983,7 @@ impl ContentFederatedAbuseControlExchangeEndpoint {
     }
 
     async fn exchange(&self, signed_request: &Value) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| {
@@ -1272,7 +1272,7 @@ impl ContentFederatedQuotaLedgerExchangeEndpoint {
     }
 
     async fn exchange(&self, signed_request: &Value) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| format!("federated quota-ledger exchange client build failed: {err}"))?;
@@ -1360,7 +1360,7 @@ impl ContentFederatedOperatorAlertExchangeClient {
     }
 
     async fn exchange(&self, request_payload: &Value) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| {
@@ -1639,7 +1639,7 @@ impl ContentStorageMarketAdmissionEndpoint {
     }
 
     async fn decide(&self, request_payload: &Value) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| format!("storage-market admission client build failed: {err}"))?;
@@ -1920,7 +1920,7 @@ impl ContentExternalRepairFleetEndpoint {
     }
 
     async fn dispatch(&self, request_payload: &Value) -> Result<Value, String> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .build()
             .map_err(|err| format!("external repair fleet client build failed: {err}"))?;

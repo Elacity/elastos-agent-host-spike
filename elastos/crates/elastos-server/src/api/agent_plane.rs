@@ -911,6 +911,7 @@ pub(crate) fn router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(runtime.clone()))
         .layer(Extension(crate::api::routes::AgentsOnly(true)));
     let asks = Router::new()
+        .route("/api/audit", get(crate::api::handlers::get_audit_log))
         .route("/api/capability/pending", get(list_owner_pending))
         .route("/api/capability/grant", post(grant_if_asker_is_live))
         .route(
@@ -1179,6 +1180,7 @@ async fn listen(
     runtime
         .configure_capsule_admission(&data_dir, &loaded.trusted_keys, loaded.dev_mode)
         .await?;
+    // The shell reads recent capability evidence through the bounded memory log.
     let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
     let sessions = std::sync::Arc::new(elastos_runtime::session::SessionRegistry::new(
         audit.clone(),
@@ -1500,7 +1502,7 @@ fn read_owner_only(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(unix)]
 async fn health(url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(2))
         .build()
     else {

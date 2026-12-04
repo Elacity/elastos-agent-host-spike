@@ -112,6 +112,7 @@ mod supervisor_protocol;
 mod test_clock;
 #[cfg(all(test, unix))]
 mod test_support;
+pub mod tls_provider;
 pub mod update;
 pub mod update_controller;
 #[cfg(unix)]

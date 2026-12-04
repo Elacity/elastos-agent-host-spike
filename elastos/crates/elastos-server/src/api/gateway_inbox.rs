@@ -347,7 +347,7 @@ async fn cached_shell(
 async fn read_pending(
     coords: &crate::runtime_control::RuntimeCoords,
 ) -> anyhow::Result<Vec<RuntimeCapabilityPendingRequest>> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(2))
         .build()?;
     let mut shell = cached_shell(&client, coords).await?;
@@ -1078,7 +1078,7 @@ async fn decide_capability(
     request_id: &str,
     approve: bool,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()?;
     let shell = home_attach_shell(&client, &coords.api_url, &coords.attach_secret).await?;
@@ -1363,7 +1363,7 @@ fn sign_agent_grant(
 }
 
 async fn revoke_capability(coords: &crate::runtime_control::RuntimeCoords, request_id: &str) {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     else {

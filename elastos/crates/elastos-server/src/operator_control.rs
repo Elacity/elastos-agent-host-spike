@@ -947,7 +947,7 @@ fn is_mutating_action(action: &str) -> bool {
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(Into::into)

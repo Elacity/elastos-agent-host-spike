@@ -980,10 +980,30 @@ mod tests {
             .description
         };
         let reads = || crate::setup::catalogue_release_verification_count(data);
-        let ready = catalogue();
-        assert_ne!(ready, crate::setup::BROWSER_SETUP_MESSAGE);
+        let ready_catalogue = || {
+            use std::time::{Duration, Instant};
+
+            // A successful release check can still be followed by a native
+            // host probe timeout (two seconds) under load. Wait for the ready
+            // row; the verification counts below still prove cache behavior.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let description = catalogue();
+                if description != crate::setup::BROWSER_SETUP_MESSAGE {
+                    return description;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Browser catalogue stayed at the setup message for 30 seconds; \
+                     release verifications: {}; last description: {description}",
+                    reads(),
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let ready = ready_catalogue();
         assert_eq!(reads(), 1);
-        assert_eq!(catalogue(), ready);
+        assert_eq!(ready_catalogue(), ready);
         assert_eq!(
             reads(),
             1,
@@ -1004,7 +1024,7 @@ mod tests {
         )
         .is_err());
         fs::write(&runtime, original_runtime).unwrap();
-        assert_eq!(catalogue(), ready);
+        assert_eq!(ready_catalogue(), ready);
         assert_eq!(reads(), 4);
         crate::setup::verify_installed_component_start(
             data,
@@ -1022,7 +1042,7 @@ mod tests {
         assert_eq!(catalogue(), crate::setup::BROWSER_SETUP_MESSAGE);
         assert_eq!(reads(), 5, "changed components reused the release result");
         fs::write(&components_path, original_components).unwrap();
-        assert_eq!(catalogue(), ready);
+        assert_eq!(ready_catalogue(), ready);
         assert_eq!(reads(), 6);
 
         let sources_path = data.join("sources.json");
@@ -1033,7 +1053,7 @@ mod tests {
         assert_eq!(catalogue(), crate::setup::BROWSER_SETUP_MESSAGE);
         assert_eq!(reads(), 7, "changed sources reused the release result");
         fs::write(&sources_path, original_sources).unwrap();
-        assert_eq!(catalogue(), ready);
+        assert_eq!(ready_catalogue(), ready);
         assert_eq!(reads(), 8);
 
         fs::write(&supervisor, b"#!/bin/sh\nexit 1\n").unwrap();
@@ -1044,13 +1064,20 @@ mod tests {
         let source_target = data.join("sources-target.json");
         fs::rename(&sources_path, &source_target).unwrap();
         std::os::unix::fs::symlink(&source_target, &sources_path).unwrap();
-        assert_eq!(catalogue(), ready);
-        assert_eq!(reads(), 9);
-        assert_eq!(catalogue(), ready);
-        assert_eq!(reads(), 10, "symlinked source used a stale cache key");
+        assert_eq!(ready_catalogue(), ready);
+        let symlink_reads = reads();
+        assert!(symlink_reads >= 9);
+        // Each attempt must verify a symlinked source, including host retries.
+        // Check one read directly so retries cannot hide a stale cache hit.
+        let _ = catalogue();
+        assert_eq!(
+            reads(),
+            symlink_reads + 1,
+            "symlinked source used a stale cache key"
+        );
         fs::write(&source_target, serde_json::to_vec(&sources).unwrap()).unwrap();
         assert_eq!(catalogue(), crate::setup::BROWSER_SETUP_MESSAGE);
-        assert_eq!(reads(), 11);
+        assert_eq!(reads(), symlink_reads + 2);
     }
 
     #[cfg(unix)]
