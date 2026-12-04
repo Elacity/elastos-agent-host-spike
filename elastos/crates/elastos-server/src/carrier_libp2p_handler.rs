@@ -42,10 +42,6 @@ pub(super) struct Activity {
     pub waker: AtomicWaker,
 }
 
-fn arm_poll(waker: &AtomicWaker, cx: &mut TaskContext<'_>) {
-    let arm = AtomicWaker::register;
-    arm(waker, cx.waker());
-}
 #[derive(Debug)]
 pub(super) struct Open {
     pub id: u64,
@@ -116,7 +112,7 @@ impl ConnectionHandler for Handler {
         &mut self,
         cx: &mut TaskContext<'_>,
     ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, u64, HandlerEvent>> {
-        arm_poll(&self.activity.waker, cx);
+        self.activity.waker.register(cx.waker());
         if let Some(event) = self.events.pop_front() {
             return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(event));
         }

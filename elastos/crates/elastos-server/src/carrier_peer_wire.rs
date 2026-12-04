@@ -38,8 +38,10 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
         Err(err) if err.downcast_ref::<CarrierStreamBusy>().is_some() => return Err(err),
         Err(err) => Err(err.context(CarrierTransportFailure))?,
     };
-    // The caller's answer deadline may already be running. A local permit wait
-    // has not opened a stream, so that deadline must not reset the connection.
+    // The caller's answer deadline may already be running. It resets the
+    // connection only after open returns. Until then the backend is still
+    // inside open: a local permit wait, or on libp2p the remote stream
+    // negotiation. Neither of those has finished a stream.
     opened.store(true, std::sync::atomic::Ordering::Release);
     let bytes = provider_invoke_line(invocation, request)?;
     send.write_all(&bytes)

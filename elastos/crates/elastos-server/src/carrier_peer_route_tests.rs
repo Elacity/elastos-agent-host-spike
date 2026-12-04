@@ -8,6 +8,7 @@ struct Client {
     usable: Arc<AtomicBool>,
     ack_fails: bool,
     open_error: bool,
+    hold_open: bool,
     response: Option<serde_json::Value>,
     acknowledged: Arc<AtomicUsize>,
     streams: Arc<std::sync::Mutex<Vec<DuplexStream>>>,
@@ -18,6 +19,7 @@ impl Client {
             usable: Arc::new(AtomicBool::new(usable)),
             ack_fails,
             open_error: false,
+            hold_open: false,
             response: None,
             acknowledged: Arc::new(AtomicUsize::new(0)),
             streams: Arc::default(),
@@ -116,6 +118,9 @@ impl CarrierPeerRoute for Backend {
     async fn open(client: &Client) -> Result<(Self::Send, Self::Recv)> {
         if client.open_error {
             return Err(anyhow::anyhow!("stream refused").context(CarrierTransportFailure));
+        }
+        if client.hold_open {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
         let (local, mut remote) = tokio::io::duplex(4096);
         if let Some(response) = &client.response {
@@ -229,6 +234,40 @@ async fn all_answer_timeouts_acknowledge_and_evict_even_on_ack_error() {
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn answer_deadline_during_a_silent_open_keeps_the_cached_client() {
+    let mut client = Client::new(true, false);
+    client.hold_open = true;
+    let backend = Backend::new(vec![client.clone()]);
+    let route = Route(&backend);
+    let invocation = ProviderInvocation {
+        source: "cache-test".into(),
+        target: "collaboration-direct".into(),
+        op: "deliver".into(),
+        request: serde_json::Value::Null,
+        transfer: ProviderTransfer::Json,
+        range: None,
+        progress: None,
+        transport: ProviderInvocationTransport::Local,
+    };
+    let result = route
+        .invoke_peer_did(
+            "test",
+            &Some(10),
+            1,
+            &invocation,
+            serde_json::json!({"op":"deliver"}),
+        )
+        .await;
+    let Err(ProviderError::Io(err)) = result else {
+        panic!("a silent open should hit the answer deadline: {result:?}");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(client.acknowledged.load(Ordering::SeqCst), 0);
+    assert!(client.usable.load(Ordering::Acquire));
+    assert_eq!(backend.clients.lock().await.len(), 1);
 }
 
 #[tokio::test]

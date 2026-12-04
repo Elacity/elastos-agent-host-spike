@@ -121,30 +121,30 @@ function requireUnreachable(metadata, graphName, source, target) {
   }
 }
 
-function libp2pFeatures(metadata) {
-  const node = metadata.resolve.nodes.find((item) =>
-    item.id.includes("#libp2p@0.56.0"),
-  );
-  if (!node) {
-    fail("libp2p 0.56.0 is missing from the resolve");
-  }
-  return [...(node.features || [])].sort();
-}
-
 function inspectGraph(manifestPath, graphName) {
   const metadata = loadMetadata(manifestPath);
-  const alternate = versions(metadata, "libp2p").length > 0;
-  // Hickory 0.25.2 and curve25519-dalek 4.1.3 may appear because libp2p 0.56
-  // records optional dns/mdns and compiles ed25519-dalek 2.2.0. They are not
-  // required: a lock that drops them still passes. The patched generations are.
-  const optional = alternate
-    ? new Map([
-        ["hickory-proto", ["0.25.2"]],
-        ["hickory-resolver", ["0.25.2"]],
-        ["ed25519-dalek", ["2.2.0"]],
-        ["curve25519-dalek", ["4.1.3"]],
-      ])
-    : new Map();
+  // The default resolve must not carry the libp2p backend. The feature stays
+  // off. Installed startup retains Iroh. requireUnreachable still holds: with
+  // the 4.1.3 copy absent, identity cannot reach it.
+  if (versions(metadata, "libp2p").length > 0) {
+    fail(`${graphName} default resolve includes libp2p; libp2p-carrier stays off`);
+  }
+  if (versions(metadata, "curve25519-dalek").includes("4.1.3")) {
+    fail(`${graphName} default resolve includes curve25519-dalek 4.1.3`);
+  }
+  const oldDalek = versions(metadata, "curve25519-dalek").filter((version) =>
+    /^([0-4]\.|5\.0\.)/.test(version),
+  );
+  if (oldDalek.length > 0) {
+    fail(`${graphName} default resolve includes curve25519-dalek ${oldDalek.join(", ")}`);
+  }
+  requireUnreachable(
+    metadata,
+    graphName,
+    { name: "elastos-identity", version: "2.0.1" },
+    { name: "curve25519-dalek", version: "4.1.3" },
+  );
+  const optional = new Map();
   const expected = new Map([
     ["iroh", ["1.0.3"]],
     ["iroh-gossip", ["0.101.0"]],
@@ -162,25 +162,6 @@ function inspectGraph(manifestPath, graphName) {
   ]);
   for (const [name, expectedVersions] of expected) {
     requireVersions(metadata, graphName, name, expectedVersions, optional.get(name) || []);
-  }
-  if (alternate) {
-    for (const [name, version] of [["libp2p", "0.56.0"], ["libp2p-identity", "0.2.14"], ["tokio-util", "0.7.19"]]) {
-      requireVersions(metadata, graphName, name, [version]);
-    }
-    const features = libp2pFeatures(metadata);
-    const compiled = ["ed25519", "macros", "noise", "ping", "rendezvous", "tcp", "tokio", "yamux"];
-    if (JSON.stringify(features) !== JSON.stringify(compiled)) {
-      fail(`${graphName} enables libp2p features [${features.join(", ")}]`);
-    }
-    // Runtime identity stays on dalek 5. The 4.1.3 copy, when the lock still
-    // records it, belongs to libp2p-identity and not to elastos-identity.
-    if (versions(metadata, "ed25519-dalek").includes("2.2.0")) {
-      requireReachable(metadata, graphName, { name: "libp2p-identity", version: "0.2.14" }, { name: "ed25519-dalek", version: "2.2.0" });
-    }
-    if (versions(metadata, "curve25519-dalek").includes("4.1.3")) {
-      requireReachable(metadata, graphName, { name: "libp2p-identity", version: "0.2.14" }, { name: "curve25519-dalek", version: "4.1.3" });
-      requireUnreachable(metadata, graphName, { name: "elastos-identity", version: "2.0.1" }, { name: "curve25519-dalek", version: "4.1.3" });
-    }
   }
   for (const retiredName of ["iroh-quinn", "iroh-quinn-proto", "iroh-quinn-udp"]) {
     requireVersions(metadata, graphName, retiredName, []);
@@ -265,12 +246,33 @@ const serverManifest = requireText(
 if (/ed25519-dalek3|3\.0\.0-rc\.0/.test(serverManifest)) {
   fail("the server manifest must not bring back a second Ed25519 generation");
 }
+if (
+  !/version = "=0\.57\.1"/.test(serverManifest) ||
+  !/libp2p-noise 0\.47/.test(serverManifest) ||
+  !/libp2p-identity 0\.3/.test(serverManifest) ||
+  !/curve25519-dalek 5\.x/.test(serverManifest)
+) {
+  fail("the server manifest must state that libp2p 0.57.1 uses libp2p-noise 0.47 and libp2p-identity 0.3 on curve25519-dalek 5.x and stays off");
+}
+if (/curve25519-dalek 4\.1\.3/.test(serverManifest)) {
+  fail("the server manifest must not say libp2p-carrier still pulls curve25519-dalek 4.1.3");
+}
+if (/^default = \[.*libp2p-carrier/m.test(serverManifest)) {
+  fail("libp2p-carrier must stay out of default features");
+}
+requireText(
+  "docs/design/p2-9-libp2p-backend.md",
+  /`libp2p` is pinned at `=0\.57\.1`[\s\S]*`libp2p-noise` 0\.47 and `libp2p-identity` 0\.3[\s\S]*`curve25519-dalek` 5\.x/,
+  "the libp2p design note must state that libp2p 0.57.1 uses libp2p-noise 0.47 and libp2p-identity 0.3 on curve25519-dalek 5.x",
+);
 for (const declaration of [
   /^iroh = "=1\.0\.3"$/m,
   /^iroh-gossip = "=0\.101\.0"$/m,
   /^iroh-mdns-address-lookup = "=0\.4\.0"$/m,
   /^distributed-topic-tracker = "=0\.3\.6"$/m,
-  /^libp2p = \{ version = "=0\.56\.0", default-features = false, features = \["tokio", "tcp", "noise", "yamux", "ed25519", "rendezvous", "ping", "macros"\] \}$/m,
+  /^libp2p = \{ version = "=0\.57\.1", optional = true, default-features = false, features = \["tokio", "tcp", "noise", "yamux", "ed25519", "rendezvous", "ping", "macros"\] \}$/m,
+  /^tokio-util = \{ version = "=0\.7\.19", optional = true, default-features = false, features = \["compat"\] \}$/m,
+  /^libp2p-carrier = \["dep:libp2p", "dep:tokio-util"\]$/m,
 ]) {
   if (!declaration.test(serverManifest)) {
     fail(`server manifest is missing ${declaration}`);
@@ -287,8 +289,10 @@ if (!/SecretKey::from_bytes\(&signing_key\.to_bytes\(\)\)/.test(carrierSource)) 
 
 // quick-xml 0.41.0 is the patched release for RUSTSEC-2026-0194/0195.
 const closedAdvisories = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"];
-// These match hickory 0.25.2 only. The Cargo audit config may name them while
-// that unused optional record remains, and must drop them when the record leaves.
+// These match hickory 0.25.2 only. cargo-audit reads the lock file, so the
+// exception stays while that version remains in either checked lock. Drop the
+// exception when the record leaves. libp2p 0.57.1's dns and mdns crates use
+// hickory 0.26, so 0.25.2 is not part of that tree.
 const unusedHickoryAdvisories = [
   "RUSTSEC-2026-0118",
   "RUSTSEC-2026-0119",
@@ -315,11 +319,47 @@ for (const closed of closedAdvisories) {
     fail(`closed advisory ${closed} is still ignored`);
   }
 }
+function lockDeclares(lockRel, name, version) {
+  const text = readFileSync(resolve(repoRoot, lockRel), "utf8");
+  return new RegExp(`^name = "${name}"\\nversion = "${version}"`, "m").test(text);
+}
+
+function trackedLocks() {
+  const result = spawnSync("git", ["ls-files", "*Cargo.lock"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  if (result.status !== 0) {
+    fail("git ls-files failed while listing Cargo.lock files");
+  }
+  return result.stdout.split("\n").filter((line) => line.length > 0);
+}
+
+// Same rule as the cargo-audit job: no lock may record curve25519-dalek below 5.1.0.
+for (const lock of trackedLocks()) {
+  const text = readFileSync(resolve(repoRoot, lock), "utf8");
+  if (/^name = "curve25519-dalek"\nversion = "([0-4]\.|5\.0\.)/m.test(text)) {
+    fail(`${lock} records curve25519-dalek older than 5.1.0`);
+  }
+}
+if (!lockDeclares("elastos/Cargo.lock", "libp2p", "0.57.1")) {
+  fail("elastos/Cargo.lock must record libp2p 0.57.1");
+}
+if (!lockDeclares("elastos/Cargo.lock", "libp2p-noise", "0.47.0")) {
+  fail("elastos/Cargo.lock must record libp2p-noise 0.47.0");
+}
+if (!lockDeclares("elastos/Cargo.lock", "libp2p-identity", "0.3.1")) {
+  fail("elastos/Cargo.lock must record libp2p-identity 0.3.1");
+}
+
 const graphs = [
   inspectGraph("elastos/Cargo.toml", "Runtime workspace"),
   inspectGraph("capsules/object-provider/Cargo.toml", "object-provider workspace"),
 ];
-const unusedHickory = graphs.some((graph) => graph.unused_hickory);
+const unusedHickory = [
+  "elastos/Cargo.lock",
+  "capsules/object-provider/Cargo.lock",
+].some((lock) => lockDeclares(lock, "hickory-proto", "0.25.2"));
 for (const advisory of unusedHickoryAdvisories) {
   const ignored = auditConfig.includes(advisory);
   if (unusedHickory && !ignored) {

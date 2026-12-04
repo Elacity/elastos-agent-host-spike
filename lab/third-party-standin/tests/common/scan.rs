@@ -101,6 +101,15 @@ pub fn scheme_mutation_sites() -> Vec<Site> {
                     .entry((file.clone(), function, method.to_string()))
                     .or_insert(0) += 1;
             }
+            // A path stored in a name and called later is still a register use.
+            // Counting only `register(` would miss `let r = Type::register`.
+            if method == "register" {
+                for (function, _) in path_references(&blank, &fns, method) {
+                    *counts
+                        .entry((file.clone(), function, method.to_string()))
+                        .or_insert(0) += 1;
+                }
+            }
         }
     }
     counts
@@ -456,6 +465,32 @@ fn test_container_ranges(
         }
     }
     ranges
+}
+
+fn path_references(blank: &str, fns: &[Item], method: &str) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for at in ident_positions(blank, method) {
+        if preceded_by_keyword(blank, at, "fn") || is_call(blank, at + method.len()) {
+            continue;
+        }
+        let before = skip_ws_back(blank, at);
+        let bytes = blank.as_bytes();
+        if before < 2 || &bytes[before - 2..before] != b"::" {
+            continue;
+        }
+        let Some(item) = enclosing(fns, at) else {
+            continue;
+        };
+        if item
+            .excluded
+            .iter()
+            .any(|(start, end)| at >= *start && at < *end)
+        {
+            continue;
+        }
+        found.push((item.name.clone(), at));
+    }
+    found
 }
 
 fn method_calls(

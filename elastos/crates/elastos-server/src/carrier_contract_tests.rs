@@ -131,6 +131,7 @@ impl Provider for ContractPlane {
 #[cfg(unix)]
 enum ContractNode {
     Iroh(CarrierNode),
+    #[cfg(feature = "libp2p-carrier")]
     Libp2p(Box<crate::carrier::libp2p_backend::Libp2pNode>),
 }
 #[cfg(unix)]
@@ -138,18 +139,21 @@ impl ContractNode {
     async fn shutdown(self) {
         match self {
             Self::Iroh(n) => n.shutdown().await,
+            #[cfg(feature = "libp2p-carrier")]
             Self::Libp2p(n) => n.shutdown().await,
         }
     }
     async fn inbox(&self) -> Arc<Mutex<Vec<crate::carrier::DidMessageRecord>>> {
         match self {
             Self::Iroh(n) => n.gossip_state.lock().await.did_messages.clone(),
+            #[cfg(feature = "libp2p-carrier")]
             Self::Libp2p(n) => n.endpoint.did_message_inbox().await,
         }
     }
     fn private_key(&self) -> String {
         match self {
             Self::Iroh(n) => n.endpoint.id().to_string(),
+            #[cfg(feature = "libp2p-carrier")]
             Self::Libp2p(n) => n.endpoint.peer_id_string(),
         }
     }
@@ -292,6 +296,7 @@ impl CurrentCarrier {
         }
     }
 
+    #[cfg(feature = "libp2p-carrier")]
     async fn new_libp2p() -> Self {
         use crate::carrier::libp2p_backend::{
             start_libp2p_carrier_node, Libp2pCarrierGossipProvider, Libp2pCarrierProviderInvoker,
@@ -1004,7 +1009,7 @@ async fn run_current_row(row: ContractRow) {
     carrier.stop().await;
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "libp2p-carrier"))]
 async fn run_libp2p_row(row: ContractRow) {
     use ContractRow::*;
     let carrier = CurrentCarrier::new_libp2p().await;
@@ -1019,7 +1024,7 @@ async fn run_libp2p_row(row: ContractRow) {
 }
 macro_rules! libp2p_row_test {
     ($name:ident,$row:ident) => {
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "libp2p-carrier"))]
         #[tokio::test]
         async fn $name() {
             run_libp2p_row(ContractRow::$row).await;

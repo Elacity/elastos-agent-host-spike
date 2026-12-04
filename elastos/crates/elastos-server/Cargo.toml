@@ -112,9 +112,12 @@ iroh = "=1.0.3"
 iroh-gossip = "=0.101.0"
 iroh-mdns-address-lookup = "=0.4.0"
 distributed-topic-tracker = "=0.3.6"
-# In-process alternate Carrier backend. Installed startup retains Iroh.
-libp2p = { version = "=0.56.0", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "ed25519", "rendezvous", "ping", "macros"] }
-tokio-util = { version = "=0.7.19", default-features = false, features = ["compat"] }
+# In-process alternate Carrier backend. Off by default. The pin is libp2p
+# =0.57.1, which uses libp2p-noise 0.47 and libp2p-identity 0.3
+# (ed25519-dalek 3 / x25519-dalek 3) on curve25519-dalek 5.x.
+# Installed startup retains Iroh.
+libp2p = { version = "=0.57.1", optional = true, default-features = false, features = ["tokio", "tcp", "noise", "yamux", "ed25519", "rendezvous", "ping", "macros"] }
+tokio-util = { version = "=0.7.19", optional = true, default-features = false, features = ["compat"] }
 futures-lite = "2.6"
 getrandom = "0.2"
 data-encoding = "2.6"
@@ -147,6 +150,10 @@ default = []
 # Agents that belong to one person: an owner turns them on for a Home, then
 # creates, lists, renames and retires them. Off by default.
 prototype-agents = []
+# TCP/Noise/Yamux Carrier backend. Off by default. Installed startup retains
+# Iroh. libp2p 0.57.1 uses curve25519-dalek 5.x through libp2p-identity 0.3
+# and libp2p-noise 0.47.
+libp2p-carrier = ["dep:libp2p", "dep:tokio-util"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_check)"] }

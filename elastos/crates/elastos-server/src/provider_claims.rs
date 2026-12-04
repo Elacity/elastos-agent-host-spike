@@ -167,6 +167,8 @@ mod tests {
         assert_eq!(
             actual,
             [
+                ("carrier_libp2p.rs", "command", "register", 1),
+                ("carrier_libp2p_handler.rs", "poll", "register", 1),
                 ("ipfs.rs", "prepare_capsule_from_cid", "register", 2),
                 ("provider_claims.rs", "register_builtin", "register", 1),
                 ("provider_claims.rs", "register_capsule", "register", 1),
@@ -174,7 +176,7 @@ mod tests {
                 ("provider_claims.rs", "unregister", "unregister", 1),
                 ("provider_host.rs", "compose", "register", 1),
             ],
-            "scheme mutations and the two separate cache/host APIs"
+            "scheme mutations, the cache and host APIs, and the libp2p rendezvous and waker registers"
         );
     }
     #[tokio::test]

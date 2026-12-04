@@ -82,26 +82,31 @@ use crate::sources::{
     load_trusted_sources, normalize_gateways, save_trusted_sources, TrustedSource,
 };
 
+#[cfg(feature = "libp2p-carrier")]
 #[path = "carrier_libp2p.rs"]
 pub mod libp2p_backend;
 
 /// Explicit in-process selection. Installed startup retains Iroh.
+/// `Libp2p` exists only with the `libp2p-carrier` feature, which is off by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CarrierBackend {
     #[default]
     Iroh,
+    #[cfg(feature = "libp2p-carrier")]
     Libp2p,
 }
 
 /// A caller-owned in-process backend. Installed startup keeps its existing path.
 pub enum SelectedCarrierNode {
     Iroh(Box<CarrierNode>),
+    #[cfg(feature = "libp2p-carrier")]
     Libp2p(Box<libp2p_backend::Libp2pNode>),
 }
 impl SelectedCarrierNode {
     pub async fn shutdown(self) {
         match self {
             Self::Iroh(node) => node.shutdown().await,
+            #[cfg(feature = "libp2p-carrier")]
             Self::Libp2p(node) => node.shutdown().await,
         }
     }
@@ -140,6 +145,7 @@ impl CarrierBackend {
                 let gossip = Arc::new(CarrierGossipProvider::new(node.gossip_state.clone()));
                 (SelectedCarrierNode::Iroh(Box::new(node)), invoker, gossip)
             }
+            #[cfg(feature = "libp2p-carrier")]
             Self::Libp2p => {
                 let node = libp2p_backend::start_libp2p_carrier_node(
                     signing_key.to_bytes(),

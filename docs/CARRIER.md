@@ -551,7 +551,10 @@ own active work; [deferred work](DEFERRED_WORK.md) and [`ROADMAP.md`](../ROADMAP
 ### Alternate in-process Carrier backend
 
 `CarrierBackend::Libp2p` names the explicit in-process TCP/Noise/Yamux backend.
-Installed startup selects Iroh. Runtime binds the alternate backend's authenticated
+It compiles only with the `elastos-server` feature `libp2p-carrier`. That feature
+is off by default. The pin is libp2p 0.57.1, which uses libp2p-noise 0.47 and
+libp2p-identity 0.3 on curve25519-dalek 5.x. Installed startup selects Iroh.
+Runtime binds the alternate backend's authenticated
 Ed25519 PeerId to its canonical DID before it dispatches a request or records a
 DID message. Provider routing and answer bounds use the shared Carrier seams.
 The alternate backend returns `unauthorized_provider_target` for Iroh adapter

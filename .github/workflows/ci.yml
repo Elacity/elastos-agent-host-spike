@@ -208,20 +208,13 @@ jobs:
             cargo-audit audit --db "$db" --file "../$lock" || failed=1
             echo "::endgroup::"
           done
-          # RUSTSEC-2026-0620: curve25519-dalek before 5.1.0 has no fix. Runtime identity
-          # and Iroh stay on 5.1.0. libp2p-identity 0.2.14 compiles ed25519-dalek 2.2.0,
-          # whose requirement is curve25519-dalek 4, so a lock that names that identity
-          # crate may also list exactly 4.1.3. Any other older copy still fails.
+          # The whole-file rule from before round 5. Cargo records the off
+          # libp2p-carrier feature in elastos/Cargo.lock, including
+          # curve25519-dalek 4.1.3, so this check fails until that record leaves.
+          # RUSTSEC-2026-0620 is not ignored.
           for lock in "${locks[@]}"; do
-            versions=$(grep -A1 '^name = "curve25519-dalek"$' "../$lock" | grep '^version = ' || true)
-            old=$(printf '%s\n' "$versions" | grep -v '^version = "5.1.0"$' || true)
-            if [[ -z "$old" ]]; then
-              continue
-            fi
-            if [[ "$old" != 'version = "4.1.3"' ]] \
-              || ! grep -A1 '^name = "libp2p-identity"$' "../$lock" | grep -qx 'version = "0.2.14"' \
-              || ! printf '%s\n' "$versions" | grep -qx 'version = "5.1.0"'; then
-              echo "::error file=$lock::curve25519-dalek older than 5.1.0 is affected by RUSTSEC-2026-0620; the only allowed older copy is 4.1.3 beside 5.1.0 when libp2p-identity 0.2.14 is present"
+            if grep -A1 '^name = "curve25519-dalek"$' "../$lock" | grep -qE '^version = "([0-4]\.|5\.0\.)'; then
+              echo "::error file=$lock::curve25519-dalek older than 5.1.0 is affected by RUSTSEC-2026-0620; use >= 5.1.0"
               failed=1
             fi
           done
@@ -760,6 +753,17 @@ jobs:
           ELASTOS_TEST_DECRYPT_PROVIDER_BIN: ${{ github.workspace }}/capsules/protected-content-decrypt-provider/target/release/protected-content-decrypt-provider
           ELASTOS_TEST_CUSTODY_PROVIDER_BIN: ${{ github.workspace }}/capsules/custody-provider/target/release/custody-provider
         run: cargo test --locked -p elastos-server --lib --features prototype-agents
+      # libp2p-carrier is off by default. Enabling it pulls curve25519-dalek 4.1.3
+      # (RUSTSEC-2026-0620) through libp2p-identity 0.2.14 and libp2p-noise. The
+      # feature stays off until libp2p supports a fixed curve25519-dalek. The
+      # workspace lock records those crates, and the default resolve does not
+      # include curve25519-dalek 4.1.x. This step tests the feature on its own.
+      - name: cargo test libp2p-carrier
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          cargo test --locked -p elastos-server --features libp2p-carrier --lib carrier
+          cargo test --locked -p elastos-server --features libp2p-carrier --lib provider_claims
       - name: Agent Host real guest and joined planner rows
         env:
           RUST_TEST_THREADS: '2'

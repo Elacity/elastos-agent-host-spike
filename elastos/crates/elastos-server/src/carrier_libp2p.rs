@@ -660,16 +660,6 @@ pub async fn start_libp2p_carrier_node(
     })
 }
 
-fn publish_namespace(
-    rendezvous: &mut libp2p::rendezvous::client::Behaviour,
-    namespace: libp2p::rendezvous::Namespace,
-    server: PeerId,
-    ttl: Option<u64>,
-) -> std::result::Result<(), libp2p::rendezvous::client::RegisterError> {
-    let publish = libp2p::rendezvous::client::Behaviour::register;
-    publish(rendezvous, namespace, server, ttl)
-}
-
 impl Owner {
     fn spawn_task(
         &mut self,
@@ -1166,8 +1156,7 @@ impl Owner {
                 ttl,
                 reply,
             } => {
-                match publish_namespace(
-                    &mut self.swarm.behaviour_mut().rendezvous,
+                match self.swarm.behaviour_mut().rendezvous.register(
                     namespace.clone(),
                     server,
                     Some(ttl),
