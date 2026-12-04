@@ -1653,7 +1653,13 @@ impl ProviderBridge {
     > {
         let (bridge, sockets, vacant, config, listener) =
             Self::spawn_model_checked(binary, config).await?;
-        Ok((bridge, sockets, vacant, config, listener))
+        Ok((
+            bridge,
+            sockets,
+            vacant,
+            config,
+            listener.expect("macOS hosted listener"),
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -1676,7 +1682,7 @@ impl ProviderBridge {
             BTreeMap<String, String>,
             Vec<String>,
             ProviderConfig,
-            tokio::net::UnixListener,
+            Option<tokio::net::UnixListener>,
         ),
         BridgeError,
     > {
@@ -1751,20 +1757,26 @@ impl ProviderBridge {
             .refresh(&mut config)
             .await
             .map_err(BridgeError::Refused)?;
-        let hosted = ipc_path.join("hosted.sock");
-        let hosted_text = hosted
-            .to_str()
-            .ok_or_else(|| BridgeError::Refused("invalid hosted socket path".into()))?;
-        if hosted_text.len() >= 104
-            || !hosted_text.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-            })
-        {
-            return Err(BridgeError::Refused("hosted socket path too long".into()));
-        }
-        let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
-        config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
-        paths.push(hosted);
+        #[cfg(target_os = "macos")]
+        let listener = Some({
+            let hosted = ipc_path.join("hosted.sock");
+            let hosted_text = hosted
+                .to_str()
+                .ok_or_else(|| BridgeError::Refused("invalid hosted socket path".into()))?;
+            if hosted_text.len() >= 104
+                || !hosted_text.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
+                })
+            {
+                return Err(BridgeError::Refused("hosted socket path too long".into()));
+            }
+            let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
+            config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
+            paths.push(hosted);
+            listener
+        });
+        #[cfg(not(target_os = "macos"))]
+        let listener = None;
         let plan =
             super::model_plan::ModelInputs::new(&config, paths).map_err(BridgeError::Refused)?;
         let launched = super::child::start(super::child::ChildSpec {
@@ -5839,6 +5851,35 @@ int main(void) {
             .expect("a confined start keeps its fork handle")
             .pid()
             .get()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_model_init_refresh_keeps_hosted_transport_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let binary = build_confined_probe(&base, Path::new(""), "ok");
+        let config = ProviderConfig {
+            base_path: base.to_string_lossy().into_owned(),
+            extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":committed_authority("model")}),
+            ..Default::default()
+        };
+        let (bridge, _, _, config) = ProviderBridge::spawn_confined_model_linux(
+            &CheckedExecutable::for_test(&binary),
+            config,
+        )
+        .await
+        .unwrap();
+        assert!(
+            config.extra.get("runtime_hosted_socket").is_none(),
+            "Linux initial Init uses its existing hosted transport"
+        );
+        bridge
+            .init_provider(config.clone(), INIT_TIMEOUT)
+            .await
+            .unwrap();
+        bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
+        bridge.shutdown().await.unwrap();
     }
 
     #[cfg(target_os = "linux")]

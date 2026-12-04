@@ -5950,3 +5950,22 @@ fn hosted_access_states_fail_the_run_on_the_socket() {
 
     provider.shutdown();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_init_refresh_admits_then_retires_local_offer() {
+    let (mut provider, _events, initial, _) =
+        start_local_llama_fixture("linux-refresh", "healthy", "refresh");
+    assert!(initial["config"]["extra"]
+        .get("runtime_hosted_socket")
+        .is_none());
+    let mut retired = initial.clone();
+    retired["config"]["extra"]["offers"] = json!([]);
+    retired["config"]["extra"]["runtime_local_sockets"] = json!({});
+    retired["config"]["extra"]["runtime_local_aliases"] = json!({});
+    for request in [retired.clone(), initial, retired] {
+        let response = provider.request(request);
+        assert_eq!(response["status"], "ok", "{response}");
+    }
+    provider.shutdown();
+}

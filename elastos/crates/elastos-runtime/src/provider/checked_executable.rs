@@ -333,6 +333,13 @@ impl CheckedExecutable {
         self
     }
 
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    pub(super) fn home_data_dir(&self) -> Result<&Path, String> {
+        self.home_data_dir
+            .as_deref()
+            .ok_or_else(|| "provider executable copy requires a Home data directory".into())
+    }
+
     /// Copy this executable into its private slot even when the file is
     /// already executable. An approved bundle provider asks for this, so a
     /// same-uid chmod cannot fexecve the live inode. Other providers leave

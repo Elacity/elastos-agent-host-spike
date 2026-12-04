@@ -3788,6 +3788,135 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn broker_memory_refusals_reach_run_errors_with_recovery_and_byte_counts() {
+        use elastos_common::local_engine::StartRefusal;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (fault, code) in [
+            (
+                LocalLlamaFault::MemoryUnavailable {
+                    available: 2 << 30,
+                    required: 5 << 30,
+                },
+                "model_memory_unavailable",
+            ),
+            (
+                LocalLlamaFault::MemoryObservationUnavailable,
+                "model_memory_observation_unavailable",
+            ),
+            (
+                LocalLlamaFault::MemoryPressureCritical,
+                "model_memory_unavailable",
+            ),
+        ] {
+            let root = tempfile::tempdir_in("/tmp").unwrap();
+            let socket = root.path().join("broker.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let body = serde_json::to_vec(&StartRefusal::from(fault)).unwrap();
+            let broker = tokio::spawn(async move {
+                for release in [false, true] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let headers = String::from_utf8(request).unwrap();
+                    if release {
+                        assert!(headers.starts_with("POST /release "));
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        let mut bytes = vec![0; length];
+                        stream.read_exact(&mut bytes).await.unwrap();
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&bytes).unwrap()["reason"],
+                            "fault"
+                        );
+                        stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        assert!(headers.starts_with("GET /v1/models "));
+                        stream.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                        stream.write_all(&body).await.unwrap();
+                    }
+                }
+            });
+            let engines = crate::local_llama::LocalLlamaEngines::with_runtime_sockets(
+                std::collections::BTreeMap::from([(
+                    "local-text".into(),
+                    socket.to_string_lossy().into_owned(),
+                )]),
+                std::collections::BTreeMap::from([("local-text".into(), "runtime-alias".into())]),
+            )
+            .with_memory_pressure(
+                || crate::local_memory::MemoryPressure::NotReported,
+                Duration::from_secs(60),
+            );
+            let (updates, _receive) = mpsc::channel(1);
+            let (_cancel, cancel_rx) = watch::channel(false);
+            let mut task = LocalTextWorkerTask {
+                request_id: "memory-request".into(),
+                hosted_socket: None,
+                run_id: "memory-run".into(),
+                generation: 1,
+                backend: LocalTextBackend::LocalLlama {
+                    engines: engines.clone(),
+                    offer_id: "local-text".into(),
+                    engine: LocalArtifactConfig {
+                        path: "runtime-owned-engine".into(),
+                        sha256: "runtime-owned".into(),
+                    },
+                    model: LocalArtifactConfig {
+                        path: "runtime-owned-weight".into(),
+                        sha256: "runtime-owned".into(),
+                    },
+                    settings: LocalLlamaSettings {
+                        context_size: 256,
+                        parallel: 1,
+                        threads: 1,
+                        batch_threads: 1,
+                        gpu_layers: 0,
+                        health_timeout_ms: 5000,
+                        shutdown_timeout_ms: 1000,
+                        enable_thinking: false,
+                    },
+                    requested_output_tokens: None,
+                },
+                offer: offer(),
+                deadline_ms: now_ms().saturating_add(5000),
+                messages: vec![json!({"role":"user","content":"hello"})],
+                cancel_rx,
+                updates,
+            };
+            let error = run_local_text_worker_inner(&mut task)
+                .await
+                .unwrap_err()
+                .error;
+            assert_eq!(error.code, code);
+            assert_eq!(error.class, ErrorClass::ContextRejected);
+            if matches!(fault, LocalLlamaFault::MemoryUnavailable { .. }) {
+                assert!(
+                    error.message.contains("5 GB") && error.message.contains("2 GB"),
+                    "{}",
+                    error.message
+                );
+            }
+            assert!(!engines.retains_artifacts().await);
+            tokio::time::timeout(Duration::from_secs(5), broker)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn local_engine_start_failure_explains_install_recovery_and_reaps_child() {
         use crate::test_support::{sha256_file, temp_root_path, write_fake_llama_server};

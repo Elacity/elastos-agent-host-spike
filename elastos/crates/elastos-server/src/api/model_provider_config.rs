@@ -436,18 +436,36 @@ fn publish_model_offer_projection(
             "model projection root is unsafe"
         );
     }
+    // A crash leaves scratch files outside the provider's read-only projection.
+    let staging = tempfile::Builder::new()
+        .prefix("projection-")
+        .tempdir_in(root.parent().unwrap())?;
+    let mut current = std::collections::BTreeSet::new();
     for offer in offers {
         let id = offer["id"]
             .as_str()
             .context("model projection ID unavailable")?;
         let metadata = serde_json::json!({"schema":"elastos.model-offer-projection/v1", "offer_id":id, "engine_sha256":offer["adapter"]["engine"]["sha256"], "weight_sha256":offer["adapter"]["model"]["sha256"]});
         let path = root.join(format!("{:x}.json", Sha256::digest(id.as_bytes())));
-        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        current.insert(path.clone());
+        let mut file = tempfile::NamedTempFile::new_in(staging.path())?;
         file.write_all(&serde_json::to_vec(&metadata)?)?;
         file.as_file()
             .set_permissions(fs::Permissions::from_mode(0o400))?;
         file.as_file().sync_all()?;
         file.persist(path)?;
+    }
+    // Reconcile old scratch files and retired offers before Runtime checks the
+    // projection. Entries are unlinked without following a symlink target.
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !current.contains(&entry.path()) {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
     }
     fs::File::open(root)?.sync_all()?;
     Ok(())
@@ -2663,5 +2681,40 @@ mod validate_fixture_tests {
             ),
         );
         assert!(load_hosted_validate_fixtures(dir.path()).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod projection_recovery_tests {
+    use super::*;
+    #[test]
+    fn projection_recovers_interrupted_write_and_prunes_retired_offers() {
+        let home = tempfile::tempdir().unwrap();
+        let a = serde_json::json!({"id":"a"});
+        let b = serde_json::json!({"id":"b"});
+        publish_model_offer_projection(home.path(), &[a.clone(), b]).unwrap();
+        let root = home.path().join("providers/model-provider/admitted");
+        fs::write(root.join(".tmp-interrupted"), b"partial json").unwrap();
+        // A previous crash can also leave a staging directory beside admitted.
+        let scratch = root.parent().unwrap().join("projection-interrupted");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join(".tmp"), b"partial").unwrap();
+        publish_model_offer_projection(home.path(), &[a]).unwrap();
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "only current complete metadata reaches Runtime"
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&entries[0]).unwrap()).unwrap();
+        assert_eq!(value["offer_id"], "a");
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        assert_eq!(fs::metadata(&entries[0]).unwrap().mode() & 0o777, 0o400);
+        publish_model_offer_projection(home.path(), &[]).unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 }

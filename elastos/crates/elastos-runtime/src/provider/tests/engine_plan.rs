@@ -450,3 +450,30 @@ async fn s3_p_long_socket_refuses_before_checked_start_including_restart() {
         }
     }
 }
+
+#[test]
+fn engine_gpu_rules_require_admitted_signed_model_gpu_right() {
+    let (_temp, inputs) = fixture();
+    let mut authority = authority();
+    authority.rights.retain(|right| right.id != "model-gpu");
+    let profile = render_macos(&authority, &inputs, &inputs.weight).unwrap();
+    for rule in [
+        "AGXMetal",
+        "AGXDeviceUserClient",
+        "IOSurfaceRootUserClient",
+        "MTLCompilerService",
+    ] {
+        assert!(!profile.contains(rule), "ungranted GPU rule: {rule}");
+    }
+    let mut authority = self::authority();
+    authority
+        .rights
+        .iter_mut()
+        .find(|right| right.id == "model-gpu")
+        .unwrap()
+        .rules
+        .push("(allow default)".into());
+    assert!(render_macos(&authority, &inputs, &inputs.weight)
+        .unwrap_err()
+        .contains("rule text"));
+}

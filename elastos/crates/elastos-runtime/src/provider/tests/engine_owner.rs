@@ -72,7 +72,11 @@ impl Fixture {
                 .or_else(|_| tempfile::tempdir_in("/tmp"))
                 .unwrap(),
         };
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = root
+            .path()
+            .join("Users/alice/Library/Application Support/elastos");
+        fs::create_dir_all(&base).unwrap();
+        let base = fs::canonicalize(base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
         let bundle = base.join("bundle");
         fs::create_dir(&bundle).unwrap();
@@ -151,7 +155,22 @@ impl Fixture {
         }
     }
     async fn owner(&self, authority: ProviderAuthority) -> EngineOwner {
-        let owner = EngineOwner::new(authority);
+        fn ample_memory() -> Result<
+            elastos_common::local_engine::HostMemory,
+            elastos_common::local_engine::LocalLlamaFault,
+        > {
+            Ok(elastos_common::local_engine::HostMemory {
+                total: 8 << 30,
+                available: 6 << 30,
+                pressure: elastos_common::local_engine::MemoryPressure::NotReported,
+            })
+        }
+        let (requests, receiver) = mpsc::channel(128);
+        let owner = EngineOwner {
+            slots: Arc::new(RwLock::new(BTreeMap::new())),
+            requests,
+        };
+        tokio::spawn(actor(receiver, authority, ample_memory));
         let mut config = self.config.clone();
         owner.refresh(&mut config).await.unwrap();
         owner
@@ -170,7 +189,7 @@ async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
             authority.engine_rights.clear();
         }
         let owner = fixture.owner(authority).await;
-        let error = owner.ensure("slot-a").await.unwrap_err();
+        let error = owner.ensure("slot-a").await.unwrap_err().to_string();
         assert!(
             error.contains("engine")
                 && error.contains(if changed { "rule text" } else { "missing" }),
@@ -238,11 +257,13 @@ async fn s3_l_vacant_slot_is_closed_and_unassigned_release_refuses() {
         .ensure("vacant")
         .await
         .unwrap_err()
+        .to_string()
         .contains("vacant slot"));
     assert!(owner
         .release(Some("vacant"))
         .await
         .unwrap_err()
+        .to_string()
         .contains("vacant slot"));
     owner.release(None).await.unwrap();
 }
@@ -277,7 +298,7 @@ fn engine_dirs(fixture: &Fixture) -> Vec<PathBuf> {
             path.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("engine-bind-")
+                .starts_with("engine-libs-")
         })
         .collect()
 }
@@ -603,7 +624,7 @@ fn s3_l_runtime_sigkill_fixture() {
 fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let receipt = root.path().join("receipt.json");
-    struct Process(std::process::Child, Option<Generation>);
+    struct Process(std::process::Child, Option<Generation>, Option<PathBuf>);
     impl Drop for Process {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -613,6 +634,14 @@ fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
                     unsafe {
                         libc::kill(pid as i32, libc::SIGKILL);
                     }
+                }
+            }
+            if self
+                .1
+                .is_none_or(|(pid, birth)| local_model_broker::process_birth(pid) != Some(birth))
+            {
+                if let Some(bind) = self.2.take() {
+                    let _ = fs::remove_dir_all(bind);
                 }
             }
         }
@@ -627,6 +656,7 @@ fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
             .env("ELASTOS_S3_OWNER_RECEIPT", &receipt)
             .spawn()
             .unwrap(),
+        None,
         None,
     );
     let deadline = std::time::Instant::now() + FIXTURE_READY;
@@ -647,6 +677,14 @@ fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
         std::thread::sleep(Duration::from_millis(1));
     };
     process.1 = Some(generation);
+    let bind = socket.parent().unwrap();
+    assert_eq!(bind.parent().unwrap(), fs::canonicalize("/tmp").unwrap());
+    assert!(bind
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("engine-bind-"));
+    process.2 = Some(bind.to_path_buf());
     process.0.kill().unwrap();
     process.0.wait().unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -658,9 +696,8 @@ fn s3_l_runtime_sigkill_releases_engine_at_50ms_and_5s() {
         Some(generation.1),
         "Runtime death fence at 5 s"
     );
-    // Runtime alone owns stale-socket cleanup during normal restart. On owner
-    // death, this outer isolated test owns removal with the entire test root.
-    assert!(socket.starts_with(fs::canonicalize(root.path()).unwrap()));
+    // The outer fixture owns IPC cleanup after Runtime's death. Process::drop
+    // removes the short bind directory only after the payload generation is gone.
 }
 
 #[tokio::test]
@@ -708,35 +745,179 @@ async fn s3_c_payloads_refuse_processes_keep_threads_and_reap_on_stop_and_kill()
 }
 
 #[tokio::test]
-async fn s3_p_ensure_and_restart_refuse_long_paths_with_zero_checked_starts() {
+async fn s3_p_default_macos_home_uses_short_owned_engine_socket_on_restart() {
+    use std::os::unix::ffi::OsStrExt;
     let fixture = Fixture::new();
-    let original_base = PathBuf::from(&fixture.config.base_path);
-    for name in ["x".repeat(80), "é".repeat(40)] {
-        let base = original_base.join(name);
-        fs::create_dir_all(base.join("providers/model-provider")).unwrap();
-        let mut offer = Offer::admit(
-            &fixture.config.extra["offers"][0],
-            fixture.config.extra["runtime_engine_receipts"]["a"]
-                .as_str()
+    assert!(fixture
+        .config
+        .base_path
+        .contains("alice/Library/Application Support/elastos"));
+    let owner = fixture.owner(authority()).await;
+    for _ in 0..2 {
+        let (socket, _) = owner.ensure("slot-a").await.unwrap();
+        assert!(socket.as_os_str().as_bytes().len() < 104);
+        assert!(!socket.starts_with(&fixture.config.base_path));
+        let meta = fs::metadata(socket.parent().unwrap()).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o700);
+        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        owner.release(None).await.unwrap();
+        assert!(!socket.exists());
+    }
+}
+
+// The reaped process is the watcher on macOS. Its payload can remain briefly
+// while the watcher guard's asynchronous kill takes effect.
+#[tokio::test]
+async fn stop_waits_for_payload_after_reap_and_cleanup_retry_keeps_owner() {
+    let fixture = Fixture::new();
+    let owner = fixture.owner(authority()).await;
+    for cleanup_error in [false, true] {
+        let watcher = unsafe { libc::fork() };
+        if watcher == 0 {
+            unsafe {
+                libc::setpgid(0, 0);
+                libc::_exit(0);
+            }
+        }
+        assert!(watcher > 0);
+        let process = elastos_provider_fence::ForkChild::start(watcher).unwrap();
+        let mut exit = process.exit_watch();
+        // EOF is the explicit payload-death gate, held past watcher completion.
+        let mut payload = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let hold = payload.stdin.take().unwrap();
+        let pid = payload.id();
+        let generation = (pid, local_model_broker::process_birth(pid).unwrap());
+        let libraries = tempfile::tempdir().unwrap();
+        let bind = tempfile::tempdir().unwrap();
+        let socket = bind.path().join("engine.sock");
+        if cleanup_error {
+            fs::create_dir(&socket).unwrap();
+        } else {
+            fs::write(&socket, b"stale socket name").unwrap();
+        }
+        let mut running = Running {
+            offer: owner.assigned("slot-a").await.unwrap(),
+            child: child::Child::with_test_reaper(process, generation),
+            _libraries: libraries,
+            _bind: bind,
+            socket,
+            ready: true,
+            closing: false,
+            retry_unhealthy: false,
+            reaped: false,
+            deadline: Instant::now(),
+        };
+        let mut stop = tokio::spawn(async move {
+            let result = running.stop().await;
+            (running, result)
+        });
+        while exit.borrow_and_update().is_none() {
+            exit.changed().await.unwrap();
+        }
+        let early = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
+        let waited = early.is_err();
+        drop(hold);
+        tokio::task::spawn_blocking(move || payload.wait().unwrap())
+            .await
+            .unwrap();
+        let (mut running, result) = match early {
+            Ok(result) => result.unwrap(),
+            Err(_) => tokio::time::timeout(Duration::from_secs(5), stop)
+                .await
+                .unwrap()
                 .unwrap(),
-            &original_base,
-            "long-path-probe".into(),
+        };
+        assert!(waited, "stop must await payload death after watcher reap");
+        assert!(
+            running.reaped,
+            "the consumed receiver stays recorded through cleanup failure"
+        );
+        assert!(running.child.process.is_reaped());
+        if cleanup_error {
+            assert!(result.unwrap_err().contains("socket cleanup"));
+            fs::remove_dir(&running.socket).unwrap();
+        } else {
+            result.unwrap();
+        }
+        running.stop().await.unwrap();
+    }
+    owner.release(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn broker_preserves_low_memory_admission_code_and_byte_counts() {
+    fn no_room() -> Result<
+        elastos_common::local_engine::HostMemory,
+        elastos_common::local_engine::LocalLlamaFault,
+    > {
+        Ok(elastos_common::local_engine::HostMemory {
+            total: 8 << 30,
+            available: 0,
+            pressure: elastos_common::local_engine::MemoryPressure::NotReported,
+        })
+    }
+    fn unavailable() -> Result<
+        elastos_common::local_engine::HostMemory,
+        elastos_common::local_engine::LocalLlamaFault,
+    > {
+        Err(elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable)
+    }
+    for (read_memory, observation_missing) in [
+        (
+            no_room as elastos_common::local_engine::HostMemoryReader,
+            false,
+        ),
+        (
+            unavailable as elastos_common::local_engine::HostMemoryReader,
+            true,
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        let broker_path = fixture._root.path().join("memory.sock");
+        let slot = broker_path.to_str().unwrap();
+        fixture.config.extra["runtime_local_sockets"]["a"] = serde_json::json!(slot);
+        let (requests, receiver) = mpsc::channel(128);
+        let owner = EngineOwner {
+            slots: Arc::new(RwLock::new(BTreeMap::new())),
+            requests,
+        };
+        tokio::spawn(actor(receiver, authority(), read_memory));
+        owner.refresh(&mut fixture.config).await.unwrap();
+        let pid = std::process::id();
+        let broker = local_model_broker::start(
+            slot,
+            owner.clone(),
+            Arc::new(std::sync::atomic::AtomicU32::new(pid)),
+            Arc::new(std::sync::atomic::AtomicU64::new(
+                local_model_broker::process_birth(pid).unwrap(),
+            )),
         )
         .unwrap();
-        offer.base = base;
-        let offer = Arc::new(offer);
-        let owner = EngineOwner::new(authority());
-        for _restart in 0..2 {
-            let before = child::CHECKED_STARTS.with(|starts| starts.get());
-            let (reply, receive) = oneshot::channel();
-            owner
-                .requests
-                .send(Request::Ensure(offer.clone(), reply))
-                .await
-                .unwrap();
-            let error = receive.await.unwrap().unwrap_err();
-            assert!(error.contains("engine socket path too long"), "{error}");
-            assert_eq!(child::CHECKED_STARTS.with(|starts| starts.get()), before);
+        let before = child::CHECKED_STARTS.with(|starts| starts.get());
+        let response =
+            broker_request(slot, b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        let refusal: StartRefusal = serde_json::from_str(body).unwrap();
+        match refusal.fault.unwrap() {
+            elastos_common::local_engine::LocalLlamaFault::MemoryUnavailable {
+                available,
+                required,
+            } => {
+                assert!(!observation_missing);
+                assert!(required > available);
+            }
+            elastos_common::local_engine::LocalLlamaFault::MemoryObservationUnavailable
+                if observation_missing => {}
+            fault => panic!("unexpected admission fault: {fault:?}"),
         }
+        assert_eq!(child::CHECKED_STARTS.with(|starts| starts.get()), before);
+        assert!(engine_dirs(&fixture).is_empty());
+        owner.release(None).await.unwrap();
+        broker.abort();
     }
 }

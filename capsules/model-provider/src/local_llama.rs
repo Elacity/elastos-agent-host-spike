@@ -300,7 +300,21 @@ impl LocalLlamaEngines {
                 .await
                 .map_err(|_| LocalLlamaFault::StartFailed)?;
             if !response.status().is_success() {
-                return Err(LocalLlamaFault::StartFailed);
+                let fault = response
+                    .json::<elastos_common::local_engine::StartRefusal>()
+                    .await
+                    .ok()
+                    .and_then(|reason| reason.fault)
+                    .filter(|fault| {
+                        matches!(
+                            fault,
+                            LocalLlamaFault::MemoryUnavailable { .. }
+                                | LocalLlamaFault::MemoryObservationUnavailable
+                                | LocalLlamaFault::MemoryPressureCritical
+                        )
+                    })
+                    .unwrap_or(LocalLlamaFault::StartFailed);
+                return Err(fault);
             }
             Ok(LocalLlamaEndpoint {
                 api_url: "http://localhost/v1/chat/completions".into(),

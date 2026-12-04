@@ -1,6 +1,7 @@
 //! Admission of a local GGUF engine against the host's room for it and its
 //! memory pressure, checked right before the engine starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
 pub enum LocalLlamaFault {
     Failed,
     /// The engine could not be spawned or exited before it became ready.
@@ -19,6 +20,40 @@ pub enum LocalLlamaFault {
     /// macOS reported critical memory pressure while the model loaded or
     /// generated. The caller stops the engine to release its memory.
     StoppedForMemoryPressure,
+}
+
+/// Runtime's broker carries admission refusals without losing the memory values.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StartRefusal {
+    pub refusal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<LocalLlamaFault>,
+}
+impl From<String> for StartRefusal {
+    fn from(refusal: String) -> Self {
+        Self {
+            refusal,
+            fault: None,
+        }
+    }
+}
+impl From<&str> for StartRefusal {
+    fn from(refusal: &str) -> Self {
+        refusal.to_string().into()
+    }
+}
+impl From<LocalLlamaFault> for StartRefusal {
+    fn from(fault: LocalLlamaFault) -> Self {
+        Self {
+            refusal: "engine admission refused".into(),
+            fault: Some(fault),
+        }
+    }
+}
+impl std::fmt::Display for StartRefusal {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.refusal)
+    }
 }
 
 use std::collections::{BTreeMap, BTreeSet};

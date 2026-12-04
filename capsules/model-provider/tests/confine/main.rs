@@ -5228,3 +5228,71 @@ fn platform_baseline_rules_stay_narrow() {
         panic!("{reason}");
     }
 }
+
+/// Exercise the profile itself with readable engine/weight canaries and an
+/// allowed journal control. Each widened read rule flips this probe's result.
+#[test]
+fn model_engine_and_weight_reads_denied_outside_storage_root() {
+    if !sandbox_available(std::env::consts::OS, Path::new(SANDBOX_EXEC)) {
+        return;
+    }
+    let fixture = LocalEngine::prepare("engine-weight-read-probe");
+    fs::create_dir_all(&fixture.storage.root).unwrap();
+    let source = fixture.storage.root.join("read-probe.c");
+    let binary = fixture.storage.root.join("read-probe");
+    let inside = fixture.storage.root.join("allowed");
+    fs::write(&inside, b"journal").unwrap();
+    fs::write(
+        &source,
+        r#"
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 4) return 90;
+    int mask = 0;
+    for (int i=1; i<4; i++) {
+        int fd = open(argv[i], O_RDONLY);
+        if (fd >= 0) { char b; if (read(fd, &b, 1)==1) mask |= 1 << (i-1); close(fd); }
+        else if (errno != EACCES && errno != EPERM) return 91;
+    }
+    return mask;
+}
+"#,
+    )
+    .unwrap();
+    let built = Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let engine = fixture.request["config"]["extra"]["offers"][0]["adapter"]["engine"]["path"]
+        .as_str()
+        .unwrap();
+    let model = fixture.request["config"]["extra"]["offers"][0]["adapter"]["model"]["path"]
+        .as_str()
+        .unwrap();
+    let args = [Path::new(engine), Path::new(model), &inside];
+    assert_eq!(
+        Command::new(&binary).args(args).status().unwrap().code(),
+        Some(7),
+        "unconfined control reads all three canaries"
+    );
+    let bindings = canonical_bindings(&fixture.storage, &binary);
+    let output = sandboxed(Path::new(PROFILE_PATH), &bindings, &binary)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "only journal data is readable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -123,7 +123,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         Sha256::digest(std::fs::read(&runtime).map_err(|error| error.to_string())?)
     );
     let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?
-        .with_home_data_dir(parent)
+        .with_home_data_dir(spec.executable.home_data_dir()?)
         .verify_at_spawn()?;
     let watch_binary =
         std::fs::canonicalize(watch_copy.exec_path()).map_err(|error| error.to_string())?;

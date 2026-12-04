@@ -140,7 +140,7 @@ async fn forward(
     };
     let (engine_path, generation) = match ensure {
         Ok(engine) => engine,
-        Err(reason) => return refusal(client, &reason).await,
+        Err(reason) => return start_refusal(client, &reason).await,
     };
     let mut engine = UnixStream::connect(engine_path).await?;
     if !matches_generation(&engine, generation) {
@@ -274,7 +274,18 @@ pub(super) fn matches_generation(stream: &UnixStream, generation: (u32, u64)) ->
 }
 
 async fn refusal(client: &mut UnixStream, reason: &str) -> io::Result<()> {
-    let body = serde_json::to_vec(&serde_json::json!({"refusal":reason}))?;
+    start_refusal(
+        client,
+        &elastos_common::local_engine::StartRefusal::from(reason),
+    )
+    .await
+}
+
+async fn start_refusal(
+    client: &mut UnixStream,
+    reason: &elastos_common::local_engine::StartRefusal,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(reason)?;
     client.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
     client.write_all(&body).await
 }

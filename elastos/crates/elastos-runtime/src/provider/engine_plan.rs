@@ -175,6 +175,11 @@ pub fn render_macos(
     expected_weight: &Path,
 ) -> Result<String, String> {
     let admitted = admit_engine(authority)?;
+    let provider_rights = super::rights::check_rights_against_runtime_templates(
+        super::rights_table::RuntimeProviderId::Model,
+        authority,
+        super::rights_table::RIGHTS,
+    )?;
     checked_inputs(inputs, expected_weight)?;
     let mut lines = vec![
         "(version 1)".into(),
@@ -198,7 +203,8 @@ pub fn render_macos(
         "(allow network-inbound (literal {}))",
         literal(&socket_path(&inputs.bind_dir)?)?
     ));
-    for row in super::rights_table::RIGHTS
+    for row in provider_rights
+        .rows()
         .iter()
         .filter(|row| row.id == "model-gpu")
     {

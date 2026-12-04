@@ -4,7 +4,7 @@ use super::{
     rights_table::RuntimeProviderId, CheckedExecutable,
 };
 use elastos_common::{
-    local_engine::{Artifact, Offer},
+    local_engine::{Artifact, Offer, StartRefusal},
     ProviderAuthority,
 };
 use std::{
@@ -36,7 +36,7 @@ pub(super) struct EngineOwner {
 enum Request {
     Ensure(
         Arc<Offer>,
-        oneshot::Sender<Result<(PathBuf, Generation), String>>,
+        oneshot::Sender<Result<(PathBuf, Generation), StartRefusal>>,
     ),
     Release(Option<String>, oneshot::Sender<Result<(), String>>),
     ProviderExited,
@@ -70,59 +70,39 @@ impl Running {
         self.child.request_stop();
         let generation = self.child.payload_generation;
         let socket = self.socket();
-        // The payload's death closes the listener. The socket path is the
-        // stale name, so remove it then. Waiting for the watcher process to
-        // finish exiting leaves that name in place past the reap bound.
-        let mut socket_gone = false;
-        if !self.reaped {
-            {
-                let reap = self.child.process.status_mut();
-                tokio::pin!(reap);
-                let timeout = tokio::time::sleep(Duration::from_secs(5));
-                tokio::pin!(timeout);
-                let mut saw_reap = false;
-                loop {
-                    if !socket_gone
-                        && local_model_broker::process_birth(generation.0) != Some(generation.1)
-                    {
-                        remove_engine_socket(&socket)?;
-                        socket_gone = true;
-                    }
-                    if saw_reap && !socket_gone {
-                        return Err("engine release refused: payload remains".into());
-                    }
-                    if saw_reap && socket_gone {
-                        break;
-                    }
-                    tokio::select! {
-                        status = &mut reap, if !saw_reap => {
-                            status.map_err(|_| "engine release refused: reaper lost")?;
-                            saw_reap = true;
-                        }
-                        _ = &mut timeout => {
-                            return Err("engine release refused: reap timeout".into());
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(1)), if !socket_gone => {}
-                    }
+        // Watcher completion and payload death are separate events. Record the
+        // consumed receiver before any cleanup can fail, then wait for both.
+        let timeout = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(timeout);
+        loop {
+            let gone = local_model_broker::process_birth(generation.0) != Some(generation.1);
+            if gone {
+                remove_engine_socket(&socket)?;
+                if self.reaped {
+                    return Ok(());
                 }
             }
-            self.child.process.mark_reaped();
-            self.reaped = true;
+            tokio::select! {
+                status = self.child.process.status_mut(), if !self.reaped => {
+                    self.reaped = true;
+                    self.child.process.mark_reaped();
+                    status.map_err(|_| "engine release refused: reaper lost")?;
+                }
+                _ = &mut timeout => return Err("engine release refused: reap timeout".into()),
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
         }
-        if local_model_broker::process_birth(generation.0) == Some(generation.1) {
-            return Err("engine release refused: payload remains".into());
-        }
-        if !socket_gone {
-            remove_engine_socket(&socket)?;
-        }
-        Ok(())
     }
 }
 impl EngineOwner {
     pub(super) fn new(authority: ProviderAuthority) -> Self {
         let slots = Arc::new(RwLock::new(BTreeMap::new()));
         let (requests, receiver) = mpsc::channel(128);
-        tokio::spawn(actor(receiver, authority));
+        tokio::spawn(actor(
+            receiver,
+            authority,
+            elastos_common::local_engine::host_memory,
+        ));
         Self { slots, requests }
     }
     pub(super) async fn refresh(&self, config: &mut ProviderConfig) -> Result<(), String> {
@@ -172,7 +152,7 @@ impl EngineOwner {
             .cloned()
             .ok_or("engine request refused: vacant slot".into())
     }
-    pub(super) async fn ensure(&self, socket: &str) -> Result<(PathBuf, Generation), String> {
+    pub(super) async fn ensure(&self, socket: &str) -> Result<(PathBuf, Generation), StartRefusal> {
         let offer = self.assigned(socket).await?;
         let (reply, receive) = oneshot::channel();
         self.requests
@@ -238,7 +218,11 @@ fn engine_args(offer: &Offer, socket: &std::path::Path) -> Result<Vec<CString>, 
         })
         .collect()
 }
-fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, String> {
+fn launch(
+    offer: Arc<Offer>,
+    authority: &ProviderAuthority,
+    read_memory: elastos_common::local_engine::HostMemoryReader,
+) -> Result<Running, StartRefusal> {
     let admitted = rights::admit_engine(authority)?;
     let _engine = offer.engine.held()?;
     let _weight = offer.weight.held()?;
@@ -247,9 +231,9 @@ fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, S
         &offer.weight.path,
         offer.settings.context_size,
         offer.settings.parallel,
-        elastos_common::local_engine::host_memory,
+        read_memory,
     )
-    .map_err(|error| format!("engine start refused: {error:?}"))?;
+    .map_err(StartRefusal::from)?;
     let parent = offer.base.join("providers/model-provider");
     let libraries = tempfile::Builder::new()
         .prefix("engine-libs-")
@@ -277,7 +261,7 @@ fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, S
     }
     let bind = tempfile::Builder::new()
         .prefix("engine-bind-")
-        .tempdir_in(&parent)
+        .tempdir_in(fs::canonicalize("/tmp").map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
     fs::set_permissions(bind.path(), fs::Permissions::from_mode(0o700))
         .map_err(|error| error.to_string())?;
@@ -286,7 +270,7 @@ fn launch(offer: Arc<Offer>, authority: &ProviderAuthority) -> Result<Running, S
         copy: offer.engine.path.clone(),
         lib_dir: libraries.path().to_path_buf(),
         weight: offer.weight.path.clone(),
-        bind_dir: bind.path().to_path_buf(),
+        bind_dir: fs::canonicalize(bind.path()).map_err(|error| error.to_string())?,
     };
     let socket = engine_plan::socket_path(&inputs.bind_dir)?;
     let (stdin, to_child) = pipe()?;
@@ -386,9 +370,13 @@ async fn ready(socket: PathBuf, generation: Generation, alias: String) -> bool {
     }
     elastos_common::local_engine::ready_response(&bytes, &alias)
 }
-async fn actor(mut requests: mpsc::Receiver<Request>, authority: ProviderAuthority) {
+async fn actor(
+    mut requests: mpsc::Receiver<Request>,
+    authority: ProviderAuthority,
+    read_memory: elastos_common::local_engine::HostMemoryReader,
+) {
     let mut running: Option<Running> = None;
-    let mut waiters: Vec<oneshot::Sender<Result<(PathBuf, Generation), String>>> = Vec::new();
+    let mut waiters: Vec<oneshot::Sender<Result<(PathBuf, Generation), StartRefusal>>> = Vec::new();
     let mut revoked = false;
     let mut ticks = tokio::time::interval(Duration::from_millis(10));
     let mut health: Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>> =
@@ -445,13 +433,13 @@ async fn actor(mut requests: mpsc::Receiver<Request>, authority: ProviderAuthori
                     if revoked { let _ = reply.send(Err("engine ensure refused: provider exited".into())); continue; }
                     if running.as_ref().is_some_and(|r| r.closing || r.offer.id != offer.id || r.offer.alias != offer.alias || r.child.process.exit_watch().borrow().is_some() || local_model_broker::process_birth(r.child.payload_generation.0) != Some(r.child.payload_generation.1)) {
                         if let Some(r) = running.as_mut() {
-                            if let Err(reason) = r.stop().await { let _ = reply.send(Err(reason)); continue; }
+                            if let Err(reason) = r.stop().await { let _ = reply.send(Err(reason.into())); continue; }
                         }
                         running = None; health = None;
                         for reply in waiters.drain(..) { let _ = reply.send(Err("engine ensure refused: switched generation".into())); }
                     }
                     if running.is_none() {
-                        match launch(offer, &authority) { Ok(child) => running = Some(child), Err(reason) => { let _ = reply.send(Err(reason)); continue; } }
+                        match launch(offer, &authority, read_memory) { Ok(child) => running = Some(child), Err(reason) => { let _ = reply.send(Err(reason)); continue; } }
                     }
                     let r = running.as_mut().unwrap();
                     if r.ready {
@@ -486,13 +474,13 @@ async fn actor(mut requests: mpsc::Receiver<Request>, authority: ProviderAuthori
                         if result.is_ok() {
                             running = None; health = None;
                             if retry {
-                                match launch(offer, &authority) {
+                                match launch(offer, &authority, read_memory) {
                                     Ok(child) => { running = Some(child); continue; }
                                     Err(reason) => { for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone())); } continue; }
                                 }
                             }
                         }
-                        for reply in waiters.drain(..) { let _ = reply.send(Err(result.clone().err().unwrap_or_else(|| "engine ensure refused: engine stopped".into()))); }
+                        for reply in waiters.drain(..) { let _ = reply.send(Err(result.clone().err().unwrap_or_else(|| "engine ensure refused: engine stopped".into()).into())); }
                     }
                 }
             }

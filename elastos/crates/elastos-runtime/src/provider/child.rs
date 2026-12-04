@@ -44,6 +44,19 @@ pub struct Child {
 }
 
 impl Child {
+    #[cfg(test)]
+    pub(super) fn with_test_reaper(process: ForkChild, payload_generation: (u32, u64)) -> Self {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        Self {
+            #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+            stop_channel: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            process,
+            payload_generation,
+            to_child: null.try_clone().unwrap().into(),
+            from_child: null.into(),
+        }
+    }
+
     /// The watcher retains its one reap on macOS; Linux signals its owned child.
     pub(super) fn request_stop(&self) {
         #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
