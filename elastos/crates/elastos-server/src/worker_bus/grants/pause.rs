@@ -39,6 +39,18 @@ impl super::HomeGrants {
         self.before_save.store(false, Ordering::Release);
     }
 
+    pub fn arm_during_unbind(&self) {
+        self.arm(&self.during_unbind, &self.arrived_unbind);
+    }
+
+    pub async fn wait_during_unbind(&self) -> bool {
+        self.wait_arrived(&self.arrived_unbind).await
+    }
+
+    pub fn release_during_unbind(&self) {
+        self.during_unbind.store(false, Ordering::Release);
+    }
+
     fn arm(&self, flag: &AtomicBool, arrived: &AtomicBool) {
         arrived.store(false, Ordering::Release);
         flag.store(true, Ordering::Release);

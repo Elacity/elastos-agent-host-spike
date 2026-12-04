@@ -29,7 +29,7 @@ pub use codec::{
 };
 pub use grants::{
     authority, session_holds_token, worker_capability_line, CompleteGrant, EventOutcome, GrantDeny,
-    HiddenGrant, HomeGrants,
+    HiddenGrant, HomeGrants, WorkerPosture,
 };
 
 #[cfg(test)]

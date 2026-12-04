@@ -920,7 +920,7 @@ fn plan_wait_generation_for_test(home: &Path) -> u64 {
 }
 
 /// Home permits currently held. The activation slot is not a second permit.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn plan_wait_held_for_test(home: &Path) -> usize {
     let key = crate::auth_state_files::home_key(home);
     let wait = plan_waits().get(&key).and_then(|weak| weak.upgrade());
@@ -4218,19 +4218,19 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
             let reason = request["reason"].as_str().unwrap_or("").to_string();
 
             if let Some(ctx) = ctx {
-                let worker_bound = crate::worker_bus::authority().worker_bound(&ctx.capsule_id);
-                let grant_generation = if worker_bound {
-                    crate::worker_bus::authority().generation(&ctx.capsule_id)
-                } else {
-                    0
-                };
-                if worker_bound && grant_generation == 0 {
-                    return Ok(bridge_error_envelope(
-                        id,
-                        "revoked",
-                        "the activation has ended",
-                    ));
-                }
+                let grant_generation =
+                    match crate::worker_bus::authority().worker_posture(&ctx.capsule_id) {
+                        crate::worker_bus::WorkerPosture::Ended
+                        | crate::worker_bus::WorkerPosture::Live(0) => {
+                            return Ok(bridge_error_envelope(
+                                id,
+                                "revoked",
+                                "the activation has ended",
+                            ));
+                        }
+                        crate::worker_bus::WorkerPosture::Live(generation) => generation,
+                        crate::worker_bus::WorkerPosture::Open => 0,
+                    };
 
                 if !is_supported_resource_scheme(resource) {
                     return Ok(serde_json::json!({
@@ -4851,12 +4851,22 @@ pub async fn handle_remote_request_with_audit_dir(
             })
         }
         "request_capability" => {
-            if crate::worker_bus::authority().worker_bound(capsule_id) {
-                return Ok(bridge_error_envelope(
-                    id,
-                    "grant_stays_in_home",
-                    "the signed grant stays in Home",
-                ));
+            match crate::worker_bus::authority().worker_posture(capsule_id) {
+                crate::worker_bus::WorkerPosture::Live(_) => {
+                    return Ok(bridge_error_envelope(
+                        id,
+                        "grant_stays_in_home",
+                        "the signed grant stays in Home",
+                    ));
+                }
+                crate::worker_bus::WorkerPosture::Ended => {
+                    return Ok(bridge_error_envelope(
+                        id,
+                        "revoked",
+                        "the activation has ended",
+                    ));
+                }
+                crate::worker_bus::WorkerPosture::Open => {}
             }
             let api_base = api_base?;
             let resource = request["resource"].as_str().unwrap_or("");
@@ -5449,9 +5459,9 @@ pub(crate) mod tests {
     async fn r2_m9_remote_worker_refuses_before_http_request() {
         let _fixture = crate::worker_bus::test_authority_guard().await;
         let capsule = format!("remote-worker-{}", rand::random::<u64>());
-        crate::worker_bus::authority()
-            .bind_worker(&capsule)
-            .unwrap();
+        let book = crate::worker_bus::authority();
+        book.bind_worker(&capsule).await.unwrap();
+        let generation = book.generation(&capsule);
         // Port zero cannot serve an approval request. A successful refusal
         // therefore proves that this path ends before HTTP dispatch.
         let response = tokio::time::timeout(std::time::Duration::from_secs(1), handle_remote_request(
@@ -5460,9 +5470,7 @@ pub(crate) mod tests {
             &any_action(vec!["elastos://notes/*".to_string()]), None,
         )).await.expect("refusal completes before an HTTP response").expect("worker refusal precedes network access");
         assert_eq!(response["response"]["code"], "grant_stays_in_home");
-        crate::worker_bus::authority()
-            .remove_activation(&capsule)
-            .await;
+        book.remove_activation(&capsule, generation).await;
     }
 
     #[tokio::test]
@@ -5471,7 +5479,7 @@ pub(crate) mod tests {
         let ctx = bridge_context();
         let capsule = format!("publish-worker-{}", rand::random::<u64>());
         let book = crate::worker_bus::authority();
-        book.bind_worker(&capsule).unwrap();
+        book.bind_worker(&capsule).await.unwrap();
         let generation = book.capture(&capsule);
         let token = ctx.capability_manager.grant(
             &capsule,
@@ -5546,7 +5554,7 @@ pub(crate) mod tests {
                 .can_still_validate(&stopped_token)
                 .await
         );
-        book.remove_activation(&capsule).await;
+        book.remove_activation(&capsule, generation).await;
     }
 
     #[tokio::test]
@@ -5555,12 +5563,12 @@ pub(crate) mod tests {
         let ctx = bridge_context();
         let capsule = format!("removed-worker-{}", rand::random::<u64>());
         let book = crate::worker_bus::authority();
-        book.bind_worker(&capsule).unwrap();
+        book.bind_worker(&capsule).await.unwrap();
         let generation = book.capture(&capsule);
-        book.remove_activation(&capsule).await;
+        book.remove_activation(&capsule, generation).await;
         for rebound in [false, true] {
             if rebound {
-                book.bind_worker(&capsule).unwrap();
+                book.bind_worker(&capsule).await.unwrap();
             }
             let token = ctx.capability_manager.grant(
                 &capsule,
@@ -5586,7 +5594,36 @@ pub(crate) mod tests {
             assert!(!ctx.capability_manager.can_still_validate(&token).await);
             assert_eq!(book.handle_count(&capsule), 0);
         }
-        book.remove_activation(&capsule).await;
+        let live = book.generation(&capsule);
+        if live != 0 {
+            book.remove_activation(&capsule, live).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_h1_ended_remote_worker_refuses_before_http() {
+        let _fixture = crate::worker_bus::test_authority_guard().await;
+        let capsule = format!("ended-remote-{}", rand::random::<u64>());
+        let book = crate::worker_bus::authority();
+        book.bind_worker(&capsule).await.unwrap();
+        let generation = book.generation(&capsule);
+        book.remove_activation(&capsule, generation).await;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle_remote_request(
+                r#"{"id":1,"request":{"type":"request_capability","resource":"elastos://notes/page","action":"read"}}"#,
+                "http://127.0.0.1:0",
+                "client",
+                &capsule,
+                &any_action(vec!["elastos://notes/*".to_string()]),
+                None,
+            ),
+        )
+        .await
+        .expect("refusal completes before an HTTP response")
+        .expect("ended worker refusal precedes network access");
+        assert_eq!(response["response"]["code"], "revoked");
+        assert!(response.get("token").is_none());
     }
 
     #[cfg(unix)]

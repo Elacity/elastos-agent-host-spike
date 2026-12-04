@@ -137,18 +137,44 @@ impl super::HomeGrants {
         self.mark_ended(activation);
     }
 
-    /// The pipe owner calls this after joining all activation tasks. Old
-    /// completions carry a unique generation and cannot recreate the book.
-    pub async fn remove_activation(&self, activation: &str) {
+    /// The pipe owner calls this after joining all activation tasks. The
+    /// remove and any bind are one decision under the grant gate. Only the
+    /// lifetime named by `generation` is removed, and that lifetime cannot be
+    /// bound again.
+    pub async fn remove_activation(&self, activation: &str, generation: u64) {
         let _held = self.gate.lock().await;
-        self.books
+        self.unbind_matching(activation, generation);
+        #[cfg(test)]
+        self.pause(&self.during_unbind, &self.arrived_unbind).await;
+    }
+
+    fn unbind_matching(&self, activation: &str, generation: u64) {
+        let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
+        let mut ended = self
+            .ended_workers
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(activation);
-        self.workers
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(activation);
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(book) = books.get_mut(activation) else {
+            return;
+        };
+        if !book.generation_matches(generation) {
+            return;
+        }
+        let was_worker = book.worker || book.worker_generation > 0;
+        book.ending = true;
+        book.ended = true;
+        book.closed = true;
+        book.worker = false;
+        book.clear_records();
+        if !was_worker {
+            books.remove(activation);
+            return;
+        }
+        if ended.len() >= super::ENDED_CAP && !ended.contains_key(activation) {
+            return;
+        }
+        books.remove(activation);
+        ended.insert(activation.to_string(), generation);
     }
 
     fn mark_ended(&self, activation: &str) {
@@ -160,10 +186,7 @@ impl super::HomeGrants {
 }
 
 fn clear_book(book: &mut super::Book) {
-    book.by_handle.clear();
-    book.by_token.clear();
-    book.frame = None;
-    book.streams.clear();
+    book.clear_records();
 }
 
 fn end_book(book: &mut super::Book) {

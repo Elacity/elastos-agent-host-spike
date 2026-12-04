@@ -87,6 +87,12 @@ struct StreamMark {
 
 struct Book {
     generation: u64,
+    /// Generation of the worker lifetime. Revocation bumps `generation` and
+    /// leaves this value in place, so a late remove of this lifetime cannot
+    /// match a newer bind.
+    worker_generation: u64,
+    worker: bool,
+    ending: bool,
     next_seq: u64,
     closed: bool,
     ended: bool,
@@ -100,6 +106,9 @@ impl Book {
     fn open(generation: u64) -> Self {
         Self {
             generation,
+            worker_generation: 0,
+            worker: false,
+            ending: false,
             next_seq: 1,
             closed: false,
             ended: false,
@@ -109,10 +118,43 @@ impl Book {
             streams: HashMap::new(),
         }
     }
+
+    fn clear_records(&mut self) {
+        self.by_handle.clear();
+        self.by_token.clear();
+        self.frame = None;
+        self.streams.clear();
+    }
+
+    fn generation_matches(&self, generation: u64) -> bool {
+        generation > 0 && (self.generation == generation || self.worker_generation == generation)
+    }
+
+    fn live_worker(&self) -> bool {
+        self.worker
+            && !self.ending
+            && !self.ended
+            && !self.closed
+            && self.generation > 0
+            && self.worker_generation > 0
+    }
+}
+
+/// What a capability request may receive for this activation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkerPosture {
+    /// Not a worker. The guest may receive the signed token.
+    Open,
+    /// Bound worker. The guest receives an opaque handle for this generation.
+    Live(u64),
+    /// This worker lifetime has ended. No signed token is returned.
+    Ended,
 }
 
 pub(super) const MAX_BOOKS: usize = 256;
 pub(super) const MAX_HANDLES: usize = 256;
+/// Ended worker lifetimes remembered after their book is released.
+pub(super) const ENDED_CAP: usize = 4096;
 #[cfg(not(test))]
 pub(super) const MAX_TOMBS: usize = 4096;
 #[cfg(test)]
@@ -120,10 +162,12 @@ pub(super) const MAX_TOMBS: usize = 4;
 
 pub struct HomeGrants {
     books: Mutex<HashMap<String, Book>>,
+    /// Activations whose worker book was removed. A later bind of a new
+    /// lifetime clears the entry. The signed token stays refused until then.
+    ended_workers: Mutex<HashMap<String, u64>>,
     gate: tokio::sync::Mutex<()>,
     full: AtomicBool,
     global_tombs: Mutex<HashSet<TokenId>>,
-    workers: Mutex<HashSet<String>>,
     floor: AtomicU64,
     #[cfg(test)]
     after_mint: AtomicBool,
@@ -137,16 +181,20 @@ pub struct HomeGrants {
     arrived_between: AtomicBool,
     #[cfg(test)]
     arrived_save: AtomicBool,
+    #[cfg(test)]
+    during_unbind: AtomicBool,
+    #[cfg(test)]
+    arrived_unbind: AtomicBool,
 }
 
 impl HomeGrants {
     pub fn new() -> Self {
         Self {
             books: Mutex::new(HashMap::new()),
+            ended_workers: Mutex::new(HashMap::new()),
             gate: tokio::sync::Mutex::new(()),
             full: AtomicBool::new(false),
             global_tombs: Mutex::new(HashSet::new()),
-            workers: Mutex::new(HashSet::new()),
             floor: AtomicU64::new(1),
             #[cfg(test)]
             after_mint: AtomicBool::new(false),
@@ -160,26 +208,87 @@ impl HomeGrants {
             arrived_between: AtomicBool::new(false),
             #[cfg(test)]
             arrived_save: AtomicBool::new(false),
+            #[cfg(test)]
+            during_unbind: AtomicBool::new(false),
+            #[cfg(test)]
+            arrived_unbind: AtomicBool::new(false),
         }
     }
 
-    pub fn bind_worker(&self, activation: &str) -> Result<(), GrantDeny> {
-        let mut workers = self.workers.lock().unwrap_or_else(|err| err.into_inner());
-        if workers.len() >= MAX_BOOKS && !workers.contains(activation) {
+    /// Bind this activation as a worker. The decision shares the grant gate
+    /// with removal: an ending or ended lifetime is not bound again, and a
+    /// second bind of a live worker starts a new lifetime the old remove
+    /// cannot clear.
+    pub async fn bind_worker(&self, activation: &str) -> Result<(), GrantDeny> {
+        let _held = self.gate.lock().await;
+        if self.full.load(Ordering::Acquire) {
             return Err(GrantDeny::Full);
         }
-        if self.capture(activation) == 0 {
+        let mut books = self.books.lock().unwrap_or_else(|err| err.into_inner());
+        let mut ended = self
+            .ended_workers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(book) = books.get_mut(activation) {
+            if book.ending || book.ended || book.closed {
+                return Err(GrantDeny::Closed);
+            }
+            if book.worker {
+                let next = self.next_generation();
+                book.clear_records();
+                book.generation = next;
+                book.worker_generation = next;
+                book.worker = true;
+                book.ending = false;
+                book.ended = false;
+                book.closed = false;
+                book.next_seq = 1;
+            } else {
+                book.worker = true;
+                if book.worker_generation == 0 {
+                    book.worker_generation = book.generation;
+                }
+            }
+            ended.remove(activation);
+            return Ok(());
+        }
+        if books.len() >= MAX_BOOKS {
             return Err(GrantDeny::Full);
         }
-        workers.insert(activation.to_string());
+        let generation = self.next_generation();
+        let mut book = Book::open(generation);
+        book.worker = true;
+        book.worker_generation = generation;
+        books.insert(activation.to_string(), book);
+        ended.remove(activation);
         Ok(())
     }
 
     pub fn worker_bound(&self, activation: &str) -> bool {
-        self.workers
+        matches!(self.worker_posture(activation), WorkerPosture::Live(_))
+    }
+
+    /// One read of the worker decision. Live, ended, and ordinary guests do
+    /// not tear across the book and the ended-worker record.
+    pub fn worker_posture(&self, activation: &str) -> WorkerPosture {
+        let books = self.books.lock().unwrap_or_else(|err| err.into_inner());
+        let ended = self
+            .ended_workers
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .contains(activation)
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(book) = books.get(activation) {
+            if book.live_worker() {
+                return WorkerPosture::Live(book.generation);
+            }
+            if book.worker_generation > 0 && (book.ending || book.ended || book.closed) {
+                return WorkerPosture::Ended;
+            }
+        }
+        if ended.contains_key(activation) {
+            WorkerPosture::Ended
+        } else {
+            WorkerPosture::Open
+        }
     }
 
     pub fn capture(&self, activation: &str) -> u64 {
@@ -189,11 +298,15 @@ impl HomeGrants {
         {
             return 0;
         }
-        let floor = self.floor.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        let generation = self.next_generation();
         books
             .entry(activation.to_string())
-            .or_insert_with(|| Book::open(floor))
+            .or_insert_with(|| Book::open(generation))
             .generation
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.floor.fetch_add(1, Ordering::AcqRel).saturating_add(1)
     }
 }
 

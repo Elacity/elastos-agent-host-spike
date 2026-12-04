@@ -1276,7 +1276,7 @@ mod tests {
         let book = crate::worker_bus::authority();
         for mode in ["single", "settle", "all"] {
             let session = format!("r2-worker-{mode}-{}", rand::random::<u64>());
-            book.bind_worker(&session).unwrap();
+            book.bind_worker(&session).await.unwrap();
             let generation = book.capture(&session);
             let resource = ResourceId::new("elastos://notes/page");
             let token = state.capability_manager.grant(
@@ -1348,7 +1348,7 @@ mod tests {
             assert!(!book.lists(&session, token.id()), "{mode}");
             assert!(!book.frame_live(&session, "owner"), "{mode}");
             assert!(!book.stream_live(&session, 1), "{mode}");
-            book.remove_activation(&session).await;
+            book.remove_activation(&session, generation).await;
         }
     }
 

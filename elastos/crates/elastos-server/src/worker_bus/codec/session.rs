@@ -2,10 +2,17 @@ use std::collections::HashMap;
 
 use super::{
     legal_activation, CodecError, Message, Op, ACTIVATION_QUEUE, CODE_CAP, CONTROL_RESERVE,
-    HOME_QUEUE, MAX_CHUNK_FRAME, REPLY_CAP,
+    HOME_QUEUE, MAX_CALLS, MAX_CHUNK_FRAME, REPLY_CAP,
 };
 
+#[derive(Debug)]
+struct OpenReply {
+    total: usize,
+    body: Vec<u8>,
+}
+
 /// One activation's inbound sequence and chunk totals.
+/// Replies are keyed by call so concurrent v2 calls do not share one buffer.
 #[derive(Debug)]
 pub struct Session {
     pub activation: String,
@@ -14,8 +21,7 @@ pub struct Session {
     load_total: Option<u64>,
     load_got: u64,
     load_next: u64,
-    reply_total: Option<usize>,
-    reply: Vec<u8>,
+    replies: HashMap<u64, OpenReply>,
 }
 
 impl Session {
@@ -27,8 +33,7 @@ impl Session {
             load_total: None,
             load_got: 0,
             load_next: 0,
-            reply_total: None,
-            reply: Vec::new(),
+            replies: HashMap::new(),
         }
     }
 
@@ -101,33 +106,53 @@ impl Session {
         message: &Message,
         alloc: impl FnOnce(usize) -> Vec<u8>,
     ) -> Result<(), CodecError> {
+        let call = reply_call(message)?;
+        if self.replies.contains_key(&call) {
+            return Err(CodecError::Duplicate("call".to_string()));
+        }
+        if self.replies.len() >= MAX_CALLS {
+            return Err(CodecError::Full);
+        }
         let total = message.total.ok_or(CodecError::Total)? as usize;
         if total == 0 || total > REPLY_CAP {
             return Err(CodecError::Total);
         }
-        self.reply = alloc(total);
-        self.reply_total = Some(total);
+        self.replies.insert(
+            call,
+            OpenReply {
+                total,
+                body: alloc(total),
+            },
+        );
         Ok(())
     }
 
     fn push_reply(&mut self, message: &Message) -> Result<(), CodecError> {
-        let total = self.reply_total.ok_or(CodecError::Total)?;
+        let call = reply_call(message)?;
+        let reply = self.replies.get_mut(&call).ok_or(CodecError::Total)?;
         let chunk = message.chunk.as_deref().ok_or(CodecError::Field("chunk"))?;
-        if self.reply.len() + chunk.len() > total {
+        if reply.body.len() + chunk.len() > reply.total {
             return Err(CodecError::Total);
         }
-        self.reply.extend_from_slice(chunk);
+        reply.body.extend_from_slice(chunk);
         Ok(())
     }
 
     fn finish_reply(&mut self, message: &Message) -> Result<(), CodecError> {
-        let total = self.reply_total.ok_or(CodecError::Total)?;
-        if message.total != Some(total as u64) || self.reply.len() != total {
+        let call = reply_call(message)?;
+        let reply = self.replies.get(&call).ok_or(CodecError::Total)?;
+        if message.total != Some(reply.total as u64) || reply.body.len() != reply.total {
             return Err(CodecError::Total);
         }
-        self.reply = Vec::new();
-        self.reply_total = None;
+        self.replies.remove(&call);
         Ok(())
+    }
+}
+
+fn reply_call(message: &Message) -> Result<u64, CodecError> {
+    match message.call {
+        Some(call) if call > 0 => Ok(call),
+        _ => Err(CodecError::Field("call")),
     }
 }
 
@@ -161,7 +186,8 @@ impl PipeBudget {
         if op.is_chunk() && len > MAX_CHUNK_FRAME {
             return Err(CodecError::Oversize);
         }
-        if !self.per.contains_key(activation) && self.per.len() >= 256 {
+        let new_key = !self.per.contains_key(activation);
+        if new_key && self.per.len() >= 256 && !op.is_control() {
             return Err(CodecError::Full);
         }
         let own = self.per.get(activation).copied().unwrap_or(0);
@@ -175,6 +201,9 @@ impl PipeBudget {
         }
         if next_home > HOME_QUEUE {
             return Err(CodecError::Saturated);
+        }
+        if next_own == 0 {
+            return Ok(());
         }
         self.per.insert(activation.to_string(), next_own);
         self.home = next_home;

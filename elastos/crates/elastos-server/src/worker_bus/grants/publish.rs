@@ -23,7 +23,12 @@ pub async fn worker_capability_line(
     generation: u64,
     stop: Option<std::sync::Arc<crate::resource_bridge::ActivationStopFlag>>,
 ) -> Option<serde_json::Value> {
-    if generation == 0 && !authority().worker_bound(capsule_id) {
+    if generation == 0
+        && matches!(
+            authority().worker_posture(capsule_id),
+            super::WorkerPosture::Open
+        )
+    {
         return None;
     }
     let Ok(token) = CapabilityToken::from_base64(token_b64) else {

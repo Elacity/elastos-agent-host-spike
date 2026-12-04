@@ -19,7 +19,7 @@ use super::codec::{
     decode_with, CodecError, FrameDecoder, Message, Op, PipeBudget, Session, ACTIVATION_QUEUE,
     CODE_CAP, CONTROL_RESERVE, HOME_QUEUE, MAX_CHUNK_FRAME, MAX_ENCODED_FRAME, REPLY_CAP,
 };
-use super::grants::{CompleteGrant, EventOutcome, GrantDeny, HomeGrants};
+use super::grants::{CompleteGrant, EventOutcome, GrantDeny, HomeGrants, WorkerPosture};
 #[cfg(unix)]
 use super::MAX_CALLS;
 
@@ -231,6 +231,7 @@ fn ids_and_sequence_bound() {
     let mut allocated = false;
     let mut reply = Session::new("reply", 1);
     let mut begin = blank(Op::ReplyBegin, "reply", 1, 1);
+    begin.call = Some(1);
     begin.total = Some((REPLY_CAP as u64) + 1);
     let over = reply.bind_with(&begin, |_| {
         allocated = true;
@@ -1121,11 +1122,11 @@ fn r2_m3_pipe_budget_releases_and_bounds_keys() {
     budget.admit("a", Op::Call, ACTIVATION_QUEUE).unwrap();
     budget.remove_activation("a");
     for i in 0..256 {
-        budget.admit(&i.to_string(), Op::Call, 0).unwrap();
+        budget.admit(&i.to_string(), Op::Call, 1).unwrap();
     }
-    assert_eq!(budget.admit("overflow", Op::Call, 0), Err(CodecError::Full));
+    assert_eq!(budget.admit("overflow", Op::Call, 1), Err(CodecError::Full));
     budget.remove_activation("0");
-    budget.admit("overflow", Op::Call, 0).unwrap();
+    budget.admit("overflow", Op::Call, 1).unwrap();
 }
 
 #[tokio::test]
@@ -1134,12 +1135,12 @@ async fn r2_m3_grant_books_and_handles_are_bounded_and_released() {
     let runtime = manager();
     for i in 0..super::grants::MAX_BOOKS {
         assert!(grants.capture(&i.to_string()) > 0);
-        grants.bind_worker(&i.to_string()).unwrap();
+        grants.bind_worker(&i.to_string()).await.unwrap();
     }
     assert_eq!(grants.capture("overflow"), 0);
-    assert_eq!(grants.bind_worker("overflow"), Err(GrantDeny::Full));
+    assert_eq!(grants.bind_worker("overflow").await, Err(GrantDeny::Full));
     let old = grants.capture("0");
-    grants.remove_activation("0").await;
+    grants.remove_activation("0", old).await;
     let fresh = grants.capture("0");
     assert!(fresh > old);
     assert!(matches!(
@@ -1495,7 +1496,7 @@ async fn r3_m2_failed_encoding_installs_nothing() {
 async fn r3_m4_settled_revocations_release_capacity() {
     let grants = HomeGrants::new();
     let runtime = manager();
-    grants.bind_worker("settled").unwrap();
+    grants.bind_worker("settled").await.unwrap();
     for _ in 0..super::grants::MAX_TOMBS + 2 {
         let token = mint(&runtime, "settled", None);
         let generation = grants.capture("settled");
@@ -1529,7 +1530,7 @@ async fn r3_m4_settled_revocations_release_capacity() {
             Err(GrantDeny::Refused)
         ));
     }
-    grants.bind_worker("next-worker").unwrap();
+    grants.bind_worker("next-worker").await.unwrap();
     let generation = grants.capture("next-worker");
     grants
         .complete(
@@ -1568,12 +1569,15 @@ async fn r3_low_grant_events_have_per_activation_sequence() {
 fn r3_low_finished_reply_rejects_duplicate_end_and_late_chunk() {
     let mut session = Session::new("reply-end", 1);
     let mut begin = blank(Op::ReplyBegin, "reply-end", 1, 1);
+    begin.call = Some(1);
     begin.total = Some(1);
     session.bind(&begin).unwrap();
     let mut chunk = blank(Op::ReplyChunk, "reply-end", 1, 2);
+    chunk.call = Some(1);
     chunk.chunk = Some(vec![42]);
     session.bind(&chunk).unwrap();
     let mut end = blank(Op::ReplyEnd, "reply-end", 1, 3);
+    end.call = Some(1);
     end.total = Some(1);
     session.bind(&end).unwrap();
     end.seq = 4;
@@ -1644,7 +1648,7 @@ fn r3_low_partial_and_bad_length_reset_decoder_before_allocation() {
 async fn r3_m4_settled_bulk_revocations_release_capacity() {
     let grants = HomeGrants::new();
     let runtime = manager();
-    grants.bind_worker("bulk-settled").unwrap();
+    grants.bind_worker("bulk-settled").await.unwrap();
     for _ in 0..super::grants::MAX_TOMBS + 2 {
         let mut tokens = Vec::new();
         for _ in 0..super::grants::MAX_TOMBS + 1 {
@@ -1738,4 +1742,263 @@ async fn r3_m4_settled_revoke_refuses_inflight_approval() {
             .await,
         Err(GrantDeny::Refused)
     ));
+}
+
+#[tokio::test]
+async fn r4_h1_late_remove_keeps_the_rebound_worker() {
+    let grants = Arc::new(HomeGrants::new());
+    grants.bind_worker("rebind").await.unwrap();
+    let first = grants.generation("rebind");
+    grants.bind_worker("rebind").await.unwrap();
+    let second = grants.generation("rebind");
+    assert!(second > first);
+    grants.remove_activation("rebind", first).await;
+    assert!(grants.worker_bound("rebind"));
+    assert_eq!(grants.generation("rebind"), second);
+    assert!(matches!(
+        grants.worker_posture("rebind"),
+        WorkerPosture::Live(generation) if generation == second
+    ));
+}
+
+#[tokio::test]
+async fn r4_h1_remove_holds_the_gate_against_bind() {
+    let grants = Arc::new(HomeGrants::new());
+    grants.bind_worker("ending").await.unwrap();
+    let generation = grants.generation("ending");
+    grants.arm_during_unbind();
+    let pending = {
+        let grants = Arc::clone(&grants);
+        tokio::spawn(async move {
+            grants.remove_activation("ending", generation).await;
+        })
+    };
+    assert!(grants.wait_during_unbind().await);
+    assert!(!grants.worker_bound("ending"));
+    assert_eq!(grants.worker_posture("ending"), WorkerPosture::Ended);
+    let waiting = {
+        let grants = Arc::clone(&grants);
+        tokio::spawn(async move { grants.bind_worker("ending").await })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!waiting.is_finished());
+    grants.release_during_unbind();
+    pending.await.unwrap();
+    assert!(waiting.await.unwrap().is_ok());
+    let restarted = grants.generation("ending");
+    assert!(restarted > generation);
+    assert!(grants.worker_bound("ending"));
+    grants.remove_activation("ending", generation).await;
+    assert!(grants.worker_bound("ending"));
+    assert_eq!(grants.generation("ending"), restarted);
+    grants.remove_activation("ending", restarted).await;
+    assert!(!grants.worker_bound("ending"));
+    assert_eq!(grants.worker_posture("ending"), WorkerPosture::Ended);
+}
+
+#[tokio::test]
+async fn r4_h1_closed_worker_cannot_be_rebound() {
+    let grants = HomeGrants::new();
+    grants.bind_worker("closing").await.unwrap();
+    let generation = grants.generation("closing");
+    grants.close("closing").await;
+    assert_eq!(grants.bind_worker("closing").await, Err(GrantDeny::Closed));
+    assert!(!grants.worker_bound("closing"));
+    assert_eq!(grants.worker_posture("closing"), WorkerPosture::Ended);
+    assert_eq!(grants.generation("closing"), generation);
+}
+
+#[tokio::test]
+async fn r4_h1_closed_guest_is_not_a_worker_end() {
+    let grants = HomeGrants::new();
+    let generation = grants.capture("guest");
+    grants.close("guest").await;
+    assert_eq!(grants.worker_posture("guest"), WorkerPosture::Open);
+    assert!(!grants.worker_bound("guest"));
+    assert_eq!(grants.generation("guest"), generation);
+}
+
+#[tokio::test]
+async fn r4_h1_ended_worker_publish_returns_no_signed_token() {
+    let _fixture = super::test_authority_guard().await;
+    let runtime = manager();
+    let id = unique("ended-token");
+    let book = super::authority();
+    book.bind_worker(&id).await.unwrap();
+    let generation = book.generation(&id);
+    book.remove_activation(&id, generation).await;
+    let token = mint(&runtime, &id, None);
+    let encoded = token.to_base64().unwrap();
+    assert!(runtime.can_still_validate(&token).await);
+    let line = super::worker_capability_line(&id, &encoded, &runtime, &id, 0, None)
+        .await
+        .expect("an ended worker does not fall through to the raw token");
+    assert_eq!(line["code"], "revoked");
+    assert!(line.get("token").is_none());
+    assert!(!line.to_string().contains(&encoded));
+    assert!(!runtime.can_still_validate(&token).await);
+
+    book.bind_worker(&id).await.unwrap();
+    let rebound = book.generation(&id);
+    assert!(rebound > generation);
+    let again = mint(&runtime, &id, None);
+    let again_encoded = again.to_base64().unwrap();
+    let hidden = super::worker_capability_line(&id, &again_encoded, &runtime, &id, 0, None)
+        .await
+        .expect("a live worker does not receive the signed token");
+    assert!(hidden.get("token").is_none());
+    assert!(!hidden.to_string().contains(&again_encoded));
+    assert!(!runtime.can_still_validate(&again).await);
+    book.remove_activation(&id, rebound).await;
+}
+
+#[tokio::test]
+async fn r4_h1_plain_guest_keeps_the_raw_token_path() {
+    let _fixture = super::test_authority_guard().await;
+    let runtime = manager();
+    let id = unique("plain-guest");
+    let token = mint(&runtime, &id, None);
+    let encoded = token.to_base64().unwrap();
+    assert!(
+        super::worker_capability_line(&id, &encoded, &runtime, &id, 0, None)
+            .await
+            .is_none()
+    );
+    assert!(runtime.can_still_validate(&token).await);
+}
+
+#[tokio::test]
+async fn r4_h1_ended_cap_keeps_the_activation_unbound() {
+    let grants = HomeGrants::new();
+    for index in 0..super::grants::ENDED_CAP {
+        let name = format!("ended-{index}");
+        grants.bind_worker(&name).await.unwrap();
+        let generation = grants.generation(&name);
+        grants.remove_activation(&name, generation).await;
+        assert_eq!(grants.worker_posture(&name), WorkerPosture::Ended);
+    }
+    grants.bind_worker("ended-over").await.unwrap();
+    let generation = grants.generation("ended-over");
+    grants.remove_activation("ended-over", generation).await;
+    assert_eq!(grants.worker_posture("ended-over"), WorkerPosture::Ended);
+    assert_eq!(
+        grants.bind_worker("ended-over").await,
+        Err(GrantDeny::Closed)
+    );
+    assert_eq!(grants.generation("ended-over"), generation);
+    assert_eq!(grants.book_count_for_test(), 1);
+    grants.bind_worker("ended-still-open").await.unwrap();
+    assert!(grants.worker_bound("ended-still-open"));
+}
+
+#[test]
+fn r4_low_replies_interleave_across_calls() {
+    let mut session = Session::new("mix", 1);
+    let mut seq = 1u64;
+    let mut message = |op, call, total: Option<u64>, chunk: Option<Vec<u8>>| {
+        let mut frame = blank(op, "mix", 1, seq);
+        seq += 1;
+        frame.call = Some(call);
+        frame.total = total;
+        frame.chunk = chunk;
+        frame
+    };
+    session
+        .bind(&message(Op::ReplyBegin, 1, Some(3), None))
+        .unwrap();
+    session
+        .bind(&message(Op::ReplyBegin, 2, Some(1), None))
+        .unwrap();
+    session
+        .bind(&message(Op::ReplyChunk, 1, None, Some(vec![1])))
+        .unwrap();
+    session
+        .bind(&message(Op::ReplyChunk, 2, None, Some(vec![9])))
+        .unwrap();
+    session
+        .bind(&message(Op::ReplyChunk, 1, None, Some(vec![2])))
+        .unwrap();
+    session
+        .bind(&message(Op::ReplyEnd, 2, Some(1), None))
+        .unwrap();
+    session
+        .bind(&message(Op::ReplyChunk, 1, None, Some(vec![3])))
+        .unwrap();
+    session
+        .bind(&message(Op::ReplyEnd, 1, Some(3), None))
+        .unwrap();
+}
+
+#[test]
+fn r4_low_reply_begin_is_per_call_and_capped() {
+    let mut session = Session::new("cap", 1);
+    let mut allocated = false;
+    let calls = super::MAX_CALLS as u64;
+    for call in 1..=calls {
+        let mut begin = blank(Op::ReplyBegin, "cap", 1, call);
+        begin.call = Some(call);
+        begin.total = Some(1);
+        session.bind(&begin).unwrap();
+    }
+    let mut extra = blank(Op::ReplyBegin, "cap", 1, calls + 1);
+    extra.call = Some(calls + 1);
+    extra.total = Some(1);
+    assert_eq!(
+        session.bind_with(&extra, |_| {
+            allocated = true;
+            Vec::new()
+        }),
+        Err(CodecError::Full)
+    );
+    assert!(!allocated);
+    let mut duplicate = blank(Op::ReplyBegin, "cap", 1, calls + 1);
+    duplicate.call = Some(1);
+    duplicate.total = Some(1);
+    allocated = false;
+    assert_eq!(
+        session.bind_with(&duplicate, |_| {
+            allocated = true;
+            Vec::new()
+        }),
+        Err(CodecError::Duplicate("call".to_string()))
+    );
+    assert!(!allocated);
+    let mut chunk = blank(Op::ReplyChunk, "cap", 1, calls + 1);
+    chunk.call = Some(1);
+    chunk.chunk = Some(vec![7]);
+    session.bind(&chunk).unwrap();
+    let mut end = blank(Op::ReplyEnd, "cap", 1, calls + 2);
+    end.call = Some(1);
+    end.total = Some(1);
+    session.bind(&end).unwrap();
+}
+
+#[test]
+fn r4_low_control_ops_pass_the_key_cap_and_zero_bytes_take_no_slot() {
+    let mut budget = PipeBudget::default();
+    for index in 0..255 {
+        budget.admit(&format!("key-{index}"), Op::Call, 1).unwrap();
+    }
+    budget.admit("ghost", Op::Call, 0).unwrap();
+    budget.admit("real", Op::Call, 1).unwrap();
+    assert_eq!(budget.admit("real-2", Op::Call, 1), Err(CodecError::Full));
+    budget.admit("stop-new", Op::Stop, 1).unwrap();
+    budget.admit("revoke-new", Op::Revoke, 1).unwrap();
+    budget.admit("stop-zero", Op::Stop, 0).unwrap();
+    assert_eq!(
+        budget.admit("after-zero-stop", Op::Call, 1),
+        Err(CodecError::Full)
+    );
+}
+
+#[test]
+fn r4_m2_plan_wait_held_helper_follows_its_unix_callers() {
+    let source = include_str!("../resource_bridge.rs");
+    let marker = "pub(crate) fn plan_wait_held_for_test(";
+    let position = source.find(marker).expect("plan wait helper");
+    let attribute = source[..position]
+        .rsplit_once("#[cfg(")
+        .map(|(_, rest)| rest)
+        .expect("cfg attribute");
+    assert!(attribute.starts_with("all(test, unix))]"));
 }
