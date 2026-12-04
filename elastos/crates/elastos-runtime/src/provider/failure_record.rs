@@ -432,6 +432,9 @@ fn launch(
     stdout_write: Option<i32>,
     data_dir: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
+    prepared
+        .confirm_storage_roots()
+        .map_err(LaunchError::BeforeFork)?;
     // One verify: with_launch_fd already checked a staged descriptor.
     let staged = LAUNCH_FD.with(|slot| slot.replace(-1));
     let held;
@@ -1035,11 +1038,44 @@ mod tests {
     }
 
     #[test]
-    fn generic_swapped_storage_refuses_and_reaps_its_pid() {
+    fn generic_swapped_storage_refuses_without_a_pid() {
         let fixture = super::super::super::child::tests::Fixture::new();
         let spec = fixture.spec();
         let canary = spec.root.path.with_file_name("canary");
         std::fs::create_dir(&canary).unwrap();
+        set_pre_fork_storage_swap(Some(canary));
+        match start_generic(
+            spec.provider,
+            &spec.admitted,
+            spec.root,
+            spec.executable,
+            spec.args,
+            spec.stdio.stdin,
+            spec.stdio.stdout,
+        ) {
+            Err(LaunchError::BeforeFork(reason)) => {
+                assert!(
+                    reason.contains("STORAGE_ROOT") && reason.contains("before fork"),
+                    "{reason}"
+                );
+            }
+            Ok((pid, _verified)) => {
+                reap_unconfined(pid);
+                panic!("stale storage started a child");
+            }
+            Err(error) => panic!("stale storage must be refused before fork: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn generic_swapped_storage_refuses_before_fork() {
+        let fixture = super::super::super::child::tests::Fixture::new();
+        let spec = fixture.spec();
+        let canary = spec.root.path.with_file_name("canary");
+        std::fs::create_dir(&canary).unwrap();
+        std::fs::write(canary.join("kept"), b"kept").unwrap();
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = std::fs::symlink_metadata(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
         let result = start_generic(
             spec.provider,
@@ -1050,20 +1086,23 @@ mod tests {
             spec.stdio.stdin,
             spec.stdio.stdout,
         );
-        let (pid, reason) = expect_child_refusal(result);
-        assert!(
-            reason.contains("STORAGE_ROOT") || reason.contains("storage root"),
-            "{reason}"
-        );
-        let mut status = 0;
-        assert_eq!(
-            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
+        match result {
+            Err(LaunchError::BeforeFork(reason)) => {
+                assert!(
+                    reason.contains("STORAGE_ROOT") && reason.contains("before fork"),
+                    "{reason}"
+                );
+            }
+            Ok((pid, _verified)) => {
+                reap_unconfined(pid);
+                panic!("stale storage started a child with PID {pid}");
+            }
+            Err(error) => panic!("stale storage must be refused with zero PIDs: {error:?}"),
+        }
+        assert_eq!(std::fs::read(spec.root.path.join("kept")).unwrap(), b"kept");
+        let after = std::fs::symlink_metadata(spec.root.path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(after.permissions().mode() & 0o777, 0o755);
     }
 
     #[test]

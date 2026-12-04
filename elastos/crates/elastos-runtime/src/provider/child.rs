@@ -127,6 +127,93 @@ pub(in crate::provider) mod tests {
         }
     }
 
+    /// Each consumed end has its own pipe, so retained peers cannot keep it open.
+    pub(in crate::provider) struct ClosurePeers {
+        readers: [OwnedFd; 2],
+        writers: [OwnedFd; 2],
+    }
+
+    pub(in crate::provider) fn stdio_with_closure_peers() -> (ChildStdio, ClosurePeers) {
+        let (stdin, stdin_peer) = pipe();
+        let (stdout_peer, stdout) = pipe();
+        let (to_child_peer, to_child) = pipe();
+        let (from_child, from_child_peer) = pipe();
+        (
+            ChildStdio {
+                stdin,
+                stdout,
+                to_child,
+                from_child,
+            },
+            ClosurePeers {
+                readers: [stdout_peer, to_child_peer],
+                writers: [stdin_peer, from_child_peer],
+            },
+        )
+    }
+
+    impl ClosurePeers {
+        pub(in crate::provider) fn assert_closed(self) {
+            // Rust test processes ignore SIGPIPE. Keep that disposition explicit
+            // so a broken pipe is observed as EPIPE rather than a signal exit.
+            assert_ne!(
+                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) },
+                libc::SIG_ERR
+            );
+            // A concurrent fork can briefly hold a pipe until its CLOEXEC
+            // sweep completes. Bound that wait; an actual leak still fails.
+            let wait_for_close = |fd, events| {
+                let mut poll = libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                };
+                assert!(
+                    unsafe { libc::poll(&mut poll, 1, 5000) } > 0,
+                    "pipe closure timed out"
+                );
+            };
+            for peer in self.readers {
+                let fd = peer.as_raw_fd();
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                assert!(flags >= 0);
+                assert_eq!(
+                    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                    0
+                );
+                wait_for_close(fd, libc::POLLIN);
+                let mut byte = [0u8];
+                assert_eq!(
+                    unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) },
+                    0,
+                    "write end remains open"
+                );
+            }
+            for peer in self.writers {
+                let fd = peer.as_raw_fd();
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                assert!(flags >= 0);
+                assert_eq!(
+                    unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                    0
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let (written, error) = loop {
+                    let written = unsafe { libc::write(fd, b"x".as_ptr().cast(), 1) };
+                    let error = std::io::Error::last_os_error().raw_os_error();
+                    if (written == -1 && error == Some(libc::EPIPE))
+                        || std::time::Instant::now() >= deadline
+                    {
+                        break (written, error);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                };
+                assert_eq!(written, -1, "read end remains open");
+                assert_eq!(error, Some(libc::EPIPE));
+            }
+        }
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -424,13 +511,9 @@ int main(int argc, char **argv) {
     #[test]
     fn unsupported_os_refuses_by_name_and_closes_every_pipe() {
         let fixture = Fixture::new();
-        let spec = fixture.spec();
-        let fds = [
-            spec.stdio.stdin.as_raw_fd(),
-            spec.stdio.stdout.as_raw_fd(),
-            spec.stdio.to_child.as_raw_fd(),
-            spec.stdio.from_child.as_raw_fd(),
-        ];
+        let mut spec = fixture.spec();
+        let (stdio, peers) = stdio_with_closure_peers();
+        spec.stdio = stdio;
         let error = os_entry::refuse_unsupported_os(
             spec.provider,
             &spec.admitted,
@@ -443,13 +526,7 @@ int main(int argc, char **argv) {
             error.contains("this operating system has no confinement"),
             "{error}"
         );
-        for fd in fds {
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EBADF)
-            );
-        }
+        peers.assert_closed();
     }
 
     #[tokio::test]

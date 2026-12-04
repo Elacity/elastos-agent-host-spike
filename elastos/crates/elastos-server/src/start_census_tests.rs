@@ -193,7 +193,7 @@ fn places() -> Vec<Place> {
             "macos_start",
             "spawn()".to_string(),
             1,
-            "admitted rights, checked root, bound executable, Seatbelt watcher",
+            "self-pinned elastos watcher re-exec; no capsule bytes",
         ),
         place(
             "elastos-runtime/src/provider/chain_resolver.rs",

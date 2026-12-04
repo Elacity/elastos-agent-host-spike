@@ -112,4 +112,7 @@
 # receives the TLS key-exchange kill switch through Init.
 # +612: B3-R/C0-R slice 1 keeps the checked child, launcher, and re-exec watcher in Runtime; slice 4 retires 134 legacy lines.
 # +26: slice 1 round 2 installs the watcher fence after fork and shares the macOS descriptor sweep. Measured 4 Dec 2026.
-14436
+# +35: slice 1 round 3 checks prepared storage names before fork and enables the
+# shared directory pin check on Linux. Measured 4 Dec 2026; watcher permissions
+# and unsupported-OS test guards add no production lines.
+14471
