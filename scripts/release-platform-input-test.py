@@ -2259,9 +2259,14 @@ class InstallerAdmissionTest(unittest.TestCase):
         # Keep installer admission in the existing CI entry point. All Homes,
         # transports, binaries and signing seeds in this suite are unit fixtures.
         script = Path(__file__).with_name("install-bootstrap-test.py").resolve()
+        # Measured 211.40 s for this script alone, and 260.72 s for this test,
+        # on this Mac (5 Dec 2026). A busy Mac on 4-5 Dec was about 147 s, and
+        # the 180 s cap still raised TimeoutExpired. 360 s is one run of every
+        # case: a hang still fails, and a second full run of the measured
+        # 261 s would not.
         result = subprocess.run(
             [sys.executable, str(script), "--bash", "/bin/bash"],
-            cwd=script.parent.parent, capture_output=True, text=True, timeout=180,
+            cwd=script.parent.parent, capture_output=True, text=True, timeout=360,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

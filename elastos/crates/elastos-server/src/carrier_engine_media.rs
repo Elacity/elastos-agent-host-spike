@@ -1153,52 +1153,189 @@ mod tests {
         node.endpoint.close().await;
     }
 
+    /// bind(0) returns a port the kernel may hand to the next bind(0).
+    /// After close, a parallel test accepted the connect (Mac Studio, two
+    /// suite runs). Ports below the ephemeral range are not assigned that
+    /// way: macOS starts at 49152, Linux typically at 32768.
+    fn reserve_loopback_port_below_ephemeral() -> std::io::Result<(std::net::TcpListener, u16)> {
+        for port in 18_120..18_184 {
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                return Ok((listener, port));
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "no loopback port below the ephemeral range",
+        ))
+    }
+
     #[tokio::test]
     async fn viewer_tcp_bytes_cross_runtime_carrier_and_close_exact_owner() {
-        tokio::time::timeout(Duration::from_secs(15),async {
-            let consumer_root=tempfile::tempdir().unwrap();let engine_root=tempfile::tempdir().unwrap();
-            let consumer_key=ed25519_dalek::SigningKey::from_bytes(&[64;32]);
-            let engine_key=ed25519_dalek::SigningKey::from_bytes(&[65;32]);
-            let consumer_did=super::super::public_key_to_did(&iroh::SecretKey::from_bytes(&[64;32]).public()).unwrap();
-            let engine_did=super::super::public_key_to_did(&iroh::SecretKey::from_bytes(&[65;32]).public()).unwrap();
-            let consumer=super::super::start_isolated_carrier_node_with_registry(&consumer_key,&consumer_did,consumer_root.path().into(),None).await.unwrap();
-            let engine=super::super::start_isolated_carrier_node_with_registry(&engine_key,&engine_did,engine_root.path().into(),None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let consumer_root = tempfile::tempdir().unwrap();
+            let engine_root = tempfile::tempdir().unwrap();
+            let consumer_key = ed25519_dalek::SigningKey::from_bytes(&[64; 32]);
+            let engine_key = ed25519_dalek::SigningKey::from_bytes(&[65; 32]);
+            let consumer_did =
+                super::super::public_key_to_did(&iroh::SecretKey::from_bytes(&[64; 32]).public())
+                    .unwrap();
+            let engine_did =
+                super::super::public_key_to_did(&iroh::SecretKey::from_bytes(&[65; 32]).public())
+                    .unwrap();
+            let consumer = super::super::start_isolated_carrier_node_with_registry(
+                &consumer_key,
+                &consumer_did,
+                consumer_root.path().into(),
+                None,
+            )
+            .await
+            .unwrap();
+            let engine = super::super::start_isolated_carrier_node_with_registry(
+                &engine_key,
+                &engine_did,
+                engine_root.path().into(),
+                None,
+            )
+            .await
+            .unwrap();
             // Only this Runtime-installed TCP target can receive media bytes.
-            let target=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let authority=json!({"page_id":"page:media-test","generation":runtime_hash("generation"),"binding_hash":runtime_hash("binding"),
-                "turn":{"listen_host":"127.0.0.1","listen_port":target.local_addr().unwrap().port()}});
-            let retiring=Arc::new(AtomicBool::new(false));
-            bind_target(engine_root.path(),consumer.endpoint.id(),&authority,retiring.clone()).await.unwrap();
-            let grant=json!({"peer_did":engine.endpoint.id().to_string(),"connect_ticket":super::super::local_carrier_connect_ticket(&engine.endpoint)});
-            let unused=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let port=unused.local_addr().unwrap().port();drop(unused);
-            std::fs::create_dir_all(consumer_root.path().join("config")).unwrap();
-            std::fs::write(consumer_root.path().join("config/browser-viewer-ingress.json"),serde_json::to_vec(&json!({
-                "schema":"elastos.browser.viewer-ingress-config/v1","listen_host":"127.0.0.1","advertised_host":"127.0.0.1",
-                "port_start":port,"port_end":port})).unwrap()).unwrap();
-            let ingress=start_ingress(consumer_root.path(),&consumer.endpoint,&grant,&authority,None).await.unwrap();
-            validate_ingress(&authority,&ingress,ingress["turn_url"].as_str().unwrap()).unwrap();
-            assert_eq!(start_ingress(consumer_root.path(),&consumer.endpoint,&grant,&authority,None).await.unwrap(),ingress);
-            assert!(!ingress.to_string().contains(&engine.endpoint.id().to_string()));
-            let echo=tokio::spawn(async move {
-                let (mut socket,_)=target.accept().await.unwrap();let mut bytes=[0;8];
-                socket.read_exact(&mut bytes).await.unwrap();assert_eq!(&bytes,b"turndata");
-                socket.write_all(b"received").await.unwrap();
-                let mut byte=[0;1];assert_eq!(socket.read(&mut byte).await.unwrap(),0);
+            let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let authority = json!({
+                "page_id": "page:media-test",
+                "generation": runtime_hash("generation"),
+                "binding_hash": runtime_hash("binding"),
+                "turn": {
+                    "listen_host": "127.0.0.1",
+                    "listen_port": target.local_addr().unwrap().port()
+                }
             });
-            let mut viewer=tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();
-            viewer.write_all(b"turndata").await.unwrap();let mut bytes=[0;8];viewer.read_exact(&mut bytes).await.unwrap();assert_eq!(&bytes,b"received");
-            let anonymous=iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
-            assert!(connect(consumer_root.path(),&anonymous,&grant,&authority).await.is_err(),"routing information cannot confer Runtime authority");
-            let mut stale=authority.clone();stale["generation"]=json!(runtime_hash("stale"));
-            assert!(connect(consumer_root.path(),&consumer.endpoint,&grant,&stale).await.is_err());
-            assert!(close_ingress(consumer_root.path(),"page:media-test","foreign").await.is_err());
-            remove_target(engine_root.path(),"page:media-test",authority["generation"].as_str().unwrap()).await.unwrap();
+            let retiring = Arc::new(AtomicBool::new(false));
+            bind_target(
+                engine_root.path(),
+                consumer.endpoint.id(),
+                &authority,
+                retiring.clone(),
+            )
+            .await
+            .unwrap();
+            let grant = json!({
+                "peer_did": engine.endpoint.id().to_string(),
+                "connect_ticket": super::super::local_carrier_connect_ticket(&engine.endpoint)
+            });
+            // Hold the port until the ingress bind, so the listener the close
+            // check observes is this one and not a recycled ephemeral port.
+            let (reserved, port) = reserve_loopback_port_below_ephemeral().unwrap();
+            std::fs::create_dir_all(consumer_root.path().join("config")).unwrap();
+            std::fs::write(
+                consumer_root
+                    .path()
+                    .join("config/browser-viewer-ingress.json"),
+                serde_json::to_vec(&json!({
+                    "schema": "elastos.browser.viewer-ingress-config/v1",
+                    "listen_host": "127.0.0.1",
+                    "advertised_host": "127.0.0.1",
+                    "port_start": port,
+                    "port_end": port
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            drop(reserved);
+            let ingress = start_ingress(
+                consumer_root.path(),
+                &consumer.endpoint,
+                &grant,
+                &authority,
+                None,
+            )
+            .await
+            .unwrap();
+            validate_ingress(&authority, &ingress, ingress["turn_url"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                start_ingress(
+                    consumer_root.path(),
+                    &consumer.endpoint,
+                    &grant,
+                    &authority,
+                    None
+                )
+                .await
+                .unwrap(),
+                ingress
+            );
+            assert!(!ingress
+                .to_string()
+                .contains(&engine.endpoint.id().to_string()));
+            let echo = tokio::spawn(async move {
+                let (mut socket, _) = target.accept().await.unwrap();
+                let mut bytes = [0; 8];
+                socket.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"turndata");
+                socket.write_all(b"received").await.unwrap();
+                let mut byte = [0; 1];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+            });
+            let mut viewer = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            viewer.write_all(b"turndata").await.unwrap();
+            let mut bytes = [0; 8];
+            viewer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"received");
+            let anonymous = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .bind()
+                .await
+                .unwrap();
+            assert!(
+                connect(consumer_root.path(), &anonymous, &grant, &authority)
+                    .await
+                    .is_err(),
+                "routing information cannot confer Runtime authority"
+            );
+            let mut stale = authority.clone();
+            stale["generation"] = json!(runtime_hash("stale"));
+            assert!(
+                connect(consumer_root.path(), &consumer.endpoint, &grant, &stale)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                close_ingress(consumer_root.path(), "page:media-test", "foreign")
+                    .await
+                    .is_err()
+            );
+            remove_target(
+                engine_root.path(),
+                "page:media-test",
+                authority["generation"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
             echo.await.unwrap();
-            close_ingress(consumer_root.path(),"page:media-test",authority["generation"].as_str().unwrap()).await.unwrap();
-            assert!(tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.is_err());
-            assert!(connect(consumer_root.path(),&consumer.endpoint,&grant,&authority).await.is_err());
-            anonymous.close().await;consumer.endpoint.close().await;engine.endpoint.close().await;
-        }).await.unwrap();
+            close_ingress(
+                consumer_root.path(),
+                "page:media-test",
+                authority["generation"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            drop(viewer);
+            assert!(
+                tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                connect(consumer_root.path(), &consumer.endpoint, &grant, &authority)
+                    .await
+                    .is_err()
+            );
+            anonymous.close().await;
+            consumer.endpoint.close().await;
+            engine.endpoint.close().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
