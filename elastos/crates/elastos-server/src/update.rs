@@ -415,7 +415,16 @@ async fn verify_candidate_before_migration(
     probe.as_file().sync_all()?;
     // Linux requires the writer descriptor to close before executing these bytes.
     let path = probe.into_temp_path();
-    verify_installed_binary_version(&path, version, installed_binary_version_timeout()).await
+    verify_installed_binary_version(
+        &path,
+        &format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+        ),
+        version,
+        installed_binary_version_timeout(),
+    )
+    .await
 }
 
 #[cfg(windows)]
@@ -434,19 +443,24 @@ async fn verify_candidate_before_migration(
 #[cfg(unix)]
 async fn verify_installed_binary_version(
     bin_path: &Path,
+    checksum: &str,
     expected_version: &str,
     timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     use tokio::io::AsyncReadExt;
 
-    let mut command = tokio::process::Command::new(bin_path);
+    let prepared = crate::setup::verified_executable::VerifiedExecutable::prepare_for_probe(
+        bin_path, checksum,
+    )?;
+    let mut command = tokio::process::Command::new(prepared.exec_path());
     command
         .arg("--version")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     command.as_std_mut().process_group(0);
+    prepared.attach_tokio(&mut command, false)?;
     let mut child = crate::install_transaction::retry_text_file_busy_async(|| command.spawn())
         .await
         .map_err(|error| {
@@ -5277,15 +5291,58 @@ mod tests {
         assert!(msg.contains("permission denied"));
     }
 
+    #[tokio::test]
+    async fn version_probe_refuses_replacement_before_output_or_child_effect() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("candidate");
+        let bytes = b"#!/bin/sh\nprintf 'elastos 0.1.0\\n'\n";
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+        );
+        std::fs::write(&bin, bytes).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = dir.path().join("probe-effect");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'elastos 0.1.0\\n'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let error = verify_installed_binary_version(
+            &bin,
+            &checksum,
+            "0.1.0",
+            TEST_INSTALLED_BINARY_VERSION_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("digest"), "{error:#}");
+        assert!(!marker.exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn version_check_outlasts_a_briefly_busy_candidate() {
         let dir = tempfile::tempdir().unwrap();
         let (bin, release) =
             crate::install_transaction::tests::briefly_busy_binary(dir.path(), "0.1.0");
-        verify_installed_binary_version(&bin, "0.1.0", TEST_INSTALLED_BINARY_VERSION_TIMEOUT)
-            .await
-            .unwrap();
+        verify_installed_binary_version(
+            &bin,
+            &format!(
+                "sha256:{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                    std::fs::read(&bin).unwrap()
+                ))
+            ),
+            "0.1.0",
+            TEST_INSTALLED_BINARY_VERSION_TIMEOUT,
+        )
+        .await
+        .unwrap();
         release.join().unwrap();
         assert!(
             crate::install_transaction::TEXT_FILE_BUSY_SEEN.get() >= 1,
@@ -5302,10 +5359,19 @@ mod tests {
         let bin = dir.path().join("slow-version");
         std::fs::write(&bin, b"#!/bin/sh\nsleep 60\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let error =
-            verify_installed_binary_version(&bin, "0.1.0", std::time::Duration::from_secs(1))
-                .await
-                .unwrap_err();
+        let error = verify_installed_binary_version(
+            &bin,
+            &format!(
+                "sha256:{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                    std::fs::read(&bin).unwrap()
+                ))
+            ),
+            "0.1.0",
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "installed binary version check timed out after 1 seconds"

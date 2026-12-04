@@ -28,17 +28,32 @@ pub struct VerifiedExecutable {
 
 impl VerifiedExecutable {
     pub fn prepare(path: &Path, checksum: &str) -> Result<Self> {
-        Self::hold(path, Some(checksum))
+        Self::hold(path, Some(checksum), true)
+    }
+
+    /// Checked bytes for one version probe.
+    ///
+    /// A durable start reaps old private copies and syncs its copy before exec.
+    /// The probe skips both. They would run before binary activation, and a
+    /// busy temp directory or a second fsync can finish after the online
+    /// host's activation window. The probe still hashes the open file, copies
+    /// those bytes, hashes the copy, and execs the copy.
+    pub(crate) fn prepare_for_probe(path: &Path, checksum: &str) -> Result<Self> {
+        Self::hold(path, Some(checksum), false)
     }
 
     /// A source Home's `dev_mode = true` start: the same held bytes, no digest.
     pub(crate) fn unchecked(path: &Path) -> Result<Self> {
-        Self::hold(path, None)
+        Self::hold(path, None, true)
     }
 
-    fn hold(path: &Path, checksum: Option<&str>) -> Result<Self> {
+    fn hold(path: &Path, checksum: Option<&str>, durable_copy: bool) -> Result<Self> {
         #[cfg(target_os = "macos")]
-        reap_dead_exec_copies();
+        if durable_copy {
+            reap_dead_exec_copies();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = durable_copy;
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -102,8 +117,11 @@ impl VerifiedExecutable {
                 .open(&exec_path)?;
             file.seek(SeekFrom::Start(0))?;
             std::io::copy(&mut file, &mut copy)?;
-            copy.sync_all()?;
-            copy.set_permissions(fs::Permissions::from_mode(0o500))?;
+            // A version probe drops this copy when the check returns. Syncing
+            // it here is a second fsync in front of binary activation.
+            if durable_copy {
+                copy.sync_all()?;
+            }
             drop(copy);
             let mut copy = OpenOptions::new()
                 .read(true)
@@ -113,6 +131,7 @@ impl VerifiedExecutable {
                 sha256_hex(&mut copy)? == content_sha256,
                 "private executable copy differs from the held executable"
             );
+            copy.set_permissions(fs::Permissions::from_mode(0o500))?;
             // Age starts when the copy is ready, so a slow copy is not reaped.
             copy_lock.set_modified(std::time::SystemTime::now())?;
             Ok(Self {

@@ -39,6 +39,14 @@ fn own_command_trust_root() -> &'static str {
     }
 }
 
+fn update_runtime_verified_when() -> &'static str {
+    if cfg!(windows) {
+        "update executable custody is unsupported on Windows"
+    } else {
+        "at-every-start"
+    }
+}
+
 fn managed_runtime_verified_when() -> &'static str {
     #[cfg(windows)]
     {
@@ -1081,9 +1089,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "verify_installed_binary_version",
             call: "command",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::ne", "w(bin_path)"].concat(),
+            trust_root: own_command_trust_root(),
+            verified_when: update_runtime_verified_when(),
+            evidence: ["Command::new(", "prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1091,9 +1099,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "verify_installed_binary_version",
             call: "spawn()",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::ne", "w(bin_path)"].concat(),
+            trust_root: own_command_trust_root(),
+            verified_when: update_runtime_verified_when(),
+            evidence: ["Command::new(", "prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1101,8 +1109,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "command",
             call: "command",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: own_command_trust_root(),
+            verified_when: update_runtime_verified_when(),
             evidence: ["Command::n", "ew(binary)"].concat(),
             os_path: "",
         },
@@ -1111,19 +1119,19 @@ fn columns() -> Vec<TrustColumn> {
             function: "exec_controller",
             call: "command",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new", "(controller)"].concat(),
+            trust_root: own_command_trust_root(),
+            verified_when: update_runtime_verified_when(),
+            evidence: ["Command::new(", "prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/update_controller/child.rs",
-            function: "spawn",
+            function: "spawn_inner",
             call: "spawn()",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["command", ".spawn()"].concat(),
+            trust_root: own_command_trust_root(),
+            verified_when: update_runtime_verified_when(),
+            evidence: ["held.attach_", "tokio(command, true)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1803,10 +1811,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // S8 drops launch_internal's compute.load and compute.start. Both calls
     // sit on cfg(test) items, and each column was class n/a, trust root none,
     // verified never. Those two columns are not in this list.
-    // Five signed-start rows (three own-command, two managed-runtime) are
-    // release-signature and at-every-start on Unix. On Windows those five
-    // keep trust root none and their own verified-when text, so they leave
-    // never and do not join at-every-start.
+    // Ten signed-start rows (three own-command, two managed-runtime, five
+    // update-runtime) are release-signature and at-every-start on Unix. On
+    // Windows those ten keep trust root none and their own verified-when text,
+    // so they leave never and do not join at-every-start.
     // release-signature is only that exact root. The separate root
     // "release-signature or source Home dev-pinned image" stays one row
     // and is not added into this number.
@@ -1830,8 +1838,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&45));
-        assert_eq!(roots.get("release-signature"), Some(&35));
+        assert_eq!(roots.get("none"), Some(&40));
+        assert_eq!(roots.get("release-signature"), Some(&40));
     }
     #[cfg(windows)]
     {
@@ -1844,17 +1852,26 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&45));
+    assert_eq!(times.get("at-every-start"), Some(&50));
     #[cfg(windows)]
     {
         assert_eq!(times.get("at-every-start"), Some(&40));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
+        assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&45));
-    assert_eq!(to_gate, 28);
+    #[cfg(not(windows))]
+    {
+        assert_eq!(times.get("never"), Some(&40));
+        assert_eq!(to_gate, 23);
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(times.get("never"), Some(&40));
+        assert_eq!(to_gate, 28);
+    }
 }
 
 #[test]

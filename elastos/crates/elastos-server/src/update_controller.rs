@@ -178,15 +178,45 @@ fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<Recover
 /// Returns only on failure.
 #[cfg(unix)]
 fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyhow::Error {
+    let prepared = (|| -> Result<_> {
+        let record: Receipt = read_private_json(receipt)?;
+        validate_retained_receipt(&record)?;
+        anyhow::ensure!(
+            record.controller == controller,
+            "Controller path differs from receipt"
+        );
+        crate::setup::verified_executable::VerifiedExecutable::prepare(
+            controller,
+            &format!("sha256:{}", record.controller_sha256),
+        )
+    })();
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return error,
+    };
+    #[cfg(test)]
+    CONTROLLER_EXEC_PREPARED_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
     let inherited = unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_DUPFD, 3) };
     if inherited < 0 {
         return std::io::Error::last_os_error().into();
     }
-    let mut command = std::process::Command::new(controller);
+    let mut command = std::process::Command::new(prepared.exec_path());
     command
         .args(["__update-controller", "--receipt"])
         .arg(receipt)
         .env(LEASE_ENV, inherited.to_string());
+    if let Err(error) = prepared.attach_std(&mut command, false) {
+        unsafe {
+            libc::close(inherited);
+        }
+        return error;
+    }
+    // Successful exec skips destructors and run() adopts the copy's lock.
+    // Failed exec drops prepared and removes its private copy.
     // exec returns only on failure; retry a controller copy that was just written.
     let error = crate::install_transaction::retry_text_file_busy(|| Err::<(), _>(command.exec()))
         .unwrap_err();
@@ -194,6 +224,12 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
         libc::close(inherited);
     }
     error.into()
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CONTROLLER_EXEC_PREPARED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(windows)]
@@ -844,6 +880,7 @@ async fn admit_for_update(
 }
 
 pub async fn run(receipt_path: PathBuf) -> Result<()> {
+    let _private_exec = crate::host_lock::hold_running_exec_copy()?;
     let receipt: Receipt = read_private_json(&receipt_path)?;
     let directory = controller_directory(&receipt.data_dir)?;
     anyhow::ensure!(
@@ -1101,6 +1138,7 @@ impl Controller {
             self.spawn(
                 &generation,
                 false,
+                &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
             let ready = self.wait_ready(
@@ -1129,18 +1167,28 @@ impl Controller {
 
     /// Every start appends to one private log under a header, so a failed update
     /// start keeps its evidence through the rollback start that follows it.
-    fn spawn(&mut self, generation: &str, restarting: bool, purpose: &str) -> Result<()> {
+    fn spawn(
+        &mut self,
+        generation: &str,
+        restarting: bool,
+        expected: &str,
+        purpose: &str,
+    ) -> Result<()> {
         anyhow::ensure!(
             self.child.is_none(),
             "controller already owns a Home process"
         );
+        let prepared = crate::setup::verified_executable::VerifiedExecutable::prepare(
+            &self.receipt.binary,
+            &format!("sha256:{expected}"),
+        )?;
         let log = open_start_log(&self.directory, purpose, generation)?;
         let mut command =
             self.receipt
                 .launch
-                .command(&self.receipt.binary, generation, restarting)?;
+                .command(prepared.exec_path(), generation, restarting)?;
         command.stdout(log.try_clone()?).stderr(log);
-        self.child = Some(child::OwnedChild::spawn(&mut command)?);
+        self.child = Some(child::OwnedChild::spawn_checked(&mut command, prepared)?);
         self.generation = generation.into();
         self.host_ready = false;
         Ok(())
@@ -1633,6 +1681,7 @@ impl crate::update::RestartOwner for Controller {
             self.spawn(
                 &record.generation,
                 true,
+                &expected,
                 &format!(
                     "Home {version} {} start",
                     if previous { "rollback" } else { "update" }
