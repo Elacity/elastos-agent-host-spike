@@ -4524,6 +4524,21 @@ mod tests {
         provider.load_admitted(bytes, manifest).await.unwrap()
     }
 
+    #[tokio::test]
+    async fn v2_ui_fixtures_load_with_the_admitted_shape() {
+        for source in [
+            include_str!("../../../../tests/fixtures/components/v2-present.wat"),
+            include_str!("../../../../tests/fixtures/components/v2-present-loop.wat"),
+            include_str!("../../../../tests/fixtures/components/v2-journey.wat"),
+        ] {
+            let provider = ComponentProvider::new();
+            let bytes = wat::parse_str(source).unwrap();
+            Component::from_binary(&ComponentProvider::v2_engine().unwrap(), &bytes)
+                .unwrap_or_else(|err| panic!("UI fixture compiles: {err:#}"));
+            load_v2_fixture(&provider, bytes).await;
+        }
+    }
+
     async fn v2_ending(provider: &ComponentProvider, handle: &CapsuleHandle) -> String {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -6507,7 +6522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_press_checks_principal_declaration_revoke_expiry_and_stop() {
+    async fn v2_press_checks_principal_declaration_revoke_and_expiry() {
         let (provider, mut state, mut rx) = press_fixture().await;
         let frame = provider
             .read_v2_frame(Some("person:a"), &state.capsule_id)
@@ -6581,12 +6596,57 @@ mod tests {
                 .nodes[0],
             Block::Button { disabled: true, .. }
         ));
-        state.grants.lock().unwrap().clear();
-        assert!(provider
-            .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
-            .await
-            .is_err());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_press_refuses_each_stopped_state_on_an_enabled_button() {
+        for stopped_state in ["closed book", "stop requested", "cancel requested"] {
+            let (provider, state, mut rx) = press_fixture().await;
+            let revision = provider
+                .read_v2_frame(Some("person:a"), &state.capsule_id)
+                .await
+                .unwrap()
+                .revision;
+            {
+                let instances = provider.instances.read().await;
+                let instance = &instances[&CapsuleId::new(&state.capsule_id)];
+                match stopped_state {
+                    "closed book" => instance.grants.lock().unwrap().clear(),
+                    "stop requested" => instance.stop_requested.store(true, Ordering::Release),
+                    "cancel requested" => instance.cancel_requested.store(true, Ordering::Release),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(
+                provider
+                    .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+                    .await,
+                Err("the app has stopped"),
+                "{stopped_state}"
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_press_refuses_a_closed_pipe_before_consuming_the_button() {
+        let (provider, state, rx) = press_fixture().await;
+        let revision = provider
+            .read_v2_frame(Some("person:a"), &state.capsule_id)
+            .await
+            .unwrap()
+            .revision;
+        drop(rx);
+        assert_eq!(
+            provider
+                .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
+                .await,
+            Err("the guest event pipe is closed")
+        );
+        assert!(!provider.frames.lock().unwrap()[&state.capsule_id]
+            .pressed
+            .contains("save"));
     }
 
     #[tokio::test]
@@ -6616,14 +6676,6 @@ mod tests {
             .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
             .await
             .is_ok());
-        drop(rx);
-        state
-            .present_document(vec![Block::text("closed pipe")])
-            .unwrap();
-        assert!(provider
-            .press_v2_frame(Some("person:a"), &state.capsule_id, revision, "save")
-            .await
-            .is_err());
     }
 
     /// A stop empties the grant book the guest holds and drops its frame.
