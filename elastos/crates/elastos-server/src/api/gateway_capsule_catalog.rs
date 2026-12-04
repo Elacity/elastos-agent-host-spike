@@ -553,7 +553,18 @@ pub(super) async fn capsule_interface_invoke(
             .await
             {
                 Ok(authorized) => authorized,
-                Err(message) => {
+                Err(err) => {
+                    use crate::provider_grants::ProviderGrantAuthError;
+                    let (status, code, message) = match err {
+                        ProviderGrantAuthError::NotGranted(message) => {
+                            (StatusCode::FORBIDDEN, "grant_not_granted", message)
+                        }
+                        ProviderGrantAuthError::ProviderNotRunning(message) => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "provider_not_running",
+                            message,
+                        ),
+                    };
                     let _ = append_provider_effect_audit(
                         &state.data_dir,
                         ProviderEffectAuditInput {
@@ -566,13 +577,7 @@ pub(super) async fn capsule_interface_invoke(
                             reason: &message,
                         },
                     );
-                    return capsule_invoke_error(
-                        &resolved,
-                        request_id,
-                        StatusCode::FORBIDDEN,
-                        "grant_not_granted",
-                        &message,
-                    );
+                    return capsule_invoke_error(&resolved, request_id, status, code, &message);
                 }
             };
             let output = match super::gateway_provider_proxy::dispatch_third_party_provider(
@@ -759,28 +764,45 @@ fn resolve_capsule_affordance_target(
     }
 
     let catalog = capsule_catalog_summary(data_dir);
-    let capsule = catalog
+    if let Some(capsule) = catalog
         .capsules
         .iter()
         .find(|candidate| candidate.name == capsule_name)
-        .ok_or_else(|| anyhow::anyhow!("capsule not found: {}", capsule_name))?;
-    let interface = capsule
-        .interfaces
-        .iter()
-        .find(|candidate| candidate.id == interface_id)
-        .ok_or_else(|| anyhow::anyhow!("interface not declared: {}", interface_id))?;
-    let method = interface
-        .methods
-        .iter()
-        .find(|candidate| candidate.id == method_id)
-        .ok_or_else(|| anyhow::anyhow!("method not declared: {}", method_id))?;
+    {
+        let interface = capsule
+            .interfaces
+            .iter()
+            .find(|candidate| candidate.id == interface_id)
+            .ok_or_else(|| anyhow::anyhow!("interface not declared: {}", interface_id))?;
+        let method = interface
+            .methods
+            .iter()
+            .find(|candidate| candidate.id == method_id)
+            .ok_or_else(|| anyhow::anyhow!("method not declared: {}", method_id))?;
 
-    Ok(ResolvedCapsuleAffordance {
-        capsule: capsule.name.clone(),
-        role: capsule.role.clone(),
-        interface_id: interface.id.clone(),
-        method: method.clone(),
-    })
+        return Ok(ResolvedCapsuleAffordance {
+            capsule: capsule.name.clone(),
+            role: capsule.role.clone(),
+            interface_id: interface.id.clone(),
+            method: method.clone(),
+        });
+    }
+    if let Some((capsule, role, interface_id, method)) =
+        crate::provider_grants::resolve_approved_bundle_provider_affordance(
+            data_dir,
+            capsule_name,
+            interface_id,
+            method_id,
+        )
+    {
+        return Ok(ResolvedCapsuleAffordance {
+            capsule,
+            role,
+            interface_id,
+            method,
+        });
+    }
+    anyhow::bail!("capsule not found: {}", capsule_name)
 }
 
 #[cfg(unix)]

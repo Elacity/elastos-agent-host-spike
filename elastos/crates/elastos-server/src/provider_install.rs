@@ -185,7 +185,10 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     Ok(request)
 }
-fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
+pub(crate) fn stored_provider_with_manifest_bytes(
+    data: &Path,
+    cid: &str,
+) -> Option<(crate::bundle_admission::AdmittedBundle, Vec<u8>)> {
     use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
     use elastos_bundle_identity::checked_bundle_within;
     let cid = cid.parse().ok()?;
@@ -193,7 +196,12 @@ fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::Ad
     if bundle.cid() != cid {
         return None;
     }
-    crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
+    let manifest_bytes = bundle.entry("capsule.json")?.to_vec();
+    let admitted = crate::bundle_admission::admit_bundle_manifest(&bundle).ok()?;
+    Some((admitted, manifest_bytes))
+}
+fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
+    stored_provider_with_manifest_bytes(data, cid).map(|(admitted, _)| admitted)
 }
 fn bound_text(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -518,6 +526,49 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
             }),
             false,
         ))
+    })
+}
+
+pub(crate) fn active_approved_bundle_cids(
+    data: &Path,
+) -> anyhow::Result<Vec<(String, String, Vec<String>)>> {
+    with_store(data, false, |store| {
+        let schemes: std::collections::BTreeSet<String> = store
+            .grants
+            .values()
+            .map(|grant| grant.request.scheme.to_ascii_lowercase())
+            .collect();
+        let mut active = Vec::new();
+        for scheme in schemes {
+            let mut matches = claims(store, &scheme).into_iter();
+            let Some((cid, grant)) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_some() {
+                continue;
+            }
+            if verify_signed_grant(data, cid, grant).is_err() {
+                continue;
+            }
+            let mut allowed_bundle_cids = vec![cid.to_string()];
+            let mut seen = std::collections::BTreeSet::from([cid]);
+            let mut current = store.replacements.get(cid).map(String::as_str);
+            while let Some(step) = current.filter(|step| seen.insert(*step)) {
+                let Some(step_grant) = store.grants.get(step).filter(|step_grant| {
+                    step_grant.request.scheme.eq_ignore_ascii_case(&scheme)
+                        && step_grant.granted_by_principal_id == grant.granted_by_principal_id
+                }) else {
+                    break;
+                };
+                if verify_signed_grant(data, step, step_grant).is_err() {
+                    break;
+                }
+                allowed_bundle_cids.push(step.to_string());
+                current = store.replacements.get(step).map(String::as_str);
+            }
+            active.push((scheme, cid.to_string(), allowed_bundle_cids));
+        }
+        Ok((active, false))
     })
 }
 #[cfg(all(test, unix))]

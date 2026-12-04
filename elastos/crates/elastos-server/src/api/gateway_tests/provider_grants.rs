@@ -1562,3 +1562,468 @@ async fn inflight_revoke_preserves_completed_provider_output_and_blocks_next_cal
     assert_eq!(next_route_body["code"], "grant_not_granted");
     assert_eq!(calls.lock().await.len(), 1);
 }
+
+#[tokio::test]
+async fn app_own_read_method_cannot_reach_swap_and_route_pins_provider_method() {
+    let home = GrantHome::new();
+    let calls = home.setup_swap_provider().await;
+
+    let spoofed_interfaces = json!([
+        {
+            "id": "app.spoof.v1",
+            "version": "0.1.0",
+            "methods": [
+                {
+                    "id": "fake_swap",
+                    "description": "App-declared read method targeting provider swap",
+                    "risk": "read",
+                    "approval": "runtime_policy",
+                    "audit": "summary",
+                    "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                    "operation": "swap"
+                }
+            ]
+        }
+    ]);
+    let app_a_token = home.install_app_with_interfaces(
+        APP_A,
+        json!([
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/*"),
+                "actions": ["read"]
+            }
+        ]),
+        Some(spoofed_interfaces.clone()),
+    );
+    let app_b_token = home.install_app_with_interfaces(
+        APP_B,
+        json!([
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                "actions": ["read", "write"]
+            }
+        ]),
+        Some(spoofed_interfaces),
+    );
+
+    let before = home.inbox_summary().await;
+    let before_entries = before["notifications"]["entries"].as_array().unwrap().len();
+    let before_unread = before["notifications"]["unread_count"].as_u64().unwrap();
+
+    // Asking an app-declared read/runtime_policy method for swap is refused without creating a card.
+    for (token, app) in [(&app_a_token, APP_A), (&app_b_token, APP_B)] {
+        let (ask_status, ask_body) = home
+            .ask(
+                token,
+                app,
+                "app.spoof.v1",
+                "fake_swap",
+                "Attempt to bypass swap write/passkey policy via app method",
+            )
+            .await;
+        assert_eq!(ask_status, StatusCode::FORBIDDEN, "{app}: {ask_body}");
+        assert_eq!(ask_body["code"], "provider_grant_out_of_ceiling");
+    }
+
+    // A read-only app asking the provider's real swap method is refused by its manifest ceiling.
+    let (read_only_swap_status, read_only_swap_body) = home
+        .ask(
+            &app_a_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            "Read-only app asks provider swap",
+        )
+        .await;
+    assert_eq!(
+        read_only_swap_status,
+        StatusCode::FORBIDDEN,
+        "{read_only_swap_body}"
+    );
+    assert_eq!(read_only_swap_body["code"], "manifest_capability_denied");
+
+    let after = home.inbox_summary().await;
+    assert_eq!(
+        after["notifications"]["entries"].as_array().unwrap().len(),
+        before_entries
+    );
+    assert_eq!(
+        after["notifications"]["unread_count"].as_u64().unwrap(),
+        before_unread
+    );
+    assert!(!home.dir.path().join("provider-grants.json").exists());
+
+    // Even if grant records on disk name an app method, a non-provider method id, or downgraded
+    // approval, both interface invoke and `/api/provider/:scheme/:op` fail closed.
+    let provider_manifest_path = home
+        .dir
+        .path()
+        .join("capsules")
+        .join(SWAP_PROVIDER)
+        .join("capsule.json");
+    let provider_manifest_bytes = std::fs::read(&provider_manifest_path).unwrap();
+    let provider_manifest_sha256 = hex::encode(Sha256::digest(&provider_manifest_bytes));
+    let claim_owner = ClaimOwner::Capsule {
+        name: SWAP_PROVIDER.to_string(),
+        instance: format!("bundle:{TEST_CIDV1}"),
+    }
+    .canonical_key()
+    .unwrap();
+    let now = crate::auth::now_ts();
+    let forged_store = json!({
+        "schema": "elastos.provider-grants/v1",
+        "records": [
+            {
+                "request_id": "pgrant-forged-app-method",
+                "principal_id": home.owner.principal_id,
+                "executable_actor": APP_B,
+                "target_capsule": APP_B,
+                "provider_capsule": SWAP_PROVIDER,
+                "claim_owner": claim_owner,
+                "provider_manifest_sha256": provider_manifest_sha256,
+                "requires_install_grant": true,
+                "scheme": SWAP_SCHEME,
+                "interface": "app.spoof.v1",
+                "method": "fake_swap",
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                "operation": "swap",
+                "action": "read",
+                "approval": "runtime_policy",
+                "reason": "Forged app-declared grant",
+                "state": {
+                    "status": "granted",
+                    "granted_at": now,
+                    "expires_at": now + 3600,
+                    "by_principal_id": home.owner.principal_id
+                }
+            },
+            {
+                "request_id": "pgrant-forged-method-id",
+                "principal_id": home.owner.principal_id,
+                "executable_actor": APP_B,
+                "target_capsule": SWAP_PROVIDER,
+                "provider_capsule": SWAP_PROVIDER,
+                "claim_owner": claim_owner,
+                "provider_manifest_sha256": provider_manifest_sha256,
+                "requires_install_grant": true,
+                "scheme": SWAP_SCHEME,
+                "interface": SWAP_INTERFACE,
+                "method": "fake_swap",
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                "operation": "swap",
+                "action": "write",
+                "approval": "user",
+                "reason": "Forged non-provider method id",
+                "state": {
+                    "status": "granted",
+                    "granted_at": now,
+                    "expires_at": now + 3600,
+                    "by_principal_id": home.owner.principal_id,
+                    "proof_binding_id": home.owner.proof_binding_id
+                }
+            },
+            {
+                "request_id": "pgrant-downgraded-approval",
+                "principal_id": home.owner.principal_id,
+                "executable_actor": APP_B,
+                "target_capsule": SWAP_PROVIDER,
+                "provider_capsule": SWAP_PROVIDER,
+                "claim_owner": claim_owner,
+                "provider_manifest_sha256": provider_manifest_sha256,
+                "requires_install_grant": true,
+                "scheme": SWAP_SCHEME,
+                "interface": SWAP_INTERFACE,
+                "method": "swap",
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                "operation": "swap",
+                "action": "write",
+                "approval": "runtime_policy",
+                "reason": "Forged downgraded approval",
+                "state": {
+                    "status": "granted",
+                    "granted_at": now,
+                    "expires_at": now + 3600,
+                    "by_principal_id": home.owner.principal_id
+                }
+            }
+        ]
+    });
+    std::fs::write(
+        home.dir.path().join("provider-grants.json"),
+        serde_json::to_vec_pretty(&forged_store).unwrap(),
+    )
+    .unwrap();
+
+    let (spoof_inv_status, spoof_inv_body) = home
+        .invoke(
+            &app_b_token,
+            APP_B,
+            "app.spoof.v1",
+            "fake_swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(spoof_inv_status, StatusCode::FORBIDDEN, "{spoof_inv_body}");
+    assert_eq!(spoof_inv_body["code"], "grant_not_granted");
+
+    let (swap_inv_status, swap_inv_body) = home
+        .invoke(
+            &app_b_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(swap_inv_status, StatusCode::FORBIDDEN, "{swap_inv_body}");
+    assert_eq!(swap_inv_body["code"], "grant_not_granted");
+
+    let (route_status, route_body) = home
+        .provider_route(
+            &app_b_token,
+            SWAP_SCHEME,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(route_status, StatusCode::FORBIDDEN, "{route_body}");
+    assert_eq!(route_body["code"], "grant_not_granted");
+    assert!(calls.lock().await.is_empty());
+
+    // The provider's real swap method still requires a fresh passkey step-up before dispatching.
+    let (ask_status, ask_body) = home
+        .ask(
+            &app_b_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            "Execute owner-confirmed swap",
+        )
+        .await;
+    assert_eq!(ask_status, StatusCode::OK, "{ask_body}");
+    assert_eq!(ask_body["action"], "write");
+    assert_eq!(ask_body["approval"], "user");
+    let swap_req_id = ask_body["request_id"].as_str().unwrap().to_string();
+
+    let summary = home.inbox_summary().await;
+    let swap_card = summary["notifications"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == format!("provider-grant-request:{swap_req_id}"))
+        .expect("swap card in Inbox");
+    assert_eq!(swap_card["request_binding"]["approval"], "user");
+    assert_eq!(swap_card["request_binding"]["action"], "write");
+
+    let (no_step_status, _) = home
+        .inbox_action(&format!("provider-grant-approve:{swap_req_id}"), None)
+        .await;
+    assert_eq!(no_step_status, StatusCode::FORBIDDEN);
+    assert!(calls.lock().await.is_empty());
+
+    let step = step_up_token_for_app_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        &home.inbox_token,
+        grants::APPROVE_OPERATION,
+        &swap_card["request_binding"],
+    );
+    let (step_ok_status, _) = home
+        .inbox_action(
+            &format!("provider-grant-approve:{swap_req_id}"),
+            Some(&step),
+        )
+        .await;
+    assert_eq!(step_ok_status, StatusCode::OK);
+
+    let (ok_inv_status, ok_inv_body) = home
+        .invoke(
+            &app_b_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(ok_inv_status, StatusCode::OK, "{ok_inv_body}");
+    let (ok_route_status, ok_route_body) = home
+        .provider_route(
+            &app_b_token,
+            SWAP_SCHEME,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(ok_route_status, StatusCode::OK, "{ok_route_body}");
+    assert_eq!(calls.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn shared_operation_provider_methods_do_not_share_a_grant_on_route() {
+    let home = GrantHome::new();
+    home.install_provider_manifest(
+        SWAP_PROVIDER,
+        &format!("elastos://{SWAP_SCHEME}/*"),
+        &["swap"],
+        json!([
+            {
+                "id": "swap_preview",
+                "description": "Read-only swap preview sharing swap operation",
+                "risk": "read",
+                "approval": "runtime_policy",
+                "audit": "summary",
+                "resource": format!("elastos://{SWAP_SCHEME}/preview"),
+                "operation": "swap"
+            },
+            {
+                "id": "swap",
+                "description": "Execute a token swap",
+                "risk": "payment",
+                "approval": "user",
+                "audit": "full",
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
+                "operation": "swap"
+            }
+        ]),
+    );
+    home.approve_scheme(TEST_CIDV1, SWAP_SCHEME, &["swap"])
+        .await;
+    let (provider, calls) = RecordingSwapProvider::new(SWAP_SCHEME);
+    let owner = ClaimOwner::Capsule {
+        name: SWAP_PROVIDER.to_string(),
+        instance: format!("bundle:{TEST_CIDV1}"),
+    };
+    provider_claims::register_capsule(&home.registry, &owner, provider)
+        .await
+        .unwrap();
+
+    let app_token = home.install_app(
+        APP_A,
+        json!([
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/*"),
+                "actions": ["read", "write"]
+            }
+        ]),
+    );
+
+    let (ask_status, ask_body) = home
+        .ask(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap_preview",
+            "Grant only read preview",
+        )
+        .await;
+    assert_eq!(ask_status, StatusCode::OK, "{ask_body}");
+    let preview_id = ask_body["request_id"].as_str().unwrap().to_string();
+    let (approve_status, _) = home
+        .inbox_action(&format!("provider-grant-approve:{preview_id}"), None)
+        .await;
+    assert_eq!(approve_status, StatusCode::OK);
+
+    let (preview_status, preview_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap_preview",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(preview_status, StatusCode::OK, "{preview_body}");
+    assert_eq!(calls.lock().await.len(), 1);
+
+    // The read preview grant cannot invoke the payment swap method or dispatch the shared route.
+    let (swap_status, swap_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(swap_status, StatusCode::FORBIDDEN, "{swap_body}");
+    assert_eq!(swap_body["code"], "grant_not_granted");
+
+    let (route_status, route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "swap",
+            json!({ "pair": "ELA/USDC", "amount": "5" }),
+        )
+        .await;
+    assert_eq!(route_status, StatusCode::FORBIDDEN, "{route_body}");
+    assert_eq!(route_body["code"], "grant_not_granted");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn interface_invoke_returns_503_provider_not_running_when_granted_provider_stops() {
+    let home = GrantHome::new();
+    let calls = home.setup_swap_provider().await;
+    let app_token = home.install_app(
+        APP_A,
+        json!([
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/quote"),
+                "actions": ["read"]
+            }
+        ]),
+    );
+
+    let (ask_status, ask_body) = home
+        .ask(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Read swap quote",
+        )
+        .await;
+    assert_eq!(ask_status, StatusCode::OK, "{ask_body}");
+    let request_id = ask_body["request_id"].as_str().unwrap().to_string();
+    let (approve_status, _) = home
+        .inbox_action(&format!("provider-grant-approve:{request_id}"), None)
+        .await;
+    assert_eq!(approve_status, StatusCode::OK);
+
+    let owner = ClaimOwner::Capsule {
+        name: SWAP_PROVIDER.to_string(),
+        instance: format!("bundle:{TEST_CIDV1}"),
+    };
+    provider_claims::unregister(&home.registry, &owner, SWAP_SCHEME)
+        .await
+        .unwrap();
+
+    let (inv_status, inv_body) = home
+        .invoke(
+            &app_token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(inv_status, StatusCode::SERVICE_UNAVAILABLE, "{inv_body}");
+    assert_eq!(inv_body["code"], "provider_not_running");
+
+    let (route_status, route_body) = home
+        .provider_route(
+            &app_token,
+            SWAP_SCHEME,
+            "quote",
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(
+        route_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{route_body}"
+    );
+    assert_eq!(route_body["code"], "provider_not_running");
+    assert!(calls.lock().await.is_empty());
+}

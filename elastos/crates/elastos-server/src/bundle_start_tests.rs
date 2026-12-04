@@ -7216,24 +7216,6 @@ int main(void) {
                         "resource": "elastos://example/get",
                         "actions": ["read"]
                     }
-                ],
-                "interfaces": [
-                    {
-                        "id": "example.v1",
-                        "version": "0.1.0",
-                        "description": "Approved provider route methods",
-                        "methods": [
-                            {
-                                "id": "get",
-                                "description": "Read from example provider",
-                                "risk": "read",
-                                "approval": "runtime_policy",
-                                "audit": "summary",
-                                "resource": "elastos://example/get",
-                                "operation": "get"
-                            }
-                        ]
-                    }
                 ]
             }))
             .unwrap(),
@@ -7315,8 +7297,8 @@ int main(void) {
             &app,
             &owner_token,
             &inbox_token,
-            app_name,
-            ("example.v1", "get"),
+            "example-provider",
+            ("provider.example.v1", "get"),
             "Read from the approved example provider",
         )
         .await;
@@ -8386,25 +8368,7 @@ int main(void) {
                 "role": "app",
                 "type": "wasm",
                 "entrypoint": format!("{app_name}.wasm"),
-                "asks": [{"resource": "elastos://example/put", "actions": ["read", "write"]}],
-                "interfaces": [
-                    {
-                        "id": "example.v1",
-                        "version": "0.1.0",
-                        "description": "Approved updated provider route methods",
-                        "methods": [
-                            {
-                                "id": "put",
-                                "description": "Call put on example provider",
-                                "risk": "read",
-                                "approval": "runtime_policy",
-                                "audit": "summary",
-                                "resource": "elastos://example/put",
-                                "operation": "put"
-                            }
-                        ]
-                    }
-                ]
+                "asks": [{"resource": "elastos://example/put", "actions": ["read", "write"]}]
             }))
             .unwrap(),
         )
@@ -8477,8 +8441,8 @@ int main(void) {
             &app,
             &owner_token,
             &inbox_token,
-            app_name,
-            ("example.v1", "put"),
+            "example-provider",
+            ("provider.example.v1", "put"),
             "Call put on the approved updated example provider",
         )
         .await;

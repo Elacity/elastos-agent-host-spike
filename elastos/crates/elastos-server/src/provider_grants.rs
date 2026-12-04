@@ -8,10 +8,11 @@ use std::sync::OnceLock;
 use anyhow::Context as _;
 use elastos_common::localhost::is_system_only_backend_resource;
 use elastos_common::{
-    AffordanceApprovalMode, AffordanceRisk, AuthorityBound, CapsuleAffordanceDescriptor,
-    CapsuleInterfaceDescriptor, CapsuleManifest, CapsuleRole, ProviderAuthority,
+    AffordanceApprovalMode, AffordanceAuditMode, AffordanceRisk, AuthorityBound,
+    CapsuleAffordanceDescriptor, CapsuleInterfaceDescriptor, CapsuleManifest, CapsuleRole,
+    ProviderAuthority,
 };
-use elastos_runtime::capability::{Action, ResourceId};
+use elastos_runtime::capability::ResourceId;
 use elastos_runtime::provider::ProviderRegistry;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
@@ -263,15 +264,23 @@ fn parse_provides_scheme(provides: &str) -> Option<String> {
     Some(scheme.to_ascii_lowercase())
 }
 
-fn action_word(action: Action) -> &'static str {
+fn action_rank(action: &str) -> u8 {
     match action {
-        Action::Read => "read",
-        Action::Write => "write",
-        Action::Execute => "execute",
-        Action::Delete => "delete",
-        Action::Message => "message",
-        Action::Admin => "admin",
+        "read" => 0,
+        "message" => 1,
+        "write" => 2,
+        "delete" => 3,
+        "execute" => 4,
+        "admin" => 5,
+        _ => 0,
     }
+}
+
+fn strictest_action(actions: &BTreeSet<&'static str>) -> Option<&'static str> {
+    actions
+        .iter()
+        .copied()
+        .max_by_key(|action| action_rank(action))
 }
 
 fn risk_primary_action(risk: &AffordanceRisk) -> &'static str {
@@ -325,9 +334,92 @@ fn declared_provider_action(
         return Some(preferred);
     }
     if actions.len() == 1 {
-        return actions.into_iter().next();
+        let only = actions.into_iter().next()?;
+        if action_rank(only) >= action_rank(preferred) {
+            return Some(only);
+        }
     }
     None
+}
+
+fn synthesize_bundle_provider_interfaces(
+    scheme: &str,
+    authority: &ProviderAuthority,
+) -> Vec<CapsuleInterfaceDescriptor> {
+    let mut operations = BTreeSet::new();
+    for capability in &authority.capabilities {
+        for op in &capability.operations {
+            let trimmed = op.trim();
+            if !trimmed.is_empty() && !matches!(trimmed, "init" | "shutdown") {
+                operations.insert(trimmed.to_string());
+            }
+        }
+    }
+    let mut methods = Vec::new();
+    for operation in operations {
+        let resource = format!("elastos://{scheme}/{operation}");
+        let requested = ResourceId::new(&resource);
+        let mut actions = BTreeSet::new();
+        for capability in &authority.capabilities {
+            if requested.matches(&ResourceId::new(&capability.resource))
+                && capability.operations.iter().any(|op| op == &operation)
+            {
+                for action in &capability.actions {
+                    if let Some(word) = canonical_action_str(action) {
+                        actions.insert(word);
+                    }
+                }
+            }
+        }
+        let Some(strictest) = strictest_action(&actions) else {
+            continue;
+        };
+        let (risk, approval, audit) = match strictest {
+            "read" => (
+                AffordanceRisk::Read,
+                AffordanceApprovalMode::RuntimePolicy,
+                AffordanceAuditMode::Summary,
+            ),
+            "execute" => (
+                AffordanceRisk::Actuator,
+                AffordanceApprovalMode::User,
+                AffordanceAuditMode::Full,
+            ),
+            "admin" => (
+                AffordanceRisk::Privileged,
+                AffordanceApprovalMode::User,
+                AffordanceAuditMode::Full,
+            ),
+            _ => (
+                AffordanceRisk::Write,
+                AffordanceApprovalMode::User,
+                AffordanceAuditMode::Full,
+            ),
+        };
+        if declared_provider_action(authority, &resource, &operation, &risk).is_none() {
+            continue;
+        }
+        methods.push(CapsuleAffordanceDescriptor {
+            id: operation.clone(),
+            description: Some(format!("Run {operation} on {scheme} provider")),
+            risk,
+            approval,
+            audit,
+            resource: Some(resource),
+            operation: Some(operation),
+            input_schema: None,
+            output_schema: None,
+        });
+    }
+    if methods.is_empty() {
+        return Vec::new();
+    }
+    vec![CapsuleInterfaceDescriptor {
+        id: format!("provider.{scheme}.v1"),
+        version: "0.1.0".to_string(),
+        description: Some(format!("Bundle-declared {scheme} provider methods")),
+        methods,
+    }]
 }
 
 fn app_asks_bounds(manifest: &CapsuleManifest) -> Vec<AuthorityBound> {
@@ -392,17 +484,8 @@ fn load_bundle_provider_surface(
     scheme: &str,
     target_provider: Option<&str>,
 ) -> Option<InstalledProviderSurface> {
-    let cid: elastos_bundle_identity::LabCid = cid_str.parse().ok()?;
-    let slot = crate::bundle_admission::bundle_slot(data_dir, &cid);
-    let walked = elastos_bundle_identity::checked_bundle_within(
-        &slot,
-        crate::bundle_admission::BUNDLE_WALK_BUDGET,
-    )
-    .ok()?;
-    if walked.cid() != cid {
-        return None;
-    }
-    let admitted = crate::bundle_admission::admit_bundle_manifest(&walked).ok()?;
+    let (admitted, manifest_bytes) =
+        crate::provider_install::stored_provider_with_manifest_bytes(data_dir, cid_str)?;
     if admitted.kind != crate::bundle_admission::BundleKind::Provider {
         return None;
     }
@@ -414,15 +497,52 @@ fn load_bundle_provider_surface(
             return None;
         }
     }
-    let manifest_bytes = walked.entry("capsule.json")?;
+    let authority = admitted.surface.authority?;
+    let interfaces = if admitted.manifest.interfaces.is_empty() {
+        synthesize_bundle_provider_interfaces(scheme, &authority)
+    } else {
+        admitted.manifest.interfaces
+    };
     Some(InstalledProviderSurface {
         provider_name: admitted.manifest.name,
         allowed_bundle_cids,
-        authority: admitted.surface.authority?,
-        interfaces: admitted.manifest.interfaces,
-        manifest_sha256: hex::encode(Sha256::digest(manifest_bytes)),
+        authority,
+        interfaces,
+        manifest_sha256: hex::encode(Sha256::digest(&manifest_bytes)),
         requires_install_grant: true,
     })
+}
+
+pub(crate) fn resolve_approved_bundle_provider_affordance(
+    data_dir: &Path,
+    capsule_name: &str,
+    interface_id: &str,
+    method_id: &str,
+) -> Option<(String, CapsuleRole, String, CapsuleAffordanceDescriptor)> {
+    let approved = crate::provider_install::active_approved_bundle_cids(data_dir).ok()?;
+    for (scheme, cid, allowed_bundle_cids) in approved {
+        let Some(surface) = load_bundle_provider_surface(
+            data_dir,
+            &cid,
+            allowed_bundle_cids,
+            &scheme,
+            Some(capsule_name),
+        ) else {
+            continue;
+        };
+        if surface.provider_name != capsule_name {
+            continue;
+        }
+        if let Some(method) = find_method_descriptor(&surface.interfaces, interface_id, method_id) {
+            return Some((
+                surface.provider_name,
+                CapsuleRole::Provider,
+                interface_id.to_string(),
+                method.clone(),
+            ));
+        }
+    }
+    None
 }
 
 fn resolve_installed_provider_surface(
@@ -559,7 +679,12 @@ pub(crate) async fn request_grant(
                 ),
             )
         })?;
-    let Some(resource) = input
+    if *input.target_role != CapsuleRole::Provider {
+        return Err(ProviderGrantRefusal::OutOfCeiling(
+            "provider grants must target a provider capsule's own declared method".to_string(),
+        ));
+    }
+    let Some(requested_resource) = input
         .method
         .resource
         .as_deref()
@@ -570,7 +695,7 @@ pub(crate) async fn request_grant(
             "method does not declare a concrete provider resource".to_string(),
         ));
     };
-    let Some(operation) = input
+    let Some(requested_operation) = input
         .method
         .operation
         .as_deref()
@@ -582,71 +707,17 @@ pub(crate) async fn request_grant(
         ));
     };
 
-    let parsed = parse_resource_scheme(resource);
-    let normalized_scheme = parsed
-        .map(|(_, sub, _)| sub.to_ascii_lowercase())
-        .unwrap_or_default();
-    let target_provider =
-        (*input.target_role == CapsuleRole::Provider).then_some(input.target_capsule);
-
-    let has_concrete_elastos_path = matches!(
-        parsed,
-        Some(("elastos", sub, rest)) if !sub.is_empty() && !rest.is_empty()
-    );
-    let tentative_surface = if has_concrete_elastos_path
-        && !resource.contains('*')
-        && !is_system_only_backend_resource(resource)
-        && !is_reserved_or_builtin_scheme(&normalized_scheme)
-    {
-        resolve_installed_provider_surface(
-            input.data_dir,
-            input.principal_id,
-            target_provider,
-            &normalized_scheme,
-        )
-        .ok()
-    } else {
-        None
-    };
-
-    let declared_action = tentative_surface.as_ref().and_then(|surface| {
-        declared_provider_action(&surface.authority, resource, operation, &input.method.risk)
-    });
-    let candidate_action = declared_action
-        .or_else(|| {
-            crate::provider_resource::provider_operation_action(&normalized_scheme, operation)
-                .map(action_word)
-        })
-        .unwrap_or_else(|| risk_primary_action(&input.method.risk));
-
-    let asks_bounds = app_asks_bounds(&app_manifest);
-    if !crate::resource_bridge::manifest_allows_resource(
-        &asks_bounds,
-        resource,
-        candidate_action,
-        Some(input.principal_id),
-        Some(input.data_dir),
-    ) {
-        return Err(ProviderGrantRefusal::ManifestDenied(
-            crate::resource_bridge::manifest_denied_response(
-                &asks_bounds,
-                resource,
-                candidate_action,
-            ),
-        ));
-    }
-
-    if is_system_only_backend_resource(resource) {
+    if is_system_only_backend_resource(requested_resource) {
         return Err(ProviderGrantRefusal::OutOfCeiling(
             "system-only backend resources are outside the provider grant ceiling".to_string(),
         ));
     }
-    if resource.contains('*') {
+    if requested_resource.contains('*') {
         return Err(ProviderGrantRefusal::OutOfCeiling(
             "wildcard provider resources are outside the provider grant ceiling".to_string(),
         ));
     }
-    let Some(("elastos", raw_sub, rest)) = parsed else {
+    let Some(("elastos", raw_sub, rest)) = parse_resource_scheme(requested_resource) else {
         return Err(ProviderGrantRefusal::OutOfCeiling(
             "provider grants require an elastos://<scheme>/<resource> URI".to_string(),
         ));
@@ -656,44 +727,90 @@ pub(crate) async fn request_grant(
             "provider grant resource must name both scheme and concrete resource path".to_string(),
         ));
     }
+    let normalized_scheme = raw_sub.to_ascii_lowercase();
     if is_reserved_or_builtin_scheme(&normalized_scheme) {
         return Err(ProviderGrantRefusal::OutOfCeiling(format!(
             "scheme {normalized_scheme} is reserved and outside third-party provider grants"
         )));
     }
-    if matches!(operation, "init" | "shutdown") {
+    if matches!(requested_operation, "init" | "shutdown") {
         return Err(ProviderGrantRefusal::OutOfCeiling(format!(
-            "operation {operation} is a lifecycle operation outside the provider grant ceiling"
+            "operation {requested_operation} is a lifecycle operation outside the provider grant ceiling"
         )));
     }
 
-    let surface = match tentative_surface {
-        Some(surface) => surface,
-        None => resolve_installed_provider_surface(
-            input.data_dir,
-            input.principal_id,
-            target_provider,
-            &normalized_scheme,
-        )
-        .map_err(ProviderGrantRefusal::OutOfCeiling)?,
-    };
-    let Some(action) =
-        declared_provider_action(&surface.authority, resource, operation, &input.method.risk)
+    let target_provider = Some(input.target_capsule);
+    let surface = resolve_installed_provider_surface(
+        input.data_dir,
+        input.principal_id,
+        target_provider,
+        &normalized_scheme,
+    )
+    .map_err(ProviderGrantRefusal::OutOfCeiling)?;
+    if input.target_capsule != surface.provider_name
+        && !surface
+            .allowed_bundle_cids
+            .iter()
+            .any(|cid| cid == input.target_capsule)
+    {
+        return Err(ProviderGrantRefusal::OutOfCeiling(format!(
+            "target capsule {} is not the installed provider {}",
+            input.target_capsule, surface.provider_name
+        )));
+    }
+    let Some(provider_method) =
+        find_method_descriptor(&surface.interfaces, input.interface_id, &input.method.id)
     else {
+        return Err(ProviderGrantRefusal::OutOfCeiling(format!(
+            "provider {} does not declare method {}.{}",
+            surface.provider_name, input.interface_id, input.method.id
+        )));
+    };
+    let Some(resource) = provider_method
+        .resource
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(ProviderGrantRefusal::OutOfCeiling(
+            "provider method does not declare a concrete provider resource".to_string(),
+        ));
+    };
+    let Some(operation) = provider_method
+        .operation
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Err(ProviderGrantRefusal::OutOfCeiling(
+            "provider method does not declare a provider operation".to_string(),
+        ));
+    };
+    if resource != requested_resource || operation != requested_operation {
+        return Err(ProviderGrantRefusal::OutOfCeiling(
+            "requested method does not match the provider's declared descriptor".to_string(),
+        ));
+    }
+
+    let Some(action) = declared_provider_action(
+        &surface.authority,
+        resource,
+        operation,
+        &provider_method.risk,
+    ) else {
         return Err(ProviderGrantRefusal::OutOfCeiling(format!(
             "provider {} does not declare operation {operation} on {resource}",
             surface.provider_name
         )));
     };
-    if action != candidate_action
-        && !crate::resource_bridge::manifest_allows_resource(
-            &asks_bounds,
-            resource,
-            action,
-            Some(input.principal_id),
-            Some(input.data_dir),
-        )
-    {
+    let asks_bounds = app_asks_bounds(&app_manifest);
+    if !crate::resource_bridge::manifest_allows_resource(
+        &asks_bounds,
+        resource,
+        action,
+        Some(input.principal_id),
+        Some(input.data_dir),
+    ) {
         return Err(ProviderGrantRefusal::ManifestDenied(
             crate::resource_bridge::manifest_denied_response(&asks_bounds, resource, action),
         ));
@@ -743,23 +860,27 @@ pub(crate) async fn request_grant(
         ));
     }
 
+    let method_id = provider_method.id.clone();
+    let resource_owned = resource.to_string();
+    let operation_owned = operation.to_string();
+    let approval = provider_method.approval.clone();
     let now = crate::auth::now_ts();
     let record = ProviderGrantRecord {
         request_id: new_request_id(),
         principal_id: input.principal_id.to_string(),
         executable_actor: input.executable_actor.to_string(),
-        target_capsule: input.target_capsule.to_string(),
+        target_capsule: surface.provider_name.clone(),
         provider_capsule: surface.provider_name,
         claim_owner,
         provider_manifest_sha256: surface.manifest_sha256,
         requires_install_grant: surface.requires_install_grant,
         scheme: normalized_scheme,
         interface: input.interface_id.to_string(),
-        method: input.method.id.clone(),
-        resource: resource.to_string(),
-        operation: operation.to_string(),
+        method: method_id,
+        resource: resource_owned,
+        operation: operation_owned,
         action: action.to_string(),
-        approval: input.method.approval.clone(),
+        approval,
         reason,
         state: ProviderGrantStatus::Requested {
             requested_at: now,
@@ -787,6 +908,7 @@ pub(crate) async fn request_grant(
                 && existing.resource == record.resource
                 && existing.operation == record.operation
                 && existing.action == record.action
+                && existing.approval == record.approval
                 && matches!(
                     existing.state,
                     ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
@@ -896,8 +1018,6 @@ fn find_method_descriptor<'a>(
 struct StaticCeilingContext<'a> {
     data_dir: &'a Path,
     principal_id: &'a str,
-    executable_actor: &'a str,
-    app_manifest: &'a CapsuleManifest,
     asks_bounds: &'a [AuthorityBound],
     surface: &'a InstalledProviderSurface,
     scheme: &'a str,
@@ -921,26 +1041,18 @@ fn record_matches_static_ceiling(
     {
         return false;
     }
-    let owned_other: Vec<CapsuleInterfaceDescriptor>;
-    let interfaces: &[CapsuleInterfaceDescriptor] = if record.target_capsule
-        == ctx.surface.provider_name
-        || ctx
+    if record.target_capsule != ctx.surface.provider_name
+        && !ctx
             .surface
             .allowed_bundle_cids
             .iter()
-            .any(|cid| cid == &record.target_capsule)
+            .any(|cid| cid == record.target_capsule.as_str())
     {
-        &ctx.surface.interfaces
-    } else if record.target_capsule == ctx.executable_actor {
-        &ctx.app_manifest.interfaces
-    } else {
-        let Some(other) = load_active_app_manifest(ctx.data_dir, &record.target_capsule) else {
-            return false;
-        };
-        owned_other = other.interfaces;
-        &owned_other
-    };
-    let Some(desc) = find_method_descriptor(interfaces, &record.interface, &record.method) else {
+        return false;
+    }
+    let Some(desc) =
+        find_method_descriptor(&ctx.surface.interfaces, &record.interface, &record.method)
+    else {
         return false;
     };
     if desc.resource.as_deref().map(str::trim) != Some(record.resource.as_str())
@@ -957,6 +1069,9 @@ fn record_matches_static_ceiling(
     {
         return false;
     }
+    if record.approval != desc.approval {
+        return false;
+    }
     if !crate::resource_bridge::manifest_allows_resource(
         ctx.asks_bounds,
         &record.resource,
@@ -966,11 +1081,63 @@ fn record_matches_static_ceiling(
     ) {
         return false;
     }
-    if record.approval == AffordanceApprovalMode::User && record.state_proof_binding_id().is_none()
-    {
+    if desc.approval == AffordanceApprovalMode::User && record.state_proof_binding_id().is_none() {
         return false;
     }
     validate_grant_approver(ctx.data_dir, record).is_ok()
+}
+
+fn resolve_unique_provider_route_method<'a>(
+    surface: &'a InstalledProviderSurface,
+    scheme: &str,
+    operation: &str,
+) -> Result<(&'a str, &'a CapsuleAffordanceDescriptor, &'a str), ProviderGrantAuthError> {
+    let mut matches = Vec::new();
+    for iface in &surface.interfaces {
+        for method in &iface.methods {
+            if method.operation.as_deref().map(str::trim) != Some(operation) {
+                continue;
+            }
+            let Some(resource) = method
+                .resource
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            if is_system_only_backend_resource(resource) || resource.contains('*') {
+                continue;
+            }
+            let Some(("elastos", raw_sub, rest)) = parse_resource_scheme(resource) else {
+                continue;
+            };
+            if raw_sub.is_empty()
+                || raw_sub.trim() != raw_sub
+                || rest.trim_matches('/').is_empty()
+                || !raw_sub.eq_ignore_ascii_case(scheme)
+            {
+                continue;
+            }
+            if declared_provider_action(&surface.authority, resource, operation, &method.risk)
+                .is_none()
+            {
+                continue;
+            }
+            matches.push((iface.id.as_str(), method, resource));
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.pop().expect("single matching provider method")),
+        0 => Err(ProviderGrantAuthError::NotGranted(format!(
+            "provider {} declares no concrete method for {scheme}/{operation}",
+            surface.provider_name
+        ))),
+        _ => Err(ProviderGrantAuthError::NotGranted(format!(
+            "provider {} declares multiple methods for {scheme}/{operation}; invoke the exact provider method",
+            surface.provider_name
+        ))),
+    }
 }
 
 async fn authorize_dispatch(
@@ -983,13 +1150,18 @@ async fn authorize_dispatch(
     let app_manifest = load_active_app_manifest(data_dir, executable_actor).ok_or_else(|| {
         ProviderGrantAuthError::NotGranted("calling app capsule is not installed".to_string())
     })?;
-    let (scheme, operation, target_provider, expected_method, missing_label) = match selector {
+    let (scheme, operation, surface, expected_method, missing_label) = match selector {
         ProviderInvokeSelector::InterfaceMethod {
             target_capsule,
             target_role,
             interface_id,
             method,
         } => {
+            if *target_role != CapsuleRole::Provider {
+                return Err(ProviderGrantAuthError::NotGranted(
+                    "third-party provider invoke must target a provider capsule method".to_string(),
+                ));
+            }
             let resource = method
                 .resource
                 .as_deref()
@@ -1032,12 +1204,24 @@ async fn authorize_dispatch(
                     "provider scheme or operation is outside third-party grants".to_string(),
                 ));
             }
-            let target_provider = (*target_role == CapsuleRole::Provider).then_some(target_capsule);
+            let surface = resolve_installed_provider_surface(
+                data_dir,
+                principal_id,
+                Some(target_capsule),
+                &scheme,
+            )
+            .map_err(ProviderGrantAuthError::NotGranted)?;
+            let expected = (
+                surface.provider_name.clone(),
+                interface_id.to_string(),
+                method.id.clone(),
+                resource.to_string(),
+            );
             (
                 scheme,
                 operation,
-                target_provider,
-                Some((target_capsule, interface_id, method.id.as_str(), resource)),
+                surface,
+                expected,
                 format!("{interface_id}.{}", method.id),
             )
         }
@@ -1055,20 +1239,30 @@ async fn authorize_dispatch(
                     "provider scheme or operation is outside third-party grants".to_string(),
                 ));
             }
+            let surface = resolve_installed_provider_surface(data_dir, principal_id, None, &scheme)
+                .map_err(ProviderGrantAuthError::NotGranted)?;
+            let (expected_iface, expected_method_id, expected_resource) = {
+                let (iface_id, desc, resource) =
+                    resolve_unique_provider_route_method(&surface, &scheme, operation)?;
+                (iface_id.to_string(), desc.id.clone(), resource.to_string())
+            };
+            let expected = (
+                surface.provider_name.clone(),
+                expected_iface,
+                expected_method_id,
+                expected_resource,
+            );
             (
                 scheme.clone(),
                 operation,
-                None,
-                None,
+                surface,
+                expected,
                 format!("{scheme}/{operation}"),
             )
         }
     };
 
-    let surface =
-        resolve_installed_provider_surface(data_dir, principal_id, target_provider, &scheme)
-            .map_err(ProviderGrantAuthError::NotGranted)?;
-
+    let (expected_target, expected_iface, expected_mid, expected_res) = &expected_method;
     let now = crate::auth::now_ts();
     let candidates = with_store(data_dir, |store| {
         let matched = store
@@ -1077,16 +1271,14 @@ async fn authorize_dispatch(
             .filter(|record| {
                 record.principal_id == principal_id
                     && record.executable_actor == executable_actor
+                    && record.target_capsule == *expected_target
                     && record.provider_capsule == surface.provider_name
                     && record.provider_manifest_sha256 == surface.manifest_sha256
                     && record.scheme == scheme
+                    && record.interface == *expected_iface
+                    && record.method == *expected_mid
+                    && record.resource == *expected_res
                     && record.operation == operation
-                    && expected_method.is_none_or(|(tc, iface, mid, res)| {
-                        record.target_capsule == tc
-                            && record.interface == iface
-                            && record.method == mid
-                            && record.resource == res
-                    })
                     && matches!(
                         record.state,
                         ProviderGrantStatus::Granted { expires_at, .. } if expires_at > now
@@ -1102,8 +1294,6 @@ async fn authorize_dispatch(
     let ceiling_ctx = StaticCeilingContext {
         data_dir,
         principal_id,
-        executable_actor,
-        app_manifest: &app_manifest,
         asks_bounds: &asks_bounds,
         surface: &surface,
         scheme: &scheme,
@@ -1168,7 +1358,7 @@ async fn authorize_dispatch(
 
 pub(crate) async fn authorize(
     input: AuthorizeInvokeInput<'_>,
-) -> Result<AuthorizedProviderInvoke, String> {
+) -> Result<AuthorizedProviderInvoke, ProviderGrantAuthError> {
     authorize_dispatch(
         input.data_dir,
         input.registry,
@@ -1182,10 +1372,6 @@ pub(crate) async fn authorize(
         },
     )
     .await
-    .map_err(|err| match err {
-        ProviderGrantAuthError::NotGranted(message)
-        | ProviderGrantAuthError::ProviderNotRunning(message) => message,
-    })
 }
 
 pub(crate) async fn authorize_provider_route(
