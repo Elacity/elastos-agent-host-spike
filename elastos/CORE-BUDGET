@@ -130,4 +130,7 @@
 # 2.0.2's retired drm, rights, key and decrypt names in the Runtime's reserved schemes
 # now that main moved that list into the Runtime. Measured 14,225 on the merged tree
 # 3 Dec 2026.
-14225
+# +1: forward ELASTOS_TLS_PQ in CHAIN_OPERATOR_KEYS so confined chain-provider
+# receives the TLS key-exchange kill switch through Init.
+# Merged with main 4 Dec 2026 (sync merge 5): measured on the merged tree.
+14226

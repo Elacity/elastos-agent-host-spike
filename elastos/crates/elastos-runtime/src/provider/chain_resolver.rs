@@ -1726,5 +1726,227 @@ mod tests {
                 .map_transport(resolver.generation(), Ok(()))
                 .is_ok());
         }
+
+        struct TlsPqEnv {
+            base: Option<String>,
+            tls_pq: Option<String>,
+        }
+
+        impl TlsPqEnv {
+            fn capture() -> Self {
+                Self {
+                    base: std::env::var("BASE_RPC_URL").ok(),
+                    tls_pq: std::env::var("ELASTOS_TLS_PQ").ok(),
+                }
+            }
+        }
+
+        impl Drop for TlsPqEnv {
+            fn drop(&mut self) {
+                restore_env("BASE_RPC_URL", self.base.as_deref());
+                restore_env("ELASTOS_TLS_PQ", self.tls_pq.as_deref());
+            }
+        }
+
+        fn parse_client_hello_supported_groups(body: &[u8]) -> Option<Vec<u16>> {
+            let mut i = 2 + 32;
+            let sid_len = *body.get(i)? as usize;
+            i = i.checked_add(1)?.checked_add(sid_len)?;
+            let cs_bytes = body.get(i..i.checked_add(2)?)?;
+            let cs_len = u16::from_be_bytes([cs_bytes[0], cs_bytes[1]]) as usize;
+            i = i.checked_add(2)?.checked_add(cs_len)?;
+            let cm_len = *body.get(i)? as usize;
+            i = i.checked_add(1)?.checked_add(cm_len)?;
+            let ext_bytes = body.get(i..i.checked_add(2)?)?;
+            let ext_len = u16::from_be_bytes([ext_bytes[0], ext_bytes[1]]) as usize;
+            i = i.checked_add(2)?;
+            let ext_end = i.checked_add(ext_len)?;
+            if ext_end > body.len() {
+                return None;
+            }
+            while i + 4 <= ext_end {
+                let ext_type = u16::from_be_bytes([body[i], body[i + 1]]);
+                let entry_len = u16::from_be_bytes([body[i + 2], body[i + 3]]) as usize;
+                i = i.checked_add(4)?;
+                let entry_end = i.checked_add(entry_len)?;
+                if entry_end > ext_end {
+                    return None;
+                }
+                if ext_type == 0x000a {
+                    let list_bytes = body.get(i..i.checked_add(2)?)?;
+                    let list_len = u16::from_be_bytes([list_bytes[0], list_bytes[1]]) as usize;
+                    let list_start = i + 2;
+                    let list_end = list_start.checked_add(list_len)?;
+                    if list_end > entry_end || !list_len.is_multiple_of(2) {
+                        return None;
+                    }
+                    let mut groups = Vec::with_capacity(list_len / 2);
+                    for pair in body[list_start..list_end].chunks_exact(2) {
+                        groups.push(u16::from_be_bytes([pair[0], pair[1]]));
+                    }
+                    return Some(groups);
+                }
+                i = entry_end;
+            }
+            None
+        }
+
+        fn read_client_hello_supported_groups(
+            sock: &mut std::net::TcpStream,
+        ) -> std::io::Result<Vec<u16>> {
+            let mut handshake = Vec::new();
+            let expected_total = loop {
+                let mut header = [0u8; 5];
+                std::io::Read::read_exact(sock, &mut header)?;
+                if header[0] != 0x16 {
+                    let kind = header[0];
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("expected TLS handshake record 0x16, got 0x{kind:02x}"),
+                    ));
+                }
+                let record_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                let start = handshake.len();
+                if start.saturating_add(record_len) > 64 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "ClientHello exceeded 64 KiB",
+                    ));
+                }
+                handshake.resize(start + record_len, 0);
+                std::io::Read::read_exact(sock, &mut handshake[start..])?;
+                if handshake.len() >= 4 {
+                    if handshake[0] != 0x01 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("expected ClientHello 0x01, got 0x{:02x}", handshake[0]),
+                        ));
+                    }
+                    let body_len = ((handshake[1] as usize) << 16)
+                        | ((handshake[2] as usize) << 8)
+                        | (handshake[3] as usize);
+                    if handshake.len() >= 4 + body_len {
+                        break 4 + body_len;
+                    }
+                }
+            };
+            parse_client_hello_supported_groups(&handshake[4..expected_total]).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "ClientHello missing supported_groups extension",
+                )
+            })
+        }
+
+        struct ClientHelloCapture {
+            port: u16,
+            observed: std::sync::Arc<std::sync::Mutex<Vec<Vec<u16>>>>,
+            stop: std::sync::mpsc::Sender<()>,
+            done: std::sync::mpsc::Receiver<std::io::Result<()>>,
+            worker: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for ClientHelloCapture {
+            fn drop(&mut self) {
+                let _ = self.stop.send(());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+                let result = self.done.recv_timeout(std::time::Duration::from_secs(7));
+                let worker = self.worker.take().unwrap();
+                while !worker.is_finished() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let joined = worker.is_finished() && worker.join().is_ok();
+                if !std::thread::panicking() {
+                    assert!(joined, "TLS capture worker failed to stop: {result:?}");
+                    result.unwrap().expect("TLS capture accept/read failed");
+                }
+            }
+        }
+
+        impl ClientHelloCapture {
+            fn serve() -> Self {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let (stop, cancelled) = std::sync::mpsc::channel();
+                let (finished, done) = std::sync::mpsc::channel();
+                let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let record = std::sync::Arc::clone(&observed);
+                let worker = std::thread::spawn(move || {
+                    let result = (|| -> std::io::Result<()> {
+                        for _ in 0..64 {
+                            let Some(mut sock) = accept_before(
+                                || listener.accept().map(|(socket, _)| socket),
+                                &cancelled,
+                                std::time::Duration::from_secs(10),
+                            )?
+                            else {
+                                return Ok(());
+                            };
+                            sock.set_nonblocking(false)?;
+                            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+                            let groups = read_client_hello_supported_groups(&mut sock)?;
+                            record.lock().unwrap().push(groups);
+                        }
+                        Ok(())
+                    })();
+                    let _ = finished.send(result);
+                });
+                Self {
+                    port,
+                    observed,
+                    stop,
+                    done,
+                    worker: Some(worker),
+                }
+            }
+
+            fn take(&self) -> Vec<Vec<u16>> {
+                std::mem::take(&mut *self.observed.lock().unwrap())
+            }
+        }
+
+        /// Confined chain-provider runs with a cleared environment, so Runtime
+        /// forwards `ELASTOS_TLS_PQ` through `operator_settings`. Default uses
+        /// hybrid `X25519MLKEM768`; `ELASTOS_TLS_PQ=off` uses classical groups
+        /// and keeps them after a `/etc/resolv.conf` restart.
+        #[tokio::test]
+        async fn confined_chain_provider_honors_elastos_tls_pq_across_restart() {
+            const X25519_MLKEM768: u16 = 0x11ec;
+            const X25519: u16 = 0x001d;
+            const SECP256R1: u16 = 0x0017;
+            const SECP384R1: u16 = 0x0018;
+
+            let _lock = tests_lock().lock().await;
+            let _env = TlsPqEnv::capture();
+            let capture = ClientHelloCapture::serve();
+            let url = format!("https://127.0.0.1:{}", capture.port);
+            std::env::set_var("BASE_RPC_URL", &url);
+
+            std::env::remove_var("ELASTOS_TLS_PQ");
+            let hybrid = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let reply = status_text(&hybrid.bridge, "base-mainnet").await;
+            assert!(reply.contains("upstream_unreachable"), "{reply}");
+            url_stayed_out(&reply);
+            let hybrid_expected = vec![vec![X25519_MLKEM768, X25519, SECP256R1, SECP384R1]];
+            assert_eq!(capture.take(), hybrid_expected);
+            hybrid.bridge.shutdown().await.unwrap();
+
+            std::env::set_var("ELASTOS_TLS_PQ", "off");
+            let classical = start(Some(b"nameserver 127.0.0.1\n")).await;
+            let reply = status_text(&classical.bridge, "base-mainnet").await;
+            assert!(reply.contains("upstream_unreachable"), "{reply}");
+            url_stayed_out(&reply);
+            let classical_expected = vec![vec![X25519, SECP256R1, SECP384R1]];
+            assert_eq!(capture.take(), classical_expected);
+
+            replace_by_rename(&classical.resolv, b"nameserver 127.0.0.2\n");
+            let reply = status_text(&classical.bridge, "base-mainnet").await;
+            assert!(reply.contains("upstream_unreachable"), "{reply}");
+            url_stayed_out(&reply);
+            assert_eq!(classical.bridge.chain_resolver_restarts(), 1);
+            assert_eq!(capture.take(), classical_expected);
+            classical.bridge.shutdown().await.unwrap();
+        }
     }
 }
