@@ -5453,7 +5453,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             .unwrap();
             elastos_bundle_identity::folder_cid_within(
                 &folder,
-                elastos_bundle_identity::Budget::UNLIMITED,
+                crate::bundle_admission::BUNDLE_WALK_BUDGET,
             )
             .unwrap()
             .to_string()

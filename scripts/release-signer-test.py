@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -1820,6 +1821,129 @@ class CapsuleRecordTests(unittest.TestCase):
         self.assertEqual(S.signed_envelope(S.CAPSULE_RECORD_DOMAIN, payload, did, backend), fixture)
         digest = hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(payload)).digest()
         self.assertEqual(backend.calls, [("sign", digest), ("verify", digest, backend.signature)])
+
+    def bundle_cid_binary(self):
+        helper = Path(os.environ.get(
+            "ELASTOS_REAL_BUNDLE_CID_BIN",
+            Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid",
+        ))
+        self.assertTrue(helper.is_file(), "bundle-cid binary is not built: " + str(helper))
+        return helper
+
+    def gzip_tar(self, members):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for name, data, kind in members:
+                info = tarfile.TarInfo(name)
+                if kind == "dir":
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    archive.addfile(info)
+                    continue
+                if kind == "symlink":
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = data
+                    archive.addfile(info)
+                    continue
+                payload = data if isinstance(data, bytes) else data.encode()
+                info.size = len(payload)
+                info.mode = 0o644
+                archive.addfile(info, io.BytesIO(payload))
+        return buffer.getvalue()
+
+    def test_real_bundle_cid_matches_home_cli_and_provider_receipts(self):
+        helper = self.bundle_cid_binary()
+        binary = b"home-cli-bytes"
+        archive = self.gzip_tar([
+            ("home-cli", b"", "dir"),
+            ("home-cli/bin", b"", "dir"),
+            ("home-cli/bin/home-cli", binary, "file"),
+            ("home-cli/capsule.json", b'{"name":"home-cli"}', "file"),
+        ])
+        cid = S.raw_cid(archive)
+        checksum = "sha256:" + S.sha256(archive)
+        manifest = {"external": {"home-cli": {"install_path": "capsules/home-cli", "platforms": {"darwin-arm64": {
+            "release_path": "home-cli-darwin-arm64.tar.gz", "extract_path": "home-cli",
+            "install_path": "capsules/home-cli", "cid": cid, "checksum": checksum, "size": len(archive)}}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            bound = S.bind_bundle_cids(manifest, lambda name: archive)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        installed = Path(scratch.name) / "home-cli"
+        installed.mkdir()
+        (installed / "bin").mkdir()
+        (installed / "bin" / "home-cli").write_bytes(binary)
+        (installed / "capsule.json").write_bytes(b'{"name":"home-cli"}')
+        (installed / ".elastos-cid").write_text(cid + "\n")
+        (installed / ".elastos-artifact-sha256").write_text(S.sha256(archive) + "\n")
+        (installed / ".elastos-executable-sha256").write_text(S.sha256(binary) + "\n")
+        expected = subprocess.run(
+            [str(helper), str(installed)], check=True, capture_output=True, text=True,
+            env={}, cwd=scratch.name, timeout=60,
+        ).stdout.strip()
+        actual = bound["external"]["home-cli"]["platforms"]["darwin-arm64"]["bundle_cid"]
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual, cid)
+        provider = self.gzip_tar([
+            ("provider", b"", "dir"),
+            ("provider/capsule.json", b'{"name":"shell"}', "file"),
+            ("provider/tool", b"provider-bytes", "file"),
+        ])
+        provider_cid = S.raw_cid(provider)
+        provider_manifest = {"external": {"shell": {"install_path": "capsules/shell", "platforms": {"*": {
+            "release_path": "shell.tar.gz", "extract_path": "provider", "install_path": "capsules/shell",
+            "cid": provider_cid, "checksum": "sha256:" + S.sha256(provider), "size": len(provider)}}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            provider_bound = S.bind_bundle_cids(provider_manifest, lambda name: provider)
+        provider_folder = Path(scratch.name) / "provider"
+        provider_folder.mkdir()
+        (provider_folder / "capsule.json").write_bytes(b'{"name":"shell"}')
+        (provider_folder / "tool").write_bytes(b"provider-bytes")
+        (provider_folder / ".elastos-cid").write_text(provider_cid + "\n")
+        (provider_folder / ".elastos-artifact-sha256").write_text(S.sha256(provider) + "\n")
+        provider_expected = subprocess.run(
+            [str(helper), str(provider_folder)], check=True, capture_output=True, text=True,
+            env={}, cwd=scratch.name, timeout=60,
+        ).stdout.strip()
+        self.assertEqual(
+            provider_bound["external"]["shell"]["platforms"]["*"]["bundle_cid"],
+            provider_expected,
+        )
+
+    def test_unwalkable_host_rows_keep_the_archive_cid(self):
+        helper = self.bundle_cid_binary()
+        archive = self.gzip_tar([
+            ("node", b"", "dir"),
+            ("node/bin", b"", "dir"),
+            ("node/bin/node", b"node-bytes", "file"),
+            ("node/bin/nodejs", "node", "symlink"),
+        ])
+        cid = S.raw_cid(archive)
+        row = {
+            "release_path": "node.tar.gz", "extract_path": "node",
+            "install_path": "libexec/browser/node/24.22.1/darwin-arm64",
+            "cid": cid, "checksum": "sha256:" + S.sha256(archive), "size": len(archive),
+        }
+        manifest = {"external": {"node": {"install_path": row["install_path"], "platforms": {"darwin-arm64": row}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            bound = S.bind_bundle_cids(manifest, lambda name: archive)
+        self.assertEqual(bound["external"]["node"]["platforms"]["darwin-arm64"]["bundle_cid"], cid)
+        huge_cid = S.raw_cid(b"browser-image-identity")
+        huge = {"external": {"browser-vm-image": {"install_path": "browser-vm/image-set", "platforms": {"darwin-arm64": {
+            "strategy": "browser-vm-image", "release_path": "browser-vm-image-arm64.tar.gz",
+            "extract_path": "browser-vm-image", "install_path": "browser-vm/image-set",
+            "cid": huge_cid, "checksum": "sha256:" + "ab" * 32, "size": S.MAX_FILE + 1}}}}}
+        bound = S.bind_bundle_cids(huge, lambda name: self.fail("large archive was read: " + name))
+        self.assertEqual(
+            bound["external"]["browser-vm-image"]["platforms"]["darwin-arm64"]["bundle_cid"],
+            huge_cid,
+        )
+        capsule = {"external": {"home": {"install_path": "capsules/home", "platforms": {"*": {
+            "release_path": "home.tar.gz", "extract_path": "node", "install_path": "capsules/home",
+            "cid": cid, "checksum": "sha256:" + S.sha256(archive), "size": len(archive)}}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            with self.assertRaisesRegex(ValueError, "regular files and directories"):
+                S.bind_bundle_cids(capsule, lambda name: archive)
 
 
 if __name__ == "__main__":

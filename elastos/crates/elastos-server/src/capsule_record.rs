@@ -189,8 +189,7 @@ fn verify(envelope: &serde_json::Value, publisher_dids: &[String]) -> Result<Cap
         "Capsule record fields refused"
     );
     anyhow::ensure!(
-        (record.schema == SCHEMA || (!REQUIRED && record.schema == "elastos.capsule.record/v1"))
-            && record.signer_did == envelope.signer_did,
+        record.schema == SCHEMA && record.signer_did == envelope.signer_did,
         "Capsule record schema or signer refused"
     );
     anyhow::ensure!(
@@ -207,10 +206,7 @@ fn verify(envelope: &serde_json::Value, publisher_dids: &[String]) -> Result<Cap
         "Capsule record fields refused"
     );
     cid::Cid::try_from(record.cid.as_str()).context("Capsule record CID refused")?;
-    if REQUIRED || record.schema == SCHEMA {
-        cid::Cid::try_from(record.bundle_cid.as_str())
-            .context("Capsule record bundle CID refused")?;
-    }
+    cid::Cid::try_from(record.bundle_cid.as_str()).context("Capsule record bundle CID refused")?;
     Ok(record)
 }
 

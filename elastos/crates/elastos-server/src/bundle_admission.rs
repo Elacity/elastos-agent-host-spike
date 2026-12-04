@@ -104,6 +104,10 @@ pub enum BundleRefusal {
     SignatureNotAccepted,
     /// The walk of the bundle's folder refused it.
     Walk { code: &'static str, detail: String },
+    /// The walk stopped because the files' total bytes passed the budget.
+    /// Other limits stay [`BundleRefusal::Walk`]. A sized archive may then be
+    /// checked from the archive. The marker files are still checked exactly.
+    WalkOverTotalBytes { detail: String },
     /// The store's slot for this CID holds something that is not this bundle.
     SlotDiffers { cid: String, found: String },
     /// The store could not be read or written.
@@ -172,6 +176,7 @@ impl BundleRefusal {
             BundleRefusal::SignatureNamesAnotherCid { .. } => "bundle_signature_names_another_cid",
             BundleRefusal::SignatureNotAccepted => "bundle_signature_not_accepted",
             BundleRefusal::Walk { code, .. } => code,
+            BundleRefusal::WalkOverTotalBytes { .. } => "bundle_walk_over_budget",
             BundleRefusal::SlotDiffers { .. } => "bundle_slot_differs",
             BundleRefusal::Store(_) => "bundle_store_io",
             BundleRefusal::CidFormInvalid(_) => "bundle_cid_form_invalid",
@@ -214,7 +219,9 @@ impl fmt::Display for BundleRefusal {
             BundleRefusal::SignatureNotAccepted => {
                 write!(f, "{code}: the bundle's signature is not accepted")
             }
-            BundleRefusal::Walk { detail, .. } => write!(f, "{code}: {detail}"),
+            BundleRefusal::Walk { detail, .. } | BundleRefusal::WalkOverTotalBytes { detail } => {
+                write!(f, "{code}: {detail}")
+            }
             BundleRefusal::SlotDiffers { cid, found } => write!(
                 f,
                 "{code}: the store's slot for {cid} does not hold that bundle: {found}"
@@ -467,6 +474,15 @@ fn not_accepted(cid: &str) -> BundleRefusal {
 /// code. The lab's own refusals are not among them, because they do not
 /// exist in this build (see the assertion at the top of this file).
 pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
+    if let Refusal::OverBudget {
+        limit: "total bytes",
+        ..
+    } = &refusal
+    {
+        return BundleRefusal::WalkOverTotalBytes {
+            detail: refusal.to_string(),
+        };
+    }
     let code = match &refusal {
         Refusal::NoManifest => "bundle_walk_no_manifest",
         Refusal::ManifestUnparsed(_) => "bundle_walk_manifest_unparsed",
@@ -687,7 +703,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
     destination: Option<&Path>,
 ) -> Result<(), BundleRefusal> {
     use sha2::{Digest, Sha256};
-    let (_, entries) = crate::release_closure::artifact_files(folder, budget)
+    let (_, entries) = crate::release_closure::artifact_files(folder, budget, None)
         .map_err(|error| release_refusal("artifact", &error))?;
     let manifest_bytes = elastos_common::capsule_manifest_file::read(&folder.join(MANIFEST_FILE))
         .map_err(|error| release_refusal("artifact manifest", &error.into()))?;
@@ -822,6 +838,15 @@ async fn close_release(
                             asked: expected,
                             computed,
                         });
+                    }
+                    // A store signature beside this CID is not the archive.
+                    // When one is present it still has to be the release key:
+                    // a key named only in Home config cannot sign the pin.
+                    let pin = LabCid::from_str(&expected)
+                        .map_err(|_| BundleRefusal::CidFormInvalid(expected.clone()))?;
+                    let signature = bundle_signature_path(store, &pin);
+                    if std::fs::symlink_metadata(&signature).is_ok() {
+                        check_bundle_signature(&signature, &pin, trust)?;
                     }
                 }
                 (walked, release)
@@ -2152,6 +2177,17 @@ pub(crate) mod tests {
         assert_eq!(
             refusal.to_string(),
             "bundle_walk_over_budget: a/b passes the walk's limit on depth"
+        );
+        assert!(matches!(refusal, BundleRefusal::Walk { .. }));
+        let total = walk_refusal(Refusal::OverBudget {
+            limit: "total bytes",
+            path: "payload.bin".into(),
+        });
+        assert!(matches!(total, BundleRefusal::WalkOverTotalBytes { .. }));
+        assert_eq!(total.code(), "bundle_walk_over_budget");
+        assert_eq!(
+            total.to_string(),
+            "bundle_walk_over_budget: payload.bin passes the walk's limit on total bytes"
         );
         assert_eq!(
             walk_refusal(Refusal::NoManifest).code(),

@@ -184,7 +184,7 @@ fn fixture_bundle_cid(
         fs::write(scratch.path().join(name), archive).unwrap();
         scratch.path().to_owned()
     };
-    elastos_bundle_identity::folder_cid_within(&folder, elastos_bundle_identity::Budget::UNLIMITED)
+    elastos_bundle_identity::folder_cid_within(&folder, crate::bundle_admission::BUNDLE_WALK_BUDGET)
         .map(|cid| cid.to_string())
         .unwrap_or_else(|_| crate::bundle_admission::tests::CID_A.to_owned())
 }

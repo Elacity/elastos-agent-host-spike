@@ -6012,12 +6012,10 @@ fn archive_past_bundle_walk(
     error: &crate::bundle_admission::BundleRefusal,
     row: &crate::capsule_record::AdmittedRow,
 ) -> bool {
-    let crate::bundle_admission::BundleRefusal::Walk { code, detail } = error else {
-        return false;
-    };
-    *code == "bundle_walk_over_budget"
-        && detail.contains("total bytes")
-        && row.info().size.is_some()
+    matches!(
+        error,
+        crate::bundle_admission::BundleRefusal::WalkOverTotalBytes { .. }
+    ) && row.info().size.is_some()
         && row
             .info()
             .checksum
@@ -6128,7 +6126,6 @@ pub(crate) fn installed_launch_release_pins(
 }
 
 /// A components document lists a row a record would have to cover.
-#[cfg(unix)]
 fn components_list_release_rows(components: &[u8]) -> bool {
     let Ok(manifest) = serde_json::from_slice::<ComponentsManifest>(components) else {
         return true;
@@ -6155,6 +6152,12 @@ fn claimed_update_restart(data: &Path, binary: &Path) -> anyhow::Result<bool> {
         std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
         std::process::id(),
     )
+}
+
+/// Windows has no update-controller restart journal. An ordinary read stays refused.
+#[cfg(not(unix))]
+fn claimed_update_restart(_data: &Path, _binary: &Path) -> anyhow::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(unix)]

@@ -588,14 +588,16 @@ pub(crate) mod tests {
         std::fs::write(dir.join(&manifest.entrypoint), ENTRYPOINT).unwrap();
         std::fs::write(dir.join(".elastos-cid"), AGENT_HOST_CID).unwrap();
         std::fs::write(dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
-        publish_agent_folders(&mut home, 71);
+        publish_agent_folders(&mut home);
         home
     }
 
     /// Freeze each fixture folder as a v2 release member. A manifest mutation
     /// in a signature test gets a new release record, so that test reaches the
     /// signature boundary instead of failing the installed-folder check first.
-    fn publish_agent_folders(home: &mut Fixture, dependency_signer: u8) {
+    /// Every record is the release publisher's. A dependency pin is the store
+    /// signature the caller already wrote.
+    fn publish_agent_folders(home: &mut Fixture) {
         let publisher = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
         let mut external = serde_json::Map::new();
         let mut records = Vec::new();
@@ -636,16 +638,11 @@ pub(crate) mod tests {
                 &archive,
             )
             .unwrap();
-            let key = if name == AGENT_HOST {
-                publisher.clone()
-            } else {
-                elastos_runtime::signature::SigningKey::from_bytes(&[dependency_signer; 32])
-            };
-            records.push(crate::capsule_record::signed_record(&key, serde_json::json!({
+            records.push(crate::capsule_record::signed_record(&publisher, serde_json::json!({
                 "schema":crate::capsule_record::SCHEMA, "name":name, "platform":"*",
                 "capsule_version":null, "sha256":sha, "size":archive.len(), "cid":cid,
                 "bundle_cid":crate::stage_cmd::bundle_cid(&folder).unwrap(),
-                "release_path":info.release_path, "signer_did":crate::crypto::encode_signing_key_did(&key)
+                "release_path":info.release_path, "signer_did":crate::crypto::encode_signing_key_did(&publisher)
             })));
             external.insert(
                 name.to_string(),
@@ -915,7 +912,7 @@ pub(crate) mod tests {
         );
         std::fs::write(home.data.join("config.toml"), &config).unwrap();
         crate::setup::copy_dir_recursive(&folder, &home.data.join("capsules/pinned-dep")).unwrap();
-        publish_agent_folders(&mut home, dep_signer);
+        publish_agent_folders(&mut home);
         (home, config)
     }
 
@@ -959,7 +956,7 @@ pub(crate) mod tests {
         let mut value = serde_json::to_value(&manifest).unwrap();
         value["requires"][0]["cid"] = serde_json::json!(cid);
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        publish_agent_folders(&mut home, 71);
+        publish_agent_folders(&mut home);
         let reason = refusal(&home.data, AGENT_HOST);
         assert!(reason.contains("not signed by the key"), "{reason}");
     }
@@ -968,14 +965,9 @@ pub(crate) mod tests {
     fn an_agent_host_pin_signed_only_by_a_config_key_is_refused() {
         let (home, config) = host_pinning(9);
         let before = directory_snapshot(&home.data);
-        let reason = verify_agent_host(&home.data, AGENT_HOST)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            reason.contains("Capsule record is not signed by an accepted publisher"),
-            "{reason}"
-        );
+        let reason = refusal(&home.data, AGENT_HOST);
+        assert!(reason.contains("pinned-dep"), "{reason}");
+        assert!(reason.contains("bundle_signature_not_accepted"), "{reason}");
         assert_eq!(directory_snapshot(&home.data), before);
         assert_eq!(
             std::fs::read(home.data.join("config.toml")).unwrap(),
@@ -1034,7 +1026,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("app.component.wasm"), &wasm).unwrap();
-        publish_agent_folders(&mut home, 71);
+        publish_agent_folders(&mut home);
         let walked = walk_launch(&dir).unwrap();
         #[cfg(all(unix, not(elastos_unsupported_os_check)))]
         close_walked_launch(&home.data, &walked).unwrap();

@@ -98,11 +98,11 @@ impl<'a> Session<'a> {
             "bundle_walk_over_budget: {} manifest passes the total bytes limit",
             row.name()
         );
-        let (expected, entries) = artifact_files(&folder, budget)?;
+        let (expected, entries) = artifact_files(&folder, budget, None)?;
         if self.fetch.is_none() {
             let installed = self.data.join(row.info().install_path.as_ref().unwrap());
             anyhow::ensure!(
-                expected == artifact_files(&installed, budget)?.0,
+                expected == artifact_files(&installed, budget, Some(&marker_receipts(row)))?.0,
                 "installed bytes differ from the signed release archive"
             );
         } else {
@@ -257,9 +257,107 @@ pub(crate) fn unpack(
 /// entry, path and depth limits bound the retained metadata and recursion.
 type ArtifactFiles = std::collections::BTreeMap<String, (u64, [u8; 32])>;
 
+/// Receipt files setup writes beside an extracted capsule. A larger file is
+/// not a receipt: it must not be skipped, and it must not push the folder
+/// walk over its byte budget.
+const MARKER_MAX_BYTES: u64 = 128;
+
+pub(crate) struct MarkerReceipts {
+    cid: String,
+    sha256: String,
+}
+
+fn marker_receipts(row: &AdmittedRow) -> MarkerReceipts {
+    let checksum = row.info().checksum.as_deref().unwrap_or("");
+    MarkerReceipts {
+        cid: row.info().cid.clone().unwrap_or_default(),
+        sha256: checksum
+            .strip_prefix("sha256:")
+            .unwrap_or(checksum)
+            .to_owned(),
+    }
+}
+
+fn marker_name(relative: &str) -> bool {
+    matches!(
+        relative,
+        ".elastos-cid" | ".elastos-artifact-sha256" | ".elastos-executable-sha256"
+    )
+}
+
+fn read_bounded_marker(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    relative: &str,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "artifact marker is not a regular file: {relative}"
+    );
+    anyhow::ensure!(
+        metadata.len() <= MARKER_MAX_BYTES,
+        "artifact marker exceeds its bound: {relative}"
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "artifact marker is not a regular file: {relative}"
+    );
+    let mut bytes = Vec::new();
+    file.take(MARKER_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "artifact marker changed during verification: {relative}"
+    );
+    Ok(bytes)
+}
+
+fn check_markers(
+    found: &std::collections::BTreeMap<String, Vec<u8>>,
+    receipts: &MarkerReceipts,
+    files: &ArtifactFiles,
+) -> anyhow::Result<()> {
+    if let Some(bytes) = found.get(".elastos-cid") {
+        anyhow::ensure!(
+            bytes.as_slice() == format!("{}\n", receipts.cid).as_bytes(),
+            "artifact marker .elastos-cid differs from the signed record"
+        );
+    }
+    if let Some(bytes) = found.get(".elastos-artifact-sha256") {
+        anyhow::ensure!(
+            bytes.as_slice() == format!("{}\n", receipts.sha256).as_bytes(),
+            "artifact marker .elastos-artifact-sha256 differs from the signed record"
+        );
+    }
+    if let Some(bytes) = found.get(".elastos-executable-sha256") {
+        let hex_digit = |byte: u8| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase();
+        anyhow::ensure!(
+            bytes.len() == 65 && bytes[64] == b'\n' && bytes[..64].iter().copied().all(hex_digit),
+            "artifact marker .elastos-executable-sha256 is not a sha256 receipt"
+        );
+        let text = std::str::from_utf8(&bytes[..64]).unwrap_or("");
+        anyhow::ensure!(
+            files
+                .values()
+                .any(|(_, digest)| hex::encode(digest) == text),
+            "artifact marker .elastos-executable-sha256 does not name an installed file"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn artifact_files(
     root: &Path,
     budget: Budget,
+    receipts: Option<&MarkerReceipts>,
 ) -> anyhow::Result<(ArtifactFiles, usize)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -270,6 +368,7 @@ pub(crate) fn artifact_files(
         budget: Budget,
         count: &mut usize,
         files: &mut Files,
+        markers: &mut std::collections::BTreeMap<String, Vec<u8>>,
         buffer: &mut [u8; 65536],
     ) -> anyhow::Result<()> {
         let relative = path
@@ -277,13 +376,10 @@ pub(crate) fn artifact_files(
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("artifact path is not UTF-8"))?;
         let metadata = std::fs::symlink_metadata(path)?;
-        if matches!(
-            relative,
-            ".elastos-cid" | ".elastos-artifact-sha256" | ".elastos-executable-sha256"
-        ) {
-            anyhow::ensure!(
-                metadata.is_file(),
-                "artifact marker is not a regular file: {relative}"
+        if marker_name(relative) {
+            markers.insert(
+                relative.to_owned(),
+                read_bounded_marker(path, &metadata, relative)?,
             );
             return Ok(());
         }
@@ -296,7 +392,7 @@ pub(crate) fn artifact_files(
         );
         if metadata.is_dir() {
             for entry in std::fs::read_dir(path)? {
-                visit(root, &entry?.path(), budget, count, files, buffer)?;
+                visit(root, &entry?.path(), budget, count, files, markers, buffer)?;
             }
         } else {
             anyhow::ensure!(
@@ -346,6 +442,7 @@ pub(crate) fn artifact_files(
         "artifact root is not a directory"
     );
     let mut files = Files::new();
+    let mut markers = std::collections::BTreeMap::new();
     let mut count = 0;
     let mut buffer = [0u8; 65536];
     for entry in std::fs::read_dir(root)? {
@@ -355,8 +452,89 @@ pub(crate) fn artifact_files(
             budget,
             &mut count,
             &mut files,
+            &mut markers,
             &mut buffer,
         )?;
     }
+    if let Some(receipts) = receipts {
+        check_markers(&markers, receipts, &files)?;
+    }
     Ok((files, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{artifact_files, MarkerReceipts, MARKER_MAX_BYTES};
+    use crate::bundle_admission::BUNDLE_WALK_BUDGET;
+
+    fn receipts() -> MarkerReceipts {
+        MarkerReceipts {
+            cid: "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu".into(),
+            sha256: "ab".repeat(32),
+        }
+    }
+
+    #[test]
+    fn an_oversized_receipt_marker_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("payload.bin"), b"payload").unwrap();
+        std::fs::write(
+            root.path().join(".elastos-cid"),
+            vec![b'x'; MARKER_MAX_BYTES as usize + 1],
+        )
+        .unwrap();
+        let error = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&receipts())).unwrap_err();
+        assert!(error.to_string().contains("exceeds its bound"), "{error}");
+    }
+
+    #[test]
+    fn a_receipt_marker_must_match_the_signed_record() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("payload.bin"), b"payload").unwrap();
+        let expected = receipts();
+        std::fs::write(
+            root.path().join(".elastos-cid"),
+            format!("{}\n", expected.cid),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".elastos-artifact-sha256"),
+            b"not-the-signed-checksum\n",
+        )
+        .unwrap();
+        let error = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&expected)).unwrap_err();
+        assert!(
+            error.to_string().contains(".elastos-artifact-sha256"),
+            "{error}"
+        );
+        std::fs::write(
+            root.path().join(".elastos-artifact-sha256"),
+            format!("{}\n", expected.sha256),
+        )
+        .unwrap();
+        let digest = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(b"payload"))
+        };
+        std::fs::write(
+            root.path().join(".elastos-executable-sha256"),
+            format!("{digest}\n"),
+        )
+        .unwrap();
+        let (files, _) = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&expected)).unwrap();
+        assert!(files.contains_key("payload.bin"));
+        assert!(!files.contains_key(".elastos-cid"));
+        std::fs::write(
+            root.path().join(".elastos-executable-sha256"),
+            format!("{}\n", "cd".repeat(32)),
+        )
+        .unwrap();
+        let error = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&expected)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not name an installed file"),
+            "{error}"
+        );
+    }
 }

@@ -514,8 +514,29 @@ def bind_component_cids(manifest, cids):
     return manifest
 
 
+def capsule_install(path):
+    """A launch walks this folder. Host tools and the Browser image do not."""
+    text = str(path).replace("\\", "/").lstrip("./")
+    return text == "capsules" or text.startswith("capsules/")
+
+
+def bind_archive_cid(info, name):
+    """The signed archive CID, for a row whose folder the walker cannot name."""
+    require(type(info.get("cid")) is str and info["cid"], "unwalkable row has no archive CID: " + name)
+    info["bundle_cid"] = info["cid"]
+    cid_info(info["bundle_cid"])
+
+
 def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=None):
-    """Name installed folder bytes, including setup's deterministic receipts."""
+    """Name installed folder bytes, including setup's deterministic receipts.
+
+    A folder CID is bound for a capsule tree under ``capsules/``. ``home-cli``
+    gets the same ``.elastos-executable-sha256`` receipt setup writes for
+    ``bin/home-cli``. Host tools, including ``llama-server`` and its engine
+    receipt, and the Browser image are not those trees. A symlink, a file over
+    one UnixFS file root, or an archive over the custodian read bound keeps
+    the archive CID. Launch compares a folder CID only for a capsule tree.
+    """
     if input_root is not None:
         require(type(helper_pin) is dict and set(helper_pin) == {"path", "sha256"}, "bundle CID helper pin required")
         helper = Path(helper_pin["path"])
@@ -526,66 +547,117 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
     else:
         helper = os.environ.get("ELASTOS_BUNDLE_CID_BIN", str(Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"))
     manifest = copy.deepcopy(manifest)
-    for component in manifest["external"].values():
-        for entry in (component, component.get("capsule_metadata", {})):
-            for info in entry.get("platforms", {}).values():
-                if not info.get("release_path"):
+    for name, component in manifest["external"].items():
+        require(type(component) is dict, "component refused: " + str(name))
+        entries = [component]
+        metadata = component.get("capsule_metadata")
+        if type(metadata) is dict:
+            entries.append(metadata)
+        for entry in entries:
+            platforms = entry.get("platforms", {})
+            require(type(platforms) is dict, "component refused: " + str(name))
+            for info in platforms.values():
+                if type(info) is not dict or not info.get("release_path"):
+                    continue
+                install_path = info.get("install_path") or entry.get("install_path") or component.get("install_path") or info["release_path"]
+                capsule = capsule_install(install_path)
+                declared = info.get("size")
+                # The Browser image and any archive over the read bound are not walked.
+                if not capsule and (
+                    info.get("strategy") == "browser-vm-image"
+                    or (type(declared) is int and declared > MAX_FILE)
+                ):
+                    bind_archive_cid(info, str(name))
                     continue
                 archive = read_artifact(info["release_path"])
-                install_path = info.get("install_path") or entry.get("install_path") or component.get("install_path") or info["release_path"]
-                with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-") as temporary:
-                    root = Path(temporary)
-                    if info.get("extract_path"):
-                        relative_path(info["extract_path"])
-                        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as source:
-                            members = source.getmembers()
-                            require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
-                                    "bundle extraction needs its bytes plus 2 GiB free")
-                            seen = set()
-                            for member in members:
-                                name = member.name.rstrip("/")
-                                require(name and "\\" not in name and not name.startswith("/")
-                                        and all(part not in ("", ".", "..") for part in name.split("/")),
-                                        "unsafe bundle archive member")
-                                require(name not in seen, "duplicate bundle archive member")
-                                seen.add(name)
-                                require(member.isfile() or member.isdir(), "bundle archive requires regular files and directories")
-                                target = root / name
-                                if member.isdir():
-                                    target.mkdir(parents=True, exist_ok=True)
-                                else:
-                                    target.parent.mkdir(parents=True, exist_ok=True)
-                                    with source.extractfile(member) as incoming, target.open("xb") as output:
-                                        shutil.copyfileobj(incoming, output)
-                        folder = root / info["extract_path"]
-                        if folder.is_file():
-                            # A single installed file has no setup receipt folder.
-                            selected = root / "selected-file"
-                            selected.mkdir()
-                            shutil.copyfile(folder, selected / Path(install_path).name)
-                            folder = selected
-                        else:
-                            require(folder.is_dir(), "bundle extraction root is missing")
-                            (folder / ".elastos-cid").write_text(info["cid"] + "\n")
-                            (folder / ".elastos-artifact-sha256").write_text(info["checksum"].removeprefix("sha256:") + "\n")
-                            if entry is component.get("capsule_metadata"):
-                                executables = set()
-                                prefix = info["extract_path"] + "/"
-                                for binary in component.get("platforms", {}).values():
-                                    path = binary.get("extract_path", "")
-                                    if (not binary.get("binary_path") and binary.get("checksum") == info["checksum"]
-                                            and path.startswith(prefix)):
-                                        executables.add(sha256((folder / path[len(prefix):]).read_bytes()))
-                                require(len(executables) <= 1, "metadata executable receipts differ across platforms")
-                                if executables:
-                                    (folder / ".elastos-executable-sha256").write_text(executables.pop() + "\n")
-                    else:
-                        folder = root
-                        (root / Path(install_path).name).write_bytes(archive)
-                    result = subprocess.run([helper, str(folder)], check=True, capture_output=True, text=True)
-                    info["bundle_cid"] = result.stdout.strip()
-                    cid_info(info["bundle_cid"])
+                if not capsule and len(archive) > MAX_FILE:
+                    bind_archive_cid(info, str(name))
+                    continue
+                walked = walk_installed_folder(helper, archive, info, install_path, str(name), entry, component, capsule)
+                if walked is None:
+                    require(not capsule, "capsule tree has no folder CID: " + str(name))
+                    bind_archive_cid(info, str(name))
+                    continue
+                info["bundle_cid"] = walked
+                cid_info(info["bundle_cid"])
     return manifest
+
+
+def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule):
+    """The helper's folder CID, or None when a host tool cannot be walked."""
+    with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-") as temporary:
+        root = Path(temporary)
+        if info.get("extract_path"):
+            relative_path(info["extract_path"])
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as source:
+                members = source.getmembers()
+                require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
+                        "bundle extraction needs its bytes plus 2 GiB free")
+                seen = set()
+                for member in members:
+                    member_name = member.name.rstrip("/")
+                    require(member_name and "\\" not in member_name and not member_name.startswith("/")
+                            and all(part not in ("", ".", "..") for part in member_name.split("/")),
+                            "unsafe bundle archive member")
+                    require(member_name not in seen, "duplicate bundle archive member")
+                    seen.add(member_name)
+                    if not (member.isfile() or member.isdir()):
+                        # Symlinks and other special members are host-tool archives.
+                        if capsule:
+                            require(False, "bundle archive requires regular files and directories")
+                        return None
+                    target = root / member_name
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with source.extractfile(member) as incoming, target.open("xb") as output:
+                            shutil.copyfileobj(incoming, output)
+            folder = root / info["extract_path"]
+            if folder.is_file():
+                # A single installed file has no setup receipt folder.
+                selected = root / "selected-file"
+                selected.mkdir()
+                shutil.copyfile(folder, selected / Path(install_path).name)
+                folder = selected
+            else:
+                require(folder.is_dir(), "bundle extraction root is missing")
+                (folder / ".elastos-cid").write_text(info["cid"] + "\n")
+                (folder / ".elastos-artifact-sha256").write_text(info["checksum"].removeprefix("sha256:") + "\n")
+                if entry is component.get("capsule_metadata"):
+                    executables = set()
+                    prefix = info["extract_path"] + "/"
+                    for binary in component.get("platforms", {}).values():
+                        path = binary.get("extract_path", "")
+                        if (not binary.get("binary_path") and binary.get("checksum") == info["checksum"]
+                                and path.startswith(prefix)):
+                            executables.add(sha256((folder / path[len(prefix):]).read_bytes()))
+                    require(len(executables) <= 1, "metadata executable receipts differ across platforms")
+                    if executables:
+                        (folder / ".elastos-executable-sha256").write_text(executables.pop() + "\n")
+                if name == "home-cli":
+                    executable = folder / "bin" / "home-cli"
+                    require(executable.is_file() and not executable.is_symlink(),
+                            "Home CLI executable missing from signed archive")
+                    (folder / ".elastos-executable-sha256").write_text(
+                        sha256(executable.read_bytes()) + "\n")
+        else:
+            folder = root
+            (root / Path(install_path).name).write_bytes(archive)
+        result = subprocess.run(
+            [str(helper), str(folder)],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={},
+            cwd=root,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            if capsule:
+                require(False, "bundle CID helper refused the capsule tree: " + result.stderr.strip())
+            return None
+        return result.stdout.strip()
 
 
 def capsule_record_payloads(manifest, publisher_did, release_version):
