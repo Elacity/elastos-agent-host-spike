@@ -28,7 +28,11 @@ impl exports::elastos::bus::lifecycle::Guest for Resident {
                 Event::Message(bytes) if bytes == b"linger" => linger = true,
                 Event::Message(bytes) if bytes == b"fail-on-stop" => fail = true,
                 Event::Message(bytes) if bytes == b"return-now" => return Ok(()),
-                Event::StopRequested | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}
+                Event::Pressed(_)
+                | Event::StopRequested
+                | Event::GrantRevoked(_)
+                | Event::Opened
+                | Event::Closed => {}
                 Event::UserInput(bytes) | Event::Message(bytes) => {
                     seen += 1;
                     draw(&format!("event {seen}: {} bytes", bytes.len())).await?;

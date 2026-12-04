@@ -1,6 +1,9 @@
 //! Grant and text rules for one typed document. The Runtime and the proof host
 //! both call these. This crate has no runtime, server, or wasmtime dependency.
 
+pub const MAX_BUTTONS: usize = 8;
+pub const MAX_ACTION_BYTES: usize = 64;
+
 pub const MAX_BLOCKS: usize = 32;
 pub const MAX_SPANS: usize = 64;
 pub const MAX_ITEMS: usize = 32;
@@ -58,8 +61,42 @@ pub fn push_revoke(revoked: &mut Vec<String>, dropped: &mut Vec<String>, id: &st
     revoked.push(id.to_string());
 }
 
-/// Empty id, revoked, dropped, missing, not a read, expired, or not an image.
-pub fn image_refusal(
+/// An action is a bounded, nonempty identifier, unique within its frame.
+pub fn action_refusal(action: &str) -> Option<&'static str> {
+    (action.is_empty()
+        || action.len() > MAX_ACTION_BYTES
+        || !action
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || b"._-".contains(&ch)))
+    .then_some("an action has 1 to 64 bytes from [a-z0-9._-]")
+}
+
+/// Checks a press against the stored frame while its owner holds the frame lock.
+pub fn press_refusal(
+    revision: u64,
+    current: u64,
+    declared: bool,
+    disabled: bool,
+    pressed: bool,
+) -> Option<&'static str> {
+    if revision != current {
+        return Some("the frame revision is stale");
+    }
+    if !declared {
+        return Some("the frame does not declare this action");
+    }
+    if disabled {
+        return Some("the button is disabled");
+    }
+    if pressed {
+        return Some("the button was already pressed");
+    }
+    None
+}
+
+/// A button needs a held, unexpired grant when it declares one.
+/// This checks grant ownership, without conferring an operation's authority.
+pub fn grant_refusal(
     id: &str,
     revoked: &[String],
     dropped: &[String],
@@ -67,26 +104,45 @@ pub fn image_refusal(
     now_ms: u64,
 ) -> Option<Refusal> {
     if id.is_empty() {
-        return Some(Refusal::Invalid("an image names a grant"));
+        return Some(Refusal::Invalid("a control names a grant"));
     }
-    if revoked.iter().any(|kept| kept == id) {
-        return Some(Refusal::Denied(format!("{id} was revoked")));
+    if let Some(why) = read_refusal(
+        id,
+        revoked,
+        dropped,
+        held.as_ref().and_then(|g| g.expires_at_ms),
+        now_ms,
+    ) {
+        return Some(Refusal::Denied(why));
     }
-    if dropped.iter().any(|kept| kept == id) {
-        return Some(Refusal::Denied(format!(
-            "{id} is not among the {MAX_REVOKED}"
-        )));
-    }
-    let Some(held) = held else {
+    if held.is_none() {
         return Some(Refusal::Denied(format!(
             "{id} is not a grant this guest holds"
         )));
-    };
+    }
+    None
+}
+
+/// A picture additionally needs read authority and a completed image read.
+pub fn image_refusal(
+    id: &str,
+    revoked: &[String],
+    dropped: &[String],
+    held: Option<ImageGrant<'_>>,
+    now_ms: u64,
+) -> Option<Refusal> {
+    let copy = held.as_ref().map(|g| ImageGrant {
+        resource: g.resource,
+        read: g.read,
+        image: g.image,
+        expires_at_ms: g.expires_at_ms,
+    });
+    if let Some(why) = grant_refusal(id, revoked, dropped, copy, now_ms) {
+        return Some(why);
+    }
+    let held = held.expect("a grant that passed");
     if !held.read {
         return Some(Refusal::Denied(format!("{id} does not allow read")));
-    }
-    if held.expires_at_ms.is_some_and(|at| now_ms >= at) {
-        return Some(Refusal::Denied(format!("{id} expired")));
     }
     if !held.image {
         return Some(Refusal::Denied(format!(

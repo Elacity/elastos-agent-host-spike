@@ -2030,7 +2030,7 @@ mod tests {
     fn v2_manifest_requires_the_v2_wit_hash() {
         assert_eq!(
             elastos_bus_v2_wit_sha256(),
-            "280ad9c8342682cd753504a9f0f54cca8b5e2529228dcff66c2047aabfd8e639"
+            "c62ab8a822f8e4b5fc886c127af108b13cdfe1e5161aceddfad6aa05aac5d1be"
         );
         let mut value = serde_json::json!({
             "schema": SCHEMA_V1, "version": "0.1.0", "name": "v2-fixture",
