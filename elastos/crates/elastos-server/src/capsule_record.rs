@@ -597,6 +597,28 @@ impl ReleasePins {
             .context("The release has no signed capsule record")
     }
 
+    /// A copy whose one record names a different bundle CID. Tests use it to
+    /// show launch compares that field.
+    #[cfg(test)]
+    pub(crate) fn rebind_bundle_cid(
+        &self,
+        name: &str,
+        release_path: &str,
+        bundle_cid: &str,
+    ) -> Self {
+        let mut records = self.records.clone();
+        let record = records
+            .0
+            .get_mut(&(name.to_owned(), release_path.to_owned()))
+            .expect("record");
+        record.bundle_cid = bundle_cid.to_owned();
+        Self {
+            manifest: self.manifest.clone(),
+            records,
+            publisher: self.publisher.clone(),
+        }
+    }
+
     pub(crate) fn by_cid(&self, cid: &str) -> Result<AdmittedRow> {
         self.manifest
             .external

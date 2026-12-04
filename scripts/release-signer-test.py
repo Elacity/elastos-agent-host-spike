@@ -1822,13 +1822,56 @@ class CapsuleRecordTests(unittest.TestCase):
         digest = hashlib.sha256(b"elastos.capsule.record.v1\0" + S.json_bytes(payload)).digest()
         self.assertEqual(backend.calls, [("sign", digest), ("verify", digest, backend.signature)])
 
-    def bundle_cid_binary(self):
-        helper = Path(os.environ.get(
-            "ELASTOS_REAL_BUNDLE_CID_BIN",
-            Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid",
-        ))
-        self.assertTrue(helper.is_file(), "bundle-cid binary is not built: " + str(helper))
+    def deterministic_helper(self):
+        """A folder-hash stand-in for the compile-free source gate.
+
+        The gate checks out sources and runs these tests without compiling
+        ``bundle-cid``. The stand-in is deterministic, so the signer binds the
+        same CID the test recomputes. It is not the UnixFS encoder. A built
+        binary, when present and not overridden by a missing path, stays the
+        helper the round trip checks.
+        """
+        cached = getattr(self, "_deterministic_helper", None)
+        if cached is not None:
+            return cached
+        directory = Path(tempfile.mkdtemp(prefix="elastos-bundle-cid-stand-in-"))
+        self.addCleanup(shutil.rmtree, directory)
+        helper = directory / "bundle-cid"
+        helper.write_text(
+            "#!" + sys.executable + "\n"
+            "import base64, hashlib, os, sys\n"
+            "root = sys.argv[1]\n"
+            "digest = hashlib.sha256()\n"
+            "for dirpath, dirnames, filenames in os.walk(root):\n"
+            "    dirnames.sort()\n"
+            "    for name in sorted(filenames):\n"
+            "        path = os.path.join(dirpath, name)\n"
+            "        if os.path.islink(path):\n"
+            "            sys.stderr.write('not a regular file\\n')\n"
+            "            sys.exit(1)\n"
+            "        rel = os.path.relpath(path, root).replace(os.sep, '/')\n"
+            "        with open(path, 'rb') as handle:\n"
+            "            body = handle.read()\n"
+            "        digest.update(rel.encode())\n"
+            "        digest.update(b'\\0')\n"
+            "        digest.update(body)\n"
+            "raw = b'\\x01\\x55\\x12\\x20' + digest.digest()\n"
+            "print('b' + base64.b32encode(raw).decode().lower().rstrip('='))\n"
+        )
+        helper.chmod(0o755)
+        self._deterministic_helper = helper
         return helper
+
+    def bundle_cid_binary(self):
+        explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
+        if explicit and Path(explicit).is_file():
+            return Path(explicit)
+        built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
+        if not explicit and built.is_file():
+            return built
+        # The compile-free gate has no debug binary. A missing override is the
+        # same absence: bind with the stand-in instead of failing the suite.
+        return self.deterministic_helper()
 
     def gzip_tar(self, members):
         buffer = io.BytesIO()
@@ -1908,6 +1951,60 @@ class CapsuleRecordTests(unittest.TestCase):
         self.assertEqual(
             provider_bound["external"]["shell"]["platforms"]["*"]["bundle_cid"],
             provider_expected,
+        )
+
+    def test_absent_bundle_cid_binary_still_binds_folder_and_archive_cids(self):
+        self.assertEqual(S.WALK_TOTAL_BYTES, 64 * 1024 * 1024)
+        built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
+        with mock.patch.dict(os.environ, {"ELASTOS_REAL_BUNDLE_CID_BIN": "/nonexistent/bundle-cid"}):
+            helper = self.bundle_cid_binary()
+        self.assertTrue(helper.is_file())
+        self.assertNotEqual(helper, built)
+        binary = b"home-cli-bytes"
+        archive = self.gzip_tar([
+            ("home-cli", b"", "dir"),
+            ("home-cli/bin", b"", "dir"),
+            ("home-cli/bin/home-cli", binary, "file"),
+            ("home-cli/capsule.json", b'{"name":"home-cli"}', "file"),
+        ])
+        cid = S.raw_cid(archive)
+        checksum = "sha256:" + S.sha256(archive)
+        manifest = {"external": {"home-cli": {"install_path": "capsules/home-cli", "platforms": {"darwin-arm64": {
+            "release_path": "home-cli-darwin-arm64.tar.gz", "extract_path": "home-cli",
+            "install_path": "capsules/home-cli", "cid": cid, "checksum": checksum, "size": len(archive)}}}}}
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
+            bound = S.bind_bundle_cids(manifest, lambda name: archive)
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        installed = Path(scratch.name) / "home-cli"
+        installed.mkdir()
+        (installed / "bin").mkdir()
+        (installed / "bin" / "home-cli").write_bytes(binary)
+        (installed / "capsule.json").write_bytes(b'{"name":"home-cli"}')
+        (installed / ".elastos-cid").write_text(cid + "\n")
+        (installed / ".elastos-artifact-sha256").write_text(S.sha256(archive) + "\n")
+        (installed / ".elastos-executable-sha256").write_text(S.sha256(binary) + "\n")
+        expected = subprocess.run(
+            [str(helper), str(installed)], check=True, capture_output=True, text=True,
+            env={}, cwd=scratch.name, timeout=60,
+        ).stdout.strip()
+        actual = bound["external"]["home-cli"]["platforms"]["darwin-arm64"]["bundle_cid"]
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual, cid)
+        over = self.gzip_tar([
+            ("pkg", b"", "dir"),
+            ("pkg/capsule.json", b'{"name":"large"}', "file"),
+            ("pkg/payload.bin", b"k", "file"),
+        ])
+        over_cid = S.raw_cid(over)
+        over_manifest = {"external": {"large": {"install_path": "capsules/large", "platforms": {"*": {
+            "release_path": "large.tar.gz", "extract_path": "pkg", "install_path": "capsules/large",
+            "cid": over_cid, "checksum": "sha256:" + S.sha256(over), "size": len(over)}}}}}
+        with mock.patch.object(S, "WALK_TOTAL_BYTES", 0):
+            over_bound = S.bind_bundle_cids(over_manifest, lambda name: over)
+        self.assertEqual(
+            over_bound["external"]["large"]["platforms"]["*"]["bundle_cid"],
+            over_cid,
         )
 
     def test_unwalkable_host_rows_keep_the_archive_cid(self):

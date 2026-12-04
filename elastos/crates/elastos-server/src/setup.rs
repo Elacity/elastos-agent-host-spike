@@ -6006,7 +6006,8 @@ pub(crate) async fn verify_installed_launch_closure(
 }
 
 /// A size-and-checksum archive whose folder exceeds the bundle walk's byte
-/// budget is checked from the archive. The walk's limit is not raised.
+/// budget is named by its archive CID. The walk's limit is not raised, and
+/// the record's bundle CID is still compared to that archive CID.
 #[cfg(unix)]
 fn archive_past_bundle_walk(
     error: &crate::bundle_admission::BundleRefusal,
@@ -6047,7 +6048,23 @@ async fn judge_installed_closure(
                 "installed folder differs from the signed capsule record bundle CID for {name}"
             );
         }
-        Err(error) if archive_past_bundle_walk(&error, row) => {}
+        // The folder is past the walk budget, so it has no folder CID. The
+        // signed archive CID is the record's bundle CID, checked here before
+        // the archive bytes are compared. A placeholder CID does not pass.
+        Err(error) if archive_past_bundle_walk(&error, row) => {
+            let archive_cid = row
+                .info()
+                .cid
+                .as_deref()
+                .filter(|cid| !cid.is_empty())
+                .context("signed capsule has no archive CID")?;
+            let signed = &pins.record(row)?.bundle_cid;
+            anyhow::ensure!(
+                signed == archive_cid,
+                "signed capsule record bundle CID for {name} differs from \
+                 the signed archive CID: record {signed}, archive {archive_cid}"
+            );
+        }
         Err(error) => return Err(anyhow::anyhow!("{error}")),
     }
     let mut session = crate::release_closure::Session::new(store, None);
@@ -6083,7 +6100,12 @@ async fn judge_installed_closure(
 }
 
 #[cfg(not(unix))]
-async fn verify_installed_launch_closure(_data_dir: &Path, _name: &str) -> anyhow::Result<()> {
+async fn verify_installed_launch_closure(data_dir: &Path, _name: &str) -> anyhow::Result<()> {
+    // A source Home has no signed release and keeps its development launch path.
+    // A signed release has no closure walk on this platform.
+    if installed_release_source(data_dir)?.is_none() {
+        return Ok(());
+    }
     anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
 }
 
@@ -6372,7 +6394,13 @@ async fn extract_release_tarball(
                         (pins, records_absent)
                     }
                     Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
-                        (None, true)
+                        // Same refusal as publish_checked_dir: budget stays a
+                        // budget error, and nothing is copied.
+                        return refuse_pre_records_publication(
+                            data_dir,
+                            &extracted,
+                            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                        );
                     }
                     Err(error) => return Err(error),
                 }
@@ -13624,6 +13652,104 @@ pub(crate) mod tests {
         )
     }
 
+    fn release_publisher() -> elastos_runtime::signature::SigningKey {
+        elastos_runtime::signature::SigningKey::from_bytes(&[71; 32])
+    }
+
+    fn signed_release_envelope(payload: serde_json::Value, domain: &str) -> Vec<u8> {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let (signature, signer_did) =
+            crate::crypto::domain_separated_sign(&release_publisher(), domain, &bytes);
+        serde_json::to_vec(&serde_json::json!({
+            "payload": payload,
+            "signature": signature,
+            "signer_did": signer_did
+        }))
+        .unwrap()
+    }
+
+    /// Publish one v2 record for `folder` on this Home. `bundle_cid` is that
+    /// folder's walk, and the archive fields are a pack of the same folder.
+    /// The record's install path is `capsules/{name}`. Closure pins apply only
+    /// when the extract destination is that path, so a dependency test can
+    /// record `pinned-dep` and still prove a store pin on another root.
+    fn publish_recorded_member(
+        home: &mut crate::installed_release::tests::Fixture,
+        name: &str,
+        folder: &Path,
+        bundle_cid: &str,
+    ) {
+        let archive = pack_tree(folder, "pkg");
+        let platform = detect_platform();
+        let sha = hex::encode(sha2::Sha256::digest(&archive));
+        let content_cid = catalog_head_cid(&archive).unwrap();
+        let components = serde_json::json!({
+            "schema": "elastos.components/v1",
+            "external": {
+                name: {
+                    "platforms": {
+                        platform.clone(): {
+                            "release_path": format!("{name}.tar.gz"),
+                            "install_path": format!("capsules/{name}"),
+                            "extract_path": "pkg",
+                            "checksum": format!("sha256:{sha}"),
+                            "size": archive.len(),
+                            "cid": content_cid,
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        let component_bytes = serde_json::to_vec(&components).unwrap();
+        fs::write(home.data.join("components.json"), &component_bytes).unwrap();
+        let manifest_path = elastos_common::localhost::publisher_release_manifest_path(&home.data);
+        let mut release: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let release_platform = crate::update::detect_release_platform();
+        release["payload"]["platforms"][release_platform]["components"] = serde_json::json!({
+            "cid": catalog_head_cid(&component_bytes).unwrap(),
+            "sha256": hex::encode(sha2::Sha256::digest(&component_bytes)),
+            "size": component_bytes.len(),
+        });
+        let did = crate::crypto::encode_signing_key_did(&release_publisher());
+        let record = crate::capsule_record::signed_record(
+            &release_publisher(),
+            serde_json::json!({
+                "schema": crate::capsule_record::SCHEMA,
+                "name": name,
+                "platform": platform,
+                "capsule_version": null,
+                "sha256": sha,
+                "size": archive.len(),
+                "cid": content_cid,
+                "bundle_cid": bundle_cid,
+                "release_path": format!("{name}.tar.gz"),
+                "signer_did": did,
+            }),
+        );
+        release["payload"]["capsule_records"] = serde_json::json!([record]);
+        let release_bytes =
+            signed_release_envelope(release["payload"].take(), "elastos.release.v1");
+        let head_bytes = signed_release_envelope(
+            serde_json::json!({
+                "schema": "elastos.release.head/v1",
+                "version": "0.7.0",
+                "channel": "stable",
+                "latest_release_cid": catalog_head_cid(&release_bytes).unwrap(),
+                "release_sha256": hex::encode(sha2::Sha256::digest(&release_bytes)),
+            }),
+            "elastos.release.head.v1",
+        );
+        home.publish_exact("0.7.0", head_bytes, release_bytes);
+        let pins = installed_release_pins(&home.data)
+            .expect("recorded release admits")
+            .expect("release lists a capsule record");
+        let row = pins.resolve(name, false).unwrap();
+        assert_eq!(pins.record(&row).unwrap().bundle_cid, bundle_cid);
+    }
+
     /// Archive replacement keeps the old release bytes and caller permissions.
     #[test]
     fn support_archive_rollback_restores_bytes_and_private_modes() {
@@ -13632,13 +13758,18 @@ pub(crate) mod tests {
         const CHILD_MASK: &str = "ELASTOS_TEST_SUPPORT_ARCHIVE_MASK";
         if let Ok(mask) = std::env::var(CHILD_MASK) {
             let mask = u32::from_str_radix(&mask, 8).unwrap();
-            let home = crate::installed_release::tests::Fixture::new();
+            let mut home = crate::installed_release::tests::Fixture::new();
             // Only this isolated child changes its mask; the parent test suite
             // and its parallel tests retain their own creation permissions.
             unsafe { libc::umask(mask as libc::mode_t) };
             let old = home_manifest();
             let mut new = old.clone();
             new["version"] = serde_json::json!("99.0.0");
+            let recorded = tempfile::tempdir().unwrap();
+            let folder = recorded.path().join("home");
+            write_home_tree(&folder, &old);
+            let bundle_cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+            publish_recorded_member(&mut home, "home", &folder, &bundle_cid);
             let (old_bytes, dest, old_row) = install_tree(&home.data, &old);
             let (new_bytes, _, new_row) = install_tree(&home.data, &new);
             for (bytes, row, manifest) in [
@@ -13686,8 +13817,11 @@ pub(crate) mod tests {
     /// A real Home manifest, which a start refuses, installs with a pin.
     #[test]
     fn a_real_release_tarball_with_a_pinned_dependency_installs() {
-        let home = crate::installed_release::tests::Fixture::new();
+        let mut home = crate::installed_release::tests::Fixture::new();
         let cid = stage_dependency(&home.data, b"pinned", 71);
+        let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
+        let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+        publish_recorded_member(&mut home, "pinned-dep", &slot, &cid);
         let mut manifest = home_manifest();
         manifest["requires"] = serde_json::json!([{
             "name": "pinned-dep",
@@ -13712,10 +13846,11 @@ pub(crate) mod tests {
     /// refusal by that name, and the Home is left as it was.
     #[test]
     fn a_dependency_changed_after_its_pin_is_refused_by_name_and_writes_nothing() {
-        let home = crate::installed_release::tests::Fixture::new();
+        let mut home = crate::installed_release::tests::Fixture::new();
         let cid = stage_dependency(&home.data, b"original", 71);
         let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
         let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+        publish_recorded_member(&mut home, "pinned-dep", &slot, &cid);
         fs::write(slot.join("payload.bin"), b"changed").unwrap();
         let mut manifest = home_manifest();
         manifest["requires"] = serde_json::json!([{
@@ -13842,8 +13977,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_legacy_root_and_dependency_share_one_walk_budget() {
-        let home = crate::installed_release::tests::Fixture::new();
+        let mut home = crate::installed_release::tests::Fixture::new();
         let cid = stage_dependency(&home.data, &vec![b'd'; 10 * 1024 * 1024], 71);
+        let parsed = elastos_bundle_identity::LabCid::from_str(&cid).unwrap();
+        let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+        publish_recorded_member(&mut home, "pinned-dep", &slot, &cid);
         let manifest = serde_json::json!({
             "schema":"elastos.capsule/v1", "name":"root", "version":"0.1.0",
             "role":"content", "type":"data", "projections":["content"],

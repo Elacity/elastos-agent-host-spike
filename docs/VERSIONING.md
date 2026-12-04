@@ -313,15 +313,18 @@ a SHA-256 pin. It supports the attestation verification flags used by the signer
    first release that carries `collaboration-network-release-v1.json` needs a
    seed Runtime with Community network admission, so run `seed-upgrade` from a
    package that has it before this import; an older seed Runtime's preflight
-   refuses the file before it imports anything. Releases from 0.8.0 list per-capsule records
-   (`capsule_records`, each `elastos.capsule.record/v1` signed under its own
-   domain `elastos.capsule.record.v1`). `release-signer.py` derives one record
-   per released archive from the verified components and signs it; a record
-   names the capsule's bytes and declared version, never the release version,
-   so it stays byte-identical while the capsule is unchanged. Seed Runtimes
-   before 0.8.0 accept these releases and do not check the records; a 0.8.0
-   seed checks each record against its components row. Homes check records when
-   a release lists them; the release after 0.8.0 makes them required.
+   refuses the file before it imports anything. A release lists `capsule_records`.
+   Each record uses schema `elastos.capsule.record/v2` and is signed under the
+   domain `elastos.capsule.record.v1`. `release-signer.py` derives one record
+   per released archive from the verified components and signs it. A record
+   names the archive CID, the installed folder's bundle CID, and the capsule's
+   declared version, never the release version, so it stays byte-identical
+   while the capsule is unchanged. A capsule tree whose files exceed the 64 MiB
+   walk budget records the archive CID as its bundle CID; launch compares that
+   CID without walking the folder. An empty `capsule_records` list is a release
+   with no capsule rows. A release that omits `capsule_records` is refused, and
+   a Home on that release needs an update before it can launch capsules. Schema
+   `elastos.capsule.record/v1` is refused.
 5. **Pin for CI.** Run `python3 scripts/update-hop-compare.py pin-previous-release`
    and merge the updated `scripts/update-hop-previous-release.json` into `develop`.
    It checks the signed head and release the seed now serves. Every pull

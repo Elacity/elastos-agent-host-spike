@@ -147,9 +147,11 @@ fn signed_closure_with_paths(
     (home, admission, served)
 }
 
-/// Match the folder and deterministic receipts setup installs. Deliberately
-/// invalid archives get a syntactically valid pin so the acquisition refusal,
-/// rather than fixture signing, remains the check under test.
+/// Match the folder and deterministic receipts setup installs. A folder past
+/// the walk's total-byte budget is named by its archive CID, the same value
+/// launch compares without walking. Deliberately invalid archives get a
+/// syntactically valid pin so the acquisition refusal, rather than fixture
+/// signing, remains the check under test.
 fn fixture_bundle_cid(
     name: &str,
     info: &serde_json::Value,
@@ -184,9 +186,17 @@ fn fixture_bundle_cid(
         fs::write(scratch.path().join(name), archive).unwrap();
         scratch.path().to_owned()
     };
-    elastos_bundle_identity::folder_cid_within(&folder, crate::bundle_admission::BUNDLE_WALK_BUDGET)
-        .map(|cid| cid.to_string())
-        .unwrap_or_else(|_| crate::bundle_admission::tests::CID_A.to_owned())
+    match elastos_bundle_identity::folder_cid_within(
+        &folder,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    ) {
+        Ok(cid) => cid.to_string(),
+        Err(elastos_bundle_identity::Refusal::OverBudget {
+            limit: "total bytes",
+            ..
+        }) => info["cid"].as_str().unwrap().to_owned(),
+        Err(_) => crate::bundle_admission::tests::CID_A.to_owned(),
+    }
 }
 
 fn closure_manifest(name: &str, names: &[&str]) -> serde_json::Value {
@@ -540,6 +550,35 @@ fn a_pre_records_home_refuses_a_by_cid_dependency_until_updated() {
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
     )
     .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        error.is::<crate::capsule_record::UpdateRequired>()
+            && text.contains("predates signed capsule records"),
+        "{text}"
+    );
+    assert!(!dest.exists(), "{}", dest.display());
+    assert_eq!(tree_snapshot(&home.data), before);
+}
+
+/// A legacy capsule tarball on a pre-records Home is the update refusal.
+/// The extracted tree is not published.
+#[tokio::test]
+async fn a_pre_records_home_does_not_publish_a_legacy_capsule_tarball() {
+    let archive = pack_manifest(&closure_manifest("root", &[]), &[("payload.bin", b"root")]);
+    let home = crate::installed_release::tests::Fixture::new();
+    let info: PlatformInfo = serde_json::from_value(serde_json::json!({
+        "release_path": "root.tar.gz",
+        "install_path": "capsules/root",
+        "extract_path": "pkg",
+        "checksum": format!("sha256:{:x}", sha2::Sha256::digest(&archive))
+    }))
+    .unwrap();
+    let row = crate::capsule_record::AdmittedRow::for_test("root", &info);
+    let dest = home.data.join("capsules/root");
+    let before = tree_snapshot(&home.data);
+    let error = extract_release_tarball(&home.data, &home.data, &archive, &dest, &row, None)
+        .await
+        .unwrap_err();
     let text = format!("{error:#}");
     assert!(
         error.is::<crate::capsule_record::UpdateRequired>()
@@ -2731,6 +2770,8 @@ pub(crate) mod transport {
 /// 613ffd6ded6bf466e87cee4ccaea03ccb0eeac4502f626aaddbaf1d471c27ae6.
 /// The installed components manifest supplies this fixture's declared size.
 /// The payload exceeds 64 MiB, as does the failing source-home kubo binary.
+/// The folder walk stops on total bytes. Launch still compares the record's
+/// bundle CID with the signed archive CID, then checks the archive bytes.
 #[tokio::test]
 async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() {
     const KUBO_ARCHIVE_BYTES: usize = 52_978_320;
@@ -2801,6 +2842,31 @@ async fn a_real_size_kubo_artifact_installs_and_reopens_without_a_bundle_walk() 
         payload.len() as u64
     );
     verify_installed_release_capsule(&home.data, "large-tool", &dest).unwrap();
+    let archive_cid = row.info().cid.clone().unwrap();
+    let pins = admission.pins.as_ref().unwrap();
+    assert_eq!(pins.record(&row).unwrap().bundle_cid, archive_cid);
+    assert_ne!(archive_cid, crate::bundle_admission::tests::CID_A);
+    let wrong = pins.rebind_bundle_cid(
+        "large-tool",
+        row.info().release_path.as_deref().unwrap(),
+        crate::bundle_admission::tests::CID_A,
+    );
+    let mismatch = judge_installed_closure(
+        &home.data,
+        "large-tool",
+        &direct,
+        &wrong,
+        &wrong.trust().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    let mismatch = format!("{mismatch:#}");
+    assert!(
+        mismatch.contains("signed archive CID")
+            && mismatch.contains(crate::bundle_admission::tests::CID_A)
+            && mismatch.contains(&archive_cid),
+        "{mismatch}"
+    );
     verify_installed_launch_closure(&home.data, "root")
         .await
         .unwrap();

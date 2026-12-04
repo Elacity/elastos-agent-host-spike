@@ -80,6 +80,10 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 MAX_JSON = 2 * 1024 * 1024
 MAX_FILE = 512 * 1024 * 1024
+# Runtime bundle walk budget (elastos-server BUNDLE_WALK_BUDGET.max_total_bytes).
+# A capsule tree over this keeps the archive CID. Launch compares that CID
+# and does not walk the folder.
+WALK_TOTAL_BYTES = 64 * 1024 * 1024
 CHANNELS = {"stable", "canary", "jetson-test"}
 # Manifest pins that name one release file by the raw CID of its exact bytes.
 PINNED_RELEASE_FILES = (("model_catalog", "model-catalog.json", "model catalog"),
@@ -530,12 +534,13 @@ def bind_archive_cid(info, name):
 def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=None):
     """Name installed folder bytes, including setup's deterministic receipts.
 
-    A folder CID is bound for a capsule tree under ``capsules/``. ``home-cli``
-    gets the same ``.elastos-executable-sha256`` receipt setup writes for
-    ``bin/home-cli``. Host tools, including ``llama-server`` and its engine
-    receipt, and the Browser image are not those trees. A symlink, a file over
-    one UnixFS file root, or an archive over the custodian read bound keeps
-    the archive CID. Launch compares a folder CID only for a capsule tree.
+    A walkable row gets its folder CID, including the receipts setup writes.
+    ``home-cli`` gets ``.elastos-executable-sha256`` for ``bin/home-cli``. A
+    capsule tree whose regular files exceed the runtime walk budget keeps the
+    archive CID, and launch compares that CID without walking. A symlink, a
+    file the walker cannot name, or an archive over the custodian read bound
+    keeps the archive CID. A capsule tree may use that fallback only for the
+    walk budget.
     """
     if input_root is not None:
         require(type(helper_pin) is dict and set(helper_pin) == {"path", "sha256"}, "bundle CID helper pin required")
@@ -574,8 +579,9 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
                     bind_archive_cid(info, str(name))
                     continue
                 walked = walk_installed_folder(helper, archive, info, install_path, str(name), entry, component, capsule)
-                if walked is None:
-                    require(not capsule, "capsule tree has no folder CID: " + str(name))
+                if walked is PAST_WALK_BUDGET or walked is None:
+                    require(walked is PAST_WALK_BUDGET or not capsule,
+                            "capsule tree has no folder CID: " + str(name))
                     bind_archive_cid(info, str(name))
                     continue
                 info["bundle_cid"] = walked
@@ -583,8 +589,24 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
     return manifest
 
 
+# Returned when a capsule tree is past the runtime walk budget. The caller
+# binds the archive CID and does not ask the helper for a folder CID.
+PAST_WALK_BUDGET = object()
+
+
+def folder_file_bytes(folder):
+    """Bytes of regular files under ``folder``. Symlinks are not followed."""
+    total = 0
+    for path in Path(folder).rglob("*"):
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+    return total
+
+
 def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule):
-    """The helper's folder CID, or None when a host tool cannot be walked."""
+    """The helper's folder CID, ``PAST_WALK_BUDGET`` for a capsule tree over
+    the runtime byte budget, or None when a host tool cannot be walked."""
     with tempfile.TemporaryDirectory(prefix="elastos-bundle-cid-") as temporary:
         root = Path(temporary)
         if info.get("extract_path"):
@@ -644,6 +666,8 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
         else:
             folder = root
             (root / Path(install_path).name).write_bytes(archive)
+        if capsule and folder_file_bytes(folder) > WALK_TOTAL_BYTES:
+            return PAST_WALK_BUDGET
         result = subprocess.run(
             [str(helper), str(folder)],
             check=False,

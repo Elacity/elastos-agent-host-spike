@@ -106,7 +106,8 @@ pub enum BundleRefusal {
     Walk { code: &'static str, detail: String },
     /// The walk stopped because the files' total bytes passed the budget.
     /// Other limits stay [`BundleRefusal::Walk`]. A sized archive may then be
-    /// checked from the archive. The marker files are still checked exactly.
+    /// checked from the archive, and its record bundle CID must equal the
+    /// archive CID. The marker files are still checked exactly.
     WalkOverTotalBytes { detail: String },
     /// The store's slot for this CID holds something that is not this bundle.
     SlotDiffers { cid: String, found: String },

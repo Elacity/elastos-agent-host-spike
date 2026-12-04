@@ -205,9 +205,12 @@ as `bundle_cid: {path, sha256}`, outside candidate inputs. Each signed
 capsule record uses schema `elastos.capsule.record/v2` and binds both the archive
 CID and the installed folder CID. Folder naming includes the CID and SHA-256
 receipts that setup writes. The custodian derives these folder CIDs again from
-the approved archive bytes before signing. Releases carry a nonempty record
-list; installation and launch require those records. Operators first cut and
-install a release with these records, then ship the Runtime that requires them.
+the approved archive bytes before signing. A capsule tree over the runtime's
+64 MiB walk budget binds the archive CID instead, and launch compares that CID
+without walking the folder. An empty record list is a release with no capsule
+rows. A missing list is refused. Installation and launch require the records
+the release lists. Operators first cut and install a release with these records,
+then ship the Runtime that requires them.
 
 The worker builds native Runtime/provider files with locked dependencies, copies
 tracked app sources and rebuilt entrypoints, and writes unsigned local inputs.
