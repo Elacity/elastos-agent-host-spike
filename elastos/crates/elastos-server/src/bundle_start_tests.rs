@@ -5540,7 +5540,7 @@ async fn provider_pins_stay_inert_under_program_content_and_page() {
 #[cfg(unix)]
 #[tokio::test]
 async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_cids() {
-    use crate::provider_install::{self as install, Grant};
+    use crate::provider_install as install;
     use elastos_bundle_identity::checked_bundle_within as walk;
     let publisher = key(123);
     let home = Home::trusting(&[&publisher]).await;
@@ -5613,21 +5613,7 @@ async fn provider_install_stage_projects_only_admitted_facts_and_deduplicates_ci
     assert_eq!(cards[0].0, format!("provider-install-request:{cid}"));
     assert_eq!(cards[0].2, format!("Scheme: example\nOperations: get, put\nAsks: {PROBE} (read, write)\nRights: bound-executable, storage\nBundle CID: {cid}\nPublisher: {signer}"));
     assert!(!cards[0].2.contains("HOSTILE"));
-    install::with_store(&home.data(), false, |store| {
-        store.grants.insert(
-            cid.clone(),
-            Grant {
-                request: request.clone(),
-                granted_by_principal_id: "fixture-owner".into(),
-                proof_binding_id: "fixture-proof".into(),
-                granted_at: 1,
-                signed_approval: None,
-            },
-        );
-        store.pending.remove(&cid);
-        Ok(((), true))
-    })
-    .unwrap();
+    crate::api::gateway::approve_bundle_for_start_test(&home.data(), &cid).await;
     home.stage(&source, &publisher).await;
     assert!(install::pending(&home.data()).unwrap().is_empty());
     let admitted =
@@ -5836,7 +5822,12 @@ mod approved_provider_start {
         self as install, start_approved_provider_bundle as start,
         stop_approved_provider_bundle as stop,
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use elastos_bundle_identity::checked_bundle_within as walk;
     use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceResponse};
+
+    // Serialize confined provider starts so parallel tests do not starve the init timeout.
+    static PROVIDER_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     // A freestanding Linux probe uses exactly the DID floor; libc startup
     // cannot add unapproved TLS, thread or rseq calls before the first Init.
@@ -5978,7 +5969,22 @@ int main(void) {
         fixture_with_shutdown(executable, "clean").await
     }
 
+    async fn fixture_manifest(
+        executable: bool,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (Home, String) {
+        fixture_options(executable, "clean", adjust).await
+    }
+
     async fn fixture_with_shutdown(executable: bool, shutdown: &str) -> (Home, String) {
+        fixture_options(executable, shutdown, |_| {}).await
+    }
+
+    async fn fixture_options(
+        executable: bool,
+        shutdown: &str,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (Home, String) {
         let publisher = key(144);
         let home = Home::trusting(&[&publisher]).await;
         trust(&home, &[&publisher]).await;
@@ -5986,6 +5992,7 @@ int main(void) {
         manifest["authority"]["rights"] = serde_json::json!([{
             "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
         }]);
+        adjust(&mut manifest);
         let binary = if executable {
             let source = home.dir.path().join("probe.c");
             let target = home.dir.path().join("probe");
@@ -6094,6 +6101,667 @@ int main(void) {
             !home.data().join(format!("provider-{cid}")).exists(),
             "refusal precedes confined spawn"
         );
+    }
+
+    async fn update(home: &Home, old: &str, scheme: &str, more: bool) -> String {
+        update_manifest(home, old, scheme, more, |_| {}).await
+    }
+
+    async fn update_manifest(
+        home: &Home,
+        old: &str,
+        scheme: &str,
+        more: bool,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> String {
+        let slot = bundle_slot(&home.data(), &old.parse().unwrap());
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        manifest["version"] = "0.2.0".into();
+        manifest["provides"] = format!("elastos://{scheme}/*").into();
+        manifest["authority"]["capabilities"][0]["resource"] =
+            format!("elastos://{scheme}/*").into();
+        if more {
+            manifest["authority"]["capabilities"][0]["operations"] =
+                serde_json::json!(["get", "put"]);
+            manifest["authority"]["rights"].as_array_mut().unwrap().push(serde_json::json!({"id":"storage", "rules":[r#"(allow file-read* (literal (param "STORAGE_PARENT")))"#, r#"(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))"#]}));
+        }
+        adjust(&mut manifest);
+        let bytes = fs::read(slot.join(ENTRYPOINT)).unwrap();
+        let source = home.bundle("update", &manifest.to_string(), &bytes);
+        home.stage(&source, &key(144)).await
+    }
+
+    #[tokio::test]
+    async fn provider_update_delta_card_and_refusal_preserve_saved_grant() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let path = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&path).unwrap();
+        let new = update(&home, &old, "updated", true).await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        assert!(
+            card["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
+            "{card}"
+        );
+        crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, false).await;
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn provider_update_bounds_oversized_rules_with_markers() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let long_rule = "r".repeat(2_000);
+        let new = update_manifest(&home, &old, "updated", false, |manifest| {
+            manifest["authority"]["rights"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": "storage",
+                    "rules": [
+                        long_rule.clone(),
+                        "rule-2",
+                        "rule-3",
+                        "rule-4",
+                        "rule-5",
+                        "rule-6",
+                    ]
+                }));
+        })
+        .await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        let body = card["body"].as_str().unwrap();
+        assert!(
+            body.contains("storage: ")
+                && body.contains("... (and 1840 more chars)")
+                && body.contains("and 2 more"),
+            "oversized rules must be bounded with explicit markers: {body}"
+        );
+        assert!(
+            !body.contains(&long_rule) && !body.contains("rule-5") && !body.contains("rule-6"),
+            "oversized or excess rules leaked into the Inbox card: {body}"
+        );
+        assert!(body.len() < 1_500, "update card was not bounded: {body}");
+        assert_eq!(
+            card["request_binding"]["bundle_cid"],
+            serde_json::json!(new)
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_update_poll_uses_stored_card_without_bundle_walk() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let new = update(&home, &old, "updated", true).await;
+        // Corrupt the staged bundle on disk so any bundle walk on poll fails.
+        home.overwrite(&new, "capsule.json", b"corrupt");
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        let body = card["body"].as_str().unwrap();
+        assert!(
+            body.starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
+            "poll walked the bundle instead of using the stored delta card: {card}"
+        );
+        assert!(!body.contains("Update details could not be read"), "{card}");
+        assert!(!body.contains("bound-executable"), "{card}");
+        // Removing the stored card exercises the legacy unreadable-bundle fallback.
+        install::with_store(&home.data(), false, |s| {
+            s.update_cards.remove(&new);
+            Ok(((), true))
+        })
+        .unwrap();
+        let fallback = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(fallback["title"], "Update updated");
+        assert!(
+            fallback["body"]
+                .as_str()
+                .unwrap()
+                .contains("Update details could not be read"),
+            "{fallback}"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_update_same_asks_transfers_signed_grant_without_card() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let new = update(&home, &old, "example", false).await;
+        assert!(install::pending(&home.data()).unwrap().is_empty());
+        // A second update waits for this switch, so it cannot skip the live predecessor.
+        let source = home.dir.path().join("source/update");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        manifest["version"] = "0.3.0".into();
+        fs::write(source.join("capsule.json"), manifest.to_string()).unwrap();
+        let next = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("next.sig.json");
+        fs::write(&signature, signed(&next, &key(144))).unwrap();
+        let record = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&record).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("provider update already pending"),
+            "{error}"
+        );
+        assert_eq!(fs::read(record).unwrap(), before);
+        assert!(!bundle_slot(&home.data(), &next.parse().unwrap()).exists());
+        let registry = Arc::new(ProviderRegistry::new());
+        let error = start(&home.runtime, &registry, &home.data(), &new)
+            .await
+            .unwrap_err();
+        assert!(
+            !format!("{error:#}").contains("provider_install_"),
+            "the inherited grant must pass before the invalid fixture executable: {error:#}"
+        );
+        install::with_store(&home.data(), false, |s| {
+            assert!(s.grants.contains_key(&old));
+            assert!(s.grants[&new].signed_approval.is_some());
+            Ok(((), false))
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_update_same_asks_reserves_pending_card_capacity() {
+        let (home, old) = fixture_manifest(false, |manifest| {
+            manifest["authority"]["capabilities"][0]["operations"] = serde_json::json!((0..400)
+                .map(|n| format!("operation-{n:04}"))
+                .collect::<Vec<_>>());
+        })
+        .await;
+        approve(&home, &old).await;
+        install::with_store(&home.data(), false, |s| {
+            let mut filler = s.grants[&old].clone();
+            filler.request.bundle_cid = "filler".into();
+            filler.request.scheme = "filler1".into();
+            filler.signed_approval = None;
+            filler.granted_by_principal_id.clear();
+            s.grants.insert("filler".into(), filler);
+            let used = serde_json::to_vec_pretty(s)?.len();
+            s.grants.get_mut("filler").unwrap().granted_by_principal_id =
+                "f".repeat(install::MAX_BYTES - 32_000 - used);
+            Ok(((), true))
+        })
+        .unwrap();
+        let slot = bundle_slot(&home.data(), &old.parse().unwrap());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        let mut pending_authority: elastos_common::ProviderAuthority =
+            serde_json::from_value(manifest["authority"].clone()).unwrap();
+        pending_authority.capabilities[0].resource = "elastos://pending/*".into();
+        pending_authority.capabilities[0].operations = vec!["get".into()];
+        let pending_surface = crate::bundle_admission::BundleAuthoritySurface {
+            needs: serde_json::from_value(manifest["asks"].clone()).unwrap(),
+            provides: Some("elastos://pending/*".into()),
+            authority: Some(pending_authority),
+        };
+        install::record_staged_provider(
+            &home.data(),
+            "pending-card",
+            "did:key:pending",
+            &pending_surface,
+        )
+        .unwrap();
+        let path = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&path).unwrap();
+        // Prepare a genuine signed same-asks update, then exercise staging directly
+        // so rejection can assert that its bundle persistence callback was skipped.
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        manifest["version"] = "0.2.0".into();
+        let source = home.bundle(
+            "capacity-update",
+            &manifest.to_string(),
+            &fs::read(slot.join(ENTRYPOINT)).unwrap(),
+        );
+        let new = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("capacity-update.sig.json");
+        fs::write(&signature, signed(&new, &key(144))).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("provider install store is full"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!bundle_slot(&home.data(), &new.parse().unwrap()).exists());
+        approve(&home, "pending-card").await;
+        install::with_store(&home.data(), false, |s| {
+            assert!(s.grants.contains_key(&old));
+            assert!(s.grants.contains_key("pending-card"));
+            assert!(s.pending.is_empty());
+            Ok(((), false))
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn wait_replacement_settled(home: &Home, cid: &str) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if install::with_store(&home.data(), false, |s| {
+                    Ok((!s.replacements.contains_key(cid), false))
+                })
+                .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("provider replacement must settle");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_pending_restart_keeps_old_serving_through_owner_decision() {
+        let _turn = PROVIDER_START.lock().await;
+        for approved in [false, true] {
+            let (home, old) = fixture(true).await;
+            approve(&home, &old).await;
+            let _host = crate::host_lock::acquire_host_process_lock(
+                &home.data(),
+                "gateway",
+                "restart-update",
+            )
+            .unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            start(&home.runtime, &registry, &home.data(), &old)
+                .await
+                .unwrap();
+            let new = update(&home, &old, "updated", true).await;
+            install::shutdown_approved_providers(&home.runtime, &registry).await;
+            assert!(registry.schemes().await.is_empty());
+            assert!(home
+                .runtime
+                .running_bundle_providers
+                .lock()
+                .await
+                .is_empty());
+            let registry = Arc::new(ProviderRegistry::new());
+            install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+            let pid = probe(&registry).await;
+            assert!(!registry.has_provider("updated").await);
+            assert!(start(&home.runtime, &registry, &home.data(), &new)
+                .await
+                .is_err());
+            let worker = install::watch_updates(&home.runtime, &registry, &home.data());
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert_eq!(probe(&registry).await, pid);
+            crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, approved).await;
+            if approved {
+                wait_replacement_settled(&home, &new).await;
+                assert!(registry.has_provider("updated").await);
+                assert!(!registry.has_provider("example").await);
+                assert!(registry
+                    .route(
+                        "elastos://updated/probe",
+                        "fixture",
+                        ResourceAction::Read,
+                        None
+                    )
+                    .await
+                    .is_ok());
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                assert_eq!(probe(&registry).await, pid);
+                assert!(install::pending(&home.data()).unwrap().is_empty());
+            }
+            drop(worker);
+            install::shutdown_approved_providers(&home.runtime, &registry).await;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_delta_keeps_old_serving_until_owner_approval() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, old) = fixture(true).await;
+        approve(&home, &old).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &old)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        let new = update(&home, &old, "updated", true).await;
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert_eq!(probe(&registry).await, pid);
+        assert!(!registry.has_provider("updated").await);
+        assert!(start(&home.runtime, &registry, &home.data(), &new)
+            .await
+            .is_err());
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        assert!(
+            card["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("Scheme: updated\nOperations: put\nAsks: \nRights: storage:"),
+            "{card}"
+        );
+        assert!(!card["body"].as_str().unwrap().contains("bound-executable"));
+        approve(&home, &new).await;
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert!(!registry.has_provider("example").await);
+        assert!(registry
+            .route(
+                "elastos://updated/probe",
+                "fixture",
+                ResourceAction::Read,
+                None
+            )
+            .await
+            .is_ok());
+        install::with_store(&home.data(), false, |s| {
+            assert!(!s.grants.contains_key(&old));
+            assert_eq!(s.grants[&new].request.scheme, "updated");
+            Ok(((), false))
+        })
+        .unwrap();
+        stop(&home.runtime, &registry, &new).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_refused_successor_keeps_old_claims_serving() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, old) = fixture(true).await;
+        approve(&home, &old).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &old)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        let new = update_manifest(&home, &old, "updated", true, |manifest| {
+            // A partial storage template is refused by the same start gate as
+            // an install. Approval does not widen or repair declared rights.
+            manifest["authority"]["rights"][1]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+        })
+        .await;
+        approve(&home, &new).await;
+        let error = start(&home.runtime, &registry, &home.data(), &new)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rule text differs"),
+            "{error:#}"
+        );
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert_eq!(probe(&registry).await, pid);
+        assert!(!registry.has_provider("updated").await);
+        stop(&home.runtime, &registry, &old).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_refusal_keeps_old_bytes_and_process() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, old) = fixture(true).await;
+        approve(&home, &old).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &old)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        let path = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&path).unwrap();
+        let slot = bundle_slot(&home.data(), &old.parse().unwrap());
+        let original = walk(&slot, BUNDLE_WALK_BUDGET).unwrap().cid();
+        let new = update(&home, &old, "updated", false).await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, false).await;
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(walk(&slot, BUNDLE_WALK_BUDGET).unwrap().cid(), original);
+        assert_eq!(probe(&registry).await, pid);
+        assert!(!registry.has_provider("updated").await);
+        stop(&home.runtime, &registry, &old).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_same_asks_swaps_without_card() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, old) = fixture(true).await;
+        approve(&home, &old).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &old)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+        let new = update(&home, &old, "example", false).await;
+        assert!(install::pending(&home.data()).unwrap().is_empty());
+        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        assert_ne!(probe(&registry).await, pid);
+        assert!(registry
+            .get_with_owner("example")
+            .await
+            .unwrap()
+            .0
+            .starts_with(&format!("capsule:{new}:")));
+        stop(&home.runtime, &registry, &new).await.unwrap();
+    }
+    // This also runs without OS confinement: refusal must preserve the signed
+    // predecessor and release the replacement even when Home starts after reboot.
+    #[tokio::test(start_paused = true)]
+    async fn provider_update_worker_failed_start_rolls_back_and_accepts_fixed_update() {
+        for same_asks in [true, false] {
+            let (home, old) = fixture(false).await;
+            approve(&home, &old).await;
+            let original = install::with_store(&home.data(), false, |s| {
+                Ok((serde_json::to_value(&s.grants[&old])?, false))
+            })
+            .unwrap();
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
+                    .unwrap();
+            let runtime = Arc::clone(&home.runtime);
+            let registry = Arc::new(ProviderRegistry::new());
+            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            // The live worker only starts replacements, never an ordinary grant.
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert!(!home.data().join(format!("provider-{old}")).exists());
+            let new = update_manifest(&home, &old, "example", !same_asks, |m| {
+                if same_asks {
+                    m["authority"]["rights"] = serde_json::json!([]);
+                } else {
+                    m["authority"]["rights"][1]["rules"] = serde_json::json!(["invalid template"]);
+                }
+            })
+            .await;
+            if !same_asks {
+                approve(&home, &new).await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                loop {
+                    if install::with_store(&home.data(), false, |s| {
+                        Ok((!s.replacements.contains_key(&new), false))
+                    })
+                    .unwrap()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("a refused replacement must settle");
+            install::with_store(&home.data(), false, |s| {
+                assert_eq!(serde_json::to_value(&s.grants[&old])?, original);
+                assert!(!s.grants.contains_key(&new));
+                Ok(((), false))
+            })
+            .unwrap();
+            // A fixed, distinct successor can be staged after failure.
+            let fixed = update_manifest(&home, &old, "example", false, |m| {
+                m["version"] = "0.3.0".into();
+            })
+            .await;
+            let saved = fs::read(
+                home.data()
+                    .join("ElastOS/System/Auth/provider-install-grants.json"),
+            )
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert_eq!(
+                fs::read(
+                    home.data()
+                        .join("ElastOS/System/Auth/provider-install-grants.json")
+                )
+                .unwrap(),
+                saved,
+                "failed worker retried without backoff"
+            );
+            drop(worker);
+            tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+            assert_eq!(
+                fs::read(
+                    home.data()
+                        .join("ElastOS/System/Auth/provider-install-grants.json")
+                )
+                .unwrap(),
+                saved,
+                "dropped worker kept running"
+            );
+            install::with_store(&home.data(), false, |s| {
+                assert_eq!(s.replacements.get(&fixed), Some(&old));
+                Ok(((), false))
+            })
+            .unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_worker_same_scheme_refusal_preserves_process_and_grant() {
+        let _turn = PROVIDER_START.lock().await;
+        for same_asks in [true, false] {
+            let (home, old) = fixture(true).await;
+            approve(&home, &old).await;
+            let original = install::with_store(&home.data(), false, |s| {
+                Ok((serde_json::to_value(&s.grants[&old])?, false))
+            })
+            .unwrap();
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
+                    .unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            start(&home.runtime, &registry, &home.data(), &old)
+                .await
+                .unwrap();
+            let pid = probe(&registry).await;
+            let runtime = Arc::clone(&home.runtime);
+            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            let new = update_manifest(&home, &old, "example", !same_asks, |m| {
+                if same_asks {
+                    m["authority"]["rights"] = serde_json::json!([]);
+                } else {
+                    m["authority"]["rights"][1]["rules"] = serde_json::json!(["invalid template"]);
+                }
+            })
+            .await;
+            if !same_asks {
+                approve(&home, &new).await;
+            }
+            wait_replacement_settled(&home, &new).await;
+            assert_eq!(probe(&registry).await, pid);
+            install::with_store(&home.data(), false, |s| {
+                assert_eq!(serde_json::to_value(&s.grants[&old])?, original);
+                assert!(!s.grants.contains_key(&new));
+                assert!(s.replacements.is_empty());
+                Ok(((), false))
+            })
+            .unwrap();
+            let fixed = update_manifest(&home, &old, "example", false, |m| {
+                m["version"] = "0.3.0".into();
+            })
+            .await;
+            wait_replacement_settled(&home, &fixed).await;
+            assert_ne!(
+                probe(&registry).await,
+                pid,
+                "fixed update did not replace the predecessor"
+            );
+            drop(worker);
+            stop(&home.runtime, &registry, &fixed).await.unwrap();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_update_worker_approval_and_same_asks_switch_then_drop() {
+        let _turn = PROVIDER_START.lock().await;
+        for same_asks in [true, false] {
+            let (home, old) = fixture(true).await;
+            approve(&home, &old).await;
+            let _host =
+                crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
+                    .unwrap();
+            let registry = Arc::new(ProviderRegistry::new());
+            let runtime = Arc::clone(&home.runtime);
+            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            assert!(
+                !registry.has_provider("example").await,
+                "update worker started an ordinary grant"
+            );
+            start(&home.runtime, &registry, &home.data(), &old)
+                .await
+                .unwrap();
+            let pid = probe(&registry).await;
+            let new = update(&home, &old, "example", !same_asks).await;
+            if !same_asks {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                assert_eq!(probe(&registry).await, pid);
+                approve(&home, &new).await;
+            }
+            wait_replacement_settled(&home, &new).await;
+            assert_ne!(probe(&registry).await, pid);
+            assert!(registry
+                .get_with_owner("example")
+                .await
+                .unwrap()
+                .0
+                .starts_with(&format!("capsule:{new}:")));
+            install::with_store(&home.data(), false, |s| {
+                assert!(!s.grants.contains_key(&old));
+                assert!(s.grants.contains_key(&new));
+                Ok(((), false))
+            })
+            .unwrap();
+            drop(worker);
+            stop(&home.runtime, &registry, &new).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -6252,6 +6920,9 @@ int main(void) {
         install::with_store(&home.data(), false, |store| {
             assert!(!store.grants.contains_key(cid));
             assert!(!store.pending.contains_key(cid));
+            assert!(!store.replacements.contains_key(cid));
+            assert!(!store.replacements.values().any(|old| old == cid));
+            assert!(!store.update_cards.contains_key(cid));
             Ok(((), false))
         })
         .unwrap();
@@ -6317,6 +6988,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_find_hosts_through_an_alternate_home_path() {
+        let _turn = PROVIDER_START.lock().await;
         for revoke in [false, true] {
             let (home, cid) = fixture(true).await;
             approve(&home, &cid).await;
@@ -6348,6 +7020,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_remove_slots_after_hung_or_nonzero_shutdown() {
+        let _turn = PROVIDER_START.lock().await;
         for shutdown in ["hang", "nonzero"] {
             for revoke in [false, true] {
                 let (home, cid) = fixture_with_shutdown(true, shutdown).await;
@@ -6380,12 +7053,14 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_withdraws_claim_deletes_grant_and_stops_process() {
+        let _turn = PROVIDER_START.lock().await;
         uninstall_case(false).await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_recovers_a_damaged_installed_manifest() {
+        let _turn = PROVIDER_START.lock().await;
         uninstall_case(true).await;
     }
 
@@ -6634,9 +7309,128 @@ int main(void) {
         refused(&home, &registry, &cid, "bundle_signature_not_accepted").await;
     }
 
+    #[tokio::test]
+    async fn uninstall_and_revoke_clear_pending_update_replacements_and_cards() {
+        let (home, v1) = fixture(false).await;
+        approve(&home, &v1).await;
+        let v2 = update(&home, &v1, "updated", true).await;
+        install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.get(&v2), Some(&v1));
+            assert!(store.update_cards.contains_key(&v2));
+            Ok(((), false))
+        })
+        .unwrap();
+        remove(&home, &v2).await;
+        no_grant(&home, &v2);
+        assert!(!bundle_slot(&home.data(), &v2.parse().unwrap()).exists());
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&v1));
+            assert!(store.replacements.is_empty());
+            assert!(store.update_cards.is_empty());
+            Ok(((), false))
+        })
+        .unwrap();
+        let v3 = update_manifest(&home, &v1, "updated", true, |manifest| {
+            manifest["version"] = "0.3.0".into();
+        })
+        .await;
+        assert_ne!(v3, v2);
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        assert_eq!(card["request_binding"]["bundle_cid"], v3);
+        install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.get(&v3), Some(&v1));
+            assert_eq!(store.update_cards.len(), 1);
+            assert!(store.update_cards.contains_key(&v3));
+            Ok(((), false))
+        })
+        .unwrap();
+        remove(&home, &v1).await;
+        no_grant(&home, &v1);
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.is_empty());
+            assert!(store.replacements.is_empty());
+            assert!(store.update_cards.is_empty());
+            assert!(store.pending.contains_key(&v3));
+            Ok(((), false))
+        })
+        .unwrap();
+        let full = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(full["title"], "Install updated");
+        assert_eq!(full["request_binding"]["bundle_cid"], v3);
+        remove(&home, &v3).await;
+        no_grant(&home, &v3);
+
+        let (home, a_v1) = fixture(false).await;
+        let a = key(144);
+        let b = key(145);
+        trust(&home, &[&a, &b]).await;
+        let slot = bundle_slot(&home.data(), &a_v1.parse().unwrap());
+        let binary = fs::read(slot.join(ENTRYPOINT)).unwrap();
+        let b_manifest = fs::read_to_string(slot.join("capsule.json")).unwrap();
+        let b_base = b_manifest.replace("example", "other");
+        let b_source = home.bundle("other-v1", &b_base, &binary);
+        let b_v1 = home.stage(&b_source, &b).await;
+        approve(&home, &a_v1).await;
+        approve(&home, &b_v1).await;
+        let a_v2 = update(&home, &a_v1, "updated", true).await;
+        let mut b_next: serde_json::Value = serde_json::from_str(&b_base).unwrap();
+        b_next["version"] = "0.2.0".into();
+        b_next["authority"]["capabilities"][0]["operations"] = serde_json::json!(["get", "put"]);
+        let b_next_source = home.bundle("other-v2", &b_next.to_string(), &binary);
+        let b_v2 = home.stage(&b_next_source, &b).await;
+        let orphan = install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.get(&a_v2), Some(&a_v1));
+            assert_eq!(store.replacements.get(&b_v2), Some(&b_v1));
+            assert!(store.update_cards.contains_key(&b_v2));
+            Ok((store.update_cards[&a_v2].clone(), false))
+        })
+        .unwrap();
+        let a_did = did(&a.verifying_key());
+        crate::api::gateway::provider_lifecycle_for_start_test(
+            &home.data(),
+            "publisher-trust/revoke",
+            serde_json::json!({"did": a_did}),
+        )
+        .await;
+        no_grant(&home, &a_v1);
+        no_grant(&home, &a_v2);
+        assert!(!bundle_slot(&home.data(), &a_v1.parse().unwrap()).exists());
+        assert!(!bundle_slot(&home.data(), &a_v2.parse().unwrap()).exists());
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&b_v1));
+            assert!(store.pending.contains_key(&b_v2));
+            assert_eq!(store.replacements.len(), 1);
+            assert_eq!(store.replacements.get(&b_v2), Some(&b_v1));
+            assert_eq!(store.update_cards.len(), 1);
+            assert!(store.update_cards.contains_key(&b_v2));
+            store.replacements.insert(a_v2.clone(), a_v1.clone());
+            store.update_cards.insert(a_v2.clone(), orphan);
+            Ok(((), true))
+        })
+        .unwrap();
+        crate::api::gateway::provider_lifecycle_for_start_test(
+            &home.data(),
+            "publisher-trust/revoke",
+            serde_json::json!({"did": a_did}),
+        )
+        .await;
+        no_grant(&home, &a_v1);
+        no_grant(&home, &a_v2);
+        install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.len(), 1);
+            assert_eq!(store.replacements.get(&b_v2), Some(&b_v1));
+            assert_eq!(store.update_cards.len(), 1);
+            assert!(store.update_cards.contains_key(&b_v2));
+            Ok(((), false))
+        })
+        .unwrap();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn revocation_stops_every_matching_provider_and_preserves_another_publisher() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
         let a = key(144);
         let b = key(145);
@@ -6718,10 +7512,42 @@ int main(void) {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn plant_legacy_signed_grant(home: &Home, holder_cid: &str, legacy_cid: &str) {
+        install::with_store(&home.data(), false, |store| {
+            let request = store
+                .pending
+                .remove(legacy_cid)
+                .expect("pending legacy bundle");
+            let mut legacy = store.grants[holder_cid].clone();
+            legacy.request = request;
+            legacy.granted_at = legacy.granted_at.saturating_add(10);
+            let mut event = legacy.signed_approval.take().expect("holder approval");
+            event.challenge_id = Some(legacy_cid.to_string());
+            event.reason = serde_json::to_string(&legacy.request)?;
+            legacy.signed_approval = Some(install::sign_decision(&home.data(), event)?);
+            store.grants.insert(legacy_cid.to_string(), legacy);
+            Ok(((), true))
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_start_routes_confined_and_withdraws_on_stop_crash_and_restart() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
+        let mut foreign = provider_manifest();
+        foreign["name"] = "foreign-provider".into();
+        foreign["description"] = "A distinct signed bundle with the same scheme".into();
+        foreign["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let bytes =
+            fs::read(bundle_slot(&home.data(), &cid.parse().unwrap()).join(ENTRYPOINT)).unwrap();
+        let source = home.bundle("foreign", &foreign.to_string(), &bytes);
+        let other_cid = home.stage(&source, &key(144)).await;
         approve(&home, &cid).await;
+        plant_legacy_signed_grant(&home, &cid, &other_cid);
         let registry = Arc::new(ProviderRegistry::new());
         let data = home.data();
         let (first, second) = tokio::join!(
@@ -6751,16 +7577,6 @@ int main(void) {
             .registration_for_uri("example://probe")
             .await
             .is_none());
-        let mut foreign = provider_manifest();
-        foreign["description"] = "A distinct signed bundle with the same scheme".into();
-        foreign["authority"]["rights"] = serde_json::json!([{
-            "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
-        }]);
-        let bytes =
-            fs::read(bundle_slot(&home.data(), &cid.parse().unwrap()).join(ENTRYPOINT)).unwrap();
-        let source = home.bundle("foreign", &foreign.to_string(), &bytes);
-        let other_cid = home.stage(&source, &key(144)).await;
-        approve(&home, &other_cid).await;
         let error = start(&home.runtime, &registry, &home.data(), &other_cid)
             .await
             .unwrap_err();
@@ -6859,6 +7675,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn start_all_approved_providers_follows_the_grant() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
         let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture")
             .expect("host lock");
@@ -6877,6 +7694,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn approved_providers_stay_stopped_when_the_host_lock_is_not_held() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -7111,6 +7929,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_run_observes_exit_and_releases_the_host_lock() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = bundled_probe("exit-after-init", EXIT_AFTER_INIT, 171).await;
         approve(&home, &cid).await;
         let started = tokio::time::timeout(
@@ -7288,6 +8107,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn concurrent_stop_withdraws_only_after_the_child_exits() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = bundled_probe("second-stop", SECOND_STOP_STAYS_ALIVE, 172).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -7330,6 +8150,203 @@ int main(void) {
         );
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         assert!(!registry.has_provider("example").await);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn second_scheme_claim_refused_at_start_while_older_holder_serves() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, cid_a) = fixture(true).await;
+        let publisher_a = key(144);
+        let publisher_b = key(145);
+        trust(&home, &[&publisher_a, &publisher_b]).await;
+
+        let mut contender = provider_manifest();
+        contender["name"] = "legacy-contender".into();
+        contender["description"] = "A second publisher claiming the same scheme".into();
+        contender["authority"]["rights"] = serde_json::json!([{
+            "id": "bound-executable",
+            "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+        }]);
+        let bytes =
+            fs::read(bundle_slot(&home.data(), &cid_a.parse().unwrap()).join(ENTRYPOINT)).unwrap();
+        let source_b = home.bundle("legacy-contender", &contender.to_string(), &bytes);
+        let cid_b = home.stage(&source_b, &publisher_b).await;
+
+        approve(&home, &cid_a).await;
+
+        // Once A holds the scheme, a fresh third claim is refused at staging before persist.
+        let mut late = contender.clone();
+        late["name"] = "late-contender".into();
+        let source_c = home.bundle("late-contender", &late.to_string(), &bytes);
+        let cid_c = bundle_cid(&source_c).unwrap();
+        let sig_c = home.dir.path().join("late-contender.sig.json");
+        fs::write(&sig_c, signed(&cid_c, &publisher_b)).unwrap();
+        let stage_err = stage_bundle(&home.runtime, &home.data(), &source_c, &sig_c)
+            .await
+            .unwrap_err();
+        assert!(
+            stage_err.to_string().contains("provider_scheme_held"),
+            "{stage_err}"
+        );
+        assert!(!bundle_slot(&home.data(), &cid_c.parse().unwrap()).exists());
+        assert!(!bundle_signature_path(&home.data(), &cid_c.parse().unwrap()).exists());
+
+        plant_legacy_signed_grant(&home, &cid_a, &cid_b);
+
+        let registry = Arc::new(ProviderRegistry::new());
+        refused(&home, &registry, &cid_b, "provider_scheme_held").await;
+
+        start(&home.runtime, &registry, &home.data(), &cid_a)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+
+        let again = start(&home.runtime, &registry, &home.data(), &cid_b)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{again:#}").contains("provider_scheme_already_running"),
+            "{again:#}"
+        );
+        assert_eq!(probe(&registry).await, pid);
+        stop(&home.runtime, &registry, &cid_a).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn same_publisher_update_still_allowed() {
+        let _turn = PROVIDER_START.lock().await;
+        let (home, cid_a) = fixture(true).await;
+        approve(&home, &cid_a).await;
+
+        let cid_a2 = update(&home, &cid_a, "example", true).await;
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update example");
+        approve(&home, &cid_a2).await;
+
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&cid_a));
+            assert!(store.grants.contains_key(&cid_a2));
+            assert_eq!(store.replacements.get(&cid_a2), Some(&cid_a));
+            Ok(((), false))
+        })
+        .unwrap();
+        let install::SchemeGrantLookup::Unique(grant) =
+            install::grant_for_scheme(&home.data(), "example").unwrap()
+        else {
+            panic!("approved update pair must count as one claim");
+        };
+        assert_eq!(grant.request.bundle_cid, cid_a2);
+        assert_eq!(grant.request.operations, ["get", "put"]);
+
+        let registry = Arc::new(ProviderRegistry::new());
+        start(&home.runtime, &registry, &home.data(), &cid_a2)
+            .await
+            .unwrap();
+        let pid = probe(&registry).await;
+
+        let app_name = "update-claim-app";
+        let components_path = home.data().join("components.json");
+        let mut components = fs::read(&components_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({"external": {}, "capsules": {}, "profiles": {}}));
+        components["external"][app_name] = serde_json::json!({
+            "install_path": format!("capsules/{app_name}"),
+            "platforms": {}
+        });
+        fs::write(
+            &components_path,
+            serde_json::to_vec_pretty(&components).unwrap(),
+        )
+        .unwrap();
+        let app_dir = home.data().join("capsules").join(app_name);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": app_name,
+                "version": "0.1.0",
+                "description": "App exercising an approved provider update pair",
+                "author": "lab",
+                "role": "app",
+                "type": "wasm",
+                "entrypoint": format!("{app_name}.wasm"),
+                "asks": [{"resource": "elastos://example/put", "actions": ["write"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(app_dir.join(format!("{app_name}.wasm")), b"\0asm").unwrap();
+
+        let owner = &crate::auth::load_auth_state(&home.data())
+            .unwrap()
+            .principals[0];
+        let now = crate::auth::now_ts();
+        let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:fedcba9876543210fedcba9876543210".to_string(),
+            session_id: "auth:fedcba9876543210fedcba9876543210".to_string(),
+            principal_id: owner.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + 3600,
+            apps: vec![app_name.to_string()],
+        };
+        crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
+        let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+            provider_registry: Some(Arc::clone(&registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data().join("cache"),
+            data_dir: home.data(),
+        });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/provider/example/put")
+                    .header("host", "localhost")
+                    .header("origin", "null")
+                    .header("x-elastos-home-token", owner_token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"key":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["status"], "ok");
+        let content: Vec<u8> = body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        let child_pid: libc::pid_t = u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap();
+        assert_eq!(child_pid, pid);
+
+        stop(&home.runtime, &registry, &cid_a2).await.unwrap();
     }
 }
 

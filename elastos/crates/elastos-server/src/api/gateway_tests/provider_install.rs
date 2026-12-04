@@ -73,6 +73,14 @@ impl Home {
         token: &str,
         decision: Option<(&str, Option<&str>)>,
     ) -> (StatusCode, Value) {
+        self.call_cid(token, TEST_CIDV1, decision).await
+    }
+    async fn call_cid(
+        &self,
+        token: &str,
+        cid: &str,
+        decision: Option<(&str, Option<&str>)>,
+    ) -> (StatusCode, Value) {
         let mut request =
             test_browser_request("localhost:61180", "null").header("x-elastos-home-token", token);
         let body = if let Some((action, step)) = decision {
@@ -80,7 +88,10 @@ impl Home {
                 .method("POST")
                 .uri("/api/apps/inbox/actions")
                 .header(CONTENT_TYPE, "application/json");
-            Body::from(json!({"action_id":format!("provider-install-{action}:{TEST_CIDV1}"), "step_up_token":step}).to_string())
+            Body::from(
+                json!({"action_id":format!("provider-install-{action}:{cid}"), "step_up_token":step})
+                    .to_string(),
+            )
         } else {
             request = request.uri("/api/apps/inbox/summary");
             Body::empty()
@@ -108,6 +119,9 @@ impl Home {
         .unwrap()
     }
     fn audit(&self, decision: &str) -> usize {
+        self.audit_for(TEST_CIDV1, decision)
+    }
+    fn audit_for(&self, cid: &str, decision: &str) -> usize {
         let auth = crate::auth::load_auth_state(self.dir.path()).unwrap();
         auth.audit
             .iter()
@@ -115,7 +129,7 @@ impl Home {
                 event.event_type == format!("provider.install.{decision}")
                     && event.signature.is_some()
                     && event.signer_did.is_some()
-                    && event.challenge_id.as_deref() == Some(TEST_CIDV1)
+                    && event.challenge_id.as_deref() == Some(cid)
             })
             .count()
     }
@@ -375,6 +389,7 @@ async fn provider_install_full_grant_store_keeps_pending_and_does_not_spend_proo
         for i in 0..128 {
             let mut occupied = s.pending[TEST_CIDV1].clone();
             occupied.bundle_cid = format!("occupied-{i}");
+            occupied.scheme = format!("occupied-{i}");
             s.grants.insert(
                 occupied.bundle_cid.clone(),
                 install::Grant {
@@ -538,6 +553,10 @@ async fn provider_install_crash_before_audit_feed_keeps_grant_and_signed_approva
 
 /// The startup journey uses the same passkey and Inbox route as an owner.
 pub(crate) async fn approve_bundle_for_start_test(data: &std::path::Path, cid: &str) {
+    decide_bundle_for_start_test(data, cid, true).await;
+}
+
+pub(crate) async fn decide_bundle_for_start_test(data: &std::path::Path, cid: &str, approve: bool) {
     let owner = passkey_authority(data);
     let token = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
     let request = install::pending_step_up_request(data, cid).unwrap();
@@ -560,7 +579,7 @@ pub(crate) async fn approve_bundle_for_start_test(data: &std::path::Path, cid: &
         .header("x-elastos-home-token", token)
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({"action_id": format!("provider-install-approve:{cid}"), "step_up_token": step})
+            json!({"action_id": format!("provider-install-{}:{cid}", if approve { "approve" } else { "deny" }), "step_up_token": step})
                 .to_string(),
         ))
         .unwrap();
@@ -575,6 +594,84 @@ pub(crate) async fn approve_bundle_for_start_test(data: &std::path::Path, cid: &
         "{}",
         String::from_utf8_lossy(&bytes)
     );
+}
+
+pub(crate) async fn bundle_card_for_start_test(data: &std::path::Path) -> Value {
+    let owner = passkey_authority(data);
+    let token = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let home = Home::new();
+    let state = GatewayState {
+        provider_registry: Some(home.registry.clone()),
+        collaboration_chat_product_port: None,
+        collaboration_presence_product_port: None,
+        carrier_endpoint: None,
+        collaboration_discovery_service: None,
+        browser_internet: Default::default(),
+        identity_manager: Arc::new(std::sync::OnceLock::new()),
+        cache_dir: data.join("cache"),
+        data_dir: data.to_path_buf(),
+    };
+    let response = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/inbox/summary")
+                .header("x-elastos-home-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let summary: Value = serde_json::from_slice(&bytes).unwrap();
+    let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
+    assert_eq!(cards.len(), 1, "{summary}");
+    cards[0].clone()
+}
+
+#[tokio::test]
+async fn provider_update_unreadable_bundle_keeps_full_card_and_denial() {
+    let home = Home::new();
+    let request = home.plant();
+    install::with_store(home.dir.path(), false, |s| {
+        let mut old = s.pending[TEST_CIDV1].clone();
+        old.bundle_cid = "missing-predecessor".into();
+        s.grants.insert(
+            old.bundle_cid.clone(),
+            install::Grant {
+                request: old,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        s.replacements
+            .insert(TEST_CIDV1.into(), "missing-predecessor".into());
+        Ok(((), true))
+    })
+    .unwrap();
+    let (status, summary) = home.call(&home.token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let cards = home_entries_of_kind(&summary["notifications"], "provider_install_request");
+    assert_eq!(cards.len(), 1, "{summary}");
+    assert_eq!(cards[0]["title"], "Update example");
+    assert!(cards[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("Update details could not be read"));
+    assert_eq!(cards[0]["request_binding"], request);
+    let (status, body) = home.call(&home.token, Some(("deny", None))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    install::with_store(home.dir.path(), false, |s| {
+        assert!(s.pending.is_empty());
+        assert!(s.replacements.is_empty());
+        assert!(s.grants.contains_key("missing-predecessor"));
+        Ok(((), false))
+    })
+    .unwrap();
 }
 
 /// Exercise removal through the same authenticated Home routes as the owner.
@@ -632,4 +729,129 @@ async fn uninstall_requires_the_home_owner_and_is_idempotent() {
         .await;
         assert!(install::pending(home.dir.path()).unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn second_claim_approval_is_refused_preserving_holder_grant_and_pending_card() {
+    const CONTENDER_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    let home = Home::new();
+    let req_a = home.stage();
+    let contender = InstallRequest {
+        bundle_cid: CONTENDER_CID.into(),
+        publisher_did: "did:key:contender".into(),
+        scheme: "example".into(),
+        operations: vec!["get".into()],
+        asks: vec![],
+        rights: vec!["storage".into()],
+    };
+    install::plant_pending_install_for_test(home.dir.path(), contender.clone());
+    let req_b = serde_json::to_value(&contender).unwrap();
+    let token_a = home.step(&req_a);
+    let token_b = home.step(&req_b);
+
+    let (status, body) = home
+        .call_cid(&home.token, TEST_CIDV1, Some(("approve", Some(&token_a))))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let store_path = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    let store_before = std::fs::read(&store_path).unwrap();
+    let holder_before = install::with_store(home.dir.path(), false, |s| {
+        Ok((serde_json::to_vec(&s.grants[TEST_CIDV1])?, false))
+    })
+    .unwrap();
+
+    let (status, body) = home
+        .call_cid(
+            &home.token,
+            CONTENDER_CID,
+            Some(("approve", Some(&token_b))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("provider_scheme_held"), "{body}");
+    assert_eq!(home.counts(), (1, 1));
+    assert_eq!(home.audit_for(CONTENDER_CID, "approved"), 0);
+    assert_eq!(std::fs::read(&store_path).unwrap(), store_before);
+    let holder_after = install::with_store(home.dir.path(), false, |s| {
+        Ok((serde_json::to_vec(&s.grants[TEST_CIDV1])?, false))
+    })
+    .unwrap();
+    assert_eq!(holder_after, holder_before);
+
+    // The refused contender card stays pending in Inbox and can still be denied.
+    let (status, deny_body) = home
+        .call_cid(&home.token, CONTENDER_CID, Some(("deny", None)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deny_body}");
+    assert_eq!(home.counts(), (0, 1));
+    assert_eq!(home.audit_for(CONTENDER_CID, "denied"), 1);
+    let holder_final = install::with_store(home.dir.path(), false, |s| {
+        Ok((serde_json::to_vec(&s.grants[TEST_CIDV1])?, false))
+    })
+    .unwrap();
+    assert_eq!(holder_final, holder_before);
+}
+
+#[tokio::test]
+async fn revoke_then_reclaim_allowed() {
+    const CONTENDER_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    let home = Home::new();
+    let req_a = home.stage();
+    let contender = InstallRequest {
+        bundle_cid: CONTENDER_CID.into(),
+        publisher_did: "did:key:contender".into(),
+        scheme: "example".into(),
+        operations: vec!["get".into()],
+        asks: vec![],
+        rights: vec!["storage".into()],
+    };
+    install::plant_pending_install_for_test(home.dir.path(), contender.clone());
+    let req_b = serde_json::to_value(&contender).unwrap();
+    let token_a = home.step(&req_a);
+    let token_b = home.step(&req_b);
+
+    assert_eq!(
+        home.call_cid(&home.token, TEST_CIDV1, Some(("approve", Some(&token_a))))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) = home
+        .call_cid(
+            &home.token,
+            CONTENDER_CID,
+            Some(("approve", Some(&token_b))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("provider_scheme_held"), "{body}");
+    assert_eq!(home.counts(), (1, 1));
+
+    provider_lifecycle_for_start_test(
+        home.dir.path(),
+        "provider-bundles/uninstall",
+        json!({"cid":TEST_CIDV1}),
+    )
+    .await;
+    assert_eq!(home.counts(), (1, 0));
+
+    let (status, body) = home
+        .call_cid(
+            &home.token,
+            CONTENDER_CID,
+            Some(("approve", Some(&token_b))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(home.counts(), (0, 1));
+    assert_eq!(home.audit_for(CONTENDER_CID, "approved"), 1);
+    install::with_store(home.dir.path(), false, |s| {
+        assert!(!s.grants.contains_key(TEST_CIDV1));
+        assert_eq!(s.grants[CONTENDER_CID].request, contender);
+        Ok(((), false))
+    })
+    .unwrap();
 }

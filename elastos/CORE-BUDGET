@@ -113,4 +113,7 @@
 # +7: P2-10 S6 r2: ProviderRegistry::get_with_owner, a read-only snapshot of a
 # scheme's claim owner and provider, so the Home route can check the running
 # provider is the exact granted bundle before dispatch. Measured 4 Dec 2026.
-13805
+# +22: P2-10 S7 r2: ClaimReplace::Holder in ProviderRegistry::register transfers
+# a scheme slot atomically from the verified predecessor owner to the successor
+# bundle owner so post-settlement dispatch matches the successor grant.
+13827

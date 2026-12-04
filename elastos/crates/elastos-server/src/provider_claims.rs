@@ -1,5 +1,5 @@
 //! Server policy owns provider claim identities; the registry owns atomic mutation.
-use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry};
+use elastos_runtime::provider::{ClaimReplace, Provider, ProviderError, ProviderRegistry};
 use std::sync::Arc;
 
 pub use elastos_runtime::provider::RESERVED_SCHEMES;
@@ -22,6 +22,25 @@ impl ClaimOwner {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct CapsuleClaim<'a> {
+    owner: &'a ClaimOwner,
+    prior: Option<&'a ClaimOwner>,
+}
+
+impl<'a> From<&'a ClaimOwner> for CapsuleClaim<'a> {
+    fn from(owner: &'a ClaimOwner) -> Self {
+        Self { owner, prior: None }
+    }
+}
+
+impl<'a> From<(&'a ClaimOwner, Option<&'a ClaimOwner>)> for CapsuleClaim<'a> {
+    fn from((owner, prior): (&'a ClaimOwner, Option<&'a ClaimOwner>)) -> Self {
+        Self { owner, prior }
+    }
+}
+
 pub async fn register_builtin(
     registry: &ProviderRegistry,
     name: &'static str,
@@ -44,12 +63,15 @@ pub async fn replace_builtin(
 }
 pub async fn register_capsule(
     registry: &ProviderRegistry,
-    owner: &ClaimOwner,
+    claim: impl Into<CapsuleClaim<'_>>,
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
+    let CapsuleClaim { owner, prior } = claim.into();
     let schemes = provider.schemes();
     let result = async {
-        if !matches!(owner, ClaimOwner::Capsule { .. }) {
+        if !matches!(owner, ClaimOwner::Capsule { .. })
+            || prior.is_some_and(|prior| !matches!(prior, ClaimOwner::Capsule { .. }))
+        {
             return Err(ProviderError::PermissionDenied(
                 "capsule owner required".into(),
             ));
@@ -62,7 +84,12 @@ pub async fn register_capsule(
                 )));
             }
         }
-        registry.register(&owner.key()?, provider, true).await
+        let prior_key = prior.map(ClaimOwner::key).transpose()?;
+        let replace = match prior_key.as_deref() {
+            Some(prior) => ClaimReplace::Holder(prior),
+            None => ClaimReplace::Own,
+        };
+        registry.register(&owner.key()?, provider, replace).await
     }
     .await;
     audit(owner, &schemes, false, result)
@@ -433,5 +460,41 @@ mod tests {
             capsule("a", None).key().unwrap(),
             ClaimOwner::Builtin("a").key().unwrap()
         );
+    }
+    #[tokio::test]
+    async fn capsule_holder_handoff_transfers_owner_atomically() {
+        let registry = ProviderRegistry::new();
+        let old = capsule("cid-old", Some("1"));
+        let new = capsule("cid-new", Some("2"));
+        let other = capsule("cid-other", Some("3"));
+        let first = provider(vec!["fresh"]);
+        register_capsule(&registry, &old, first.clone())
+            .await
+            .unwrap();
+        for bad_prior in [
+            &other,
+            &ClaimOwner::Builtin("app"),
+            &capsule("bad:name", None),
+        ] {
+            assert!(
+                register_capsule(&registry, (&new, Some(bad_prior)), provider(vec!["fresh"]),)
+                    .await
+                    .is_err()
+            );
+        }
+        let (held_owner, held_provider) = registry.get_with_owner("fresh").await.unwrap();
+        assert_eq!(held_owner, old.key().unwrap());
+        assert!(Arc::ptr_eq(&held_provider, &first));
+
+        let second = provider(vec!["fresh"]);
+        register_capsule(&registry, (&new, Some(&old)), second.clone())
+            .await
+            .unwrap();
+        let (held_owner, held_provider) = registry.get_with_owner("fresh").await.unwrap();
+        assert_eq!(held_owner, new.key().unwrap());
+        assert!(Arc::ptr_eq(&held_provider, &second));
+        assert!(unregister(&registry, &old, "fresh").await.is_err());
+        unregister(&registry, &new, "fresh").await.unwrap();
+        assert!(registry.get("fresh").await.is_none());
     }
 }
