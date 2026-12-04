@@ -104,6 +104,7 @@ async fn stage_bundle_observed(
         if admitted.kind != crate::bundle_admission::BundleKind::Provider { return Err(crate::bundle_admission::misplaced(admitted.kind, Some(crate::bundle_admission::BundleKind::Provider))); }
         Some(admitted.surface)
     } else { None };
+    let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
     let persist = || -> anyhow::Result<bool> {
@@ -422,6 +423,84 @@ mod tests {
     #[tokio::test]
     async fn staging_refuses_a_pin_that_names_another_bundle_and_writes_nothing() {
         stage_requirement_refused("name").await;
+    }
+
+    #[tokio::test]
+    async fn staging_leaves_lifecycle_free_during_walk_and_verification() {
+        use std::future::Future;
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("source");
+        copy_of(&fixture("web-app"), &source);
+        let signature = home.write("offered.sig.json", &signed(CID_A, &publisher));
+        let data = home.data();
+        stage_bundle_observed(&home.runtime, &data, &source, &signature, || {
+            let mut uninstall = Box::pin(crate::provider_install::uninstall_provider_bundle(
+                &data, CID_A,
+            ));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                matches!(
+                    uninstall.as_mut().poll(&mut context),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "walk held the lifecycle lock before verification"
+            );
+        })
+        .await
+        .unwrap();
+        crate::provider_install::uninstall_provider_bundle(&data, CID_A)
+            .await
+            .unwrap();
+        assert!(home.store_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_stage_leaves_home_and_lifecycle_lock_uncreated() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let data = home.dir.path().join("uncreated-home");
+        let source = home.dir.path().join("missing-source");
+        assert!(stage_bundle(&home.runtime, &data, &source, &source)
+            .await
+            .is_err());
+        assert!(!data.exists());
+
+        let stranger = key(7);
+        let signature = home.write("untrusted.sig.json", &signed(CID_A, &stranger));
+        let data = home.dir.path().join("untrusted-home");
+        let refusal = stage_bundle(&home.runtime, &data, &fixture("web-app"), &signature)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal, BundleRefusal::SignatureNotAccepted);
+        assert!(
+            !data.exists(),
+            "signature refusal created a Home or lifecycle lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_provider_manifest_leaves_home_and_lifecycle_lock_uncreated() {
+        let publisher = key(1);
+        let home = Home::trusting(&[&publisher], false).await;
+        let source = home.dir.path().join("refused-provider");
+        copy_of(&fixture("provider"), &source);
+        // This legacy provider walks successfully, but its capabilities field
+        // is outside the bundle-admission manifest surface.
+        let cid = bundle_cid(&source).unwrap();
+        let signature = home.write("refused-provider.sig.json", &signed(&cid, &publisher));
+        let data = home.dir.path().join("refused-provider-home");
+        let refusal = stage_bundle(&home.runtime, &data, &source, &signature)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            BundleRefusal::ManifestFieldRefused("capabilities".into())
+        );
+        assert!(
+            !data.exists(),
+            "manifest refusal created a Home or lifecycle lock"
+        );
     }
 
     #[tokio::test]

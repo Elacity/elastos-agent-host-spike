@@ -5,6 +5,8 @@ use std::sync::Arc;
 use elastos_compute::ComputeProvider;
 #[cfg(unix)]
 use elastos_crosvm::{CrosvmConfig, CrosvmProvider};
+#[cfg(unix)]
+use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::{bootstrap, session};
 use sha2::Digest as _;
 
@@ -19,6 +21,7 @@ async fn load_microvm_capsule<P: ComputeProvider>(
         Some(cid) => runtime.admit_content_folder(capsule_dir, cid).await?,
         None => runtime.admit_folder(capsule_dir).await?,
     };
+    check_entrypoint_file(capsule_dir, &manifest.entrypoint).await?;
     let provider = make_provider().await?;
     let handle = provider.load(capsule_dir, manifest).await?;
     Ok((provider, handle))
