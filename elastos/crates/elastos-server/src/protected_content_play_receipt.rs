@@ -120,12 +120,200 @@ fn lower_hex(value: &str, size: usize) -> bool {
     let valid = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
     value.len() == size && value.bytes().all(valid)
 }
+pub type PlayBatchCommitment = ([u8; 32], u32);
+// Leaves are ordered by the raw SHA-256 receipt hash, ascending; duplicate hashes are refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayBatch {
+    count: u32,
+    root: [u8; 32],
+    receipt_hashes: Vec<[u8; 32]>,
+    receipts: Vec<SignedPlayReceipt>,
+    proofs: Vec<PlayInclusionProof>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayInclusionProof {
+    pub index: u32,
+    pub count: u32,
+    pub siblings: Vec<[u8; 32]>,
+}
+// Domain separation: leaf = SHA256(0x00 || canonical envelope); inner = SHA256(0x01 || left || right).
+fn merkle_hash(tag: u8, bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest([&[tag], bytes].concat()).into()
+}
+impl PlayBatch {
+    /// Verify signatures only; the caller owns release/Profile/launch authority checks.
+    pub fn freeze(receipts: &[SignedPlayReceipt], expected_did: &str) -> Result<Self> {
+        ensure!((1..=256).contains(&receipts.len()), "batch count");
+        let mut ordered = Vec::new();
+        for receipt in receipts {
+            let bytes = canonical_bytes(receipt)?;
+            verify(&bytes, expected_did, &receipt.payload)?;
+            ordered.push((receipt_hash(receipt)?, receipt.clone()));
+        }
+        ordered.sort_by_key(|(hash, _)| *hash);
+        ensure!(ordered.windows(2).all(|w| w[0].0 != w[1].0), "duplicate");
+        let count = ordered.len() as u32;
+        let (receipt_hashes, receipts): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
+        let mut proofs: Vec<_> = (0..count)
+            .map(|index| PlayInclusionProof {
+                index,
+                count,
+                siblings: Vec::new(),
+            })
+            .collect();
+        let mut level: Vec<_> = receipts
+            .iter()
+            .map(|r| Ok(merkle_hash(0, &canonical_bytes(r)?)))
+            .collect::<Result<_>>()?;
+        let mut depth = 0;
+        while level.len() > 1 {
+            for proof in &mut proofs {
+                let sibling = ((proof.index as usize) >> depth) ^ 1;
+                if let Some(hash) = level.get(sibling) {
+                    proof.siblings.push(*hash);
+                }
+            }
+            // Promote an unpaired final node unchanged; a singleton root is its leaf.
+            level = level
+                .chunks(2)
+                .map(|pair| match pair {
+                    [left, right] => merkle_hash(1, &[left.as_slice(), right.as_slice()].concat()),
+                    _ => pair[0],
+                })
+                .collect();
+            depth += 1;
+        }
+        Ok(Self {
+            count,
+            root: level[0],
+            receipt_hashes,
+            receipts,
+            proofs,
+        })
+    }
+    pub fn commitment(&self) -> PlayBatchCommitment {
+        (self.root, self.count)
+    }
+    pub fn export_private(&self, path: &Path, expected_did: &str) -> Result<()> {
+        let bytes = canonical_bytes(self)?;
+        verify_batch_export(&bytes, expected_did, self.commitment())?;
+        crate::protected_content_runtime::write_owner_only_bytes(path, &bytes)
+    }
+}
+/// The expected commitment comes from independently retained batch or anchor evidence.
+pub fn verify_batch_export(bytes: &[u8], did: &str, pin: PlayBatchCommitment) -> Result<PlayBatch> {
+    let batch: PlayBatch = serde_json::from_slice(bytes)?;
+    ensure!(canonical_bytes(&batch)? == bytes, "canonical batch");
+    ensure!(batch.commitment() == pin, "batch commitment");
+    let rebuilt = PlayBatch::freeze(&batch.receipts, did)?;
+    ensure!(rebuilt == batch, "batch mismatch");
+    Ok(batch)
+}
+pub fn verify_play_inclusion(
+    bytes: &[u8],
+    did: &str,
+    expected: &PlayReceipt,
+    (root, count): PlayBatchCommitment,
+    proof: &PlayInclusionProof,
+) -> Result<()> {
+    verify(bytes, did, expected)?;
+    ensure!(
+        (1..=256).contains(&count) && proof.count == count && proof.index < count,
+        "proof index/count"
+    );
+    let (mut index, mut width) = (proof.index, count);
+    let mut hash = merkle_hash(0, bytes);
+    let mut siblings = proof.siblings.iter();
+    while width > 1 {
+        if index ^ 1 < width {
+            let sibling = siblings.next().context("missing sibling")?;
+            let pair = if index & 1 == 0 {
+                [hash, *sibling]
+            } else {
+                [*sibling, hash]
+            };
+            hash = merkle_hash(1, &[pair[0].as_slice(), pair[1].as_slice()].concat());
+        }
+        index /= 2;
+        width = width.div_ceil(2);
+    }
+    ensure!(siblings.next().is_none() && hash == root, "proof mismatch");
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
     const GOLDEN: &str = r#"{"audit_request_id":"3333333333333333333333333333333333333333333333333333333333333333","content_access_id":"22222222222222222222222222222222","content_cid":"bafkreigh2akiscaildcw4535x3zjrq6z3rdgoczj3pxb5sl2jvuxv3h4iq","event":"first-segment-release-prepared","first_segment_index":0,"issuer_did":"did:key:z6MkkQpGQmMDT2ziug3UAMfkK5vdA58vyvAmypNyBRdxBNB5","nonce":"55555555555555555555555555555555","play_counter":1,"player_capsule_cid":"bafkreigh2akiscaildcw4535x3zjrq6z3rdgoczj3pxb5sl2jvuxv3h4iq","rights_id":"1111111111111111111111111111111111111111111111111111111111111111","runtime_session_binding":"4444444444444444444444444444444444444444444444444444444444444444","schema":"elastos.protected-content.play-receipt/v1","viewer_did":"did:key:z6MkkQpGQmMDT2ziug3UAMfkK5vdA58vyvAmypNyBRdxBNB5","window_end":2,"window_start":1}"#;
     const SIGNATURE: &str = "4b3bee27588e80884b1cf31c72b0ee64c626a3b8836d954f99e44bbc6457d1c11b245ce767c142260065358d7048059919996645714224407b09c309c950720e";
+    #[test]
+    fn play_batch_odd_tree_golden_and_duplicate_refusal() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(dir.path().join("identity")).unwrap();
+        std::fs::write(dir.path().join("identity/device.key"), [31; 32]).unwrap();
+        let mut payload: PlayReceipt = serde_json::from_str(GOLDEN).unwrap();
+        let did = payload.issuer_did.clone();
+        let mut receipts: Vec<_> = (1..=5)
+            .map(|i| {
+                payload.audit_request_id = format!("{i:064x}");
+                sign(dir.path(), payload.clone()).unwrap()
+            })
+            .collect();
+        for (n, root) in [1, 2, 3, 5].into_iter().zip([
+            "aefae3eb12139f62af9e4a8172052d8fedeece2bf82b029623a8be2d832b5870",
+            "e6d7502a01245119d7e74541fad853809ac2736ab676ae631063155edf478196",
+            "96282e2b5b6a79ade51289070ee7c482aeac06ab2dfee75802c411927281660d",
+            "de1d77979b693ea195720a7f808a223133feab2f419d2aa981fb882a58afe361",
+        ]) {
+            let batch = PlayBatch::freeze(&receipts[..n], &did).unwrap();
+            assert_eq!(hex::encode(batch.root), root);
+            let commitment = batch.commitment();
+            let wire = canonical_bytes(&batch).unwrap();
+            assert_eq!(verify_batch_export(&wire, &did, commitment).unwrap(), batch);
+            let reversed: Vec<_> = receipts[..n].iter().rev().cloned().collect();
+            assert_eq!(PlayBatch::freeze(&reversed, &did).unwrap(), batch);
+            for (receipt, proof) in batch.receipts.iter().zip(&batch.proofs) {
+                let bytes = canonical_bytes(receipt).unwrap();
+                let check = |p: &PlayInclusionProof| {
+                    verify_play_inclusion(&bytes, &did, &receipt.payload, commitment, p)
+                };
+                check(proof).unwrap();
+                let mut bad = proof.clone();
+                bad.index = batch.count;
+                assert!(check(&bad).is_err());
+                bad = proof.clone();
+                bad.count += 1;
+                assert!(check(&bad).is_err());
+                if !proof.siblings.is_empty() {
+                    bad = proof.clone();
+                    bad.siblings[0][0] ^= 1;
+                    assert!(check(&bad).is_err());
+                }
+            }
+            if n > 1 {
+                let mut changed = batch.clone();
+                changed.receipts.swap(0, 1);
+                assert!(
+                    verify_batch_export(&canonical_bytes(&changed).unwrap(), &did, commitment)
+                        .is_err()
+                );
+            }
+            let path = dir.path().join("private/batch.json");
+            batch.export_private(&path, &did).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), wire);
+        }
+        assert!(PlayBatch::freeze(&[], &did).is_err());
+        assert!(PlayBatch::freeze(&vec![receipts[0].clone(); 257], &did).is_err());
+        assert!(PlayBatch::freeze(&[receipts[0].clone(), receipts[0].clone()], &did).is_err());
+        receipts[0].signature = "00".repeat(64);
+        assert!(PlayBatch::freeze(&receipts, &did).is_err());
+    }
     #[test]
     fn play_receipt_golden_bytes_and_tamper_refusal() {
         let payload: PlayReceipt = serde_json::from_str(GOLDEN).unwrap();

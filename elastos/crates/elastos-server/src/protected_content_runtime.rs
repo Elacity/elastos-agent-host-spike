@@ -8331,7 +8331,7 @@ fn runtime_storage_temp_path(path: &Path) -> anyhow::Result<PathBuf> {
     );
 }
 
-fn write_owner_only_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_owner_only_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     #[cfg(windows)]
     Err::<(), _>(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
