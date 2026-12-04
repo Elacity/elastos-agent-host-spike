@@ -7543,7 +7543,9 @@ mod tests {
         let requests = kubo.finish();
         assert_eq!(error_code(&response), "pin_failed", "{response:?}");
         assert!(elapsed >= Duration::from_secs(19), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(20_500), "{elapsed:?}");
+        // One whole 20 s deadline, with room for a loaded CI runner (20.509 s seen on
+        // 4 Dec). Two deadlines would take about 35 s (15 s pin/add plus 20 s pin/ls).
+        assert!(elapsed < Duration::from_secs(25), "{elapsed:?}");
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[1].0.starts_with("POST /api/v0/pin/ls"));
     }
