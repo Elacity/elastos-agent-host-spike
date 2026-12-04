@@ -6,7 +6,9 @@ use std::fs;
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(all(test, unix))]
+use std::process::Command;
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1969,7 +1971,10 @@ async fn setup_server_infrastructure_impl(
                     e
                 );
             } else {
-                match spawn_browser_local_exit(&path, &local_exit_config) {
+                match spawn_browser_local_exit(
+                    &checked_native_provider_with_data_dir(&data_dir, &path),
+                    &local_exit_config,
+                ) {
                     Ok(child) => {
                         tracing::info!("browser-local-exit helper from {}", path.display());
                         managed_host_processes.push(api::server::HostHelperProcess {
@@ -2471,7 +2476,10 @@ async fn setup_server_infrastructure_impl(
     })
 }
 
-fn spawn_browser_local_exit(path: &Path, config: &serde_json::Value) -> anyhow::Result<Child> {
+fn spawn_browser_local_exit(
+    checked: &provider::CheckedExecutable,
+    config: &serde_json::Value,
+) -> anyhow::Result<Child> {
     let relay_path = browser_local_exit_relay_path(config)?;
     if config
         .get("replace_existing_socket")
@@ -2486,7 +2494,9 @@ fn spawn_browser_local_exit(path: &Path, config: &serde_json::Value) -> anyhow::
     // covers graceful shutdown — SIGKILL, an abort on panic, and the installed
     // binary supersession watch's `process::exit` all skip it, and each of those
     // used to strand a helper holding the relay socket.
-    let mut child = Command::new(path)
+    let prepared = checked.verify_at_spawn().map_err(anyhow::Error::msg)?;
+    let mut command = tokio::process::Command::new(prepared.exec_path());
+    command
         .env(
             "ELASTOS_BROWSER_LOCAL_EXIT_CONFIG",
             serde_json::to_string(config)?,
@@ -2494,8 +2504,10 @@ fn spawn_browser_local_exit(path: &Path, config: &serde_json::Value) -> anyhow::
         .env("ELASTOS_BROWSER_LOCAL_EXIT_PARENT_EOF", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    prepared.configure_command(&mut command);
+    let mut child = command.as_std_mut().spawn()?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
@@ -15443,5 +15455,41 @@ fn main() {
                 "refusal": sentence,
             })
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_bytes_swap_tests {
+    use super::*;
+
+    #[test]
+    fn swapped_program_refuses_before_spawn() {
+        crate::test_support::assert_prepared_spawn(
+            include_str!("server_infra.rs"),
+            "spawn_browser_local_exit",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("program");
+        let marker = temp.path().join("started");
+        crate::test_support::write_from_child(&path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let checked =
+            crate::test_support::fixture_executable(&path).with_home_data_dir(temp.path());
+        // Replace the directory entry after admission, before the production spawn.
+        let replacement = temp.path().join("replacement");
+        crate::test_support::write_from_child(
+            &replacement,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            0o700,
+        );
+        std::fs::rename(replacement, &path).unwrap();
+        let config = serde_json::json!({"relay_ipc_path": temp.path().join("relay.sock")});
+        let error = spawn_browser_local_exit(&checked, &config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from verified release checksum"),
+            "{error:#}"
+        );
+        assert!(!marker.exists(), "replaced executable started");
     }
 }
