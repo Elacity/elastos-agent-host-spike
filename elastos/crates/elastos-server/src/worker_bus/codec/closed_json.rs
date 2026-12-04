@@ -58,6 +58,16 @@ pub fn root_string_fields(
     bytes: &[u8],
     max_depth: usize,
 ) -> Result<Vec<(String, Option<String>)>, ScanError> {
+    root_fields_with(bytes, max_depth, |_| true, |_| false)
+}
+
+/// Root fields with explicitly named nested payloads; all others stay scalar.
+pub fn root_fields_with(
+    bytes: &[u8],
+    max_depth: usize,
+    allowed: fn(&str) -> bool,
+    nested: fn(&str) -> bool,
+) -> Result<Vec<(String, Option<String>)>, ScanError> {
     let mut i = 0;
     skip_ws(bytes, &mut i);
     if bytes.get(i) != Some(&b'{') {
@@ -79,6 +89,9 @@ pub fn root_string_fields(
             skip_ws(bytes, &mut i);
         }
         let key = scan_string(bytes, &mut i)?;
+        if !allowed(&key) {
+            return Err(ScanError::Unknown(key));
+        }
         skip_ws(bytes, &mut i);
         if bytes.get(i) != Some(&b':') {
             return Err(ScanError::Json("document is not JSON".to_string()));
@@ -87,7 +100,7 @@ pub fn root_string_fields(
         skip_ws(bytes, &mut i);
         let text = if bytes.get(i) == Some(&b'"') {
             Some(scan_string(bytes, &mut i)?)
-        } else if matches!(bytes.get(i), Some(b'{') | Some(b'[')) {
+        } else if matches!(bytes.get(i), Some(b'{') | Some(b'[')) && !nested(&key) {
             return Err(ScanError::Json("nested value".to_string()));
         } else {
             scan_value(bytes, &mut i, 2, max_depth, None)?;

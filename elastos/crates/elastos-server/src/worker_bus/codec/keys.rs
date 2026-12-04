@@ -19,6 +19,8 @@ pub(super) fn vocabulary(key: &str) -> bool {
             | "code"
             | "error"
             | "end"
+            | "admitted"
+            | "grant"
     )
 }
 
@@ -33,6 +35,7 @@ pub(super) fn allowed_keys(op: &str) -> Option<&'static [&'static str]> {
             "index",
             "total",
             "chunk",
+            "admitted",
         ],
         "call" => &[
             "v",
@@ -45,7 +48,18 @@ pub(super) fn allowed_keys(op: &str) -> Option<&'static [&'static str]> {
             "action",
         ],
         "cancel" => &["v", "op", "activation", "generation", "seq", "call"],
-        "reply-begin" | "stream-open" => &[
+        "reply-begin" => &[
+            "v",
+            "op",
+            "activation",
+            "generation",
+            "seq",
+            "call",
+            "stream",
+            "total",
+            "grant",
+        ],
+        "stream-open" => &[
             "v",
             "op",
             "activation",

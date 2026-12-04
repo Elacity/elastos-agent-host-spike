@@ -1488,6 +1488,7 @@ pub const MAX_MODEL_TOKENS: u64 = 1_000_000_000_000;
 
 /// Resource limits for a capsule
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
     #[serde(default = "default_memory")]
     pub memory_mb: u32,
@@ -1538,6 +1539,7 @@ fn default_cpu() -> u32 {
 
 /// Permissions requested by a capsule
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Permissions {
     /// Host-process provider execution: runs as a host process (not in a VM).
     /// Used by WebSpace providers that need real network/system access.
@@ -1561,6 +1563,7 @@ pub struct Permissions {
 
 /// Configuration for MicroVM capsules (crosvm)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MicroVmConfig {
     /// Path to the vmlinux kernel (relative to capsule directory)
     #[serde(default)]

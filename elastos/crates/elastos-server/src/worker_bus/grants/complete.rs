@@ -87,6 +87,8 @@ impl super::HomeGrants {
                 code: None,
                 error: None,
                 end: None,
+                admitted: None,
+                grant: None,
             })
             .map_err(|_| GrantDeny::Refused)?;
             book.by_token

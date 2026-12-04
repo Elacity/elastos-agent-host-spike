@@ -6,7 +6,7 @@
 //! proof; these types alone establish neither worker isolation nor UI delivery.
 
 mod calls;
-mod codec;
+use elastos_component_worker as codec;
 mod grants;
 
 #[cfg(test)]

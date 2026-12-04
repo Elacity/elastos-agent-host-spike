@@ -65,6 +65,8 @@ fn blank(op: Op, activation: &str, generation: u64, seq: u64) -> Message {
         code: None,
         error: None,
         end: None,
+        admitted: None,
+        grant: None,
     }
 }
 
@@ -1603,8 +1605,8 @@ fn r3_low_chunk_op_limit_applies_before_json_build_without_chunk_field() {
         );
         let mut built = false;
         assert_eq!(
-            decode_with(body.as_bytes(), |_| built = true),
-            Err(CodecError::Oversize)
+            decode_with(body.as_bytes(), |_| built = true).unwrap_err(),
+            CodecError::Oversize
         );
         assert!(!built);
     }
@@ -2001,4 +2003,15 @@ fn r4_m2_plan_wait_held_helper_follows_its_unix_callers() {
         .map(|(_, rest)| rest)
         .expect("cfg attribute");
     assert!(attribute.starts_with("all(test, unix))]"));
+}
+
+#[test]
+fn p213_home_and_worker_share_codec_and_bounds() {
+    assert_eq!(CODE_CAP, elastos_compute::providers::COMPONENT_MAX_BYTES);
+    assert_eq!(HOME_QUEUE, elastos_compute::providers::HOST_MAX_READ_BYTES);
+    let home = blank(Op::Ready, "act", 1, 1);
+    let wire = super::codec::encode_message(&home).unwrap();
+    let worker = elastos_component_worker::decode_body(&wire[4..]).unwrap();
+    assert_eq!(worker.op, home.op);
+    assert_eq!(worker.activation, home.activation);
 }

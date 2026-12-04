@@ -210,3 +210,68 @@ impl PipeBudget {
         Ok(())
     }
 }
+
+/// Lifecycle order is separate from each direction's sequence accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Fresh,
+    Loading,
+    Loaded,
+    Running,
+    Stopping,
+    Ended,
+}
+
+#[derive(Debug, Default)]
+pub struct PhaseGuard {
+    phase: Phase,
+    total: u64,
+    got: u64,
+    next: u64,
+}
+
+impl PhaseGuard {
+    pub fn admit(&mut self, message: &Message) -> Result<(), CodecError> {
+        let refuse = || CodecError::Phase {
+            phase: self.phase,
+            op: message.op,
+        };
+        match (self.phase, message.op) {
+            (Phase::Fresh | Phase::Loading, Op::Load) => {
+                if (self.phase == Phase::Fresh) != message.admitted.is_some() {
+                    return Err(CodecError::Field("admitted"));
+                }
+                let total = message.total.ok_or(CodecError::Total)?;
+                let chunk = message.chunk.as_deref().ok_or(CodecError::Field("chunk"))?;
+                let got = self.got.saturating_add(chunk.len() as u64);
+                if total == 0
+                    || total > CODE_CAP as u64
+                    || chunk.is_empty()
+                    || got > total
+                    || message.index != Some(self.next)
+                    || (self.phase == Phase::Loading && total != self.total)
+                {
+                    return Err(CodecError::Total);
+                }
+                self.total = total;
+                self.got = got;
+                self.next += 1;
+                self.phase = if got == total {
+                    Phase::Loaded
+                } else {
+                    Phase::Loading
+                };
+            }
+            (Phase::Loaded, Op::Run) => self.phase = Phase::Running,
+            (Phase::Ended, _) | (_, Op::Load | Op::Run) => return Err(refuse()),
+            (_, Op::Ended) => self.phase = Phase::Ended,
+            (Phase::Stopping, _) => return Err(refuse()),
+            (_, Op::Stop) => self.phase = Phase::Stopping,
+            (Phase::Fresh, Op::Ready) | (Phase::Loaded, Op::Loaded) => {}
+            (Phase::Running, op) if !matches!(op, Op::Ready | Op::Loaded) => {}
+            _ => return Err(refuse()),
+        }
+        Ok(())
+    }
+}

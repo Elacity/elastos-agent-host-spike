@@ -1525,9 +1525,12 @@ dependencies = [
 name = "elastos-component-worker"
 version = "2.0.1"
 dependencies = [
+ "base64",
+ "elastos-common",
  "elastos-runtime",
  "hex",
  "libc",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -1804,6 +1807,7 @@ dependencies = [
  "elastos-auth",
  "elastos-bundle-identity",
  "elastos-common",
+ "elastos-component-worker",
  "elastos-compute",
  "elastos-crosvm",
  "elastos-identity",
