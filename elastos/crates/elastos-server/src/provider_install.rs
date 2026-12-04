@@ -913,18 +913,36 @@ async fn stop_hosts(hosts: &[ProviderHost], cids: &[String]) -> anyhow::Result<(
     failure.map_or(Ok(()), Err)
 }
 
+fn remove_cids_from_store(store: &mut Store, cids: &[String]) -> bool {
+    let mut changed = false;
+    for cid in cids {
+        changed |= store.grants.remove(cid).is_some();
+        changed |= store.pending.remove(cid).is_some();
+        changed |= store.update_cards.remove(cid).is_some();
+    }
+    let update_cards = &mut store.update_cards;
+    store.replacements.retain(|new, old| {
+        let keep = !cids.contains(new) && !cids.contains(old);
+        if !keep {
+            update_cards.remove(new);
+            changed = true;
+        }
+        keep
+    });
+    changed
+}
+
 /// Remove an installed provider, including its approval and signed slot.
 pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result<()> {
     let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
     let cid = parsed.to_string();
     let held = lock_lifecycle(data).await?;
     let hosts = &held.1;
+    let cids = std::slice::from_ref(&cid);
     with_store(data, false, |store| {
-        let grant = store.grants.remove(&cid).is_some();
-        let pending = store.pending.remove(&cid).is_some();
-        Ok(((), grant || pending))
+        Ok(((), remove_cids_from_store(store, cids)))
     })?;
-    stop_hosts(hosts, std::slice::from_ref(&cid)).await?;
+    stop_hosts(hosts, cids).await?;
     remove_bundle_slot(data, &parsed)
 }
 
@@ -965,17 +983,17 @@ pub(crate) async fn revoke_publisher(
                     .filter(|(_, r)| r.publisher_did == did)
                     .map(|(cid, _)| cid.clone()),
             )
+            .chain(
+                store
+                    .update_cards
+                    .iter()
+                    .filter(|(_, r)| r.publisher_did == did)
+                    .map(|(cid, _)| cid.clone()),
+            )
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        for cid in &cids {
-            store.grants.remove(cid);
-        }
-        let before = store.pending.len();
-        store
-            .pending
-            .retain(|_, request| request.publisher_did != did);
-        let changed = !cids.is_empty() || before != store.pending.len();
+        let changed = remove_cids_from_store(store, &cids);
         Ok((cids, changed))
     })?;
     // Retain retry ownership after the saved grants have been removed.

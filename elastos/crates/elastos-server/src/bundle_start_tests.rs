@@ -6918,6 +6918,9 @@ int main(void) {
         install::with_store(&home.data(), false, |store| {
             assert!(!store.grants.contains_key(cid));
             assert!(!store.pending.contains_key(cid));
+            assert!(!store.replacements.contains_key(cid));
+            assert!(!store.replacements.values().any(|old| old == cid));
+            assert!(!store.update_cards.contains_key(cid));
             Ok(((), false))
         })
         .unwrap();
@@ -6983,6 +6986,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_find_hosts_through_an_alternate_home_path() {
+        let _turn = PROVIDER_START.lock().await;
         for revoke in [false, true] {
             let (home, cid) = fixture(true).await;
             approve(&home, &cid).await;
@@ -7014,6 +7018,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_remove_slots_after_hung_or_nonzero_shutdown() {
+        let _turn = PROVIDER_START.lock().await;
         for shutdown in ["hang", "nonzero"] {
             for revoke in [false, true] {
                 let (home, cid) = fixture_with_shutdown(true, shutdown).await;
@@ -7046,12 +7051,14 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_withdraws_claim_deletes_grant_and_stops_process() {
+        let _turn = PROVIDER_START.lock().await;
         uninstall_case(false).await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_recovers_a_damaged_installed_manifest() {
+        let _turn = PROVIDER_START.lock().await;
         uninstall_case(true).await;
     }
 
@@ -7148,9 +7155,128 @@ int main(void) {
         refused(&home, &registry, &cid, "bundle_signature_not_accepted").await;
     }
 
+    #[tokio::test]
+    async fn uninstall_and_revoke_clear_pending_update_replacements_and_cards() {
+        let (home, v1) = fixture(false).await;
+        approve(&home, &v1).await;
+        let v2 = update(&home, &v1, "updated", true).await;
+        install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.get(&v2), Some(&v1));
+            assert!(store.update_cards.contains_key(&v2));
+            Ok(((), false))
+        })
+        .unwrap();
+        remove(&home, &v2).await;
+        no_grant(&home, &v2);
+        assert!(!bundle_slot(&home.data(), &v2.parse().unwrap()).exists());
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&v1));
+            assert!(store.replacements.is_empty());
+            assert!(store.update_cards.is_empty());
+            Ok(((), false))
+        })
+        .unwrap();
+        let v3 = update_manifest(&home, &v1, "updated", true, |manifest| {
+            manifest["version"] = "0.3.0".into();
+        })
+        .await;
+        assert_ne!(v3, v2);
+        let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(card["title"], "Update updated");
+        assert_eq!(card["request_binding"]["bundle_cid"], v3);
+        install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.get(&v3), Some(&v1));
+            assert_eq!(store.update_cards.len(), 1);
+            assert!(store.update_cards.contains_key(&v3));
+            Ok(((), false))
+        })
+        .unwrap();
+        remove(&home, &v1).await;
+        no_grant(&home, &v1);
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.is_empty());
+            assert!(store.replacements.is_empty());
+            assert!(store.update_cards.is_empty());
+            assert!(store.pending.contains_key(&v3));
+            Ok(((), false))
+        })
+        .unwrap();
+        let full = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
+        assert_eq!(full["title"], "Install updated");
+        assert_eq!(full["request_binding"]["bundle_cid"], v3);
+        remove(&home, &v3).await;
+        no_grant(&home, &v3);
+
+        let (home, a_v1) = fixture(false).await;
+        let a = key(144);
+        let b = key(145);
+        trust(&home, &[&a, &b]).await;
+        let slot = bundle_slot(&home.data(), &a_v1.parse().unwrap());
+        let binary = fs::read(slot.join(ENTRYPOINT)).unwrap();
+        let b_manifest = fs::read_to_string(slot.join("capsule.json")).unwrap();
+        let b_base = b_manifest.replace("example", "other");
+        let b_source = home.bundle("other-v1", &b_base, &binary);
+        let b_v1 = home.stage(&b_source, &b).await;
+        approve(&home, &a_v1).await;
+        approve(&home, &b_v1).await;
+        let a_v2 = update(&home, &a_v1, "updated", true).await;
+        let mut b_next: serde_json::Value = serde_json::from_str(&b_base).unwrap();
+        b_next["version"] = "0.2.0".into();
+        b_next["authority"]["capabilities"][0]["operations"] = serde_json::json!(["get", "put"]);
+        let b_next_source = home.bundle("other-v2", &b_next.to_string(), &binary);
+        let b_v2 = home.stage(&b_next_source, &b).await;
+        let orphan = install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.get(&a_v2), Some(&a_v1));
+            assert_eq!(store.replacements.get(&b_v2), Some(&b_v1));
+            assert!(store.update_cards.contains_key(&b_v2));
+            Ok((store.update_cards[&a_v2].clone(), false))
+        })
+        .unwrap();
+        let a_did = did(&a.verifying_key());
+        crate::api::gateway::provider_lifecycle_for_start_test(
+            &home.data(),
+            "publisher-trust/revoke",
+            serde_json::json!({"did": a_did}),
+        )
+        .await;
+        no_grant(&home, &a_v1);
+        no_grant(&home, &a_v2);
+        assert!(!bundle_slot(&home.data(), &a_v1.parse().unwrap()).exists());
+        assert!(!bundle_slot(&home.data(), &a_v2.parse().unwrap()).exists());
+        install::with_store(&home.data(), false, |store| {
+            assert!(store.grants.contains_key(&b_v1));
+            assert!(store.pending.contains_key(&b_v2));
+            assert_eq!(store.replacements.len(), 1);
+            assert_eq!(store.replacements.get(&b_v2), Some(&b_v1));
+            assert_eq!(store.update_cards.len(), 1);
+            assert!(store.update_cards.contains_key(&b_v2));
+            store.replacements.insert(a_v2.clone(), a_v1.clone());
+            store.update_cards.insert(a_v2.clone(), orphan);
+            Ok(((), true))
+        })
+        .unwrap();
+        crate::api::gateway::provider_lifecycle_for_start_test(
+            &home.data(),
+            "publisher-trust/revoke",
+            serde_json::json!({"did": a_did}),
+        )
+        .await;
+        no_grant(&home, &a_v1);
+        no_grant(&home, &a_v2);
+        install::with_store(&home.data(), false, |store| {
+            assert_eq!(store.replacements.len(), 1);
+            assert_eq!(store.replacements.get(&b_v2), Some(&b_v1));
+            assert_eq!(store.update_cards.len(), 1);
+            assert!(store.update_cards.contains_key(&b_v2));
+            Ok(((), false))
+        })
+        .unwrap();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn revocation_stops_every_matching_provider_and_preserves_another_publisher() {
+        let _turn = PROVIDER_START.lock().await;
         let (home, cid) = fixture(true).await;
         let a = key(144);
         let b = key(145);
