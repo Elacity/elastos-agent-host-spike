@@ -144,23 +144,33 @@ impl<'a> Session<'a> {
         Ok(bytes)
     }
 
-    pub(crate) fn publish(self) -> anyhow::Result<()> {
+    pub(crate) fn publish(self) -> anyhow::Result<Vec<AdmittedRow>> {
         #[cfg(unix)]
-        for (row, bytes, _temp, folder) in self.pending.into_iter().rev() {
-            let dest = self.data.join(row.info().install_path.as_ref().unwrap());
-            crate::setup::atomic_write_file(&archive_path(self.data, &row)?, &bytes)?;
-            crate::setup::atomic_copy_dir(&folder, &dest)?;
-            crate::setup::write_platform_cache_metadata(row.info(), &dest)?;
-            if crate::setup::installed_release_source(self.data)?.is_some() {
-                crate::setup::record_installed_capsule_folder(self.data, &dest);
+        {
+            let mut published = Vec::new();
+            for (row, bytes, _temp, folder) in self.pending.into_iter().rev() {
+                let dest = self.data.join(row.info().install_path.as_ref().unwrap());
+                // Receipts are part of the signed bundle CID. They are written
+                // into the staged tree so the swap publishes them with the files.
+                // The archive follows the swap: if it is missing, repair fetches it.
+                crate::setup::write_recorded_receipts(&row, &folder)?;
+                crate::setup::atomic_copy_dir(&folder, &dest)?;
+                crate::setup::atomic_write_file(&archive_path(self.data, &row)?, &bytes)?;
+                if crate::setup::installed_release_source(self.data)?.is_some() {
+                    crate::setup::record_installed_capsule_folder(self.data, &dest);
+                }
+                published.push(row);
             }
+            Ok(published)
         }
         #[cfg(not(unix))]
-        anyhow::ensure!(
-            self.pending.is_empty(),
-            "release dependency publication requires Unix custody"
-        );
-        Ok(())
+        {
+            anyhow::ensure!(
+                self.pending.is_empty(),
+                "release dependency publication requires Unix custody"
+            );
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -320,23 +330,33 @@ fn read_bounded_marker(
     Ok(bytes)
 }
 
+fn require_marker(
+    found: &std::collections::BTreeMap<String, Vec<u8>>,
+    name: &str,
+    expected: &str,
+) -> anyhow::Result<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let Some(bytes) = found.get(name) else {
+        anyhow::bail!("artifact marker {name} is missing");
+    };
+    anyhow::ensure!(
+        bytes.as_slice() == format!("{expected}\n").as_bytes(),
+        "artifact marker {name} differs from the signed record"
+    );
+    Ok(())
+}
+
 fn check_markers(
     found: &std::collections::BTreeMap<String, Vec<u8>>,
     receipts: &MarkerReceipts,
     files: &ArtifactFiles,
 ) -> anyhow::Result<()> {
-    if let Some(bytes) = found.get(".elastos-cid") {
-        anyhow::ensure!(
-            bytes.as_slice() == format!("{}\n", receipts.cid).as_bytes(),
-            "artifact marker .elastos-cid differs from the signed record"
-        );
-    }
-    if let Some(bytes) = found.get(".elastos-artifact-sha256") {
-        anyhow::ensure!(
-            bytes.as_slice() == format!("{}\n", receipts.sha256).as_bytes(),
-            "artifact marker .elastos-artifact-sha256 differs from the signed record"
-        );
-    }
+    // A receipt the record hashes and that is absent is not the signed folder.
+    // Repair treats that as a byte difference and writes the receipt again.
+    require_marker(found, ".elastos-cid", &receipts.cid)?;
+    require_marker(found, ".elastos-artifact-sha256", &receipts.sha256)?;
     if let Some(bytes) = found.get(".elastos-executable-sha256") {
         let hex_digit = |byte: u8| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase();
         anyhow::ensure!(
@@ -485,6 +505,17 @@ mod tests {
         .unwrap();
         let error = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&receipts())).unwrap_err();
         assert!(error.to_string().contains("exceeds its bound"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_receipt_marker_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("payload.bin"), b"payload").unwrap();
+        let error = artifact_files(root.path(), BUNDLE_WALK_BUDGET, Some(&receipts())).unwrap_err();
+        assert!(
+            error.to_string().contains(".elastos-cid is missing"),
+            "{error}"
+        );
     }
 
     #[test]

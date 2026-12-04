@@ -4247,6 +4247,20 @@ impl Runtime {
             let pins = crate::setup::installed_launch_release_pins(data)
                 .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
             if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+                let row = pins
+                    .resolve(&manifest.name, false)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                let expected = pins
+                    .record(&row)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
+                    .bundle_cid
+                    .clone();
+                if cid.to_string() != expected {
+                    return Err(ElastosError::InvalidManifest(format!(
+                        "installed folder differs from the signed capsule record bundle CID for {}",
+                        manifest.name
+                    )));
+                }
                 bundle_admission::judge_release_closure(
                     &cid.to_string(),
                     &manifest.name,

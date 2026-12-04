@@ -616,7 +616,7 @@ async fn judge_closure_async<
 }
 
 /// How an unpinned requirement name is resolved for one walk.
-#[derive(Clone, Copy)]
+#[derive(Copy, Clone)]
 pub(crate) enum RequirementRelease<'a> {
     /// This bundle is a capsule of the signed release, so names resolve there.
     Pins(&'a crate::capsule_record::ReleasePins),
@@ -809,6 +809,11 @@ async fn close_release(
         move |_, name, pin, closed| async move {
             let mut state = state_ref.lock().await;
             let (budget, session) = &mut *state;
+            // A payload that differs from the signed archive is reported as a
+            // byte mismatch. The record's bundle CID is compared after that,
+            // so a folder whose files match and whose CID does not is still
+            // refused. A fetch publishes the folder after this walk and judges
+            // the published copy, including a transitive dependency.
             let (walked, member_release) = if let Some(row) = closed.row {
                 // A release checksum names an archive, not a bundle of all
                 // its unpacked files. An explicit bundle CID still requires
@@ -825,6 +830,11 @@ async fn close_release(
                         .map_err(|error| release_refusal(&name, &anyhow::anyhow!("{error:?}")))?;
                     if parsed.name() != name {
                         return Err(BundleRefusal::RequirementMismatch(parsed.name().to_owned()));
+                    }
+                    if fetch.is_none() {
+                        if let RequirementRelease::Pins(pins) = release {
+                            recorded_folder_cid_matches(pins, destination, &row)?;
+                        }
                     }
                     return requirement_pins(&manifest, release);
                 }
@@ -848,6 +858,11 @@ async fn close_release(
                     let signature = bundle_signature_path(store, &pin);
                     if std::fs::symlink_metadata(&signature).is_ok() {
                         check_bundle_signature(&signature, &pin, trust)?;
+                    }
+                }
+                if fetch.is_none() {
+                    if let RequirementRelease::Pins(pins) = release {
+                        recorded_folder_cid_matches(pins, destination, &row)?;
                     }
                 }
                 (walked, release)
@@ -886,11 +901,73 @@ async fn close_release(
         },
     )
     .await?;
-    state
+    let published = state
         .into_inner()
         .1
         .publish()
-        .map_err(|error| release_refusal(root_name, &error))
+        .map_err(|error| release_refusal(root_name, &error))?;
+    if let RequirementRelease::Pins(pins) = release {
+        for row in &published {
+            recorded_folder_cid_matches(pins, destination, row)?;
+        }
+    }
+    Ok(())
+}
+
+/// The installed folder's bundle CID is the signed record's. A folder past
+/// the walk's byte budget is named by the archive CID, the same rule launch uses.
+fn recorded_folder_cid_matches(
+    pins: &crate::capsule_record::ReleasePins,
+    store: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+) -> Result<(), BundleRefusal> {
+    let Some(install) = row.info().install_path.as_deref() else {
+        return Ok(());
+    };
+    let folder = store.join(install);
+    if !folder.join(MANIFEST_FILE).is_file() {
+        return Ok(());
+    }
+    let expected = pins
+        .record(row)
+        .map_err(|error| release_refusal(row.name(), &error))?
+        .bundle_cid
+        .clone();
+    let computed = match crate::stage_cmd::bundle_cid(&folder) {
+        Ok(actual) => actual,
+        Err(BundleRefusal::WalkOverTotalBytes { .. })
+            if row.info().size.is_some()
+                && row
+                    .info()
+                    .checksum
+                    .as_deref()
+                    .is_some_and(|checksum| !checksum.is_empty()) =>
+        {
+            row.info()
+                .cid
+                .clone()
+                .filter(|cid| !cid.is_empty())
+                .ok_or_else(|| {
+                    release_refusal(
+                        row.name(),
+                        &anyhow::anyhow!("signed capsule has no archive CID"),
+                    )
+                })?
+        }
+        Err(error) => return Err(error),
+    };
+    if computed == expected {
+        Ok(())
+    } else {
+        Err(BundleRefusal::Walk {
+            code: "bundle_cid_mismatch",
+            detail: format!(
+                "installed folder differs from the signed capsule record bundle CID for {}: \
+                 record {expected}, folder {computed}",
+                row.name()
+            ),
+        })
+    }
 }
 
 pub(crate) fn budget_after(mut budget: Budget, report: &WalkReport) -> Budget {

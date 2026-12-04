@@ -75,16 +75,10 @@ class PlatformInputTest(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
-        # The source-only suite uses a deterministic test helper. Rust tests
-        # compare the real walk and encoder with independent Kubo vectors.
-        self.helper = self.root / "folder-helper"
-        self.helper.write_text("#!" + sys.executable + "\n" +
-            "import base64, hashlib, json, sys\nfrom pathlib import Path\n" +
-            "root = Path(sys.argv[1])\n" +
-            "files = [(str(p.relative_to(root)), p.read_bytes().hex()) for p in sorted(root.rglob('*')) if p.is_file()]\n" +
-            "digest = hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).digest()\n" +
-            "print('b' + base64.b32encode(bytes.fromhex('01551220') + digest).decode().lower().rstrip('='))\n")
-        self.helper.chmod(0o700)
+        # The source-only suite uses a deterministic test helper. When the
+        # Runtime's bundle-cid binary is already built, the suite uses that
+        # walk, including its entry, depth and path limits.
+        self.helper = PlatformInputTest.bundle_cid_helper(self)
         context = patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(self.helper)})
         context.start()
         self.addCleanup(context.stop)
@@ -113,6 +107,23 @@ class PlatformInputTest(unittest.TestCase):
                         patch.object(inputs, "source_identity", return_value=source)):
             context.start()
             self.addCleanup(context.stop)
+
+    def bundle_cid_helper(self):
+        explicit = os.environ.get("ELASTOS_REAL_BUNDLE_CID_BIN")
+        if explicit and Path(explicit).is_file():
+            return Path(explicit)
+        built = Path(__file__).resolve().parent.parent / "elastos/target/debug/bundle-cid"
+        if not explicit and built.is_file():
+            return built
+        helper = self.root / "folder-helper"
+        helper.write_text("#!" + sys.executable + "\n" +
+            "import base64, hashlib, json, sys\nfrom pathlib import Path\n" +
+            "root = Path(sys.argv[1])\n" +
+            "files = [(str(p.relative_to(root)), p.read_bytes().hex()) for p in sorted(root.rglob('*')) if p.is_file()]\n" +
+            "digest = hashlib.sha256(json.dumps(files, separators=(',', ':')).encode()).digest()\n" +
+            "print('b' + base64.b32encode(bytes.fromhex('01551220') + digest).decode().lower().rstrip('='))\n")
+        helper.chmod(0o700)
+        return helper
 
     def write_json(self, path, data):
         path.write_text(json.dumps(data, sort_keys=True))

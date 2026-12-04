@@ -762,13 +762,20 @@ impl UpdateRecords {
 
 /// Records that match every complete external row. Incomplete rows are left
 /// unmatched so admission still refuses them. Test releases use this so an
-/// update target is a records release.
+/// update target is a records release. A row that carries `bundle_cid` signs
+/// that folder CID; other rows use a syntactic pin.
 #[cfg(test)]
 pub(crate) fn records_matching_components(
     components: &[u8],
     key: &elastos_runtime::signature::SigningKey,
 ) -> serde_json::Value {
-    records_matching_components_with(components, key, |_, _| None)
+    records_matching_components_with(components, key, |_, info| {
+        info.extra
+            .get("bundle_cid")
+            .and_then(|value| value.as_str())
+            .filter(|cid| !cid.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 /// As [`records_matching_components`]. `bundle_cid` supplies the folder CID for

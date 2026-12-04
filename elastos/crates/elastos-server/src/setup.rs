@@ -1863,6 +1863,9 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Runtime).await?;
     write_cache_metadata(&manifest, Some(platform_info), &platform, name, &dest)?;
     record_install_cid(data_dir, &dest, &dest);
+    // A first install is admitted only when the folder matches the signed
+    // record, the same comparison an already-installed launch makes.
+    verify_installed_launch_closure(data_dir, name).await?;
     drop(admitted);
 
     let installed_manifest = dest.join("capsule.json");
@@ -3300,6 +3303,34 @@ pub(crate) fn write_install_cid(
     Err(windows_unsupported("installed capsule identity ledger"))
 }
 
+/// Receipts the signed bundle CID hashes, written on the staged tree before
+/// it is swapped into place. A crash before the swap leaves the installed
+/// folder unchanged. `home-cli` also gets the executable receipt setup and
+/// the signer both hash.
+#[cfg(unix)]
+pub(crate) fn write_recorded_receipts(
+    row: &crate::capsule_record::AdmittedRow,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    if !dest.is_dir() {
+        return Ok(());
+    }
+    write_platform_cache_metadata(row.info(), dest)?;
+    if row.name() != "home-cli" {
+        return Ok(());
+    }
+    let executable = dest.join("bin/home-cli");
+    anyhow::ensure!(
+        executable.is_file(),
+        "Home CLI executable missing from signed archive"
+    );
+    fs::write(
+        dest.join(CACHED_EXECUTABLE_SHA_FILE),
+        format!("{}\n", bare_sha256(&compute_sha256_checksum(&executable)?)),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn write_platform_cache_metadata(
     platform_info: &PlatformInfo,
     dest: &Path,
@@ -4422,8 +4453,7 @@ fn plan_update_support<'a>(
         // An interrupted Undo can leave another release's bytes under an unchanged
         // description; those are replaced like a changed component. So are
         // installed bytes that differ from the cached signed archive.
-        let missing = release_archive_missing(&records.next, data_dir, name)
-            || installed_bytes_differ(&records.next, data_dir, name);
+        let missing = installed_support_needs_repair(&records.next, data_dir, name);
         let artifact = !matches!(state, InstallState::Installed)
             || component_signature(old_component, platform)
                 != component_signature(Some(component), platform)
@@ -4527,8 +4557,7 @@ fn repair_kept_closures<'a>(
                     .is_file();
                 let stale = installed
                     && !intact.contains(dep)
-                    && (release_archive_missing(&records.next, data_dir, dep)
-                        || installed_bytes_differ(&records.next, data_dir, dep));
+                    && installed_support_needs_repair(&records.next, data_dir, dep);
                 if installed && !stale {
                     intact.insert(dep.to_owned());
                     continue;
@@ -5084,6 +5113,7 @@ async fn verify_kept_closures_before_refresh(
                 let row = records.next.row(name, info)?;
                 stage_release_row(data_dir, stage.path(), &row, &dest, &fetch, context).await?;
                 write_cache_metadata(new, Some(info), platform, name, &dest)?;
+                judge_staged_capsule(stage.path(), name, &row, records).await?;
             }
         }
         if !item.metadata {
@@ -5100,6 +5130,7 @@ async fn verify_kept_closures_before_refresh(
         write_platform_cache_metadata(info, &dest)?;
         write_archive_executable_receipt(component, platform, info, &dest)?;
         refuse_stale_capsule_metadata(name, component, &dest)?;
+        judge_staged_capsule(stage.path(), name, &row, records).await?;
     }
     verify_kept_release_closures(data_dir, stage.path(), new, plan, records).await
 }
@@ -5241,6 +5272,7 @@ pub(crate) async fn stage_update_support(
             } else {
                 write_cache_metadata(&new, Some(asset), platform, name, &dest)?;
             }
+            judge_staged_capsule(stage.path(), name, &row, records).await?;
             paths.insert(relative, dest.clone());
             if !metadata && asset.binary_path.is_some() {
                 // Bundle aliases point to the final owned installation, not staging.
@@ -5961,6 +5993,22 @@ async fn installed_closure_differs(
     }
 }
 
+/// The installed capsule of `name` is there, and its signed archive is cached,
+/// but the folder is not the record: its bytes differ, a receipt the record
+/// hashes is absent, or the folder CID is not the signed bundle CID. A missing
+/// folder or archive is judged by the caller. Fetch is absent, so nothing is
+/// published. Repair and update both use this, so a crash between receipt
+/// writes is replaced instead of failing closed on the next start.
+fn installed_support_needs_repair(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> bool {
+    release_archive_missing(admission, data, name)
+        || installed_bytes_differ(admission, data, name)
+        || installed_bundle_cid_differs(admission, data, name)
+}
+
 /// The installed capsule of `name` is there, its signed archive is cached, and
 /// the two hold different bytes. A missing folder or archive is judged by the
 /// caller. Fetch is absent, so the comparison publishes nothing.
@@ -5985,6 +6033,89 @@ fn installed_bytes_differ(
         let _ = (admission, data, name);
         false
     }
+}
+
+/// The installed folder's bundle CID is not the signed record's. An absent
+/// receipt changes that CID, because the record hashes the receipts setup
+/// writes. A folder past the walk's byte budget is named by its archive CID.
+fn installed_bundle_cid_differs(
+    admission: &crate::capsule_record::Admission,
+    data: &Path,
+    name: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(pins) = admission.pins.as_deref() else {
+            return false;
+        };
+        let Ok(row) = pins.resolve(name, false) else {
+            return false;
+        };
+        folder_record_cid_differs(data, &row, pins)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (admission, data, name);
+        false
+    }
+}
+
+/// True when the installed folder is not the record's bundle CID.
+#[cfg(unix)]
+fn folder_record_cid_differs(
+    store: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    pins: &crate::capsule_record::ReleasePins,
+) -> bool {
+    let Some(install) = row.info().install_path.as_deref() else {
+        return false;
+    };
+    let folder = store.join(install);
+    if !folder.join("capsule.json").is_file() {
+        return false;
+    }
+    let Ok(record) = pins.record(row) else {
+        return true;
+    };
+    match crate::stage_cmd::bundle_cid(&folder) {
+        Ok(actual) => actual != record.bundle_cid,
+        Err(crate::bundle_admission::BundleRefusal::WalkOverTotalBytes { .. })
+            if row.info().size.is_some()
+                && row
+                    .info()
+                    .checksum
+                    .as_deref()
+                    .is_some_and(|checksum| !checksum.is_empty()) =>
+        {
+            row.info().cid.as_deref() != Some(record.bundle_cid.as_str())
+        }
+        Err(_) => true,
+    }
+}
+
+/// A staged capsule is admitted only when its folder matches the signed record.
+/// Host tools and single-file rows have no capsule manifest and are not named
+/// by a folder CID.
+#[cfg(unix)]
+async fn judge_staged_capsule(
+    stage: &Path,
+    name: &str,
+    row: &crate::capsule_record::AdmittedRow,
+    records: &crate::capsule_record::UpdateRecords,
+) -> anyhow::Result<()> {
+    let Some(pins) = records.next.pins.as_deref() else {
+        return Ok(());
+    };
+    let Some(install) = row.info().install_path.as_deref() else {
+        return Ok(());
+    };
+    if !stage.join(install).join("capsule.json").is_file() {
+        return Ok(());
+    }
+    let trust = pins.trust()?;
+    judge_installed_closure(stage, name, row, pins, &trust)
+        .await
+        .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
 
 /// An installed root is opened only when its signed archive and every
@@ -6100,7 +6231,10 @@ async fn judge_installed_closure(
 }
 
 #[cfg(not(unix))]
-async fn verify_installed_launch_closure(data_dir: &Path, _name: &str) -> anyhow::Result<()> {
+pub(crate) async fn verify_installed_launch_closure(
+    data_dir: &Path,
+    _name: &str,
+) -> anyhow::Result<()> {
     // A source Home has no signed release and keeps its development launch path.
     // A signed release has no closure walk on this platform.
     if installed_release_source(data_dir)?.is_none() {
@@ -6386,6 +6520,13 @@ async fn extract_release_tarball(
     let legacy =
         row.info().size.is_none() || row.info().checksum.as_deref().is_none_or(str::is_empty);
     if extracted.is_dir() {
+        // Receipts land in the staged tree before the swap, so the installed
+        // folder and the signed bundle CID appear together. The archive cache
+        // is written after the swap: a crash there is a missing archive, which
+        // repair replaces.
+        if row.pins.is_some() {
+            write_recorded_receipts(row, &extracted)?;
+        }
         if legacy && extracted.join("capsule.json").try_exists()? {
             let (legacy_pins, records_absent) = if row.pins.is_none() && fetch.is_none() {
                 match installed_release_pins(data_dir) {
@@ -6464,11 +6605,6 @@ async fn extract_release_tarball(
             .is_some_and(|pins| pins.member(data_dir, dest))
         {
             atomic_write_file(&crate::release_closure::archive_path(data_dir, row)?, data)?;
-        }
-        // The signed bundle CID names this folder with the receipts a setup
-        // install writes. Launch compares that CID, so a recorded row lands them here.
-        if row.pins.is_some() {
-            write_platform_cache_metadata(row.info(), dest)?;
         }
         return Ok(());
     }

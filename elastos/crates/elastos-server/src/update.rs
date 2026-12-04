@@ -3891,9 +3891,9 @@ mod tests {
     #[tokio::test]
     async fn explicit_undo_restores_admitted_archive_while_its_journal_is_pending() {
         use sha2::Digest as _;
-        // Both releases predate capsule records, as does the CI Undo target.
-        // Only Carrier transport is replaced; the transaction, archive and
-        // closure checks all run through the normal update path.
+        // The signed record names this archive's folder after the receipts
+        // setup writes. Carrier transport is replaced; the transaction,
+        // archive and closure checks all run through the normal update path.
         let archive = |payload: &[u8]| {
             let manifest = serde_json::to_vec(&serde_json::json!({
                 "schema":"elastos.capsule/v1", "name":"system", "version":"0.1.0",
@@ -3916,13 +3916,27 @@ mod tests {
             tar.into_inner().unwrap().finish().unwrap()
         };
         let old = archive(b"previous release support");
+        // Same receipts `write_recorded_receipts` adds before the folder walk.
+        let folder_cid = {
+            let scratch = tempfile::tempdir().unwrap();
+            tar::Archive::new(flate2::read::GzDecoder::new(old.as_slice()))
+                .unpack(scratch.path())
+                .unwrap();
+            let folder = scratch.path().join("pkg");
+            let cid = raw_cid(&old);
+            let sha = hex::encode(sha2::Sha256::digest(&old));
+            std::fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
+            std::fs::write(folder.join(".elastos-artifact-sha256"), format!("{sha}\n")).unwrap();
+            crate::stage_cmd::bundle_cid(&folder).unwrap()
+        };
         let components = |bytes: &[u8]| {
             serde_json::to_vec(&serde_json::json!({
                 "schema":"elastos.components/v1", "external":{"system":{
                     "type":"data", "install_path":"capsules/system", "platforms":{(crate::setup::detect_platform()):{
                         "release_path":"system.tar.gz", "install_path":"capsules/system",
                         "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
-                        "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes)))
+                        "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes))),
+                        "bundle_cid": folder_cid
                     }}
                 }}, "capsules":{}, "profiles":{"home":{"components":["system"]}}
             }))
