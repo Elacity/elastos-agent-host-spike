@@ -16689,6 +16689,63 @@ fn an_unresolvable_principal_root_is_not_a_contact() {
     );
 }
 
+/// Library's current Documents web projection accepts Downloads selections
+/// through Home launch, without starting a resident or reading the file body.
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_home_projection_opens_downloads_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let root = crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id)
+        .localhost_root;
+    let uri = format!("{root}/Downloads/note.md");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"legacy Downloads note").unwrap();
+    let app = gateway_router(state);
+    let token = owner_cli_home_launch_grant(dir.path(), &owner);
+    let opens = crate::auth::principal_root_object_opens(dir.path());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"target":"documents", "query":{"uri":uri}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let route = url::Url::parse("http://localhost")
+        .unwrap()
+        .join(body["route"].as_str().unwrap())
+        .unwrap();
+    assert!(
+        route
+            .query_pairs()
+            .any(|(key, value)| key == "uri" && value == uri),
+        "{body}"
+    );
+    assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
+    assert_eq!(std::fs::read(path).unwrap(), b"legacy Downloads note");
+}
+
 /// A signed-in owner launches through Home, HTTP launch_capsule, Runtime and
 /// ComponentProvider. The guest reports the actual events stream after a marker.
 #[cfg(unix)]
@@ -16898,7 +16955,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         assert!(String::from_utf8_lossy(&body).contains("document_launch_uri_unauthorized"));
         assert!(runtime.list_capsules().await.is_empty());
     }
-    // A directly carried grant uses the same owner check at Runtime admission.
+    // Gateway establishes owner eligibility before a selection can reach its signer.
     let context = home_launch_token_context_from_parts(
         dir.path(),
         &owner.principal_id,
@@ -16912,22 +16969,45 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         &foreign_uri,
         &format!("{root}/Documents/../secret.md"),
     ] {
-        let error = launch_runtime_capsule(
-            dir.path(),
-            &folder,
-            "documents",
-            &context,
-            Some(selected),
-            |_| async { panic!("a refused URI reached the launch transport") },
-        )
-        .await
-        .unwrap_err();
+        let error =
+            crate::documents::authorize_launch_uri(dir.path(), context.principal_id(), selected)
+                .unwrap_err();
         assert_eq!(error.to_string(), "document_launch_uri_unauthorized");
     }
-    for (resource, actor) in [(&foreign_uri, "documents"), (&uri, "other-app")] {
-        let grant =
-            issue_home_projection_launch_token_with_context(dir.path(), resource, actor, &context)
-                .unwrap();
+    let approved =
+        crate::documents::authorize_launch_uri(dir.path(), &owner.principal_id, &uri).unwrap();
+    let other_folder = dir.path().join("capsules/other-app");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    let mut other_manifest = manifest.clone();
+    other_manifest.name = "other-app".into();
+    let other_bytes = std::fs::read(folder.join(&manifest.entrypoint)).unwrap();
+    sign_capsule(&key, &mut other_manifest, &hash_content(&other_bytes)).unwrap();
+    std::fs::write(other_folder.join(&other_manifest.entrypoint), other_bytes).unwrap();
+    std::fs::write(
+        other_folder.join("capsule.json"),
+        serde_json::to_vec(&other_manifest).unwrap(),
+    )
+    .unwrap();
+    crate::setup::record_install_cid(dir.path(), &other_folder, &other_folder);
+    let error = launch_runtime_capsule(
+        dir.path(),
+        &other_folder,
+        "other-app",
+        &context,
+        Some(&approved),
+        |_| async { panic!("an actor mismatch reached transport") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "document_launch_actor_mismatch");
+    {
+        let grant = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            &uri,
+            "other-app",
+            &context,
+        )
+        .unwrap();
         let response = server
             .clone()
             .oneshot(
@@ -16936,13 +17016,20 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
                     .uri("/api/capsules")
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({"path":folder,"launch_grant":grant}).to_string(),
+                        json!({"path":other_folder,"launch_grant":grant}).to_string(),
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("document_launch_actor_mismatch"),
+            "{body:?}"
+        );
         assert!(runtime.list_capsules().await.is_empty());
     }
     let mut tampered =
@@ -16965,7 +17052,20 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(runtime.list_capsules().await.is_empty());
-    for selected in [Some(uri.as_str()), Some(""), None] {
+    let downloads_uri = format!("{root}/Downloads/note.md");
+    let downloads_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        downloads_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(downloads_path.parent().unwrap()).unwrap();
+    std::fs::write(&downloads_path, b"Library legacy note").unwrap();
+    for selected in [
+        Some(uri.as_str()),
+        Some(downloads_uri.as_str()),
+        Some(""),
+        None,
+    ] {
         let id = if http {
             let query = selected.map_or_else(|| json!({}), |uri| json!({"uri":uri}));
             let response = app
@@ -16995,12 +17095,16 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
             body["capsule_id"].as_str().unwrap().to_string()
         } else {
             let router = server.clone();
+            let approved = selected.filter(|uri| !uri.trim().is_empty()).map(|uri| {
+                crate::documents::authorize_launch_uri(dir.path(), context.principal_id(), uri)
+                    .unwrap()
+            });
             let launched = launch_runtime_capsule(
                 dir.path(),
                 &folder,
                 "documents",
                 &context,
-                selected,
+                approved.as_ref(),
                 |request| async move {
                     let response = router
                         .oneshot(
@@ -17057,11 +17161,9 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .await
         .unwrap();
         let report = ended.cause.unwrap();
-        let expected = if selected.is_some_and(|uri| !uri.is_empty()) {
-            format!("M{uri}|")
-        } else {
-            String::new()
-        };
+        let expected = selected
+            .filter(|uri| !uri.is_empty())
+            .map_or_else(String::new, |uri| format!("M{uri}|"));
         assert!(
             report.ends_with(&format!("Denied({expected:?})")),
             "{report}"

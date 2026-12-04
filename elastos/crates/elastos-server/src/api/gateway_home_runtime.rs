@@ -70,17 +70,23 @@ pub(super) async fn home_launch(
         ));
     }
 
-    if target == "documents" {
-        if let Some(uri) = req.query.get("uri").filter(|uri| !uri.trim().is_empty()) {
-            crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
-                .map_err(|err| {
-                    (
-                        StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({"error": err.to_string()})),
-                    )
-                })?;
-        }
-    }
+    let document = if target == "documents" {
+        req.query
+            .get("uri")
+            .filter(|uri| !uri.trim().is_empty())
+            .map(|uri| {
+                crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
+            })
+            .transpose()
+            .map_err(|err| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+            })?
+    } else {
+        None
+    };
 
     let mut target_summary = home_launch_target_for_platform(&state.data_dir, target, platform);
     if target_summary.is_none() || state.data_dir.join("capsules").join(target).exists() {
@@ -171,7 +177,7 @@ pub(super) async fn home_launch(
         &state.data_dir,
         target_summary.target.as_str(),
         &context,
-        req.query.get("uri").map(String::as_str),
+        document.as_ref(),
     )
     .await;
     let executable_actor = target_summary
@@ -526,7 +532,7 @@ pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&str>,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -640,20 +646,19 @@ pub(super) async fn launch_runtime_capsule<F, Fut>(
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&str>,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
     send: F,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
 where
     F: FnOnce(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
 {
-    let document_uri = document_uri.filter(|uri| !uri.trim().is_empty());
-    if let Some(uri) = document_uri {
-        if capsule_name != "documents" {
-            anyhow::bail!("document_launch_actor_mismatch");
-        }
-        crate::documents::authorize_launch_uri(data_dir, context.principal_id(), uri)?;
+    if document_uri.is_some() && capsule_name != "documents" {
+        anyhow::bail!("document_launch_actor_mismatch");
     }
+    let document_uri = document_uri
+        .map(|document| document.selection(data_dir, context.principal_id()))
+        .transpose()?;
     let request = serde_json::json!({
         "path": capsule_dir.display().to_string(),
         "launch_grant": issue_home_projection_launch_token_with_context(

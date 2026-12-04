@@ -577,6 +577,29 @@ impl ObjectStore<'_> {
         ))
     }
 
+    /// Launch admission checks the canonical envelope binding without decrypting.
+    /// Plaintext stays eligible for the viewer's existing migration path. With
+    /// zero whole-read budget, Unchecked means the bounded prefix has no envelope
+    /// marker; the viewer will establish the full content when it opens.
+    pub(crate) fn validate_viewer_header(&self) -> anyhow::Result<()> {
+        self.guard_read()?;
+        let (mut file, len) = auth::open_principal_root_object_file(self.path)?;
+        let mut no_whole_reads = 0;
+        let probe = auth::classify_principal_root_object_file(
+            &mut file,
+            len,
+            &self.expected,
+            &mut no_whole_reads,
+        )?;
+        match probe.class {
+            PrincipalRootObjectFileClass::Damaged(auth::PrincipalRootObjectDamage::Unchecked)
+            | PrincipalRootObjectFileClass::Plaintext
+            | PrincipalRootObjectFileClass::UnconfirmedPlaintext
+            | PrincipalRootObjectFileClass::Envelope => Ok(()),
+            PrincipalRootObjectFileClass::Damaged(damage) => Err(self.damaged(damage)),
+        }
+    }
+
     pub(crate) fn content_bound(&self) -> anyhow::Result<u64> {
         self.guard_read()?;
         let path = self.path;

@@ -1223,14 +1223,31 @@ impl DocumentsFolderScan<'_> {
     }
 }
 
-/// Resolve a launch selection through the owner's catalog and the same protected
-/// reads used by Documents open. Catalog names are exact; aliases and traversal
-/// confer no authority.
+/// A selection checked by Gateway before signing. Its private fields keep the
+/// transport signer on the checked path, for the same Home and principal.
+#[derive(Debug)]
+pub(crate) struct AuthorizedDocumentLaunch {
+    data_dir: PathBuf,
+    principal_id: String,
+    uri: String,
+}
+
+impl AuthorizedDocumentLaunch {
+    pub(crate) fn selection(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<&str> {
+        if self.data_dir != data_dir || self.principal_id != principal_id {
+            bail!("document_launch_uri_unauthorized");
+        }
+        Ok(&self.uri)
+    }
+}
+
+/// Check managed metadata or the owner's Library viewer eligibility, then
+/// inspect the file binding and envelope header. The body stays with the viewer.
 pub(crate) fn authorize_launch_uri(
     data_dir: &Path,
     principal_id: &str,
     uri: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<AuthorizedDocumentLaunch> {
     if uri.len() > DOCUMENT_URI_MAX_BYTES {
         bail!("document_launch_uri_too_long");
     }
@@ -1238,30 +1255,33 @@ pub(crate) fn authorize_launch_uri(
         if uri.split('/').any(|part| part == "." || part == "..") {
             bail!("invalid document path");
         }
-        let summary = documents_load_summary(data_dir, principal_id)?;
-        if let Some(document) = summary
-            .documents
-            .iter()
-            .find(|document| document.document_uri == uri || document.working_copy_uri == uri)
-        {
-            documents_load_document(data_dir, principal_id, &document.doc_did)?;
-            return Ok(());
-        }
-        if summary.files.iter().any(|file| file.uri == uri) {
-            crate::library::refuse_linked_library_object(data_dir, principal_id, uri)?;
-            let root = documents_principal_root_uri(data_dir, principal_id)?;
-            let path = rooted_localhost_fs_path(
-                data_dir,
-                uri.strip_prefix("localhost://")
-                    .ok_or_else(|| anyhow!("invalid URI"))?,
-            )
-            .ok_or_else(|| anyhow!("invalid URI"))?;
-            crate::auth::read_principal_root_object(data_dir, principal_id, &root, uri, &path)?;
-            return Ok(());
-        }
-        bail!("document absent from owner catalog")
+        let working_copy;
+        let object_uri = if let Some(doc_did) = uri.strip_prefix("localhost://ElastOS/Documents/") {
+            let objects = crate::auth::PrincipalRootObjectMutation::acquire(data_dir)?;
+            let metadata = documents_load_metadata_for_principal(&objects, principal_id, doc_did)?;
+            if metadata.doc_did != doc_did
+                || metadata.working_copy_uri
+                    != documents_working_copy_uri(
+                        data_dir,
+                        principal_id,
+                        &documents_validate_import_file_name(&metadata.file_name)?,
+                    )?
+            {
+                bail!("invalid document metadata binding");
+            }
+            working_copy = metadata.working_copy_uri;
+            &working_copy
+        } else {
+            uri
+        };
+        crate::library::authorize_document_launch_object(data_dir, principal_id, object_uri)
     };
-    checked().map_err(|_| anyhow!("document_launch_uri_unauthorized"))
+    checked().map_err(|_| anyhow!("document_launch_uri_unauthorized"))?;
+    Ok(AuthorizedDocumentLaunch {
+        data_dir: data_dir.to_path_buf(),
+        principal_id: principal_id.to_string(),
+        uri: uri.to_string(),
+    })
 }
 
 pub fn documents_load_document(
@@ -1752,11 +1772,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn document_launch_catalog_reuses_owner_open_and_refuses_links() {
+    fn document_launch_metadata_and_library_binding_refuse_links() {
         let dir = test_home();
         let document = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Launch")).unwrap();
+        let opens = crate::auth::principal_root_object_opens(dir.path());
         for uri in [&document.document_uri, &document.working_copy_uri] {
-            authorize_launch_uri(dir.path(), TEST_PRINCIPAL, uri).unwrap();
+            let approved = authorize_launch_uri(dir.path(), TEST_PRINCIPAL, uri).unwrap();
+            assert_eq!(approved.selection(dir.path(), TEST_PRINCIPAL).unwrap(), uri);
+            assert!(approved.selection(dir.path(), OTHER_PRINCIPAL).is_err());
+            assert!(approved
+                .selection(&dir.path().join("other-home"), TEST_PRINCIPAL)
+                .is_err());
             assert_eq!(
                 authorize_launch_uri(dir.path(), "person:local:foreign", uri)
                     .unwrap_err()
@@ -1764,6 +1790,7 @@ mod tests {
                 "document_launch_uri_unauthorized"
             );
         }
+        assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
         assert_eq!(
             authorize_launch_uri(
                 dir.path(),
@@ -1786,6 +1813,120 @@ mod tests {
                 "document_launch_uri_unauthorized"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_library_roots_ignore_summary_limits_and_accept_legacy_plaintext() {
+        let dir = test_home();
+        let protection =
+            crate::auth::store_test_principal_root_protection(dir.path(), TEST_PRINCIPAL);
+        let root = protection.localhost_root;
+        for folder in [
+            "",
+            "Downloads/",
+            "Desktop/",
+            "Public/",
+            "WebSpaces/",
+            "Documents/",
+        ] {
+            let uri = format!("{root}/{folder}note.md");
+            let path =
+                rooted_localhost_fs_path(dir.path(), uri.strip_prefix("localhost://").unwrap())
+                    .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"legacy plaintext").unwrap();
+            authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"legacy plaintext");
+            assert!(authorize_launch_uri(dir.path(), OTHER_PRINCIPAL, &uri).is_err());
+        }
+        let docs = documents_root(dir.path(), TEST_PRINCIPAL).unwrap();
+        for n in 0..501 {
+            std::fs::write(docs.join(format!("{n}.txt")), b"plain").unwrap();
+        }
+        for n in 0..501 {
+            authorize_launch_uri(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &format!("{root}/Documents/{n}.txt"),
+            )
+            .unwrap();
+        }
+        // A sparse large plaintext file exercises the bounded head/tail probe.
+        let path = docs.join("large.txt");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(100 * 1024 * 1024)
+            .unwrap();
+        authorize_launch_uri(
+            dir.path(),
+            TEST_PRINCIPAL,
+            &format!("{root}/Documents/large.txt"),
+        )
+        .unwrap();
+        for relative in [
+            "Downloads/missing.md",
+            "Downloads/",
+            "Downloads/image.png",
+            "Documents/../Downloads/note.md",
+        ] {
+            assert!(authorize_launch_uri(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &format!("{root}/{relative}")
+            )
+            .is_err());
+        }
+        assert!(crate::auth::principal_root_object_opens(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_refuses_mismatched_envelope_header() {
+        let dir = test_home();
+        crate::auth::store_test_principal_root_protection(dir.path(), TEST_PRINCIPAL);
+        let document = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Bound")).unwrap();
+        let source = documents_body_path(dir.path(), TEST_PRINCIPAL, &document.file_name).unwrap();
+        let root = documents_principal_root_uri(dir.path(), TEST_PRINCIPAL).unwrap();
+        let uri = format!("{root}/Documents/copied.md");
+        std::fs::copy(
+            source,
+            documents_root(dir.path(), TEST_PRINCIPAL)
+                .unwrap()
+                .join("copied.md"),
+        )
+        .unwrap();
+        assert!(authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_managed_metadata_binds_principal_document_and_working_copy() {
+        let dir = test_home();
+        let document =
+            documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Metadata")).unwrap();
+        let path = documents_metadata_path(dir.path(), &document.doc_did).unwrap();
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (field, value) in [
+            ("principal_id", OTHER_PRINCIPAL),
+            ("doc_did", "did:elastos:other"),
+            (
+                "working_copy_uri",
+                "localhost://Users/foreign/Documents/metadata.md",
+            ),
+            ("file_name", "../metadata.md"),
+        ] {
+            let mut metadata = original.clone();
+            metadata[field] = json!(value);
+            std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+            assert!(
+                authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &document.document_uri).is_err(),
+                "{field}"
+            );
+        }
+        std::fs::write(path, serde_json::to_vec(&original).unwrap()).unwrap();
+        authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &document.document_uri).unwrap();
     }
 
     #[cfg(unix)]
