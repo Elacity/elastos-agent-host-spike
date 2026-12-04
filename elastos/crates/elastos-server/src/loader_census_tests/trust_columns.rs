@@ -1695,9 +1695,9 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
                     "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
                         &["CheckedExecutable+verify_at_spawn refuses on Windows before file open or digest check", "helper pins owed by P2-2 S6"],
                     "get_tunnel_bridge" | "get_site_bridge" =>
-                        &["verify_component_binary reaches installed_component_entry: PATH files under <root>/bin/<name> reach the components.json manifest read first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest); other non-installed PATH files reach the dev/override path refusal first", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                        &["verify_component_binary reaches installed_component_entry: a PATH file in any install-root shape that installed_component_root_for_path accepts (exact <data_dir>/capsules/home-cli/bin/home-cli for name home-cli; exact <data_dir>/scripts/browser-vm-linux-network.py for name browser-vm-linux-network; exact <data_dir>/bin/<name>; exact <data_dir>/capsules/<name>/<name>; exact <current_exe parent>/../share/elastos/bin/<name>; <root>/bin/<name>; <root>/capsules/<name>/<name>) reaches the components.json manifest read / platform entry first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest); any other PATH file hits the dev/override path refusal", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                     "setup_server_infrastructure_impl" =>
-                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "local verify_provider_binary reaches installed_component_entry: PATH files under <root>/bin/<name> reach the components.json manifest read first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest); other non-installed PATH files reach the dev/override path refusal first", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
+                        &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "local verify_provider_binary reaches installed_component_entry: a PATH file in any install-root shape that installed_component_root_for_path accepts (exact <data_dir>/capsules/home-cli/bin/home-cli for name home-cli; exact <data_dir>/scripts/browser-vm-linux-network.py for name browser-vm-linux-network; exact <data_dir>/bin/<name>; exact <data_dir>/capsules/<name>/<name>; exact <current_exe parent>/../share/elastos/bin/<name>; <root>/bin/<name>; <root>/capsules/<name>/<name>) reaches the components.json manifest read / platform entry first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest); any other PATH file hits the dev/override path refusal", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                     _ =>
                         &["resolve_verified_native_provider_binary_with_bin_dir: missing the current platform checksum", "refuses before provider file open or ProviderBridge::spawn", "helper pins owed by P2-2 S6"],
                 }
@@ -1708,8 +1708,10 @@ fn assert_corrected_claims_for(listed: &[super::Row], columns: &[TrustColumn], w
                         "Windows isolation guard refuses before signed admission or ProviderBridge::spawn",
                     "register_protect_provider" | "register_availability_provider_plane" | "register_ipfs_provider_plane_with_role" =>
                         "signed admission is attempted while the spawn argument is built, before ProviderBridge::spawn; verify_at_spawn refuses without opening the provider file",
-                    "get_tunnel_bridge" | "get_site_bridge" | "setup_server_infrastructure_impl" =>
-                        "PATH files under bin reach manifest read / platform entry first; other non-installed PATH files reach dev/override path refusal first; both stop before provider file open, signed admission or ProviderBridge::spawn",
+                    "setup_server_infrastructure_impl" =>
+                        "native resolver reaches missing the current platform checksum first; browser_available == false skips Browser helpers and browser-engine-adapter; local component lookup: a PATH file in any install-root shape that installed_component_root_for_path accepts (exact <data_dir>/capsules/home-cli/bin/home-cli for name home-cli; exact <data_dir>/scripts/browser-vm-linux-network.py for name browser-vm-linux-network; exact <data_dir>/bin/<name>; exact <data_dir>/capsules/<name>/<name>; exact <current_exe parent>/../share/elastos/bin/<name>; <root>/bin/<name>; <root>/capsules/<name>/<name>) reaches manifest read / platform entry first; any other PATH file hits the dev/override path refusal; both stop before provider file open, signed admission or ProviderBridge::spawn",
+                    "get_tunnel_bridge" | "get_site_bridge" =>
+                        "a PATH file in any install-root shape that installed_component_root_for_path accepts (exact <data_dir>/capsules/home-cli/bin/home-cli for name home-cli; exact <data_dir>/scripts/browser-vm-linux-network.py for name browser-vm-linux-network; exact <data_dir>/bin/<name>; exact <data_dir>/capsules/<name>/<name>; exact <current_exe parent>/../share/elastos/bin/<name>; <root>/bin/<name>; <root>/capsules/<name>/<name>) reaches manifest read / platform entry first; any other PATH file hits the dev/override path refusal; both stop before provider file open, signed admission or ProviderBridge::spawn",
                     _ => "Windows platform lookup refuses before provider file open, signed admission or ProviderBridge::spawn",
                 };
                 assert_eq!(
@@ -2334,7 +2336,14 @@ fn assert_trust_column_counts(windows: bool) {
         );
         assert_eq!(
             times.get(super::provider_verified_when(true, "get_tunnel_bridge")),
-            Some(&4)
+            Some(&3)
+        );
+        assert_eq!(
+            times.get(super::provider_verified_when(
+                true,
+                "setup_server_infrastructure_impl"
+            )),
+            Some(&1)
         );
         assert_eq!(
             times.get(super::provider_verified_when(
@@ -2542,6 +2551,58 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
     }
 }
 
+// Every return arm and fallthrough is part of the census decision. A new shape
+// requires an explicit row/document update and a new shape plant.
+const INSTALLED_COMPONENT_ROOT_CLASSIFIER: &str = r#"fn installed_component_root_for_path(data_dir: &Path, name: &str, path: &Path) -> Option<PathBuf> {
+    if name == "home-cli" && path == data_dir.join("capsules/home-cli/bin/home-cli") {
+        return Some(data_dir.to_path_buf());
+    }
+    // Browser host setup executes this exact release-owned script through Python.
+    if name == "browser-vm-linux-network"
+        && path == data_dir.join("scripts/browser-vm-linux-network.py")
+    {
+        return Some(data_dir.to_path_buf());
+    }
+
+    let installed_bin = data_dir.join("bin").join(name);
+    if path == installed_bin {
+        return Some(data_dir.to_path_buf());
+    }
+
+    let installed_capsule = data_dir.join("capsules").join(name).join(name);
+    if path == installed_capsule {
+        return Some(data_dir.to_path_buf());
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let exe_root = exe_dir.join("../share/elastos");
+            if path == exe_root.join("bin").join(name) {
+                return Some(exe_root);
+            }
+        }
+    }
+
+    if path.file_name().and_then(|value| value.to_str()) != Some(name) {
+        return None;
+    }
+
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|value| value.to_str()) == Some("bin") {
+        return parent.parent().map(Path::to_path_buf);
+    }
+
+    let capsule_dir = parent;
+    if capsule_dir.file_name().and_then(|value| value.to_str()) != Some(name) {
+        return None;
+    }
+    let capsules_root = capsule_dir.parent()?;
+    if capsules_root.file_name().and_then(|value| value.to_str()) != Some("capsules") {
+        return None;
+    }
+    capsules_root.parent().map(Path::to_path_buf)
+}"#;
+
 /// Each edge is read from production code, independently of the row strings.
 /// The final edges pin the refusal and its order before provider byte verification.
 fn windows_provider_binds() -> Vec<(&'static str, &'static str, String)> {
@@ -2578,7 +2639,6 @@ fn windows_provider_binds() -> Vec<(&'static str, &'static str, String)> {
         ("elastos-server/src/site_cmd.rs", "get_tunnel_bridge", "get_tunnel_binary()?"),
         ("elastos-server/src/site_cmd.rs", "get_site_binary", "crate::resolve_verified_provider_binary("),
         ("elastos-server/src/site_cmd.rs", "get_tunnel_binary", "crate::resolve_verified_provider_binary("),
-        ("elastos-server/src/server_infra.rs", "setup_server_infrastructure_impl", "binaries::resolve_verified_native_provider_binary(\"content-block-graph-provider\")"),
         ("elastos-server/src/server_infra.rs", "setup_server_infrastructure_impl", "crate::setup::verify_installed_component_binary(&data_dir, name, path)?"),
         ("elastos-server/src/server_infra.rs", "setup_server_infrastructure_impl", "if let Err(e) = verify_provider_binary(\"drm-provider\", &path)"),
         ("elastos-server/src/binaries.rs", "resolve_verified_provider_binary", "verify_component_binary(name, &path)?"),
@@ -2642,6 +2702,13 @@ fn windows_provider_binds() -> Vec<(&'static str, &'static str, String)> {
             &format!("verify_provider_binary(\"{name}\", &path)"),
         );
     }
+    for needle in [
+        "let browser_available =\n        elastos_server::setup::browser_available(&elastos_server::setup::detect_platform());",
+        "if let Some(local_exit_config) = browser_available\n        .then(|| browser_local_exit_config_from_env(&data_dir))\n        .flatten()",
+        "let browser_engine_adapter = if browser_available {\n        binaries::resolve_verified_native_provider_binary(\"browser-engine-adapter\")\n    } else {\n        Ok(None)\n    };",
+    ] {
+        bind(infra, "setup_server_infrastructure_impl", needle);
+    }
     let home = "elastos-server/src/home_cmd.rs";
     for needle in [
         "let renderer = resolve_home_cli_renderer_program(data_dir)?;",
@@ -2704,19 +2771,13 @@ fn windows_provider_binds() -> Vec<(&'static str, &'static str, String)> {
     ] {
         bind(setup, "installed_component_entry", needle);
     }
-    // A PATH hit under any bin directory is an install root, even outside data_dir.
-    // Keep the return inside the conditional so the two refusal branches stay distinct.
     bind(
         setup,
         "installed_component_root_for_path",
-        r#"if path.file_name().and_then(|value| value.to_str()) != Some(name) {
-        return None;
-    }
-
-    let parent = path.parent()?;
-    if parent.file_name().and_then(|value| value.to_str()) == Some("bin") {
-        return parent.parent().map(Path::to_path_buf);
-    }"#,
+        INSTALLED_COMPONENT_ROOT_CLASSIFIER
+            .split_once('\n')
+            .unwrap()
+            .1,
     );
     for needle in [
         "if let Some(path_dirs) = std::env::var_os(\"PATH\")",
@@ -2739,6 +2800,18 @@ fn assert_windows_provider_sources(sources: &BTreeMap<String, String>) {
             "Windows first refusal changed: {file}::{function}: {needle}"
         );
     }
+    let index = super::function_index(sources);
+    let body = &index["installed_component_root_for_path"]
+        .iter()
+        .find(|(file, _)| file == "elastos-server/src/setup.rs")
+        .expect("install-root classifier")
+        .1;
+    let expected = source::code_only(INSTALLED_COMPONENT_ROOT_CLASSIFIER);
+    assert_eq!(
+        body,
+        &super::brace_body(&expected, 0).unwrap(),
+        "installed_component_root_for_path return arms changed; update all four Windows rows and shape plants"
+    );
     // The resolver and installed component lookup each return before byte checks.
     for (file, function, first, later) in [
         (
@@ -2869,6 +2942,92 @@ fn windows_first_refusal_source_binds_reject_each_removed_gate() {
 }
 
 #[test]
+fn windows_install_root_shapes_reject_each_removed_or_added_arm() {
+    let clean = source::production_sources();
+    assert_windows_provider_sources(&clean);
+    // One plant per successful return arm, including overlapping data-dir shapes.
+    let arms = [
+        r#"if name == "home-cli" && path == data_dir.join("capsules/home-cli/bin/home-cli") {
+        return Some(data_dir.to_path_buf());
+    }"#,
+        r#"if name == "browser-vm-linux-network"
+        && path == data_dir.join("scripts/browser-vm-linux-network.py")
+    {
+        return Some(data_dir.to_path_buf());
+    }"#,
+        "if path == installed_bin {\n        return Some(data_dir.to_path_buf());\n    }",
+        "if path == installed_capsule {\n        return Some(data_dir.to_path_buf());\n    }",
+        "if path == exe_root.join(\"bin\").join(name) {\n                return Some(exe_root);\n            }",
+        "if parent.file_name().and_then(|value| value.to_str()) == Some(\"bin\") {\n        return parent.parent().map(Path::to_path_buf);\n    }",
+        "capsules_root.parent().map(Path::to_path_buf)",
+    ];
+    assert_eq!(arms.len(), 7);
+    for arm in arms {
+        assert_eq!(INSTALLED_COMPONENT_ROOT_CLASSIFIER.matches(arm).count(), 1);
+        let mut sources = clean.clone();
+        let changed = INSTALLED_COMPONENT_ROOT_CLASSIFIER.replacen(arm, "return None;", 1);
+        let text = sources.get_mut("elastos-server/src/setup.rs").unwrap();
+        *text = text.replacen(INSTALLED_COMPONENT_ROOT_CLASSIFIER, &changed, 1);
+        let panic = std::panic::catch_unwind(|| assert_windows_provider_sources(&sources))
+            .expect_err("each install-root return arm needs a source bind");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("installed_component_root_for_path"),
+            "{message}"
+        );
+    }
+    // Existing-arm needles alone cannot detect a new early return or fallthrough.
+    for (needle, replacement) in [
+        ("    if name == ", "    if path == data_dir.join(\"new-shape\") { return Some(data_dir.to_path_buf()); }\n    if name == "),
+        ("    capsules_root.parent().map(Path::to_path_buf)", "    if path == data_dir.join(\"new-tail-shape\") { return Some(data_dir.to_path_buf()); }\n    capsules_root.parent().map(Path::to_path_buf)"),
+    ] {
+        let mut sources = clean.clone();
+        let changed = INSTALLED_COMPONENT_ROOT_CLASSIFIER.replacen(needle, replacement, 1);
+        let text = sources.get_mut("elastos-server/src/setup.rs").unwrap();
+        *text = text.replacen(INSTALLED_COMPONENT_ROOT_CLASSIFIER, &changed, 1);
+        let panic = std::panic::catch_unwind(|| assert_windows_provider_sources(&sources))
+            .expect_err("an added install-root shape requires census review");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("installed_component_root_for_path"), "{message}");
+    }
+}
+
+#[test]
+fn windows_infrastructure_timing_rejects_each_missing_decision() {
+    let listed = super::rows_for(true);
+    let overlay = columns_for(true);
+    for branch in [
+        "native resolver reaches missing the current platform checksum first",
+        "browser_available == false skips Browser helpers and browser-engine-adapter",
+        "local component lookup:",
+    ] {
+        let mut columns = overlay.clone();
+        let column = columns
+            .iter_mut()
+            .find(|column| {
+                column.function == "setup_server_infrastructure_impl"
+                    && column.call == "ProviderBridge::spawn"
+            })
+            .unwrap();
+        assert!(column.verified_when.contains(branch));
+        column.verified_when = Box::leak(
+            column
+                .verified_when
+                .replace(branch, "decision omitted")
+                .into_boxed_str(),
+        );
+        let panic =
+            std::panic::catch_unwind(|| assert_corrected_claims_for(&listed, &columns, true))
+                .expect_err("infrastructure timing needs all three decisions");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("setup_server_infrastructure_impl"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn windows_platform_rows_reject_the_old_windows_token() {
     let listed = super::rows_for(true);
     let overlay = columns_for(true);
@@ -2914,13 +3073,19 @@ fn windows_path_rows_reject_each_missing_refusal_branch() {
     let overlay = columns_for(true);
     assert_corrected_claims_for(&listed, &overlay, true);
     let mut plants = 0;
-    for row in listed
-        .iter()
-        .filter(|row| row.checks.contains("PATH files under <root>/bin/<name>"))
-    {
+    for row in listed.iter().filter(|row| {
+        row.checks
+            .contains("installed_component_root_for_path accepts")
+    }) {
         for branch in [
-            "PATH files under <root>/bin/<name> reach the components.json manifest read first (read/parse/component-entry failure, otherwise no platform entry for unknown-amd64 / unknown-arm64 / unknown-unknown with the shipped manifest)",
-            "other non-installed PATH files reach the dev/override path refusal first",
+            "exact <data_dir>/capsules/home-cli/bin/home-cli for name home-cli",
+            "exact <data_dir>/scripts/browser-vm-linux-network.py for name browser-vm-linux-network",
+            "exact <data_dir>/bin/<name>",
+            "exact <data_dir>/capsules/<name>/<name>",
+            "exact <current_exe parent>/../share/elastos/bin/<name>",
+            "<root>/bin/<name>",
+            "<root>/capsules/<name>/<name>",
+            "any other PATH file hits the dev/override path refusal",
         ] {
             // Keep the row and timing intact: independent evidence must require both branches.
             let mut columns = overlay.clone();
@@ -2938,7 +3103,7 @@ fn windows_path_rows_reject_each_missing_refusal_branch() {
             plants += 1;
         }
     }
-    assert_eq!(plants, 8);
+    assert_eq!(plants, 32);
 }
 
 #[test]
