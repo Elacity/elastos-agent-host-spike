@@ -12,7 +12,7 @@ pub fn verify_installed_channel(subscribed: &str, signed: &str) -> Result<()> {
     };
     ensure!(
         ["stable", "canary", "jetson-test"].contains(&signed) || signed == subscribed,
-        "VM helper release channel differs from the installed source"
+        "Installed release channel differs from the installed source"
     );
     Ok(())
 }

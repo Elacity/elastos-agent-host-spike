@@ -101,8 +101,20 @@ fn read_release(data: &Path, source: &Value) -> Result<Value> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };
-    let root = data.join(if private { "installation" } else { "publisher" });
-    check_dir(&root, 0o7022, private)?;
+    let root = if private {
+        installation
+    } else {
+        elastos_common::localhost::publisher_root_path(data)
+    };
+    let mut parent = data.to_path_buf();
+    for part in root.strip_prefix(data)?.components() {
+        ensure!(
+            matches!(part, Component::Normal(_)),
+            "Invalid installed release directory"
+        );
+        parent.push(part);
+        check_dir(&parent, 0o7022, private)?;
+    }
     let read = |name| -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         open_signed_input(&root.join(name), private)?
@@ -350,11 +362,16 @@ mod tests {
             let _executable = prepared.bind_command(&mut command).unwrap();
             assert!(command.status().unwrap().success());
         }
-        fs::rename(
-            fixture.root.path().join("installation"),
-            fixture.root.path().join("publisher"),
-        )
-        .unwrap();
+        let publisher = elastos_common::localhost::publisher_root_path(fixture.root.path());
+        fs::create_dir_all(publisher.parent().unwrap()).unwrap();
+        for relative in ["ElastOS", "ElastOS/SystemServices"] {
+            fs::set_permissions(
+                fixture.root.path().join(relative),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        fs::rename(fixture.root.path().join("installation"), publisher).unwrap();
         assert!(fixture.admit("debugfs").is_ok());
         // A partial new pair owns admission and cannot fall back to the old pair.
         fs::create_dir(fixture.root.path().join("installation")).unwrap();
@@ -365,6 +382,66 @@ mod tests {
         .unwrap();
         fs::write(fixture.root.path().join("installation/release.json"), b"{}").unwrap();
         assert!(fixture.admit("debugfs").is_err());
+    }
+
+    #[test]
+    fn legacy_release_pair_checks_every_ancestor() {
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(b"#!/bin/sh\nexit 0\n"))
+        );
+        let fixture = Fixture::new("debugfs", Some(&checksum));
+        let publisher = elastos_common::localhost::publisher_root_path(fixture.root.path());
+        assert_eq!(
+            publisher,
+            fixture.root.path().join("ElastOS/SystemServices/Publisher")
+        );
+        fs::create_dir_all(publisher.parent().unwrap()).unwrap();
+        for relative in ["ElastOS", "ElastOS/SystemServices"] {
+            fs::set_permissions(
+                fixture.root.path().join(relative),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        fs::rename(fixture.root.path().join("installation"), &publisher).unwrap();
+        assert!(fixture.admit("debugfs").is_ok());
+        for relative in [
+            "ElastOS",
+            "ElastOS/SystemServices",
+            "ElastOS/SystemServices/Publisher",
+        ] {
+            let path = fixture.root.path().join(relative);
+            let permissions = fs::metadata(&path).unwrap().permissions();
+            for mode in [0o777, 0o775, 0o1700] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                assert!(
+                    fixture
+                        .admit("debugfs")
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("directory has unsafe ownership or permissions"),
+                    "{relative}: {mode:o}"
+                );
+            }
+            fs::set_permissions(&path, permissions).unwrap();
+            let moved = path.with_extension("real");
+            fs::rename(&path, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &path).unwrap();
+            assert!(
+                fixture
+                    .admit("debugfs")
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("directory has unsafe ownership or permissions"),
+                "{relative}: symlink"
+            );
+            fs::remove_file(&path).unwrap();
+            fs::rename(moved, path).unwrap();
+            assert!(fixture.admit("debugfs").is_ok());
+        }
     }
 
     #[test]

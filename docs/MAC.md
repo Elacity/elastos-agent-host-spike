@@ -84,8 +84,9 @@ Use `http://localhost:61180/apps/home/`; do not switch the visible origin to
 
 For a guest-file overlay, set `ELASTOS_DEBUGFS_BIN` to one absolute executable
 path named by `install_path` and `binary_path` in the installed signed release's
-`debugfs` component (normally `$XDG_DATA_HOME/elastos/bin/debugfs`). Install a
-release with executable pins first. The supervisor checks the configured path
+`debugfs` component (normally
+`~/Library/Application Support/elastos/bin/debugfs`). Install a release with
+executable pins first. The supervisor checks the configured path
 and executable bytes against that release before each start.
 
 The Browser capsule is VM-backed on Mac. A clean Browser setup needs these
