@@ -67,12 +67,7 @@ pub const TRUST_INPUT_LINE: &str = "Trust follows the fingerprint you approved."
 ///   limits: 4,096 paths of at most 1,024 bytes), and so do the blocks the
 ///   encoder builds to name the files, which grow with the same entries.
 ///   The largest example bundle today is under 1 MiB.
-pub const BUNDLE_WALK_BUDGET: Budget = Budget {
-    max_entries: 4_096,
-    max_total_bytes: 64 * 1024 * 1024,
-    max_depth: 16,
-    max_path_bytes: 1_024,
-};
+pub const BUNDLE_WALK_BUDGET: Budget = Budget::RELEASE;
 
 const _: () = assert!(
     BUNDLE_WALK_BUDGET.max_total_bytes

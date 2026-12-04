@@ -54,6 +54,7 @@ revision and signer set. The existing maintainer PEM stays with OpenSSL.
 
 import argparse
 import io
+import gzip
 import tarfile
 import base64
 import copy
@@ -80,10 +81,9 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?
 BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 MAX_JSON = 2 * 1024 * 1024
 MAX_FILE = 512 * 1024 * 1024
-# Runtime bundle walk budget (elastos-server BUNDLE_WALK_BUDGET.max_total_bytes).
-# A capsule tree over this keeps the archive CID. Launch compares that CID
-# and does not walk the folder.
-WALK_TOTAL_BYTES = 64 * 1024 * 1024
+# Runtime MAX_WHOLE_CONTENT_BYTES and Budget::RELEASE.max_entries also bound
+# archive expansion, including tar headers and padding.
+MAX_ARCHIVE_MEMBERS = 4_096
 CHANNELS = {"stable", "canary", "jetson-test"}
 # Manifest pins that name one release file by the raw CID of its exact bytes.
 PINNED_RELEASE_FILES = (("model_catalog", "model-catalog.json", "model catalog"),
@@ -579,6 +579,9 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
                     bind_archive_cid(info, str(name))
                     continue
                 archive = read_artifact(info["release_path"])
+                require(info.get("checksum") == "sha256:" + sha256(archive)
+                        and info.get("size") == len(archive),
+                        "bundle archive digest or size differs: " + str(name))
                 if not capsule and len(archive) > MAX_FILE:
                     bind_archive_cid(info, str(name))
                     continue
@@ -596,21 +599,8 @@ def bind_bundle_cids(manifest, read_artifact, *, helper_pin=None, input_root=Non
 
 
 # Returned when a tree is past the runtime byte or per-file leaf budget. The caller
-# binds the archive CID and does not ask the helper for a folder CID.
+# binds the archive CID after the shared Rust walk returns exit 2.
 PAST_WALK_BUDGET = object()
-
-
-def folder_past_walk_budget(folder):
-    """Total-byte and per-file UnixFS leaf limits. Symlinks are not followed."""
-    total = 0
-    for path in Path(folder).rglob("*"):
-        info = path.lstat()
-        if stat.S_ISREG(info.st_mode):
-            # UnixFS permits 174 leaves of 256 KiB per file root.
-            if info.st_size > 174 * 262_144:
-                return True
-            total += info.st_size
-    return total > WALK_TOTAL_BYTES
 
 
 def walk_installed_folder(helper, archive, info, install_path, name, entry, component, capsule):
@@ -620,8 +610,21 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
         root = Path(temporary)
         if info.get("extract_path"):
             relative_path(info["extract_path"])
-            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as source:
-                members = source.getmembers()
+            # Bound decompression itself, then inspect every header before any
+            # file is extracted. Metadata and padding consume the same byte cap.
+            with gzip.GzipFile(fileobj=io.BytesIO(archive)) as compressed:
+                unpacked = compressed.read(MAX_FILE + 1)
+            require(len(unpacked) <= MAX_FILE, "bundle archive unpacked bytes limit: " + name)
+            with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as source:
+                members = []
+                total = 0
+                for member in source:
+                    require(len(members) < MAX_ARCHIVE_MEMBERS,
+                            "bundle archive member limit: " + name)
+                    total += member.size
+                    require(total <= MAX_FILE,
+                            "bundle archive unpacked bytes limit: " + name)
+                    members.append(member)
                 require(shutil.disk_usage(root).free >= sum(m.size for m in members) + 2 * 1024**3,
                         "bundle extraction needs its bytes plus 2 GiB free")
                 seen = set()
@@ -662,7 +665,11 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
                         path = binary.get("extract_path", "")
                         if (not binary.get("binary_path") and binary.get("checksum") == info["checksum"]
                                 and path.startswith(prefix)):
-                            executables.add(sha256((folder / path[len(prefix):]).read_bytes()))
+                            relative_path(path)
+                            executable = folder / relative_path(path[len(prefix):])
+                            require(executable.is_file() and not executable.is_symlink(),
+                                    "metadata executable is not a regular file: " + name)
+                            executables.add(sha256(executable.read_bytes()))
                     require(len(executables) <= 1, "metadata executable receipts differ across platforms")
                     if executables:
                         (folder / ".elastos-executable-sha256").write_text(executables.pop() + "\n")
@@ -675,8 +682,6 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
         else:
             folder = root
             (root / Path(install_path).name).write_bytes(archive)
-        if folder_past_walk_budget(folder):
-            return PAST_WALK_BUDGET
         helper = Path(helper)
         require(helper.is_file() and not helper.is_symlink() and os.access(helper, os.X_OK),
                 "bundle CID helper is missing")
@@ -689,6 +694,8 @@ def walk_installed_folder(helper, archive, info, install_path, name, entry, comp
             cwd=root,
             timeout=60,
         )
+        if result.returncode == 2:
+            return PAST_WALK_BUDGET
         if result.returncode != 0:
             if capsule:
                 require(False, "bundle CID helper refused the capsule tree: " + result.stderr.strip())
@@ -945,19 +952,28 @@ def verify_release_provenance(policy, manifest, records, root_fd, fetch, scratch
     # the attested platform manifests; every other file is attested bytes.
     template = git_blob(tree_blob(approval["source"]["tree"], "components.json", fetch), fetch)
     require(templates == {(sha256(template), len(template))}, "attested components template differs from approved source")
+    generated = {f"components-{platform}.json" for platform in platforms}
+    for name, record in records.items():
+        require(name in generated or covered.get(name) == (record["sha256"], record["size"]),
+                "publication bytes lack approved producer proof: " + name)
+
+    def read_attested_artifact(name):
+        name = relative_path(name)
+        data = regular_bytes(name, MAX_FILE, root_fd=root_fd)
+        require(covered.get(name) == (sha256(data), len(data)),
+                "bundle archive differs from attested bytes: " + name)
+        return data
+
     derived = json_bytes(bind_bundle_cids(
         bind_component_cids(merge_components(parse_json(template), platform_components),
                             {name: record["cid"] for name, record in records.items()}),
-        lambda name: regular_bytes(relative_path(name), MAX_FILE, root_fd=root_fd),
+        read_attested_artifact,
         helper_pin=policy.get("bundle_cid"), input_root=input_root))
-    generated = {f"components-{platform}.json" for platform in platforms}
     for name in generated:
         require(name in records, "release components required: " + name)
         data = regular_bytes(relative_path(name), MAX_JSON, root_fd=root_fd)
         require(sha256(data) == records[name]["sha256"] and json_bytes(parse_json(data)) == derived,
                 "release components differ from attested inputs: " + name)
-    for name, record in records.items():
-        require(name in generated or covered.get(name) == (record["sha256"], record["size"]), "publication bytes lack approved producer proof: " + name)
     for platform, descriptor in manifest["release"]["platforms"].items():
         name = f"elastos-{platform}"
         require(name in records and descriptor["binary"]["sha256"] == records[name]["sha256"], "release Runtime differs from attested platform")

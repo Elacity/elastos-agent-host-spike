@@ -6154,6 +6154,40 @@ fn folder_record_cid_differs(
     }
 }
 
+/// A host destination belongs to the exact external row in the signed release.
+/// Its archive digest is checked before extraction; capsule folder identities
+/// belong to the separate capsule-store rows, including shared upstream archives.
+#[cfg(unix)]
+fn judge_host_destination(
+    data: &Path,
+    dest: &Path,
+    row: &crate::capsule_record::AdmittedRow,
+    pins: &crate::capsule_record::ReleasePins,
+) -> anyhow::Result<()> {
+    pins.record(row)?;
+    let signed = pins.resolve(row.name(), true)?;
+    let path = signed
+        .info()
+        .install_path
+        .as_deref()
+        .context("signed host row has no destination")?;
+    refuse_unsafe_install_path(row.name(), path)?;
+    anyhow::ensure!(
+        serde_json::to_value(row.with_install_path(path).info())?
+            == serde_json::to_value(signed.info())?
+            && row
+                .info()
+                .install_path
+                .as_deref()
+                .is_none_or(|actual| actual == path)
+            && crate::capsule_record::canonical_install_path(dest)?
+                == crate::capsule_record::canonical_install_path(&data.join(path))?,
+        "{} differs from its signed host row or destination",
+        row.name()
+    );
+    Ok(())
+}
+
 /// A staged capsule is admitted only when its folder matches the signed record.
 /// The signed capsule destinations define this check's members. Host tools
 /// keep their archive checks even when their libexec tree has capsule.json.
@@ -6169,7 +6203,7 @@ async fn judge_staged_capsule(
         return Ok(());
     };
     if !pins.member(stage, &stage.join(install_path)) {
-        return Ok(());
+        return judge_host_destination(stage, &stage.join(install_path), row, pins);
     }
     let row = row.with_install_path(install_path);
     let trust = pins.trust()?;
@@ -6549,16 +6583,32 @@ async fn extract_release_tarball(
         "bundle_walk_over_budget: release artifact passes the archive bytes limit"
     );
     verify_release_bytes(row.name(), data, row.info())?;
+    let host = row
+        .pins
+        .as_deref()
+        .filter(|pins| !pins.member(data_dir, dest));
+    if let Some(pins) = host {
+        judge_host_destination(data_dir, dest, row, pins)?;
+    }
     let (_temp, extracted) = crate::release_closure::unpack(data, row)?;
     // Inputs without a declared size and checksum keep the file-byte walk.
     let legacy =
         row.info().size.is_none() || row.info().checksum.as_deref().is_none_or(str::is_empty);
     if extracted.is_dir() {
+        if host.is_some() {
+            // The signed host row owns this archive and destination. Its
+            // capsule.json is upstream payload, rather than a capsule closure.
+            return atomic_copy_dir(&extracted, dest);
+        }
         // Receipts land in the staged tree before the swap, so the installed
         // folder and the signed bundle CID appear together. The archive cache
         // is written after the swap: a crash there is a missing archive, which
         // repair replaces.
-        if let Some(pins) = row.pins.as_deref() {
+        if let Some(pins) = row
+            .pins
+            .as_deref()
+            .filter(|pins| pins.member(data_dir, dest))
+        {
             write_recorded_receipts(row, &extracted, Some(pins))?;
             // The staged folder is refused before any swap into `dest` and
             // before the caller records an install CID.

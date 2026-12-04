@@ -1,19 +1,11 @@
 //! Print the release folder CID using the Runtime's bundle walk.
 //!
 //! Entry, depth and path limits match `BUNDLE_WALK_BUDGET` in the server.
-//! Total bytes stay unlimited: the signer applies the 64 MiB walk budget
-//! before it calls this helper, and keeps the archive CID when a capsule
-//! tree is past that budget. Host-tool folders have no capsule manifest, so
-//! this names the files without parsing `capsule.json`.
-use elastos_bundle_identity::{folder_cid_within, Budget};
+//! Exit 2 selects archive identity for the Runtime byte and leaf refusals.
+use elastos_bundle_identity::{folder_cid_within, Budget, Refusal};
 use std::{env, path::Path, process::ExitCode};
 
-const RELEASE_WALK: Budget = Budget {
-    max_entries: 4_096,
-    max_total_bytes: u64::MAX,
-    max_depth: 16,
-    max_path_bytes: 1_024,
-};
+const RELEASE_WALK: Budget = Budget::RELEASE;
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().collect();
@@ -26,6 +18,13 @@ fn main() -> ExitCode {
             println!("{cid}");
             ExitCode::SUCCESS
         }
+        Err(
+            Refusal::OverBudget {
+                limit: "total bytes",
+                ..
+            }
+            | Refusal::FileOverLeafLimit { .. },
+        ) => ExitCode::from(2),
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE

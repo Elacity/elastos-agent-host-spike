@@ -421,8 +421,20 @@ class SignerTests(unittest.TestCase):
         data = S.json_bytes(self.manifest)
         (self.root / "signing-input.json").write_bytes(data)
         self.policy["manifest_sha256"] = S.sha256(data)
-        with self.assertRaisesRegex(ValueError, "lack approved producer proof"):
-            self.prepare()
+        with mock.patch.object(S, "bind_bundle_cids", side_effect=AssertionError("walk before attestation")):
+            with self.assertRaisesRegex(ValueError, "lack approved producer proof"):
+                self.prepare()
+
+    def test_bundle_reader_rechecks_attested_bytes_before_a_walk(self):
+        def changed_staging(manifest, read_artifact, **kwargs):
+            name = "elastos-x86_64-linux"
+            (self.root / name).write_bytes(b"x" * len(self.binary))
+            read_artifact(name)
+            self.fail("changed staging bytes reached the bundle walk")
+
+        with mock.patch.object(S, "bind_bundle_cids", side_effect=changed_staging):
+            with self.assertRaisesRegex(ValueError, "bundle archive differs from attested bytes"):
+                self.prepare()
 
     def test_wrong_receipt_subject_digest_is_refused(self):
         def altered(*args):
@@ -1139,8 +1151,8 @@ class SignerTests(unittest.TestCase):
         for field, value in (("checksum", "sha256:" + "0" * 64), ("release_path", "model-catalog.json"), ("size", 0)):
             components = copy.deepcopy(original)
             components["external"]["localhost-provider"]["platforms"]["linux-amd64"][field] = value
-            self.reapprove_components(components)
             with self.subTest(field=field), self.assertRaises(ValueError):
+                self.reapprove_components(components)
                 self.prepare()
             for path in self.snapshot.iterdir():
                 path.unlink()
@@ -1858,6 +1870,35 @@ class CapsuleRecordTests(unittest.TestCase):
                 S.bind_bundle_cids({"external": {}}, lambda name: self.fail("candidate read"), input_root=root,
                     helper_pin={"path": str(SOURCE.resolve()), "sha256": "0" * 64})
 
+    def test_archive_digest_is_checked_before_decompression(self):
+        archive = b"unattested and not gzip"
+        manifest = {"external": {"tool": {"install_path": "capsules/tool", "platforms": {"*": {
+            "release_path": "tool.tar.gz", "extract_path": "pkg", "cid": S.raw_cid(archive),
+            "checksum": "sha256:" + "0" * 64, "size": len(archive)}}}}}
+        with mock.patch.object(S, "walk_installed_folder", side_effect=AssertionError("archive opened")):
+            with self.assertRaisesRegex(ValueError, "digest or size differs: tool"):
+                S.bind_bundle_cids(manifest, lambda _: archive)
+
+    def test_archive_expansion_and_members_are_bounded_before_extraction(self):
+        for limit, archive, message in [
+            ("MAX_FILE", self.gzip_tar([("pkg/huge", b"x" * 20_000, "file")]), "unpacked bytes"),
+            ("MAX_ARCHIVE_MEMBERS", self.gzip_tar([("pkg/a", b"x", "file"), ("pkg/b", b"y", "file")]), "member"),
+        ]:
+            with self.subTest(limit=limit), mock.patch.object(S, limit, 1, create=True):
+                with mock.patch.object(S.shutil, "copyfileobj", side_effect=AssertionError("extracted")):
+                    with self.assertRaisesRegex(ValueError, "archive " + message + " limit: tool"):
+                        S.walk_installed_folder("unused", archive, {"extract_path": "pkg"},
+                                                "capsules/tool", "tool", {}, {}, True)
+
+    def test_metadata_executable_path_is_validated_before_read(self):
+        archive = self.gzip_tar([("pkg/tool", b"binary", "file"), ("pkg/capsule.json", b"{}", "file")])
+        info = {"extract_path": "pkg", "cid": S.raw_cid(archive), "checksum": "sha256:" + S.sha256(archive)}
+        metadata = {}
+        component = {"capsule_metadata": metadata, "platforms": {"*": {
+            "extract_path": "pkg/../pkg/tool", "checksum": info["checksum"]}}}
+        with self.assertRaisesRegex(ValueError, "relative path"):
+            S.walk_installed_folder("unused", archive, info, "capsules/tool", "tool", metadata, component, True)
+
     def test_signs_runtime_verified_fixture_byte_for_byte(self):
         fixture = RECORD_FIXTURE.read_bytes()
         envelope = json.loads(fixture)
@@ -1992,7 +2033,6 @@ class CapsuleRecordTests(unittest.TestCase):
         )
 
     def test_missing_bundle_cid_helper_is_refused_and_over_budget_keeps_the_archive_cid(self):
-        self.assertEqual(S.WALK_TOTAL_BYTES, 64 * 1024 * 1024)
         with mock.patch.dict(os.environ, {"ELASTOS_REAL_BUNDLE_CID_BIN": "/nonexistent/bundle-cid"}):
             with self.assertRaisesRegex(AssertionError, "explicit real bundle-cid binary is missing"):
                 real_bundle_cid_binary()
@@ -2014,13 +2054,16 @@ class CapsuleRecordTests(unittest.TestCase):
         over = self.gzip_tar([
             ("pkg", b"", "dir"),
             ("pkg/capsule.json", b'{"name":"large"}', "file"),
-            ("pkg/payload.bin", b"k", "file"),
+            ("pkg/payload.bin", b"k" * (174 * 262_144 + 1), "file"),
         ])
         over_cid = S.raw_cid(over)
         over_manifest = {"external": {"large": {"install_path": "capsules/large", "platforms": {"*": {
             "release_path": "large.tar.gz", "extract_path": "pkg", "install_path": "capsules/large",
             "cid": over_cid, "checksum": "sha256:" + S.sha256(over), "size": len(over)}}}}}
-        with mock.patch.object(S, "WALK_TOTAL_BYTES", 0):
+        helper = real_bundle_cid_binary()
+        if helper is None:
+            self.skipTest("build bundle-cid for the real walk budget proof")
+        with mock.patch.dict(os.environ, {"ELASTOS_BUNDLE_CID_BIN": str(helper)}):
             over_bound = S.bind_bundle_cids(over_manifest, lambda name: over)
         self.assertEqual(
             over_bound["external"]["large"]["platforms"]["*"]["bundle_cid"],

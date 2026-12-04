@@ -979,6 +979,74 @@ async fn judge_staged_capsule_accepts_libexec_upstream_manifests() {
         judge_staged_capsule(stage.path(), name, &row, &install_path, &records)
             .await
             .unwrap();
+        let wrong_path = format!("libexec/{name}-other");
+        let error = judge_staged_capsule(stage.path(), name, &row, &wrong_path, &records)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("signed host row or destination"),
+            "{error:#}"
+        );
+        let changed = row.with_install_path(&wrong_path);
+        assert!(
+            judge_staged_capsule(stage.path(), name, &changed, &install_path, &records)
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// Initial install and update extraction use the same non-capsule ownership
+/// rule as the staged judge, even when upstream ships a capsule manifest.
+#[tokio::test]
+async fn extract_release_tarball_accepts_libexec_upstream_manifests() {
+    for name in ["python3", "node", "llama-server"] {
+        let archive = pack_manifest(&closure_manifest(name, &[]), &[("tool", b"upstream")]);
+        let install_path = format!("libexec/{name}");
+        let archive_cid = catalog_head_cid(&archive).unwrap();
+        let (home, admission, _) = signed_closure_with_paths(
+            &[(name.into(), archive.clone())],
+            &[],
+            &[],
+            None,
+            &[(name, &install_path)],
+            &[(name, &archive_cid)],
+            ClosureExtras::default(),
+        );
+        let row = admission
+            .pins
+            .as_deref()
+            .unwrap()
+            .resolve(name, true)
+            .unwrap();
+        let row = admission.row(name, row.info()).unwrap();
+        let dest = home.data.join(&install_path);
+        extract_release_tarball(&home.data, &home.data, &archive, &dest, &row, None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(dest.join("tool")).unwrap(), b"upstream");
+        assert!(!dest.join(".elastos-executable-sha256").exists());
+        // Update uses the same admitted extraction, replacing the old tree.
+        fs::write(dest.join("tool"), b"old version").unwrap();
+        extract_release_tarball(&home.data, &home.data, &archive, &dest, &row, None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(dest.join("tool")).unwrap(), b"upstream");
+        let wrong_dest = home.data.join(format!("libexec/{name}-other"));
+        assert!(
+            extract_release_tarball(&home.data, &home.data, &archive, &wrong_dest, &row, None)
+                .await
+                .is_err()
+        );
+        assert!(!wrong_dest.exists());
+        let mut corrupt = archive.clone();
+        corrupt[0] ^= 1;
+        assert!(
+            extract_release_tarball(&home.data, &home.data, &corrupt, &dest, &row, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(dest.join("tool")).unwrap(), b"upstream");
     }
 }
 

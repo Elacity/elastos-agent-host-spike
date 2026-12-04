@@ -477,6 +477,14 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// Release folder limits shared by the signer helper and Runtime admission.
+    pub const RELEASE: Budget = Budget {
+        max_entries: 4_096,
+        max_total_bytes: 64 * 1024 * 1024,
+        max_depth: 16,
+        max_path_bytes: 1_024,
+    };
+
     /// No limit: the walk as [`checked_bundle`] has always made it.
     pub const UNLIMITED: Budget = Budget {
         max_entries: usize::MAX,

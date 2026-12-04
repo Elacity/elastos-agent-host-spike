@@ -579,7 +579,7 @@ class PlatformInputTest(unittest.TestCase):
         archive = self.bundles["aarch64-darwin"] / "artifacts/home.tar.gz"
         cid = signer.raw_cid(archive.read_bytes())
         info = {"release_path": "home.tar.gz", "extract_path": "home",
-                "cid": cid, "checksum": "sha256:" + inputs.digest(archive)}
+                "cid": cid, "checksum": "sha256:" + inputs.digest(archive), "size": archive.stat().st_size}
         manifest = {"external": {"home": {"platforms": {"*": info}}}}
         bound = inputs.signer.bind_bundle_cids(manifest, lambda name: archive.read_bytes())
         installed = self.root / "installed-home"
