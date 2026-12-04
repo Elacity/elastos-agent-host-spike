@@ -97,9 +97,13 @@ pub(super) fn available_bytes(path: &Path) -> Result<u64, String> {
 }
 
 /// The crosvm this owner runs: the admitted one under the Home data root.
-pub(super) fn crosvm_binary() -> PathBuf {
-    super::env_path("ELASTOS_BROWSER_VM_CROSVM_BIN")
-        .unwrap_or_else(|| super::browser_data_dir().join("bin/crosvm"))
+pub(super) fn crosvm_binary() -> Result<PathBuf, String> {
+    let binary = super::env_path("ELASTOS_BROWSER_VM_CROSVM_BIN")
+        .unwrap_or_else(|| super::browser_data_dir().join("bin/crosvm"));
+    if !binary.is_absolute() {
+        return Err("ELASTOS_BROWSER_VM_CROSVM_BIN must be an absolute executable path".into());
+    }
+    Ok(binary)
 }
 
 /// Creates a launch's qcow2 overlay of `seed` with crosvm's own writer
@@ -472,7 +476,7 @@ pub(super) struct CrosvmBrowserProvider {
 
 impl CrosvmBrowserProvider {
     pub(super) fn new(config: VzConfig, socket_dir: PathBuf) -> Result<Self, String> {
-        let binary = crosvm_binary();
+        let binary = crosvm_binary()?;
         let transport = setup_transport()?;
         if executable(&binary).is_err() || !host_supports_transport(&transport) {
             return Err(

@@ -13,6 +13,8 @@ test("local ARM Linux binds the projected initramfs while Mac keeps its native d
   try {
     for (const platform of ["linux-arm64", "darwin-arm64"]) {
       const data = path.join(temp, platform);
+      fs.mkdirSync(path.join(data, "bin"), { recursive: true });
+      fs.writeFileSync(path.join(data, "bin/debugfs"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
       execFileSync(process.execPath, [path.join(root, "scripts/browser-source-home-config.mjs"),
         "--data-dir", data, "--platform", platform], { env: {} });
       const config = JSON.parse(fs.readFileSync(path.join(data, "config/browser-engine-adapter.json")));
@@ -57,6 +59,8 @@ test("release configuration binds every host to the image set and Runtime profil
   try {
     for (const platform of ["darwin-arm64", "linux-arm64"]) {
       const data = path.join(temp, platform);
+      fs.mkdirSync(path.join(data, "bin"), { recursive: true });
+      fs.writeFileSync(path.join(data, "bin/debugfs"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
       execFileSync(process.execPath, [path.join(root, "scripts/browser-source-home-config.mjs"),
         "--data-dir", data, "--platform", platform, "--release-image"], { env: {
           ELASTOS_BROWSER_VM_PYTHON: path.join(data, "bin/python3"),

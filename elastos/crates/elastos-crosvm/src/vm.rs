@@ -185,11 +185,11 @@ impl RunningVm {
     /// Stop the VM gracefully (via `crosvm stop` or SIGTERM)
     pub async fn stop(&mut self) -> Result<()> {
         // Try `crosvm stop` via control socket first
-        let crosvm = self
+        if let Some(crosvm) = self
             .crosvm_bin
             .as_deref()
-            .unwrap_or_else(|| std::path::Path::new("crosvm"));
-        if self.socket_path.exists() {
+            .filter(|_| self.socket_path.exists())
+        {
             let output = tokio::process::Command::new(crosvm)
                 .arg("stop")
                 .arg(&self.socket_path)

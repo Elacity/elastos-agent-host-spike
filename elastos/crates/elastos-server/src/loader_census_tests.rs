@@ -1841,10 +1841,22 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
         );
     }
     let index = function_index(sources);
+    // The function index masks string literals. Check the production file's
+    // original text so a bare-name path cannot disappear from this assertion.
+    let stop = &sources["elastos-crosvm/src/vm.rs"];
+    assert!(
+        !stop.contains("Path::new(\"crosvm\")"),
+        "crosvm stop regained a bare-name fallback"
+    );
     let unix = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
     let finder = choose(&index, "find_debugfs_bin", unix).unwrap();
     assert!(finder.contains(".map_err("));
     assert!(finder.contains("debugfs_bin_at(Path::new(&explicit))"));
+    assert_eq!(
+        finder.matches("Path::new(").count(),
+        1,
+        "debugfs finder gained another path"
+    );
     for search in ["for ", "unwrap_or", "or_else", "[", "Command::"] {
         assert!(
             !finder.contains(search),
@@ -1853,6 +1865,10 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
     }
     let validate = choose(&index, "debugfs_bin_at", unix).unwrap();
     assert!(validate.contains("path.is_absolute()"));
+    assert!(
+        !validate.contains("Path::new("),
+        "debugfs validator gained a fallback path"
+    );
     assert!(validate.contains("metadata.permissions().mode() & 0o111"));
     let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
     let text = &sources[linux];
@@ -1903,9 +1919,25 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
             command.label
         );
     }
+    let mut planted = clean.clone();
+    let text = planted.get_mut("elastos-crosvm/src/vm.rs").unwrap();
+    let needle = "let output = tokio::process::Command::new(crosvm)";
+    assert!(
+        text.contains(needle),
+        "crosvm fallback plant needs its production command"
+    );
+    *text = text.replace(
+        needle,
+        "let crosvm = self.crosvm_bin.as_deref().unwrap_or_else(|| std::path::Path::new(\"crosvm\")); let output = tokio::process::Command::new(crosvm)",
+    );
+    assert!(
+        std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+        "crosvm fallback plant passed"
+    );
     let file = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
     for plant in [
         "for candidate in [\"/sbin/debugfs\", \"/usr/sbin/debugfs\"] { let _ = candidate; }",
+        "let fallback = Path::new(\"/sbin/debugfs\");",
         "let fallback = [\"/sbin/debugfs\", \"/usr/sbin/debugfs\"];",
     ] {
         let mut planted = clean.clone();
@@ -1919,4 +1951,19 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
             "debugfs fallback plant passed"
         );
     }
+}
+
+#[test]
+fn vm_host_tools_refuse_debugfs_validator_fixed_path_plant() {
+    let mut planted = source::production_sources();
+    let text = planted
+        .get_mut("elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs")
+        .unwrap();
+    let original = "fn debugfs_bin_at(path: &Path) -> Result<PathBuf, String> {";
+    assert!(text.contains(original));
+    *text = text.replace(
+        original,
+        &format!("{original} let path = Path::new(\"/sbin/debugfs\");"),
+    );
+    assert!(std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err());
 }

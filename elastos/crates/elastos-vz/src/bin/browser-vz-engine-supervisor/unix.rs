@@ -2086,6 +2086,13 @@ fn turn_peer_policy(relay_host: &str) -> Result<String, String> {
     ))
 }
 
+fn require_absolute_turn_program(program: &Path) -> Result<(), String> {
+    if !program.is_absolute() {
+        return Err("ELASTOS_BROWSER_VM_TURN_PROGRAM must be an absolute executable path".into());
+    }
+    Ok(())
+}
+
 impl LaunchTurn {
     fn start(
         paths: &LaunchPaths,
@@ -2093,6 +2100,7 @@ impl LaunchTurn {
     ) -> Result<Self, LaunchTurnStartError> {
         let program = env_path("ELASTOS_BROWSER_VM_TURN_PROGRAM")
             .ok_or_else(|| "ELASTOS_BROWSER_VM_TURN_PROGRAM is required".to_string())?;
+        require_absolute_turn_program(&program)?;
         let metadata = fs::metadata(&program)
             .map_err(|err| format!("Browser VZ TURN program is unavailable: {err}"))?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
@@ -2479,6 +2487,7 @@ fn preflight_vz_launch(
     }
     let turn_program = env_path("ELASTOS_BROWSER_VM_TURN_PROGRAM")
         .ok_or_else(|| "ELASTOS_BROWSER_VM_TURN_PROGRAM is required".to_string())?;
+    require_absolute_turn_program(&turn_program)?;
     let turn_metadata = fs::metadata(&turn_program)
         .map_err(|err| format!("Browser VZ TURN program preflight failed: {err}"))?;
     if !turn_metadata.is_file() || turn_metadata.permissions().mode() & 0o111 == 0 {
@@ -3332,7 +3341,7 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
         overlay: true,
     };
     recheck_verified_rootfs(paths)?;
-    linux::create_rootfs_overlay(&linux::crosvm_binary(), &paths.rootfs_path, &prepared.path)
+    linux::create_rootfs_overlay(&linux::crosvm_binary()?, &paths.rootfs_path, &prepared.path)
         .map_err(|error| format!("failed to prepare the Browser VM rootfs overlay: {error}"))?;
     Ok(prepared)
 }
@@ -7998,6 +8007,25 @@ mod tests {
             })),
             "ok=false profile_disk_flushed=false profile_disk_unmounted=false leftover_writers_killed=false error=Browser VZ guest shutdown did not flush the profile disk"
         );
+    }
+
+    #[test]
+    fn turn_program_requires_absolute_path() {
+        for value in ["turnserver", "./turnserver", "../turnserver"] {
+            assert!(require_absolute_turn_program(Path::new(value)).unwrap_err().contains("absolute"));
+        }
+        assert!(require_absolute_turn_program(Path::new("/host/turnserver")).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crosvm_program_requires_absolute_path() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _restore = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", "crosvm");
+        assert!(linux::crosvm_binary().unwrap_err().contains("absolute"));
+        std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", "/host/crosvm");
+        assert_eq!(linux::crosvm_binary().unwrap(), Path::new("/host/crosvm"));
     }
 
     #[test]
