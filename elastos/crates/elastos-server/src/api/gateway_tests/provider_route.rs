@@ -4,8 +4,8 @@ use super::*;
 use crate::provider_claims::{self, ClaimOwner};
 use crate::provider_install::{self as install, InstallRequest};
 
-const THIRD_PARTY_SCHEME: &str = "standin-swap";
-const THIRD_PARTY_APP: &str = "standin-swap-app";
+const THIRD_PARTY_SCHEME: &str = "example";
+const THIRD_PARTY_APP: &str = "example-app";
 const SECOND_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
 struct RecordingProvider {
@@ -37,7 +37,7 @@ impl Provider for RecordingProvider {
     }
 
     fn name(&self) -> &'static str {
-        "standin-swap-provider"
+        "example-provider"
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
@@ -167,7 +167,7 @@ impl RouteHome {
     ) -> Arc<TokioMutex<Vec<Value>>> {
         let (provider, calls) = RecordingProvider::new(scheme);
         let owner = ClaimOwner::Capsule {
-            name: "standin-swap-provider".to_string(),
+            name: cid.to_string(),
             instance: format!("bundle:{cid}"),
         };
         provider_claims::register_capsule(&self.registry, &owner, provider)
@@ -268,6 +268,80 @@ async fn undeclared_operation_refused() {
         assert_eq!(body["status"], "error");
         assert_eq!(body["code"], "provider_operation_not_declared");
     }
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn app_asking_for_one_operation_cannot_call_another_granted_operation() {
+    let home = RouteHome::new();
+    let token = home.install_app(
+        THIRD_PARTY_APP,
+        json!([{ "resource": format!("elastos://{THIRD_PARTY_SCHEME}/quote"), "actions": ["read"] }]),
+    );
+    // Another app's ask cannot authorize this caller's operation.
+    home.install_app(
+        "status-app",
+        json!([{
+            "resource": format!("elastos://{THIRD_PARTY_SCHEME}/status"), "actions": ["read"]
+        }]),
+    );
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote", "status"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "status", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "provider_operation_not_declared");
+    assert!(calls.lock().await.is_empty());
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn lifecycle_operations_refused_even_when_both_app_and_grant_declare_them() {
+    let home = RouteHome::new();
+    let token = home.install_app(
+        THIRD_PARTY_APP,
+        json!([
+            { "resource": format!("elastos://{THIRD_PARTY_SCHEME}/init"), "actions": ["read"] },
+            { "resource": format!("elastos://{THIRD_PARTY_SCHEME}/shutdown"), "actions": ["read"] }
+        ]),
+    );
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["init", "shutdown"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    for op in ["init", "shutdown"] {
+        let (status, body) = home
+            .post_json(THIRD_PARTY_SCHEME, op, &token, json!({}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "provider_operation_not_declared");
+    }
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn registered_bundle_must_match_grant() {
+    let home = RouteHome::new();
+    let token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let calls = home
+        .register_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "provider_bundle_mismatch");
     assert!(calls.lock().await.is_empty());
 }
 

@@ -1654,7 +1654,7 @@ fn parse_provider_proxy_request(
     Ok(request)
 }
 
-fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str) -> Vec<String> {
+fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str, op: Option<&str>) -> Vec<String> {
     let Some(active) = crate::api::capsule_inventory::active_capsule_names(data_dir) else {
         return Vec::new();
     };
@@ -1668,9 +1668,9 @@ fn third_party_allowed_apps(data_dir: &FsPath, scheme: &str) -> Vec<String> {
                 .is_some_and(|manifest| {
                     manifest.role == CapsuleRole::App
                         && manifest.asks.iter().any(|ask| {
-                            ask.resource
-                                .strip_prefix(&prefix)
-                                .is_some_and(|rest| !rest.is_empty())
+                            ask.resource.strip_prefix(&prefix).is_some_and(|rest| {
+                                !rest.is_empty() && op.is_none_or(|op| rest == op)
+                            })
                         })
                 })
         })
@@ -1685,7 +1685,7 @@ async fn third_party_provider_proxy(
     body: Bytes,
 ) -> Response {
     let scheme = scheme.to_ascii_lowercase();
-    let allowed_apps = third_party_allowed_apps(&state.data_dir, &scheme);
+    let allowed_apps = third_party_allowed_apps(&state.data_dir, &scheme, None);
     if allowed_apps.is_empty() {
         return provider_proxy_json_error(
             StatusCode::FORBIDDEN,
@@ -1745,7 +1745,15 @@ async fn third_party_provider_proxy(
             "launch token principal does not match the provider install grant owner",
         );
     }
-    if matches!(op.as_str(), "init" | "shutdown") || !grant.request.operations.contains(&op) {
+    let operation_apps = third_party_allowed_apps(&state.data_dir, &scheme, Some(&op));
+    let operation_refs = operation_apps
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if matches!(op.as_str(), "init" | "shutdown")
+        || !grant.request.operations.contains(&op)
+        || require_home_launch_token_binding(&state.data_dir, &headers, &operation_refs).is_err()
+    {
         return provider_proxy_json_error(
             StatusCode::FORBIDDEN,
             "provider_operation_not_declared",
@@ -1764,7 +1772,22 @@ async fn third_party_provider_proxy(
             format!("provider {scheme} is not running"),
         );
     };
-    match registry.send_raw(&scheme, &request).await {
+    let Some((owner, provider)) = registry.get_with_owner(&scheme).await else {
+        return provider_proxy_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_not_running",
+            format!("provider {scheme} is not running"),
+        );
+    };
+    if !owner.starts_with(&format!("capsule:{}:", grant.request.bundle_cid)) {
+        return provider_proxy_json_error(
+            StatusCode::FORBIDDEN,
+            "provider_bundle_mismatch",
+            "registered provider does not belong to the approved bundle",
+        );
+    }
+    // Dispatch to the checked snapshot, even if the scheme is registered again.
+    match provider.send_raw_fenced(&request, None).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(elastos_runtime::provider::ProviderError::NoProvider(_)) => provider_proxy_json_error(
             StatusCode::SERVICE_UNAVAILABLE,

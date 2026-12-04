@@ -674,8 +674,8 @@ fn rows() -> Vec<AuthorityRow> {
             "elastos-server/src/api/gateway_provider_proxy.rs",
             "third_party_provider_proxy",
             "require_home_launch_token_binding",
-            1,
-            "app-grant:list not resolved: counted; active app manifest asks elastos://<scheme>/; Home refused",
+            2,
+            "app-grant:list not resolved: counted; active app manifest asks elastos://<scheme>/; Home refused; second call binds the token to the apps declaring this operation",
         ),
     ]
 }

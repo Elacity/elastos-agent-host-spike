@@ -210,6 +210,10 @@ pub(super) use gateway_home_token::home_session_cookie_name;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;
+#[cfg(not(test))]
+pub(super) use gateway_home_token::issue_home_launch_token_for_auth_grant;
+#[cfg(test)]
+pub(crate) use gateway_home_token::issue_home_launch_token_for_auth_grant;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_launch_token_with_context;
 #[cfg(unix)]
@@ -233,9 +237,7 @@ pub(super) use gateway_home_token::{
     require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
     HomeLaunchContext, RequiredHomeLaunchToken,
 };
-pub(crate) use gateway_home_token::{
-    issue_home_launch_token_for_auth_grant, RuntimeWalletAuthority, VerifiedLaunchGrant,
-};
+pub(crate) use gateway_home_token::{RuntimeWalletAuthority, VerifiedLaunchGrant};
 use gateway_home_update::*;
 
 #[cfg(test)]
