@@ -1,3 +1,4 @@
+import { refuseDocumentsAttachment } from "../home/documents-open-refusal.js";
 import {
   desktop,
   desktopBackdrop,
@@ -421,6 +422,9 @@ export function deliverMessageToHomeGuiTargetFrame(target, payload, options = nu
 }
 
 export function openHomeGuiTargetWithPayload(target, payload) {
+  if (target === "documents") {
+    return refuseDocumentsAttachment();
+  }
   let deliveredCount = 0;
   if (deliverMessageToHomeGuiTargetFrame(target, payload, { focus: true })) {
     deliveredCount += 1;

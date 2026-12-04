@@ -1,3 +1,4 @@
+import { refuseDocumentsAttachment } from "./documents-open-refusal.js";
 import {
   activeShellRoot,
   activeShellFrame,
@@ -956,6 +957,9 @@ async function deliverMessageToHomeGuiTargetFrame(target, payload, sender = null
 }
 
 async function openHomeGuiTargetWithPayload(target, payload) {
+  if (target === "documents") {
+    return refuseDocumentsAttachment();
+  }
   requireHomeGuiActive("open target with payload");
   if (await deliverMessageToHomeGuiTargetFrame(target, payload)) {
     return true;

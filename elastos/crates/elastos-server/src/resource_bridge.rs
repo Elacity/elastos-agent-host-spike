@@ -4266,6 +4266,31 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                     }
                 }
 
+                // The authenticated launch already authorizes this one read.
+                // Resolve by host activation identity, never by guest input.
+                if action == elastos_runtime::capability::Action::Read {
+                    if let Some(component) = &ctx.v2_guests {
+                        if component
+                            .launch_document(&elastos_common::CapsuleId(ctx.capsule_id.clone()))
+                            .await
+                            .as_deref()
+                            == Some(resource)
+                        {
+                            let token = ctx.capability_manager.grant(
+                                &ctx.capsule_id,
+                                resource_id,
+                                action,
+                                elastos_runtime::capability::TokenConstraints::default(),
+                                None,
+                            );
+                            return Ok(serde_json::json!({
+                                "id": id,
+                                "response": capability_token_response(&encode_bridge_capability_token(&token)),
+                            }));
+                        }
+                    }
+                }
+
                 // Create a pending request — the shell decides whether to grant.
                 let pending = crate::api::handlers::capability::create_request_retiring(
                     &ctx.pending_store,
@@ -7403,7 +7428,7 @@ pub(crate) mod tests {
             (
                 "runtime.rs",
                 include_str!("runtime.rs"),
-                "handle.manifest.resource_authority_bounds(),",
+                "let mut ceiling = handle.manifest.resource_authority_bounds();",
             ),
             (
                 "supervisor.rs",

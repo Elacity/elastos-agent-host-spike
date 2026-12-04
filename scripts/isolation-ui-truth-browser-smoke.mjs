@@ -51,7 +51,7 @@ function catalog() {
       cid, publisher_did: "did:key:zFixturePublisher", content_size_bytes: 1024, model_content: { format: "gguf" } },
   ] };
 }
-const targets = ["system", "marketplace", "library", "documents", "people", "inbox", "wallet"]
+const targets = ["system", "marketplace", "library", "people", "inbox", "wallet"]
   .map(target => ({ target, title: target[0].toUpperCase() + target.slice(1), role: "app", attach_kind: "iframe", launchable: true }));
 const homeSummary = {
   authority: { signed_in: true, principal_id: "did:key:fixture", proof_binding_id: "fixture", session_id: "fixture" },
@@ -64,7 +64,7 @@ const homeSummary = {
     layout: { taskbar: ["system", "marketplace"], desktop: { system: { x: 20, y: 20 } }, desktopHidden: targets.filter(t => t.target !== "system").map(t => t.target),
       desktopLabels: {}, desktopIconsVisible: true } },
   desktop_objects: { objects: [{ uri: "localhost://fixture/Desktop/file.txt", name: "file.txt", kind: "file", mime: "text/plain",
-    capabilities: ["open", "download", "properties", "rename", "trash"], viewers: [{ id: "documents", default: true }] }] },
+    capabilities: ["open", "download", "properties", "rename", "trash"], viewers: [{ id: "library", default: true }] }] },
   people: { contacts: [], discovery: { enabled: true, status: "visible", expires_at: 9999999999 } },
   notifications: { unread_count: 0, attention_count: 0, entries: [] }, room: {}, runtime: {}, services: {},
 };
@@ -97,7 +97,6 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/fixture-app" || url.pathname === "/apps/wallet-metamask/") { res.writeHead(200, { ...cors, "content-type": "text/html" }); res.end(`<p>Fixture launched</p><script>window.uiPreferences=[];window.addEventListener('message',e=>{
         const m=e.data;
         if(m.type==='elastos:ui-preference')window.uiPreferences.push(m.preferences);
-        if(m.type==='elastos.documents.window-close.request/v1')parent.postMessage({type:'elastos.documents.window-close.result/v1',requestId:m.requestId,homeToken:m.homeToken,state:'terminal',ok:true,reason:'',sessionId:1},'*');
         if(m.type==='elastos.system.window-ready.request/v1')parent.postMessage({type:'elastos.system.window-ready.result/v1',requestId:m.requestId,homeToken:m.homeToken,documentNonce:'fixture-app'},'*');
         if(m.type==='elastos.system.window.request/v1')parent.postMessage({type:'elastos.system.window.result/v1',requestId:m.requestId,homeToken:m.homeToken,documentNonce:m.documentNonce,ok:true},'*');
       });</script>`); return; }
@@ -221,9 +220,10 @@ try {
   await file.press("Escape");
   await file.press("F2"); await file.press("Delete");
   assert.equal(await frame().locator(".desktop-shortcut-rename").count(), 0, "File edit shortcuts stay unavailable");
+  // Documents frame delivery is covered by the installed typed-frame journey; this fixture checks Library window ownership.
   await file.dblclick();
-  await page.waitForFunction(() => window.calls.some(m => m.type === "home:launch-target" && m.target === "documents"));
-  await waitForCloseGuardExpired('.window[data-target="documents"]');
+  await page.waitForFunction(() => window.calls.some(m => m.type === "home:launch-target" && m.target === "library"));
+  await waitForCloseGuardExpired('.window[data-target="library"]');
   await frame().locator('.window [data-action="close"]').first().click();
   await frame().locator('.window').waitFor({ state: 'detached' });
   // Wallet rail Connect: the host attaches the authorized connector; the rail closes so the window is not beneath it.

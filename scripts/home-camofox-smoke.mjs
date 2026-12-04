@@ -8,7 +8,6 @@ const HOME_URL = process.env.HOME_URL || `${ELASTOS_BASE_URL}/apps/home/`;
 const HOST_ORIGIN = new URL(HOME_URL).origin;
 const USER_ID = process.env.CAMOFOX_USER_ID || `home-smoke-${Date.now()}`;
 const TEST_DOCUMENT_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
-const REQUIRE_DOCUMENT_PUBLISH = process.env.REQUIRE_DOCUMENT_PUBLISH === "1";
 const PRESERVE_CAMOFOX_SESSION = process.env.HOME_SMOKE_PRESERVE_SESSION === "1";
 const BANNED_PUBLIC_COPY = /\b(runtime mirror|permissioned runtime|projection|schema|derived facts?|runtime facts?|capsules?|providers?|capabilit(?:y|ies)|affordances?|authority boundary|provider boundary|gate preview|runtime-owned|host-loaded|structured home intents?|provider operation|launch token|hostcall|objects?)\b/i;
 
@@ -574,24 +573,7 @@ async function clickInFrame(tabId, targetId, selector) {
   })()`);
 }
 
-async function deleteDocumentWorkingCopy(tabId, docDid) {
-  if (!docDid) {
-    return { ok: true, skipped: true };
-  }
-  return frameState(tabId, "documents", `(async () => {
-    const homeToken = ${frameLaunchToken("documents")};
-    const response = await fetch("/api/provider/documents/delete", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-elastos-home-token": homeToken,
-      },
-      body: JSON.stringify({ doc_did: ${JSON.stringify(docDid)} }),
-    });
-    const text = response.ok ? "" : await response.text();
-    return { ok: response.ok, status: response.status, text };
-  })()`);
-}
+// Documents deletion UI was removed with the web editor.
 
 async function runCase(name, fn) {
   let tabId = null;
@@ -696,7 +678,7 @@ async function main() {
         "/apps/marketplace/",
         "/apps/inbox/",
         "/apps/library/",
-        "/apps/documents/",
+        // Documents is a Bus component; removed app routes are checked by the installed typed-frame smoke.
         "/apps/wallet/",
         "/apps/browser/",
       ];
@@ -719,7 +701,7 @@ async function main() {
     }
 
     await runCase("ordinary-app-copy-stays-plain-and-heading-unique", async (tabId) => {
-      for (const target of ["system", "marketplace", "inbox", "library", "documents", "wallet", "browser"]) {
+      for (const target of ["system", "marketplace", "inbox", "library", "wallet", "browser"]) {
         await openShellTarget(tabId, target);
         const ready = await waitFor(async () => (await framePublicCopyState(tabId, target)).ok, 15_000, 300);
         assert(ready, `${target} did not render for the public-copy visual check`, await shellState(tabId));
@@ -1295,321 +1277,25 @@ async function main() {
       assert(approved.status === "approved", "browser access request was not approved by Inbox", approved);
     });
 
-    await runCase("launcher-card-opens-documents", async (tabId) => {
-      await openLauncher(tabId);
-      await delay(1000);
-      await activate(tabId, '.launcher-card[data-target="documents"]');
-      await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
-          ok: true,
-          title: doc.title || "",
-          shellVisible: !!doc.querySelector("#documents-shell") && !doc.querySelector("#documents-shell").classList.contains("hidden"),
-          shareVisible: !!doc.querySelector("#share-shell") && !doc.querySelector("#share-shell").classList.contains("hidden"),
-        })`);
-        return viewer.ok && viewer.shellVisible && !viewer.shareVisible && viewer.title.includes("Documents");
-      }, 12000, 500);
-      const viewer = await frameState(tabId, "documents", `({
-        ok: true,
-        title: doc.title || "",
-        shellVisible: !!doc.querySelector("#documents-shell") && !doc.querySelector("#documents-shell").classList.contains("hidden"),
-        currentTitle: doc.querySelector("#title-input")?.value || "",
-        hasSearch: !!doc.querySelector("#sidebar-search"),
-        hasSidebarControls: !!doc.querySelector("#documents-sidebar .sidebar-controls"),
-        newButtonText: doc.querySelector("#new-document")?.textContent?.trim() || "",
-        newButtonLabel: doc.querySelector("#new-document")?.getAttribute("aria-label") || "",
-        sidebarMetaExists: !!doc.querySelector("#documents-sidebar .sidebar-meta"),
-        documentsCountExists: !!doc.querySelector("#documents-count"),
-        hasWriteMode: !!doc.querySelector("#mode-write"),
-        hasSplitMode: !!doc.querySelector("#mode-split"),
-        hasReadMode: !!doc.querySelector("#mode-read"),
-        hasOutlineTab: !!doc.querySelector("#pane-outline"),
-        hasHistoryTab: !!doc.querySelector("#pane-history"),
-        workspaceView: doc.querySelector("#documents-shell")?.dataset.workspaceView || "",
-        sidebarTitleExists: !!doc.querySelector("#documents-sidebar .sidebar-title"),
-        sidebarSubtitleExists: !!doc.querySelector("#documents-sidebar .sidebar-subtitle"),
-        actionLabels: [...doc.querySelectorAll(".toolbar-actions button")]
-          .filter((button) => !button.classList.contains("hidden") && win.getComputedStyle(button).display !== "none")
-          .map((button) => button.getAttribute("aria-label") || button.querySelector(".switch-label")?.textContent?.trim() || ""),
-        actionCount: doc.querySelectorAll(".toolbar-actions .action-icon-button").length,
-        editorWidth: doc.querySelector(".editor-pane")?.getBoundingClientRect().width || 0,
-        previewWidth: doc.querySelector(".preview-pane")?.getBoundingClientRect().width || 0,
-        editorHeaderHeight: doc.querySelector(".editor-pane .pane-header")?.getBoundingClientRect().height || 0,
-        inspectorHeaderHeight: doc.querySelector(".inspector-pane .pane-header")?.getBoundingClientRect().height || 0,
-        hasDocumentPill: !!doc.querySelector("#object-uri-pill"),
-        hasPublishedPill: !!doc.querySelector("#published-pill"),
-        hasLocalStateChip: !!doc.querySelector("#local-state-chip"),
-        hasUpdatedText: !!doc.querySelector("#updated-text"),
-        toolbarText: doc.querySelector(".documents-toolbar")?.textContent || "",
-        shellText: doc.querySelector("#documents-shell")?.textContent || "",
-        titleDisabled: !!doc.querySelector("#title-input")?.disabled,
-        editorDisabled: !!doc.querySelector("#editor")?.disabled,
-        saveDisabled: !!doc.querySelector("#save-button")?.disabled,
-        saveAsDisabled: !!doc.querySelector("#save-as-button")?.disabled,
-        activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-      })`);
-      assert(viewer.ok, "documents frame was not reachable", viewer);
-      assert(viewer.shellVisible, "documents did not open in shell editor mode", viewer);
-      assert(viewer.currentTitle === "", "Documents launcher open should not silently select a document", viewer);
-      assert(viewer.activeDocDid === "", "Documents launcher open should not leave an active document selected", viewer);
-      assert(!viewer.titleDisabled && !viewer.editorDisabled, "Documents launcher open should start an editable unsaved draft", viewer);
-      assert(viewer.saveDisabled && viewer.saveAsDisabled, "Empty Documents draft should not expose persisted-document actions", viewer);
-      assert(!viewer.hasDocumentPill && !viewer.hasPublishedPill, "Documents toolbar should not render duplicate document/published pills", viewer);
-      assert(!viewer.hasLocalStateChip && !viewer.hasUpdatedText, "Documents title area should not render duplicate draft or last-saved text", viewer);
-      assert(!viewer.toolbarText.includes("localhost://Users/self/Documents/"), "documents foregrounded raw working-copy storage", viewer);
-      assert(!viewer.shellText.includes("Start writing, then save."), "Documents shell should not show redundant draft instruction copy", viewer);
-      assert(viewer.hasSearch, "documents sidebar search is missing", viewer);
-      assert(viewer.hasSidebarControls && viewer.newButtonText === "+" && viewer.newButtonLabel === "New document", "Documents sidebar should use compact create control beside search", viewer);
-      assert(!viewer.sidebarMetaExists && !viewer.documentsCountExists, "Documents sidebar should not duplicate collection labels or counts", viewer);
-      assert(viewer.hasWriteMode && viewer.hasSplitMode && viewer.hasReadMode, "documents workspace mode controls are incomplete", viewer);
-      assert(viewer.hasOutlineTab && !viewer.hasHistoryTab, "documents inspector tabs must be Preview and Outline only", viewer);
-      assert(viewer.workspaceView === "split", "documents should default to split view on desktop shell", viewer);
-      assert(!viewer.sidebarTitleExists && !viewer.sidebarSubtitleExists, "Documents sidebar should not duplicate title copy", viewer);
-      // Desktop shows the view toggle, Save, the labeled Autosave switch, Save as and Delete; More is phone-only.
-      assert(viewer.actionLabels.join("|") === "Write — edit markdown|Split — edit and preview|Read — preview only|Save|Autosave|Save as|Delete", "Documents toolbar actions drifted", viewer);
-      assert(viewer.actionCount === 4, "Documents Save, More, Save as and Delete should be compact icon buttons", viewer);
-      assert(Math.abs(viewer.editorWidth - viewer.previewWidth) <= 2, "Documents split view should be even", viewer);
-      assert(Math.abs(viewer.editorHeaderHeight - viewer.inspectorHeaderHeight) <= 2, "Documents inspector tabs should not make the header taller than Write", viewer);
-    });
+    // Removed launcher-card-opens-documents: Documents uses the typed-frame installed journey; its web editor is retired.
 
-    await runCase("elastos-file-uri-offers-local-open-or-recovery", async (tabId) => {
-      const uri = `elastos://${TEST_DOCUMENT_CID}`;
-      if (!await openElastosUri(tabId, uri)) return;
-      const opened = await waitFor(async () => {
-        const routes = await evaluate(tabId, `(() => [...document.querySelectorAll('.window[data-target="documents"] .window-frame')]
-          .map((frame) => frame.getAttribute("src") || ""))()`);
-        return routes.some((route) => (
-          route.startsWith("/apps/documents/") &&
-          (() => { try { readLaunchToken(route, HOST_ORIGIN, "documents"); return true; } catch { return false; } })() &&
-          route.includes("cid=" + TEST_DOCUMENT_CID) &&
-          route.includes("view=read") &&
-          route.includes("uri=elastos%3A%2F%2F" + TEST_DOCUMENT_CID)
-        ));
-      }, 12000, 500);
-      const state = await shellState(tabId);
-      assert(opened, "elastos:// document URI did not open a Documents viewer route", state);
-      assert(
-        state.windows.some((window) => window.target === "documents" && window.title === "Documents"),
-        "elastos:// document URI did not open the Documents capsule",
-        state,
-      );
-    });
+    // Removed elastos-file-uri-offers-local-open-or-recovery: Documents uses the typed-frame installed journey; its web editor is retired.
 
-    await runCase("published-document-link-shared-in-chat-opens-documents", async (tabId) => {
-      await cleanupRoomState(tabId);
-      await openShellTarget(tabId, "documents");
-      await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
-          ok: true,
-          shellVisible: !!doc.querySelector("#documents-shell") && !doc.querySelector("#documents-shell").classList.contains("hidden"),
-          titleDisabled: !!doc.querySelector("#title-input")?.disabled,
-          editorDisabled: !!doc.querySelector("#editor")?.disabled,
-        })`);
-        return viewer.ok && viewer.shellVisible && !viewer.titleDisabled && !viewer.editorDisabled;
-      }, 12000, 500);
-
-      const draftTitle = `Chat share ${Date.now()}`;
-      const drafted = await frameState(tabId, "documents", `(() => {
-        const title = doc.querySelector("#title-input");
-        const editor = doc.querySelector("#editor");
-        title.value = ${JSON.stringify(draftTitle)};
-        editor.value = "# " + title.value + "\\n\\nShared from Documents through Chat Room.";
-        title.dispatchEvent(new Event("input", { bubbles: true }));
-        editor.dispatchEvent(new Event("input", { bubbles: true }));
-        return {
-          ok: true,
-          saveDisabled: doc.querySelector("#save-button")?.disabled ?? true,
-        };
-      })()`);
-      assert(drafted.ok && !drafted.saveDisabled, "Documents draft was not ready to save", drafted);
-
-      const saved = await clickInFrame(tabId, "documents", "#save-button");
-      assert(saved.ok, "Documents Save action was not clickable", saved);
-      let savedDocument = null;
-      await waitFor(async () => {
-        savedDocument = await frameState(tabId, "documents", `({
-          ok: true,
-          status: doc.querySelector("#status-text")?.textContent?.trim() || "",
-          activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-          saveDisabled: doc.querySelector("#save-button")?.disabled ?? false,
-        })`);
-        return savedDocument.ok && savedDocument.status === "" && savedDocument.activeDocDid.length > 0 && savedDocument.saveDisabled;
-      }, 12000, 500);
-      assert(savedDocument?.activeDocDid, "Documents did not expose the saved document DID", savedDocument);
-
-      // Documents offers no Publish control; publish through the provider so the
-      // receiving path for documents published earlier stays covered.
-      const publishState = await frameState(tabId, "documents", `(async () => {
-        const homeToken = ${frameLaunchToken("documents")};
-        const response = await fetch("/api/provider/documents/publish", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-elastos-home-token": homeToken,
-          },
-          body: JSON.stringify({ doc_did: ${JSON.stringify(savedDocument.activeDocDid)} }),
-        });
-        const body = await response.json().catch(() => null);
-        return { ok: true, published: response.ok && body?.status !== "error", status: body?.message || "" };
-      })()`);
-      if (isDocumentPublishUnavailable(publishState)) {
-        const deletedLocal = await deleteDocumentWorkingCopy(tabId, savedDocument.activeDocDid);
-        assert(deletedLocal.ok, "Documents smoke could not remove its local working copy", deletedLocal);
-        assert(!REQUIRE_DOCUMENT_PUBLISH, "Documents publishing is unavailable in strict publish mode", publishState);
-        throw new SkipCase("document publishing is unavailable on this device", publishState);
-      }
-      assert(isDocumentPublished(publishState), "Documents did not publish a revision", publishState);
-
-      const publishedRecord = await frameState(tabId, "documents", `(async () => {
-        const homeToken = ${frameLaunchToken("documents")};
-        const response = await fetch("/api/provider/documents/get", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-elastos-home-token": homeToken,
-          },
-          body: JSON.stringify({ doc_did: ${JSON.stringify(savedDocument.activeDocDid)} }),
-        });
-        const body = response.ok ? await response.json() : null;
-        return { ok: response.ok, cid: body?.data?.document?.latest_published_cid || "" };
-      })()`);
-      assert(publishedRecord.ok && publishedRecord.cid, "Documents did not record the published revision", publishedRecord);
-      const cid = publishedRecord.cid;
-      const uri = "elastos://" + cid;
-
-      await openShellTarget(tabId, "chat-room");
-      await waitFor(async () => {
-        const room = await frameState(tabId, "chat-room", `({
-          ok: true,
-          inputDisabled: doc.querySelector("#message-input")?.disabled ?? true,
-          sendDisabled: doc.querySelector("#send-button")?.disabled ?? true,
-        })`);
-        return room.ok && !room.inputDisabled && !room.sendDisabled;
-      }, 12000, 500);
-
-      const attachOpened = await clickInFrame(tabId, "chat-room", "#attach-button");
-      assert(attachOpened.ok, "Chat Room Attach was not clickable for document sharing", attachOpened);
-      let picker = null;
-      const pickerReady = await waitFor(async () => {
-        picker = await frameState(tabId, "library", `(() => {
-          const attachButton = [...doc.querySelectorAll(".entry-open")]
-            .find((button) => button.dataset.attachUri === ${JSON.stringify(uri)});
-          return {
-            ok: true,
-            mode: new URL(win.location.href).searchParams.get("mode") || "",
-            returnTarget: new URL(win.location.href).searchParams.get("returnTarget") || "",
-            mainTitle: doc.querySelector("#main-title")?.textContent?.trim() || "",
-            attachButtonText: attachButton?.textContent?.trim() || "",
-            attachButtonDisabled: attachButton?.disabled ?? true,
-          };
-        })()`);
-        return picker.ok
-          && picker.mode === "attach"
-          && picker.returnTarget === "chat-room"
-          && picker.attachButtonText === "Attach"
-          && picker.attachButtonDisabled === false;
-      }, 12000, 500);
-      assert(pickerReady, "Library did not expose the published document as an attachable item", picker);
-
-      const selected = await frameState(tabId, "library", `(() => {
-        const attachButton = [...doc.querySelectorAll(".entry-open")]
-          .find((button) => button.dataset.attachUri === ${JSON.stringify(uri)});
-        if (!attachButton) return { ok: false, reason: "missing-attach-button" };
-        attachButton.click();
-        return { ok: true };
-      })()`);
-      assert(selected.ok, "Library could not attach the published document to Chat Room", selected);
-      await waitFor(async () => {
-        const state = await shellState(tabId);
-        return !state.windows.some((window) => window.target === "library");
-      }, 6000, 250);
-
-      // Chat asks before posting the attached file in Community.
-      let postSheet = null;
-      const postAsked = await waitFor(async () => {
-        postSheet = await frameState(tabId, "chat-room", `(() => {
-          const sheet = doc.querySelector("#library-post");
-          const confirm = doc.querySelector("#library-post-confirm");
-          return {
-            ok: true,
-            visible: !!sheet && !sheet.hidden,
-            title: doc.querySelector("#library-post-title")?.textContent?.trim() || "",
-            confirmVisible: !!confirm && !confirm.hidden,
-            confirmText: confirm?.textContent?.trim() || "",
-          };
-        })()`);
-        return postSheet.ok && postSheet.visible && postSheet.confirmVisible;
-      }, 12000, 500);
-      assert(postAsked, "Chat Room did not ask before posting the attached document", postSheet);
-      assert(/^Post ".+" in Community\?$/.test(postSheet.title) && postSheet.confirmText === "Post", "Chat Room Post sheet copy drifted", postSheet);
-      const posted = await clickInFrame(tabId, "chat-room", "#library-post-confirm");
-      assert(posted.ok, "Chat Room Post was not clickable", posted);
-
-      let linkCard = null;
-      const renderedLink = await waitFor(async () => {
-        linkCard = await frameState(tabId, "chat-room", `(() => {
-          const anchor = [...doc.querySelectorAll("#message-list [data-open-uri]")]
-            .find((node) => node.dataset.openUri === ${JSON.stringify(uri)});
-          return {
-            ok: true,
-            found: !!anchor,
-            href: anchor?.getAttribute("href") || "",
-            role: anchor?.getAttribute("role") || "",
-            target: anchor?.getAttribute("target") || "",
-          };
-        })()`);
-        return linkCard.ok && linkCard.found;
-      }, 12000, 500);
-      assert(renderedLink, "Chat Room did not render the elastos:// document as an openable link", linkCard);
-      assert(linkCard.href === "" && linkCard.role === "link" && linkCard.target === "", "Chat Room document link chrome drifted", linkCard);
-
-      const opened = await clickInFrame(tabId, "chat-room", `#message-list [data-open-uri="${uri}"]`);
-      assert(opened.ok, "Chat Room document link was not clickable", opened);
-      await confirmSharedFile(tabId, uri);
-      const openedViewer = await waitFor(async () => {
-        const routes = await evaluate(tabId, `(() => [...document.querySelectorAll('.window[data-target="documents"] .window-frame')]
-          .map((frame) => frame.getAttribute("src") || ""))()`);
-        return routes.some((route) => (
-          route.startsWith("/apps/documents/") &&
-          (() => { try { readLaunchToken(route, HOST_ORIGIN, "documents"); return true; } catch { return false; } })() &&
-          route.includes("cid=" + cid) &&
-          route.includes("view=read") &&
-          route.includes("uri=" + encodeURIComponent(uri))
-        ));
-      }, 12000, 500);
-      assert(openedViewer, "Chat Room elastos:// link did not open the Documents capsule viewer", await shellState(tabId));
-      const openedLocalDocument = await waitFor(async () => {
-        const documents = await evaluate(tabId, `(() => [...document.querySelectorAll('.window[data-target="documents"] .window-frame')].map((frame) => {
-          const frameDoc = frame.contentWindow?.document;
-          const shell = frameDoc?.querySelector("#documents-shell");
-          const share = frameDoc?.querySelector("#share-shell");
-          return {
-            shellVisible: !!shell && !shell.classList.contains("hidden"),
-            shareVisible: !!share && !share.classList.contains("hidden"),
-            title: frameDoc?.querySelector("#title-input")?.value || "",
-            workspaceView: shell?.dataset.workspaceView || "",
-            error: frameDoc?.querySelector(".error-state")?.textContent?.trim() || "",
-          };
-        }))()`);
-        return documents.some((item) => item.shellVisible && !item.shareVisible && item.title === draftTitle && item.workspaceView === "read" && !item.error.includes("Could not load"));
-      }, 12000, 500);
-      assert(openedLocalDocument, "Chat Room elastos:// link did not resolve the local published document before public CID loading", await shellState(tabId));
-      const deletedLocal = await deleteDocumentWorkingCopy(tabId, savedDocument.activeDocDid);
-      assert(deletedLocal.ok, "Documents smoke could not remove its local working copy", deletedLocal);
-    });
+    // Removed published-document-link-shared-in-chat-opens-documents: Documents uses the typed-frame installed journey; its web editor is retired.
 
     await runCase("shell-iframe-messages-require-frame-capability", async (tabId) => {
-      await openShellTarget(tabId, "documents");
+      await openShellTarget(tabId, "library");
       await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
+        const viewer = await frameState(tabId, "library", `({
           ok: true,
-          shellVisible: !!doc.querySelector("#documents-shell") && !doc.querySelector("#documents-shell").classList.contains("hidden"),
+          shellVisible: !!doc.querySelector("#library-shell") && !doc.querySelector("#library-shell").classList.contains("hidden"),
         })`);
         return viewer.ok && viewer.shellVisible;
       }, 12000, 500);
 
       let unauthorized = null;
       const unauthorizedSent = await waitFor(async () => {
-        unauthorized = await frameState(tabId, "documents", `(() => {
+        unauthorized = await frameState(tabId, "library", `(() => {
           const sendFromFrame = (message) => {
             win.eval("window.parent.postMessage(" + JSON.stringify(message) + ", window.location.origin)");
           };
@@ -1624,7 +1310,7 @@ async function main() {
             query: {},
             homeToken: "not-a-valid-token",
           });
-          const homeToken = ${frameLaunchToken("documents")};
+          const homeToken = ${frameLaunchToken("library")};
           sendFromFrame({
             type: "home:open-target",
             target: "system",
@@ -1635,7 +1321,7 @@ async function main() {
         })()`);
         return unauthorized.ok && unauthorized.hasHomeToken;
       }, 7000, 300);
-      assert(unauthorizedSent, "Documents frame did not expose its app launch token", unauthorized);
+      assert(unauthorizedSent, "Library frame did not expose its app launch token", unauthorized);
       await delay(800);
       let state = await shellState(tabId);
       assert(
@@ -1644,282 +1330,11 @@ async function main() {
         state,
       );
 
-      const uri = `elastos://${TEST_DOCUMENT_CID}`;
-      await openShellTarget(tabId, "chat-room");
-      let authorized = null;
-      const authorizedSent = await waitFor(async () => {
-        authorized = await frameState(tabId, "chat-room", `(() => {
-          const homeToken = ${frameLaunchToken("chat-room")};
-          const message = {
-            type: "home:open-uri",
-            uri: ${JSON.stringify(uri)},
-            homeToken,
-          };
-          win.eval("window.parent.postMessage(" + JSON.stringify(message) + ", window.location.origin)");
-          return { ok: true };
-        })()`);
-        return authorized.ok;
-      }, 7000, 300);
-      assert(authorizedSent, "Chat frame could not send authorized open-uri message", authorized);
-      if (!await confirmSharedFile(tabId, uri, true)) return;
-      const opened = await waitFor(async () => {
-        const routes = await evaluate(tabId, `(() => [...document.querySelectorAll('.window[data-target="documents"] .window-frame')]
-          .map((frame) => frame.getAttribute("src") || ""))()`);
-        return routes.some((route) => (
-          route.includes("cid=" + TEST_DOCUMENT_CID) &&
-          route.includes("uri=elastos%3A%2F%2F" + TEST_DOCUMENT_CID)
-        ));
-      }, 12000, 500);
-      state = await shellState(tabId);
-      assert(opened, "Home rejected an authorized Chat open-uri message", state);
+      // Shared-text refusal is covered by documents-entrypaths.test.mjs; the Documents web receiver is retired.
     });
 
-    await runCase("documents-delete-removes-current-document", async (tabId) => {
-      await openShellTarget(tabId, "documents");
-      await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
-          ok: true,
-          shellVisible: !!doc.querySelector("#documents-shell") && !doc.querySelector("#documents-shell").classList.contains("hidden"),
-        })`);
-        return viewer.ok && viewer.shellVisible;
-      }, 12000, 500);
-      const draft = await frameState(tabId, "documents", `(() => {
-        const title = doc.querySelector("#title-input");
-        const editor = doc.querySelector("#editor");
-        if (!title || !editor) return { ok: false, reason: "missing-editor" };
-        title.value = "Delete smoke";
-        editor.value = "# Delete smoke\\n";
-        title.dispatchEvent(new Event("input", { bubbles: true }));
-        editor.dispatchEvent(new Event("input", { bubbles: true }));
-        return {
-          ok: true,
-          saveDisabled: !!doc.querySelector("#save-button")?.disabled,
-          activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-        };
-      })()`);
-      assert(draft.ok && draft.saveDisabled === false && draft.activeDocDid === "", "Documents did not prepare an unsaved deletable draft", draft);
-      const saved = await clickInFrame(tabId, "documents", "#save-button");
-      assert(saved.ok, "Documents draft save was not clickable", saved);
-      await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
-          ok: true,
-          activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-          deleteDisabled: !!doc.querySelector("#delete-button")?.disabled,
-          saveDisabled: !!doc.querySelector("#save-button")?.disabled,
-        })`);
-        return viewer.ok && viewer.activeDocDid.length > 0 && viewer.deleteDisabled === false && viewer.saveDisabled === true;
-      }, 12000, 500);
-      const created = await frameState(tabId, "documents", `({
-        ok: true,
-        activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-      })`);
-      assert(created.ok && created.activeDocDid.length > 0, "Documents did not create a deletable document", created);
-      const openedDelete = await frameState(tabId, "documents", `(() => {
-        const button = doc.querySelector("#delete-button");
-        if (!button) return { ok: false, reason: "missing-delete-button" };
-        let confirmCalled = false;
-        const originalConfirm = win.confirm;
-        win.confirm = () => {
-          confirmCalled = true;
-          return false;
-        };
-        button.click();
-        win.confirm = originalConfirm;
-        const modal = doc.querySelector("#confirm-modal");
-        const action = doc.querySelector("#confirm-action");
-        return {
-          ok: true,
-          modalOpen: modal?.classList.contains("open") || false,
-          title: doc.querySelector("#confirm-title")?.textContent?.trim() || "",
-          titleHidden: !!doc.querySelector("#confirm-title")?.hidden,
-          actionLabel: action?.textContent?.trim() || "",
-          confirmCalled,
-        };
-      })()`);
-      assert(openedDelete.ok && openedDelete.modalOpen, "Documents delete did not open the in-capsule confirmation", openedDelete);
-      assert(openedDelete.title === "" && openedDelete.titleHidden, "Documents delete confirmation should not repeat a title", openedDelete);
-      assert(openedDelete.actionLabel === "Delete", "Documents delete confirmation action drifted", openedDelete);
-      assert(openedDelete.confirmCalled === false, "Documents delete still used the browser confirmation API", openedDelete);
-      const confirmedDelete = await clickInFrame(tabId, "documents", "#confirm-action");
-      assert(confirmedDelete.ok, "Documents delete confirmation was not clickable", confirmedDelete);
-      await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
-          ok: true,
-          status: doc.querySelector("#status-text")?.textContent?.trim() || "",
-          activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-          docDids: [...doc.querySelectorAll(".document-list-item")].map((node) => node.dataset.docDid || ""),
-          titleDisabled: !!doc.querySelector("#title-input")?.disabled,
-          editorDisabled: !!doc.querySelector("#editor")?.disabled,
-          hasDocumentPill: !!doc.querySelector("#object-uri-pill"),
-          deleteDisabled: !!doc.querySelector("#delete-button")?.disabled,
-        })`);
-        return viewer.ok
-          && viewer.status === ""
-          && viewer.activeDocDid === ""
-          && !viewer.docDids.includes(created.activeDocDid)
-          && !viewer.titleDisabled
-          && !viewer.editorDisabled
-          && !viewer.hasDocumentPill
-          && viewer.deleteDisabled;
-      }, 12000, 500);
-    });
-
-    await runCase("documents-unknown-doc-did-fails-closed", async (tabId) => {
-      await openShellTarget(tabId, "documents");
-      await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
-          ok: true,
-          shellVisible: !!doc.querySelector("#documents-shell") && !doc.querySelector("#documents-shell").classList.contains("hidden"),
-        })`);
-        return viewer.ok && viewer.shellVisible;
-      }, 12000, 500);
-      const badDocDid = "missing-smoke-doc-did";
-      const redirected = await frameState(tabId, "documents", `(() => {
-        const url = new URL(win.location.href);
-        url.searchParams.set("doc", ${JSON.stringify(badDocDid)});
-        win.location.href = url.href;
-        return { ok: true, href: url.href };
-      })()`);
-      assert(redirected.ok, "could not request an unknown document", redirected);
-      await waitFor(async () => {
-        let viewer;
-        try {
-          viewer = await frameState(tabId, "documents", `({
-            ok: true,
-            status: doc.querySelector("#status-text")?.textContent?.trim() || "",
-            currentTitle: doc.querySelector("#title-input")?.value || "",
-            activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-          })`);
-        } catch {
-          return false;
-        }
-        return viewer.ok && viewer.status.includes("Document not found");
-      }, 12000, 500);
-      const viewer = await frameState(tabId, "documents", `({
-        ok: true,
-        status: doc.querySelector("#status-text")?.textContent?.trim() || "",
-        currentTitle: doc.querySelector("#title-input")?.value || "",
-        titleDisabled: !!doc.querySelector("#title-input")?.disabled,
-        editorDisabled: !!doc.querySelector("#editor")?.disabled,
-        hasDocumentPill: !!doc.querySelector("#object-uri-pill"),
-        activeDocDid: doc.querySelector(".document-list-item.active")?.dataset.docDid || "",
-      })`);
-      assert(viewer.ok, "documents frame was not reachable after unknown document request", viewer);
-      assert(viewer.status.includes("Nothing opened"), "unknown document DID did not surface a fail-closed status", viewer);
-      assert(viewer.currentTitle === "", "unknown document DID silently opened another document", viewer);
-      assert(viewer.activeDocDid === "", "unknown document DID left a document selected", viewer);
-      assert(viewer.titleDisabled && viewer.editorDisabled, "unknown document DID left editing enabled", viewer);
-      assert(!viewer.hasDocumentPill, "unknown document DID should not render stale document chrome", viewer);
-      assert(viewer.status.includes(`localhost://ElastOS/Documents/${badDocDid}`), "unknown document DID did not preserve the requested address in status", viewer);
-    });
-
-    await runCase("library-opens-documents", async (tabId) => {
-      await openLauncher(tabId);
-      await delay(1000);
-      await activate(tabId, '.launcher-card[data-target="library"]');
-      await waitFor(async () => {
-        const files = await frameState(tabId, "library", `({
-          ok: true,
-          title: doc.title || "",
-          count: doc.querySelectorAll('.entry').length,
-          documentsCount: doc.querySelector('#objects-count')?.textContent?.trim() || "",
-          draftsCount: doc.querySelector('#drafts-count')?.textContent?.trim() || "",
-          firstEntryTitle: doc.querySelector('.entry-title')?.textContent?.trim() || "",
-        })`);
-        return files.ok && files.title === "Library · ElastOS" && files.count > 0 && files.firstEntryTitle.length > 0;
-      }, 12000, 500);
-      const files = await frameState(tabId, "library", `({
-        ok: true,
-        title: doc.title || "",
-        count: doc.querySelectorAll('.entry').length,
-        hasSearch: !!doc.querySelector('#search'),
-        hasNewButton: !!doc.querySelector('#new-document'),
-        hasCollections: !!doc.querySelector('[data-filter="all"]') && !!doc.querySelector('[data-filter="published"]'),
-        mainEyebrow: doc.querySelector('.main .eyebrow')?.textContent?.trim() || "",
-        activeFilter: doc.querySelector('.collection-button[data-active="true"]')?.dataset.filter || "",
-        documentsCount: doc.querySelector('#objects-count')?.textContent?.trim() || "",
-        draftsCount: doc.querySelector('#drafts-count')?.textContent?.trim() || "",
-        currentStatus: doc.querySelector('#status-text')?.textContent?.trim() || "",
-        hasDetails: !!doc.querySelector('.entry-details'),
-        shellText: doc.querySelector('#library-shell')?.textContent || "",
-        firstOpenLabel: doc.querySelector('.entry-open')?.textContent?.trim() || "",
-      })`);
-      assert(files.ok, "Library frame was not reachable", files);
-      assert(files.title === "Library · ElastOS", "Library frame title mismatch", files);
-      assert(files.hasSearch, "Library search is missing", files);
-      assert(files.hasNewButton, "Library new-document action is missing", files);
-      assert(files.hasCollections, "Library collection filters are missing", files);
-      assert(files.mainEyebrow === "Documents", "Library main section eyebrow drifted", files);
-      assert(files.activeFilter === "all", "Library should open on all documents", files);
-      assert(files.documentsCount !== "0", "Library did not load documents", files);
-      assert(files.draftsCount !== "", "Library did not expose the drafts summary", files);
-      assert(files.currentStatus.length > 0, "Library did not expose a collection status line", files);
-      assert(!files.hasDetails, "Library should not expose raw document details in each card", files);
-      assert(!files.shellText.includes("localhost://") && !files.shellText.includes("Working copy") && !files.shellText.includes("Published revision"), "Library should not expose raw storage addresses in normal browsing", files);
-      assert(files.firstOpenLabel === "Open", "Library open action drifted", files);
-
-      const rowClick = await clickInFrame(tabId, "library", ".entry-title");
-      assert(rowClick.ok, "Library title was not clickable for row-click regression", rowClick);
-      await delay(600);
-      let state = await shellState(tabId);
-      assert(!state.windows.some((window) => window.target === "documents"), "Library card text click should not open Documents", state);
-
-      const opened = await clickInFrame(tabId, "library", ".entry-open");
-      assert(opened.ok, "Library could not trigger document open", opened);
-      await waitFor(async () => {
-        const current = await shellState(tabId);
-        return current.windows.some((window) => window.target === "documents");
-      }, 12000, 500);
-      state = await shellState(tabId);
-      assert(
-        state.windows.some((window) => window.target === "library" && window.title === "Library"),
-        "Library window disappeared after opening a document",
-        state,
-      );
-      assert(state.windows.some((window) => window.target === "documents"), "Library did not open a document window", state);
-    });
-
-    await runCase("library-new-document-opens-unsaved-draft", async (tabId) => {
-      await openLauncher(tabId);
-      await delay(1000);
-      await activate(tabId, '.launcher-card[data-target="library"]');
-      await waitFor(async () => {
-        const files = await frameState(tabId, "library", `({
-          ok: true,
-          count: doc.querySelectorAll('.entry').length,
-        })`);
-        return files.ok && files.count > 0;
-      }, 12000, 500);
-      const filesBefore = await frameState(tabId, "library", `({
-        ok: true,
-        docDids: [...doc.querySelectorAll('.entry')].map((node) => node.dataset.docDid || ""),
-      })`);
-      assert(filesBefore.ok, "Library frame was not ready before new-document test", filesBefore);
-      const opened = await clickInFrame(tabId, "library", "#new-document");
-      assert(opened.ok, "Library could not trigger new document creation", opened);
-      await waitFor(async () => {
-        const viewer = await frameState(tabId, "documents", `({
-          ok: true,
-          currentTitle: doc.querySelector('#title-input')?.value || "",
-          activeDocDid: doc.querySelector('.document-list-item.active')?.dataset.docDid || "",
-          hasDocumentPill: !!doc.querySelector("#object-uri-pill"),
-          titleDisabled: !!doc.querySelector("#title-input")?.disabled,
-          saveDisabled: !!doc.querySelector("#save-button")?.disabled,
-        })`);
-        return viewer.ok && !viewer.hasDocumentPill && !viewer.titleDisabled;
-      }, 12000, 500);
-      const viewer = await frameState(tabId, "documents", `({
-        ok: true,
-        currentTitle: doc.querySelector('#title-input')?.value || "",
-        activeDocDid: doc.querySelector('.document-list-item.active')?.dataset.docDid || "",
-        hasDocumentPill: !!doc.querySelector("#object-uri-pill"),
-        titleDisabled: !!doc.querySelector("#title-input")?.disabled,
-        saveDisabled: !!doc.querySelector("#save-button")?.disabled,
-      })`);
-      assert(viewer.ok, "Documents frame was not reachable after Library new-document handoff", viewer);
-      assert(viewer.currentTitle === "" && viewer.activeDocDid === "", "Library new-document should not create a persisted object before Save", { filesBefore, viewer });
-      assert(!viewer.hasDocumentPill && !viewer.titleDisabled && viewer.saveDisabled, "Library new-document should open an editable empty draft", viewer);
-    });
+    // Removed Documents delete and unknown-DID editor steps: the web editor is retired.
+    // Removed Library-to-Documents window and unsaved-draft steps: Documents uses Home's typed frame.
 
     await runCase("launcher-includes-chat-room", async (tabId) => {
       await openLauncher(tabId);
@@ -2288,9 +1703,9 @@ async function main() {
       await delay(1000);
       await openLauncher(tabId);
       await delay(1000);
-      await activate(tabId, '.launcher-card[data-target="documents"]');
+      await activate(tabId, '.launcher-card[data-target="library"]');
       await delay(2200);
-      await clickWindowControl(tabId, "documents", "maximize");
+      await clickWindowControl(tabId, "library", "maximize");
       await delay(900);
       let state = await shellState(tabId);
       assert(
@@ -2299,8 +1714,8 @@ async function main() {
         state,
       );
       assert(
-        state.windows.some((window) => window.target === "documents" && !window.hidden && window.maximized === "true" && window.active),
-        "documents window was not visible, maximized, and active before refresh",
+        state.windows.some((window) => window.target === "library" && !window.hidden && window.maximized === "true" && window.active),
+        "library window was not visible, maximized, and active before refresh",
         state,
       );
 
@@ -2309,7 +1724,7 @@ async function main() {
         const refreshed = await shellState(tabId);
         return (
           refreshed.windows.filter((window) => window.target === "system").length === 1 &&
-          refreshed.windows.filter((window) => window.target === "documents").length === 1
+          refreshed.windows.filter((window) => window.target === "library").length === 1
         );
       }, 12000, 400);
       await delay(1200);
@@ -2320,13 +1735,13 @@ async function main() {
         state,
       );
       assert(
-        state.windows.some((window) => window.target === "documents" && !window.hidden && window.maximized === "true" && window.active),
-        "refresh did not restore the visible maximized documents window",
+        state.windows.some((window) => window.target === "library" && !window.hidden && window.maximized === "true" && window.active),
+        "refresh did not restore the visible maximized library window",
         state,
       );
       assert(
         state.taskbar.some((item) => item.target === "system" && item.open === "true") &&
-        state.taskbar.some((item) => item.target === "documents" && item.open === "true"),
+        state.taskbar.some((item) => item.target === "library" && item.open === "true"),
         "refresh did not restore taskbar open state",
         state,
       );

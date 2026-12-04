@@ -1312,7 +1312,7 @@ pub(crate) fn authorize_launch_uri(
         bail!("document_launch_uri_too_long");
     }
     let checked = || -> anyhow::Result<()> {
-        if uri.bytes().any(|byte| byte.is_ascii_control()) {
+        if uri.contains('*') || uri.bytes().any(|byte| byte.is_ascii_control()) {
             bail!("invalid document URI character");
         }
         if uri.split('/').any(|part| part == "." || part == "..") {

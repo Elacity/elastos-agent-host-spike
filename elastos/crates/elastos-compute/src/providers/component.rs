@@ -905,6 +905,17 @@ impl ComponentProvider {
         Ok(())
     }
 
+    /// The exact document selected by Runtime's verified launch, for this activation.
+    pub async fn launch_document(&self, id: &CapsuleId) -> Option<String> {
+        self.instances
+            .read()
+            .await
+            .get(id)?
+            .launch
+            .document_uri
+            .clone()
+    }
+
     pub async fn clear_bridge_principal(&self, capsule_id: &CapsuleId) {
         self.bridge_principals.write().await.remove(capsule_id);
     }

@@ -14,10 +14,6 @@ pub use elastos_frame_rules::{
     MAX_DOCUMENT_BYTES, MAX_ITEMS, MAX_QUOTE_PARAGRAPHS, MAX_SPANS, MAX_TEXT_BYTES,
 };
 
-/// A name that cannot be shown. The name itself stays out of the line.
-
-/// A present the host refused for a reason that is not a limit.
-
 /// Bytes the guest asks for per read of the stream.
 const READ_BUFFER: usize = 16 * 1024;
 /// The same block cap as `elastos_frame_rules`, which the Runtime and the proof host use.

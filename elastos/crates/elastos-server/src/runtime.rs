@@ -5161,11 +5161,19 @@ impl Runtime {
         principal_id: Option<String>,
         model_admission: Option<AgentModelCeiling>,
     ) {
+        let mut ceiling = handle.manifest.resource_authority_bounds();
+        if let Some(component) = &self.component_provider {
+            if let Some(uri) = component.launch_document(&handle.id).await {
+                // The verified launch owns exactly one read, independently of
+                // the package ceiling. It grants neither siblings nor writes.
+                ceiling.push(AuthorityBound {
+                    resource: uri,
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                });
+            }
+        }
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
-            bounds.insert(
-                handle.id.0.clone(),
-                handle.manifest.resource_authority_bounds(),
-            );
+            bounds.insert(handle.id.0.clone(), ceiling);
         }
         if let Some(admission) = model_admission {
             self.bridge_model_token_ceilings
@@ -10448,6 +10456,149 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Exercise the shipped guest against the real bridge and protected object
+    /// storage, with the same per-document launch binding as Home.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn documents_launch_reads_selected_text_and_refuses_other_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal = "person:local:documents-reader";
+        crate::auth::store_test_human_principal(temp.path(), principal);
+        let root = crate::auth::store_test_principal_root_protection(temp.path(), principal)
+            .localhost_root;
+        let uri = format!("{root}/Documents/selected.md");
+        let other = format!("{root}/Documents/other.md");
+        let pattern = format!("{root}/Documents/selected*.md");
+        for (name, body) in [
+            (&uri, "# Real launched document\n\nThe selected body."),
+            (&other, "Private sibling"),
+            (&pattern, "A literal wildcard filename"),
+        ] {
+            let path = elastos_common::localhost::rooted_localhost_fs_path(
+                temp.path(),
+                name.strip_prefix("localhost://").unwrap(),
+            )
+            .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::auth::write_principal_root_object(
+                temp.path(),
+                principal,
+                &root,
+                name,
+                &path,
+                body.as_bytes(),
+            )
+            .unwrap();
+        }
+        assert!(crate::documents::authorize_launch_uri(temp.path(), principal, &uri).is_ok());
+        assert!(crate::documents::authorize_launch_uri(temp.path(), principal, &pattern).is_err());
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        let registry = Arc::new(ProviderRegistry::new());
+        runtime
+            .set_provider_registry(
+                registry.clone(),
+                capabilities.clone(),
+                pending.clone(),
+                temp.path().into(),
+            )
+            .await;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        assert!(manifest.resource_authority_bounds().is_empty());
+        let mut handle = component
+            .load_admitted(
+                std::fs::read(source.join(&manifest.entrypoint)).unwrap(),
+                manifest,
+            )
+            .await
+            .unwrap();
+        component
+            .set_launch_document(&handle.id, uri.clone())
+            .await
+            .unwrap();
+        runtime
+            .start_loaded(
+                component.clone(),
+                &mut handle,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component
+                    .read_v2_frame(Some(principal), handle.id.as_str())
+                    .await
+                {
+                    break frame;
+                }
+                if let Some(entry) = runtime.get_capsule(handle.id.as_str()).await {
+                    assert!(
+                        entry.ended_at.is_none(),
+                        "guest ended before present: {entry:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let shown = format!("{frame:?}");
+        assert!(shown.contains("Real launched document"), "{shown}");
+        assert!(shown.contains("The selected body."), "{shown}");
+        assert!(!shown.contains("Private sibling"));
+        for (resource, action) in [(&other, "read"), (&uri, "write")] {
+            let ctx = crate::resource_bridge::BridgeContext {
+                provider_registry: registry.clone(),
+                capability_manager: capabilities.clone(),
+                pending_store: pending.clone(),
+                capsule_id: handle.id.0.clone(),
+                session_id: handle.id.0.clone(),
+                principal_id: Some(principal.into()),
+                manifest_capabilities: runtime
+                    .bridge_bounds_for_capsule(handle.id.as_str())
+                    .unwrap(),
+                data_dir: Some(temp.path().into()),
+                launch: None,
+                model_token_ceiling: None,
+                model_budget: None,
+                stop: None,
+                v2_guests: Some(component.clone()),
+                plan_book: None,
+            };
+            let answer = crate::resource_bridge::handle_component_resource_request(
+                &serde_json::json!({"id": 1, "request": {"type": "request_capability", "resource": resource, "action": action}}).to_string(), ctx,
+            ).await.unwrap();
+            assert_eq!(
+                answer["response"]["code"], "manifest_capability_denied",
+                "{answer}"
+            );
+        }
+        runtime
+            .stop_capsule_by_id(handle.id.as_str())
+            .await
+            .unwrap();
     }
 
     /// Loads a v2 guest, registers it, and lets the watcher start it.

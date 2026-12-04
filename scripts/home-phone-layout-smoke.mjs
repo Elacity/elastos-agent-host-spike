@@ -55,7 +55,7 @@ const principalId = "did:elastos:fixture-phone-layout";
 // measure the shell around them.
 const FIRST_PARTY_APPS = [
   ["library", "Library", "Browse files and folders"],
-  ["documents", "Documents", "Write Markdown and text documents."],
+  ["documents", "Documents", "Read Markdown and text documents."],
   ["marketplace", "Marketplace", "Find and install apps"],
   ["system", "System", "Runtime, updates and devices"],
   ["people", "People", "Contacts and trusted peers"],
@@ -203,7 +203,7 @@ function contentType(path) {
 const STATIC_ROOTS = [
   ["/apps/home/", join(repoRoot, "capsules/home/browser")],
   ["/apps/home-gui/", join(repoRoot, "capsules/home-gui/browser")],
-  ...FIRST_PARTY_APPS.map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
+  ...FIRST_PARTY_APPS.filter(([id]) => id !== "documents").map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
 ];
 
 function staticPath(pathname) {
@@ -248,8 +248,8 @@ function appTarget([id, title, description]) {
     target: id,
     title,
     description,
-    route: `/apps/${id}/`,
-    attach_kind: "iframe",
+    route: id === "documents" ? "" : `/apps/${id}/`,
+    attach_kind: id === "documents" ? "component" : "iframe",
     role: "app",
     target_kind: "app",
     icon: iconVariants(id),
@@ -512,9 +512,10 @@ async function handleApi(req, res, url) {
     json(res, 200, {
       target,
       title,
-      attach_kind: "iframe",
+      attach_kind: target === "documents" ? "component" : "iframe",
+      capsule_id: target,
       launch_status: "launched",
-      route: launchRoute(origin, target, input?.query || {}),
+      route: target === "documents" ? "" : launchRoute(origin, target, input?.query || {}),
     });
     return true;
   }
@@ -3309,7 +3310,8 @@ async function probePhoneBack(frame) {
   }
 
   await openTarget(frame, "library");
-  await openTarget(frame, "documents");
+  // Window Back behavior uses System; Documents renders in the Home typed frame.
+  await openTarget(frame, "system");
   const spaceSetup = await frame.evaluate(() => {
     const active = document.querySelector(".window.window-active");
     const other = Array.from(document.querySelectorAll(".window")).find((node) => node !== active);
@@ -3330,7 +3332,7 @@ async function probePhoneBack(frame) {
       node.dataset.spaceVisible = "true";
     }
   });
-  for (const target of ["documents", "library"]) {
+  for (const target of ["system", "library"]) {
     if (await frame.locator(`.window[data-target="${target}"]`).count()) {
       await closeWindow(frame, target);
     }

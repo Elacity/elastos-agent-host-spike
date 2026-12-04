@@ -73,8 +73,8 @@ pub(super) async fn home_launch(
     let document = if target == "documents" {
         req.query
             .get("uri")
-            // Resident grants select local documents; other selections launch the component.
-            .filter(|uri| !uri.trim().is_empty() && !uri.starts_with("elastos://"))
+            // Every supplied selection must pass document authorization.
+            .filter(|uri| !uri.trim().is_empty())
             .map(|uri| {
                 crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
             })

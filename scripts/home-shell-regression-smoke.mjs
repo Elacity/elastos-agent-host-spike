@@ -494,7 +494,7 @@ const firstRunSummary = {
     { target: "chat-room", title: "Chat", route: "/apps/chat-room/" },
     { target: "browser", title: "Browser", route: "/apps/browser/" },
     { target: "system", title: "System", route: "/apps/system/" },
-    { target: "documents", title: "Documents", route: "/apps/documents/" },
+    { target: "documents", title: "Documents", attach_kind: "component", route: "" },
     { target: "object-target", title: "Shared object", route: "/apps/object-target/", target_kind: "object" },
   ],
   browser_state: {
@@ -2247,7 +2247,7 @@ assert(ownedAssistant.window_policy === "single", "canonical Assistant declares 
 console.log("[home-shell-regression] single-window consumers: 6 PASS");
 const hybridContentQueries = {
   "chat-room": { conversation_id: "conversation:fixture-one" },
-  documents: { doc: "did:key:fixture-document" },
+  // Documents is a typed frame, covered by documents_launch_reads_selected_text_and_refuses_other_file.
   "archive-manager": { objectUri: "localhost://fixture/Documents/one.zip" },
   "gba-emulator": { objectUri: "localhost://fixture/Documents/one.gba" },
 };

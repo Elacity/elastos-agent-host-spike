@@ -19,7 +19,7 @@
 // file-name limit, so a name may take 233 bytes, and 200 leaves room for the
 // "-2" a duplicate gets (documents.rs documents_reserve_import_file_name).
 // Chat (shared_file_display_name), Documents and Library apply the same rule;
-// documents-shared-file-name.test.mjs checks they agree.
+// documents-entrypaths.test.mjs checks the Home and Library names.
 export function sharedFileName(value) {
   if (typeof value !== "string" || /[/\\]/.test(value)) return "";
   const name = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/^[.\s]+/, "").trimEnd();
@@ -169,8 +169,13 @@ export async function openHomeSharedFile({ cid, uri, name }, { openTarget, fetch
   } catch (_) { /* Binary content opens in Library. */ }
   if (signal?.aborted) return;
   const fileName = sharedFileName(name);
-  return openTarget(text ? "documents" : "library", {
-    query: { cid, ...(text ? { uri, view: "read" } : {}), ...(fileName ? { name: fileName } : {}) },
+  if (text) {
+    const error = new Error("Documents cannot open elastos:// shared text yet. Open the shared file in Library to download it.");
+    error.code = "documents_shared_text_unsupported";
+    throw error;
+  }
+  return openTarget("library", {
+    query: { cid, ...(fileName ? { name: fileName } : {}) },
   });
 }
 
@@ -266,6 +271,7 @@ export function createHomeExternalLinkPrompt({
       check_failed: "Home could not check this file. Try again.",
       get_failed: "Home could not get this file. Try again.",
       open_failed: "Home could not open this file. Try again.",
+      documents_shared_text_unsupported: "Documents cannot open elastos:// shared text yet. Open the shared file in Library to download it.",
     };
     status.textContent = messages[state] || "";
     status.hidden = !status.textContent;
@@ -307,9 +313,9 @@ export function createHomeExternalLinkPrompt({
         request.result = result;
         request.state = result.state === "sender_offline" ? "available" : result.state;
       }
-    } catch (_error) {
+    } catch (error) {
       if (!current()) return;
-      request.state = state === "local" || request.state === "local" ? "open_failed"
+      request.state = error?.code === "documents_shared_text_unsupported" ? "documents_shared_text_unsupported" : state === "local" || request.state === "local" ? "open_failed"
         : state === "available" ? "get_failed" : "check_failed";
     }
     if (current()) {

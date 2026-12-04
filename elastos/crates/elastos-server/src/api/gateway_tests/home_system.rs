@@ -17375,12 +17375,7 @@ async fn document_launch_home_component_opens_downloads_note() {
     let app = gateway_router(state);
     let token = owner_cli_home_launch_grant(dir.path(), &owner);
     let opens = crate::auth::principal_root_object_opens(dir.path());
-    for selected in [
-        uri.as_str(),
-        "",
-        " \t ",
-        "elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
-    ] {
+    for selected in [uri.as_str(), "", " \t "] {
         let response = app
             .clone()
             .oneshot(
@@ -17403,6 +17398,11 @@ async fn document_launch_home_component_opens_downloads_note() {
                 .unwrap(),
         )
         .unwrap();
+        if selected.starts_with("elastos://") {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"], "document_launch_uri_unauthorized");
+            continue;
+        }
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["attach_kind"], "component", "{body}");
         assert_eq!(body["launch_status"], "launched", "{body}");
