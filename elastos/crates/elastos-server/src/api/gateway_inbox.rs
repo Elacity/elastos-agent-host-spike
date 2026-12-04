@@ -1727,7 +1727,7 @@ fn provider_grant_answer(
         launch.context.proof_binding_id.clone(),
         request_id,
         approve,
-        |record, step_request| {
+        |record, step_request, persist| {
             provider_grant_owner(data, launch)?;
             if record.approval == elastos_common::AffordanceApprovalMode::User {
                 let step_token =
@@ -1736,15 +1736,20 @@ fn provider_grant_answer(
                         .ok_or_else(|| {
                             anyhow::anyhow!("fresh passkey step-up required for provider grant")
                         })?;
-                consume_passkey_step_up_token(
+                super::gateway_passkey_step_up::consume_passkey_step_up_for_effect(
                     data,
                     step_token,
                     launch,
                     180,
                     crate::provider_grants::APPROVE_OPERATION,
                     step_request,
+                    (false, |_| {
+                        provider_grant_owner(data, launch)?;
+                        persist()
+                    }),
                 )?;
-                provider_grant_owner(data, launch)?;
+            } else {
+                persist()?;
             }
             Ok(())
         },

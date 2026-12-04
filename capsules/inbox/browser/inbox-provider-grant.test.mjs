@@ -191,7 +191,7 @@ function activeGrantCard({ requestId, operation, action, reason }) {
   };
 }
 
-function mountInbox({ presentation = "window", initialEntries = [], onStepUp = null } = {}) {
+function mountInbox({ presentation = "window", initialEntries = [], onStepUp = null, inactiveRevoke = false } = {}) {
   const inboxScript = loadShippedInboxScript();
   let entries = structuredClone(initialEntries);
   const actionCalls = [];
@@ -355,6 +355,11 @@ function mountInbox({ presentation = "window", initialEntries = [], onStepUp = n
         if (actionId.startsWith("provider-grant-revoke:")) {
           const reqId = actionId.slice("provider-grant-revoke:".length);
           entries = entries.filter((item) => item.id !== `provider-grant:${reqId}`);
+          if (inactiveRevoke) {
+            return { ok: false, status: 409, async text() {
+              return "provider_grant_inactive: This grant has ended. Ask the provider again.";
+            } };
+          }
           return jsonResponse({ message: "Provider grant revoked." });
         }
         return jsonResponse({ message: "OK" });
@@ -562,3 +567,20 @@ test("shipped Inbox UI requires bound passkey step-up for user-approval grant an
     ["Revoke access"],
   );
 });
+
+for (const presentation of ["window", "rail"]) {
+  test(`Inbox refreshes an inactive grant after 409 in ${presentation}`, async () => {
+    const ui = mountInbox({
+      presentation,
+      inactiveRevoke: true,
+      initialEntries: [activeGrantCard({ requestId: "ended", operation: "quote", action: "read", reason: "Ended" })],
+    });
+    await settle();
+    const buttons = presentation === "rail" ? ui.railButtons() : ui.detailButtons();
+    buttons[0].click();
+    await settle();
+    assert.equal(ui.nodes.get("status-text").textContent,
+      "This access grant has ended. Ask for access again.");
+    assert.equal(ui.nodes.get("entry-rows").children.length, 0);
+  });
+}

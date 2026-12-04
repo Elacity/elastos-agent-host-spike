@@ -31,10 +31,8 @@ pub(crate) const REVOKE_PREFIX: &str = "provider-grant-revoke:";
 
 #[cfg(unix)]
 const RECORD_FILE: &str = "ElastOS/System/Auth/provider-grants.json";
-#[cfg(unix)]
 const STORE_SCHEMA: &str = "elastos.provider-grants/v1";
 pub(crate) const GRANT_TTL_SECS: u64 = 1800;
-#[cfg(unix)]
 const MAX_STORE_BYTES: usize = 256 * 1024;
 const MAX_RECORDS: usize = 128;
 const MAX_REASON_CHARS: usize = 280;
@@ -86,6 +84,9 @@ pub(crate) struct ProviderGrantRecord {
     pub(crate) approval: AffordanceApprovalMode,
     pub(crate) reason: String,
     pub(crate) state: ProviderGrantStatus,
+    // The authoritative decision travels atomically with enforcement state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) signed_decision: Option<elastos_runtime::auth::RuntimeAuditEventV1>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -228,10 +229,36 @@ fn read_store_unlocked(data_dir: &Path) -> anyhow::Result<ProviderGrantStore> {
     Ok(store)
 }
 
-#[cfg(unix)]
+fn validate_store(store: &ProviderGrantStore) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        store.schema == STORE_SCHEMA && store.records.len() <= MAX_RECORDS,
+        "provider grants store exceeds its record bound"
+    );
+    let bytes = serde_json::to_vec(store)?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_STORE_BYTES,
+        "provider grants store exceeds its byte bound"
+    );
+    Ok(bytes)
+}
+
 fn with_store<T>(
     data_dir: &Path,
     mutate: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<(T, bool)>,
+) -> anyhow::Result<T> {
+    with_locked_store(data_dir, |store| {
+        let (result, changed) = mutate(store)?;
+        if changed {
+            write_store(data_dir, store)?;
+        }
+        Ok(result)
+    })
+}
+
+#[cfg(unix)]
+fn with_locked_store<T>(
+    data_dir: &Path,
+    mutate: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let _guard = custody::home_mutex(&STORE_LOCKS, data_dir)
         .lock()
@@ -247,26 +274,13 @@ fn with_store<T>(
         "provider grants",
     )?)?;
     let mut store = read_store_unlocked(data_dir)?;
-    let (result, changed) = mutate(&mut store)?;
-    if changed {
-        anyhow::ensure!(
-            store.schema == STORE_SCHEMA && store.records.len() <= MAX_RECORDS,
-            "provider grants store exceeds its record bound"
-        );
-        let bytes = serde_json::to_vec(&store)?;
-        anyhow::ensure!(
-            bytes.len() <= MAX_STORE_BYTES,
-            "provider grants store exceeds its byte bound"
-        );
-        custody::write_secret_bytes_atomic(&path, &bytes)?;
-    }
-    Ok(result)
+    mutate(&mut store)
 }
 
 #[cfg(not(unix))]
-fn with_store<T>(
+fn with_locked_store<T>(
     _: &Path,
-    _: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<(T, bool)>,
+    _: impl FnOnce(&mut ProviderGrantStore) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -275,7 +289,63 @@ fn with_store<T>(
     .into())
 }
 
-fn audit_decision(data: &Path, record: &ProviderGrantRecord, decision: &str) -> anyhow::Result<()> {
+fn validate_approval_capacity(store: &ProviderGrantStore) -> anyhow::Result<()> {
+    let mut candidate = store.clone();
+    // Reserve all pending approvals together. Runtime identity/proof fields fit
+    // 512 bytes; control bytes also cover their worst-case JSON escaping.
+    for record in &mut candidate.records {
+        if matches!(record.state, ProviderGrantStatus::Requested { .. }) {
+            let identity = "\0".repeat(512);
+            record.state = ProviderGrantStatus::Granted {
+                granted_at: u64::MAX,
+                expires_at: u64::MAX,
+                by_principal_id: identity.clone(),
+                proof_binding_id: Some(identity.clone()),
+            };
+            let mut event = decision_event(record, "approve")?;
+            event.signer_did = Some(identity.clone());
+            event.signature = Some(identity);
+            record.signed_decision = Some(event);
+        }
+    }
+    validate_store(&candidate).map(|_| ())
+}
+
+fn write_store(data: &Path, store: &ProviderGrantStore) -> anyhow::Result<()> {
+    let bytes = validate_store(store)?;
+    #[cfg(all(test, unix))]
+    if FAIL_GRANT_WRITES
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path == data)
+    {
+        anyhow::bail!("injected provider grants write failure");
+    }
+    crate::auth_state_files::write_secret_bytes_atomic(
+        &data.join("ElastOS/System/Auth/provider-grants.json"),
+        &bytes,
+    )?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+static FAIL_GRANT_WRITES: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_grant_writes_for_test(data: &Path, fail: bool) {
+    let mut paths = FAIL_GRANT_WRITES.lock().unwrap();
+    paths.retain(|path| path != data);
+    if fail {
+        paths.push(data.to_path_buf());
+    }
+}
+
+fn decision_event(
+    record: &ProviderGrantRecord,
+    decision: &str,
+) -> anyhow::Result<elastos_runtime::auth::RuntimeAuditEventV1> {
     let (actor, proof) = match &record.state {
         ProviderGrantStatus::Granted {
             by_principal_id,
@@ -290,24 +360,25 @@ fn audit_decision(data: &Path, record: &ProviderGrantRecord, decision: &str) -> 
         } => (by_principal_id.clone(), None),
         ProviderGrantStatus::Requested { .. } => (record.principal_id.clone(), None),
     };
-    crate::auth::append_audit_event(
-        data,
-        elastos_runtime::auth::RuntimeAuditEventV1 {
-            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(),
-            event_id: format!("audit:{}", new_request_id()),
-            event_type: format!("provider.grant.{decision}"),
-            principal_id: Some(actor),
-            proof_binding_id: proof,
-            session_id: None,
-            challenge_id: Some(record.request_id.clone()),
-            capsule_id: Some(record.executable_actor.clone()),
-            result: decision.into(),
-            reason: serde_json::to_string(&step_up_request_value(record))?,
-            occurred_at: crate::auth::now_ts(),
-            signer_did: None,
-            signature: None,
-        },
-    )
+    Ok(elastos_runtime::auth::RuntimeAuditEventV1 {
+        schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.into(),
+        event_id: format!("audit:{}", new_request_id()),
+        event_type: format!("provider.grant.{decision}"),
+        principal_id: Some(actor),
+        proof_binding_id: proof,
+        session_id: None,
+        challenge_id: Some(record.request_id.clone()),
+        capsule_id: Some(record.executable_actor.clone()),
+        result: decision.into(),
+        reason: serde_json::to_string(&step_up_request_value(record))?,
+        occurred_at: crate::auth::now_ts(),
+        signer_did: None,
+        signature: None,
+    })
+}
+
+fn audit_decision(data: &Path, record: &ProviderGrantRecord, decision: &str) -> anyhow::Result<()> {
+    crate::auth::append_audit_event(data, decision_event(record, decision)?)
 }
 
 fn sanitize_reason(raw: &str) -> Result<String, ProviderGrantRefusal> {
@@ -969,6 +1040,7 @@ pub(crate) async fn request_grant(
         action: action.to_string(),
         approval,
         reason,
+        signed_decision: None,
         state: ProviderGrantStatus::Requested {
             requested_at: now,
             expires_at: now.saturating_add(GRANT_TTL_SECS),
@@ -1021,17 +1093,23 @@ pub(crate) async fn request_grant(
         if store.records.len() >= MAX_RECORDS {
             return Ok((RequestStoreOutcome::Full, false));
         }
-        audit_decision(input.data_dir, &record, "ask")?;
         store.records.push(record.clone());
+        if validate_approval_capacity(store).is_err() {
+            return Ok((RequestStoreOutcome::Full, false));
+        }
         Ok((RequestStoreOutcome::Stored(record.clone()), true))
     })
     .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
 
     match first_pass {
-        RequestStoreOutcome::Stored(stored) => Ok(stored),
+        RequestStoreOutcome::Stored(stored) => {
+            audit_decision(input.data_dir, &stored, "ask")
+                .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
+            Ok(stored)
+        }
         RequestStoreOutcome::Full => Err(ProviderGrantRefusal::BadRequest(
             "grant_store_full",
-            "too many active provider grant records".to_string(),
+            "provider grant store has reached its approval capacity".to_string(),
         )),
         RequestStoreOutcome::ExistingGranted(existing) => {
             let approver_valid = !(existing.approval == AffordanceApprovalMode::User
@@ -1056,16 +1134,23 @@ pub(crate) async fn request_grant(
                 if store.records.len() >= MAX_RECORDS {
                     return Ok((None, false));
                 }
-                audit_decision(input.data_dir, &record, "ask")?;
                 store.records.push(record.clone());
+                if validate_approval_capacity(store).is_err() {
+                    return Ok((None, false));
+                }
                 Ok((Some(record.clone()), true))
             })
             .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?
             .ok_or_else(|| {
                 ProviderGrantRefusal::BadRequest(
                     "grant_store_full",
-                    "too many active provider grant records".to_string(),
+                    "provider grant store has reached its approval capacity".to_string(),
                 )
+            })
+            .and_then(|stored| {
+                audit_decision(input.data_dir, &stored, "ask")
+                    .map_err(|err| ProviderGrantRefusal::Internal(err.to_string()))?;
+                Ok(stored)
             })
         }
     }
@@ -1529,7 +1614,7 @@ pub(crate) fn active_cards(
     principal_id: &str,
 ) -> anyhow::Result<Vec<ProviderGrantRecord>> {
     let now = crate::auth::now_ts();
-    with_store(data_dir, |store| {
+    let active: Vec<ProviderGrantRecord> = with_store(data_dir, |store| {
         let active = store
             .records
             .iter()
@@ -1543,7 +1628,22 @@ pub(crate) fn active_cards(
             .cloned()
             .collect();
         Ok((active, false))
-    })
+    })?;
+    Ok(active
+        .into_iter()
+        .filter(|record| {
+            resolve_installed_provider_surface(
+                data_dir,
+                principal_id,
+                Some(&record.provider_capsule),
+                &record.scheme,
+            )
+            .is_ok_and(|surface| {
+                surface.manifest_sha256 == record.provider_manifest_sha256
+                    && surface.requires_install_grant == record.requires_install_grant
+            })
+        })
+        .collect())
 }
 
 pub(crate) fn step_up_request_value(record: &ProviderGrantRecord) -> serde_json::Value {
@@ -1593,10 +1693,14 @@ pub(crate) fn decide_pending_grant(
     proof_binding_id: Option<String>,
     request_id: &str,
     approve: bool,
-    verify_step_up: impl FnOnce(&ProviderGrantRecord, &serde_json::Value) -> anyhow::Result<()>,
+    verify_step_up: impl FnOnce(
+        &ProviderGrantRecord,
+        &serde_json::Value,
+        &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()>,
 ) -> anyhow::Result<ProviderGrantRecord> {
     let now = crate::auth::now_ts();
-    with_store(data_dir, |store| {
+    let record = with_locked_store(data_dir, |store| {
         let index = store
             .records
             .iter()
@@ -1615,8 +1719,6 @@ pub(crate) fn decide_pending_grant(
             "provider grant request is not pending"
         );
         if approve {
-            let step_request = step_up_request_value(&current);
-            verify_step_up(&current, &step_request)?;
             if current.approval == AffordanceApprovalMode::User && proof_binding_id.is_none() {
                 anyhow::bail!("fresh passkey step-up required for user-approved provider grant");
             }
@@ -1632,13 +1734,28 @@ pub(crate) fn decide_pending_grant(
                 at: now,
             };
         }
-        audit_decision(
+        let event = crate::provider_install::sign_decision(
             data_dir,
-            &store.records[index],
-            if approve { "approve" } else { "deny" },
+            decision_event(
+                &store.records[index],
+                if approve { "approve" } else { "deny" },
+            )?,
         )?;
-        Ok((store.records[index].clone(), true))
-    })
+        store.records[index].signed_decision = Some(event);
+        validate_store(store)?;
+        // The callback validates passkey authority, commits this complete candidate,
+        // then records token use. A grant-write failure leaves the token reusable.
+        if approve {
+            verify_step_up(&current, &step_up_request_value(&current), &mut || {
+                write_store(data_dir, store)
+            })?;
+        } else {
+            write_store(data_dir, store)?;
+        }
+        Ok(store.records[index].clone())
+    })?;
+    copy_decision_audit(data_dir, &record);
+    Ok(record)
 }
 
 pub(crate) fn revoke_grant(
@@ -1647,7 +1764,7 @@ pub(crate) fn revoke_grant(
     request_id: &str,
 ) -> anyhow::Result<ProviderGrantRecord> {
     let now = crate::auth::now_ts();
-    with_store(data_dir, |store| {
+    let record = with_store(data_dir, |store| {
         let index = store
             .records
             .iter()
@@ -1668,9 +1785,22 @@ pub(crate) fn revoke_grant(
             by_principal_id: principal_id.to_string(),
             at: now,
         };
-        audit_decision(data_dir, &store.records[index], "revoke")?;
+        store.records[index].signed_decision = Some(crate::provider_install::sign_decision(
+            data_dir,
+            decision_event(&store.records[index], "revoke")?,
+        )?);
         Ok((store.records[index].clone(), true))
-    })
+    })?;
+    copy_decision_audit(data_dir, &record);
+    Ok(record)
+}
+
+fn copy_decision_audit(data: &Path, record: &ProviderGrantRecord) {
+    if let Some(event) = &record.signed_decision {
+        if let Err(error) = crate::auth::append_audit_event(data, event.clone()) {
+            tracing::warn!(%error, "provider grant decision saved; audit feed copy failed");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1760,5 +1890,138 @@ async fn settled_bundle_grant_matches_served_cid_with_predecessor_registry_owner
         !surface
             .matches_claim_owner(dir.path(), &registry, "example", &owner)
             .await
+    );
+}
+
+#[cfg(all(test, unix))]
+mod decision_capacity_tests {
+    use super::*;
+
+    fn pending() -> ProviderGrantRecord {
+        ProviderGrantRecord {
+            request_id: "request".into(),
+            principal_id: "owner".into(),
+            executable_actor: "app".into(),
+            target_capsule: "provider".into(),
+            provider_capsule: "provider".into(),
+            claim_owner: "owner".into(),
+            provider_manifest_sha256: "a".repeat(64),
+            requires_install_grant: false,
+            scheme: "example".into(),
+            interface: "example.v1".into(),
+            method: "read".into(),
+            resource: "elastos://example/read".into(),
+            operation: "read".into(),
+            action: "read".into(),
+            approval: AffordanceApprovalMode::User,
+            reason: String::new(),
+            state: ProviderGrantStatus::Requested {
+                requested_at: 1,
+                expires_at: u64::MAX,
+            },
+            signed_decision: None,
+        }
+    }
+
+    #[test]
+    fn provider_grants_validate_binding_and_size_before_step_up() {
+        let home = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(home.path()).unwrap();
+        let mut store = ProviderGrantStore::empty();
+        store.records.push(pending());
+        with_store(home.path(), |candidate| {
+            *candidate = store.clone();
+            Ok(((), true))
+        })
+        .unwrap();
+        let error = decide_pending_grant(home.path(), "owner", None, "request", true, |_, _, _| {
+            panic!("missing binding spent step-up")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("fresh passkey"));
+        store.records[0].reason =
+            "x".repeat(MAX_STORE_BYTES - validate_store(&store).unwrap().len());
+        assert_eq!(validate_store(&store).unwrap().len(), MAX_STORE_BYTES);
+        assert!(validate_approval_capacity(&store).is_err());
+        with_store(home.path(), |candidate| {
+            *candidate = store;
+            Ok(((), true))
+        })
+        .unwrap();
+        let error = decide_pending_grant(
+            home.path(),
+            "owner",
+            Some("proof".into()),
+            "request",
+            true,
+            |_, _, _| panic!("oversize candidate spent step-up"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("byte bound"), "{error}");
+        assert!(read_grant(home.path(), "request")
+            .unwrap()
+            .unwrap()
+            .signed_decision
+            .is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn provider_grants_audit_copy_failure_keeps_durable_decisions() {
+    let home = tempfile::tempdir().unwrap();
+    elastos_identity::load_or_create_did(home.path()).unwrap();
+    // Reuse a realistic pending record shape from the decision fixture.
+    let mut record: ProviderGrantRecord = serde_json::from_value(serde_json::json!({
+        "request_id":"request", "principal_id":"owner", "executable_actor":"app",
+        "target_capsule":"provider", "provider_capsule":"provider", "claim_owner":"owner",
+        "provider_manifest_sha256":"manifest", "requires_install_grant":false,
+        "scheme":"example", "interface":"example.v1", "method":"read",
+        "resource":"elastos://example/read", "operation":"read", "action":"read",
+        "approval":"runtime_policy", "reason":"Audit copy failure fixture",
+        "state":{"status":"requested", "requested_at":1, "expires_at":u64::MAX}
+    }))
+    .unwrap();
+    with_store(home.path(), |store| {
+        store.records.push(record.clone());
+        Ok(((), true))
+    })
+    .unwrap();
+    let auth_path = crate::auth::auth_state_path(home.path()).unwrap();
+    std::fs::create_dir_all(&auth_path).unwrap();
+    for approve in [false, true] {
+        with_store(home.path(), |store| {
+            store.records[0] = record.clone();
+            Ok(((), true))
+        })
+        .unwrap();
+        let decided = decide_pending_grant(
+            home.path(),
+            "owner",
+            None,
+            "request",
+            approve,
+            |_, _, persist| persist(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_grant(home.path(), "request").unwrap().unwrap(),
+            decided
+        );
+        assert_eq!(
+            decided.signed_decision.unwrap().event_type,
+            if approve {
+                "provider.grant.approve"
+            } else {
+                "provider.grant.deny"
+            }
+        );
+    }
+    record = revoke_grant(home.path(), "owner", "request").unwrap();
+    assert!(matches!(record.state, ProviderGrantStatus::Revoked { .. }));
+    assert_eq!(read_grant(home.path(), "request").unwrap().unwrap(), record);
+    assert_eq!(
+        record.signed_decision.unwrap().event_type,
+        "provider.grant.revoke"
     );
 }

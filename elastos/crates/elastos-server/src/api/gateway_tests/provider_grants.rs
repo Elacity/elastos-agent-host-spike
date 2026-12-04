@@ -2552,3 +2552,164 @@ async fn provider_grants_each_decision_has_a_signed_audit_event() {
         }
     }
 }
+
+#[tokio::test]
+async fn provider_grants_failed_write_keeps_audit_and_step_up_unchanged() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([
+            {"resource": format!("elastos://{SWAP_SCHEME}/swap"), "actions": ["write"]}
+        ]),
+    );
+    let (status, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "swap",
+            "Write failure fixture",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["request_id"].as_str().unwrap();
+    let request =
+        grants::pending_step_up_request(home.dir.path(), &home.owner.principal_id, id).unwrap();
+    let step = step_up_token_for_app_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        &home.inbox_token,
+        grants::APPROVE_OPERATION,
+        &request,
+    );
+    let auth_path = crate::auth::auth_state_path(home.dir.path()).unwrap();
+    let consumed = auth_path.parent().unwrap().join("passkey-step-up/consumed");
+    let spent_count = || {
+        std::fs::read_dir(&consumed)
+            .map(|rows| rows.count())
+            .unwrap_or(0)
+    };
+    let before_spent = spent_count();
+    let before_auth = std::fs::read(&auth_path).unwrap();
+    let before_grant = grants::read_grant(home.dir.path(), id).unwrap().unwrap();
+    grants::fail_grant_writes_for_test(home.dir.path(), true);
+    let (status, _) = home
+        .inbox_action(&format!("provider-grant-approve:{id}"), Some(&step))
+        .await;
+    grants::fail_grant_writes_for_test(home.dir.path(), false);
+    assert!(!status.is_success());
+    assert_eq!(
+        spent_count(),
+        before_spent,
+        "failed save spent passkey proof"
+    );
+    assert_eq!(
+        std::fs::read(&auth_path).unwrap(),
+        before_auth,
+        "failed save appended audit"
+    );
+    assert_eq!(
+        grants::read_grant(home.dir.path(), id).unwrap().unwrap(),
+        before_grant
+    );
+
+    // The identical token still approves the pending request after storage recovers.
+    let (status, body) = home
+        .inbox_action(&format!("provider-grant-approve:{id}"), Some(&step))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(spent_count(), before_spent + 1);
+    let granted = grants::read_grant(home.dir.path(), id).unwrap().unwrap();
+    assert_eq!(
+        granted.signed_decision.as_ref().unwrap().event_type,
+        "provider.grant.approve"
+    );
+    let before_auth = std::fs::read(&auth_path).unwrap();
+    grants::fail_grant_writes_for_test(home.dir.path(), true);
+    let (status, _) = home
+        .inbox_action(&format!("provider-grant-revoke:{id}"), None)
+        .await;
+    grants::fail_grant_writes_for_test(home.dir.path(), false);
+    assert!(!status.is_success());
+    assert_eq!(std::fs::read(&auth_path).unwrap(), before_auth);
+    assert_eq!(
+        grants::read_grant(home.dir.path(), id).unwrap().unwrap(),
+        granted
+    );
+    let (status, body) = home
+        .inbox_action(&format!("provider-grant-revoke:{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revoked = grants::read_grant(home.dir.path(), id).unwrap().unwrap();
+    assert!(matches!(revoked.state, ProviderGrantStatus::Revoked { .. }));
+    assert_eq!(
+        revoked.signed_decision.unwrap().event_type,
+        "provider.grant.revoke"
+    );
+}
+
+#[tokio::test]
+async fn provider_grants_active_cards_follow_installed_manifest() {
+    let home = GrantHome::new();
+    home.setup_swap_provider().await;
+    let token = home.install_app(
+        APP_A,
+        json!([
+            {"resource": format!("elastos://{SWAP_SCHEME}/quote"), "actions": ["read"]}
+        ]),
+    );
+    let (status, body) = home
+        .ask(
+            &token,
+            SWAP_PROVIDER,
+            SWAP_INTERFACE,
+            "quote",
+            "Current install fixture",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["request_id"].as_str().unwrap();
+    let (status, body) = home
+        .inbox_action(&format!("provider-grant-approve:{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let active = || grants::active_cards(home.dir.path(), &home.owner.principal_id).unwrap();
+    assert_eq!(active().len(), 1);
+    let manifest = home
+        .dir
+        .path()
+        .join("capsules")
+        .join(SWAP_PROVIDER)
+        .join("capsule.json");
+    let original = std::fs::read(&manifest).unwrap();
+    let mut changed: Value = serde_json::from_slice(&original).unwrap();
+    changed["description"] = json!("Updated provider");
+    std::fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(
+        active().is_empty(),
+        "updated manifest kept active access card"
+    );
+    std::fs::write(&manifest, &original).unwrap();
+    assert_eq!(active().len(), 1);
+    install::uninstall_provider_bundle(home.dir.path(), TEST_CIDV1)
+        .await
+        .unwrap();
+    assert!(
+        active().is_empty(),
+        "removed install approval kept active access card"
+    );
+    std::fs::remove_dir_all(manifest.parent().unwrap()).unwrap();
+    assert!(
+        active().is_empty(),
+        "uninstalled provider kept active access card"
+    );
+    // The historic record remains available even when its card is hidden.
+    assert!(matches!(
+        grants::read_grant(home.dir.path(), id)
+            .unwrap()
+            .unwrap()
+            .state,
+        ProviderGrantStatus::Granted { .. }
+    ));
+}

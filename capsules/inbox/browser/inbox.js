@@ -111,11 +111,12 @@
         "provider install store is full": "This Home has reached its install approval limit.",
         "provider install request is not pending": "This install request has changed. Refresh Inbox and review the current request.",
         "provider grant request is not pending": "This access request has changed. Refresh Inbox and review the current request.",
-        "provider grant is no longer active": "This access grant is no longer active. Refresh Inbox to see current access.",
+        "provider_grant_inactive": "This access grant has ended. Ask for access again.",
         "fresh passkey step-up required for provider grant": "Confirm with your passkey to approve this request.",
         "fresh passkey step-up required for user-approved provider grant": "Confirm with your passkey to approve this request.",
         "admin passkey required for provider grant": "Sign in with an owner passkey to manage access requests.",
       };
+      if (text.startsWith("provider_grant_inactive:")) return installErrors.provider_grant_inactive;
       if (Object.hasOwn(installErrors, text)) return installErrors[text];
       if (text.startsWith("Nothing ran.")) {
         return text;
@@ -768,7 +769,7 @@
         await inboxAction(actionId);
         await loadInbox();
       } catch (error) {
-        if (error && error.status === 503) {
+        if (error && (error.status === 503 || error.status === 409)) {
           try {
             await loadInbox();
           } catch (_) {
