@@ -4174,6 +4174,15 @@ impl Runtime {
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
         }
+        if document_uri.is_some()
+            && (manifest.name != "documents"
+                || manifest.bus_contract.as_deref()
+                    != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT))
+        {
+            return Err(ElastosError::InvalidManifest(
+                "document launch requires the Documents Bus v2 capsule".into(),
+            ));
+        }
         if grant_name.is_some_and(|name| manifest.name != name) {
             return Err(ElastosError::InvalidManifest(
                 "launch grant mismatch".into(),

@@ -1044,8 +1044,12 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
         if required.launch_context.executable_actor != "documents" {
             anyhow::bail!("document_launch_actor_mismatch");
         }
-        // Gateway checked this selection before signing. Admission owns the
-        // signature, active owner context and executable actor checks.
+        // Admission checks current object eligibility after the single grant verification.
+        crate::documents::authorize_launch_uri(
+            &home_launch_auth_data_dir(data_dir),
+            required.context.principal_id(),
+            &selected,
+        )?;
         Some(selected)
     } else {
         None

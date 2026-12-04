@@ -73,7 +73,8 @@ pub(super) async fn home_launch(
     let document = if target == "documents" {
         req.query
             .get("uri")
-            .filter(|uri| !uri.trim().is_empty())
+            // Resident grants select local documents; other selections launch the component.
+            .filter(|uri| !uri.trim().is_empty() && !uri.starts_with("elastos://"))
             .map(|uri| {
                 crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
             })
@@ -89,8 +90,12 @@ pub(super) async fn home_launch(
     };
 
     let mut target_summary = home_launch_target_for_platform(&state.data_dir, target, platform);
-    if target_summary.is_none() || state.data_dir.join("capsules").join(target).exists() {
-        ensure_home_target_package(&state.data_dir, target, target_summary.is_none())
+    let installed_target = state.data_dir.join("capsules").join(target).exists();
+    if target_summary.is_none() || installed_target {
+        // Missing packages require materialization. Installed capsules retain
+        // their launchability decision; signed releases still verify below.
+        let required = target_summary.is_none() && !installed_target;
+        ensure_home_target_package(&state.data_dir, target, required)
             .await
             .map_err(|err| {
                 (
@@ -2966,46 +2971,6 @@ mod tests {
         assert_eq!(attach_of("v1-app"), None);
         assert_eq!(attach_of("web-app"), Some("iframe"));
 
-        let fake_runtime = Router::new()
-            .route(
-                "/api/health",
-                get(|| async { Json(json!({ "version": env!("ELASTOS_VERSION") })) }),
-            )
-            .route(
-                "/api/auth/attach",
-                post(|| async { Json(json!({ "token": "shell-typed-frame" })) }),
-            )
-            .route(
-                "/api/capsules",
-                post(|| async {
-                    Json(json!({
-                        "id": "wasm-typed-docs-instance",
-                        "name": "typed-docs",
-                        "status": "running"
-                    }))
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_url = format!("http://{}", listener.local_addr().unwrap());
-        let runtime_task = tokio::spawn(async move {
-            axum::serve(listener, fake_runtime).await.unwrap();
-        });
-        let coords_path = crate::runtime_control::home_runtime_coord_path(data_dir);
-        std::fs::write(
-            &coords_path,
-            serde_json::to_vec_pretty(&json!({
-                "api_url": api_url,
-                "attach_secret": "typed-frame-secret",
-                "pid": std::process::id(),
-                "runtime_kind": crate::runtime_control::RUNTIME_KIND_OPERATOR,
-                "binary_sha256": "",
-                "policy_sha256": ""
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
         let context = bind_device_session_grant(data_dir, &[HOME_CAPSULE_ID]).unwrap();
         let home_token =
             issue_home_launch_token_with_context(data_dir, HOME_CAPSULE_ID, &context).unwrap();
@@ -3051,6 +3016,51 @@ mod tests {
             }
         };
 
+        // Reject an installed Preview 1 capsule before package materialization
+        // or Runtime connection, even when its catalogue has no platform row.
+        let (status, v1) = launch_target("v1-app").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{v1}");
+
+        let fake_runtime = Router::new()
+            .route(
+                "/api/health",
+                get(|| async { Json(json!({ "version": env!("ELASTOS_VERSION") })) }),
+            )
+            .route(
+                "/api/auth/attach",
+                post(|| async { Json(json!({ "token": "shell-typed-frame" })) }),
+            )
+            .route(
+                "/api/capsules",
+                post(|| async {
+                    Json(json!({
+                        "id": "wasm-typed-docs-instance",
+                        "name": "typed-docs",
+                        "status": "running"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let runtime_task = tokio::spawn(async move {
+            axum::serve(listener, fake_runtime).await.unwrap();
+        });
+        let coords_path = crate::runtime_control::home_runtime_coord_path(data_dir);
+        std::fs::write(
+            &coords_path,
+            serde_json::to_vec_pretty(&json!({
+                "api_url": api_url,
+                "attach_secret": "typed-frame-secret",
+                "pid": std::process::id(),
+                "runtime_kind": crate::runtime_control::RUNTIME_KIND_OPERATOR,
+                "binary_sha256": "",
+                "policy_sha256": ""
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
         let (status, typed) = launch_target("typed-docs").await;
         assert_eq!(status, StatusCode::OK, "{typed}");
         assert_eq!(typed["attach_kind"], "component");
@@ -3060,9 +3070,6 @@ mod tests {
         let (status, web) = launch_target("web-app").await;
         assert_eq!(status, StatusCode::OK, "{web}");
         assert_eq!(web["attach_kind"], "iframe");
-
-        let (status, v1) = launch_target("v1-app").await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{v1}");
 
         runtime_task.abort();
     }

@@ -10096,6 +10096,23 @@ async fn home_launch_routes_keep_cli_scope_refusal_on_wire() {
     }
 }
 
+#[test]
+fn test_home_launch_seeded_viewers_keep_their_attach_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_test_browser_capsules(dir.path());
+    for viewer in ["archive-manager", GBA_EMULATOR_CAPSULE_ID] {
+        let target = home_launch_target(dir.path(), viewer).expect("installed web viewer");
+        assert_eq!(target.role, elastos_common::CapsuleRole::Viewer);
+        assert_eq!(target.attach_kind, "iframe");
+        assert_eq!(target.route, format!("/apps/{viewer}/"));
+    }
+    let object = home_launch_target(dir.path(), "gba-ucity").unwrap();
+    assert_eq!(object.route, "/apps/gba-emulator/?capsule=gba-ucity");
+    let documents = home_launch_target(dir.path(), DOCUMENTS_CAPSULE_ID).unwrap();
+    assert_eq!(documents.attach_kind, "component");
+    assert!(documents.route.is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_home_launch_validates_shell_targets() {
@@ -10295,6 +10312,59 @@ async fn test_home_launch_validates_shell_targets() {
     assert!(payload["launch_status"].is_null());
     assert!(payload["capsule_id"].is_null());
     assert_isolated_launch_route(payload["route"].as_str().unwrap(), "projection-app");
+
+    let documents = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header(HOST, "localhost:61180")
+                .header("origin", "http://localhost:61180")
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", "http://localhost:61180/home/")
+                .header("x-elastos-home-token", shell_home.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"target":"documents"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(documents.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(documents.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["target"], "documents");
+    assert_eq!(payload["title"], "Documents");
+    assert_eq!(payload["target_kind"], "app");
+    assert_eq!(payload["attach_kind"], "component");
+    assert_eq!(payload["launch_status"], "launched");
+    assert_eq!(payload["capsule_id"], "documents");
+    assert_eq!(payload["route"], "");
+
+    for path in ["/apps/documents/", "/apps/documents/documents.js"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(HOST, "localhost:61180")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"web_projection_removed: documents",
+            "{path}"
+        );
+    }
 
     let hidden_connector = app
         .clone()
@@ -17281,6 +17351,86 @@ fn an_unresolvable_principal_root_is_not_a_contact() {
     );
 }
 
+/// Home launches the Documents component for an owner's Downloads selection
+/// without reading the file body at the gateway.
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_home_component_opens_downloads_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let root = crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id)
+        .localhost_root;
+    let uri = format!("{root}/Downloads/note.md");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"legacy Downloads note").unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(dir.path(), bus, "downloads-note-peer").await;
+    let app = gateway_router(state);
+    let token = owner_cli_home_launch_grant(dir.path(), &owner);
+    let opens = crate::auth::principal_root_object_opens(dir.path());
+    for selected in [
+        uri.as_str(),
+        "",
+        " \t ",
+        "elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home/launch")
+                    .header("x-elastos-home-token", &token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"target":"documents", "query":{"uri":selected}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["attach_kind"], "component", "{body}");
+        assert_eq!(body["launch_status"], "launched", "{body}");
+        assert_eq!(body["capsule_id"], "documents", "{body}");
+        assert_eq!(body["route"], "", "{body}");
+        let requests = runtime.launch_requests.lock().await;
+        let grant = requests.last().unwrap()["launch_grant"].as_str().unwrap();
+        let required = super::super::gateway_home_token::require_carried_home_launch_token(
+            dir.path(),
+            grant,
+            &["documents"],
+        )
+        .unwrap();
+        assert_eq!(required.context.principal_id(), owner.principal_id);
+        assert_eq!(
+            required.launch_context.selected_resource,
+            if selected == uri {
+                selected
+            } else {
+                "documents"
+            }
+        );
+        assert_eq!(required.launch_context.executable_actor, "documents");
+    }
+    assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
+    assert_eq!(std::fs::read(path).unwrap(), b"legacy Downloads note");
+}
+
 /// A signed-in owner launches through Home, HTTP launch_capsule, Runtime and
 /// ComponentProvider. The guest reports the actual events stream after a marker.
 #[cfg(unix)]
@@ -17302,12 +17452,42 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     use std::sync::Arc;
     use std::time::Duration;
 
+    let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
+    let child_data_dir = dir
+        .path()
+        .join("managed-runtimes/home/home/.local/share/elastos");
+    std::fs::create_dir_all(&child_data_dir).unwrap();
+    let _auth = EnvRestore::set(
+        HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+        dir.path().to_str().unwrap().to_string(),
+    );
+    // The managed Runtime owns child storage; Home owns auth and document data.
+    assert!(!child_data_dir.join("auth-state.json").exists());
+    assert!(!child_data_dir.join("localhost").exists());
     // Match the source Home fixture used by the passing Home launch tests:
     // managed Runtime reuse first admits the running executable, independently
     // of the signed capsule admission configured below.
     std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
     let state = test_state(dir.path());
+    // Publish Home trust exactly as runtime_control does for a child process.
+    // The child keeps its own identity; Home owns signing, auth and objects.
+    let (_, home_did) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+    let (_, child_did) = elastos_identity::load_or_create_did(&child_data_dir).unwrap();
+    assert_ne!(home_did, child_did);
+    let _signer = EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, home_did.clone());
+    // A fresh thread has no fixture thread-local overrides, like the HTTP task.
+    let child = child_data_dir.clone();
+    let (auth_dir, signer) = std::thread::spawn(move || {
+        (
+            home_launch_auth_data_dir(&child),
+            load_existing_gateway_runtime_did(&child),
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(auth_dir, dir.path());
+    assert_eq!(signer.as_deref(), Some(home_did.as_str()));
     let owner = passkey_authority(dir.path());
     let foreign = passkey_authority_with_name_role_credential(
         dir.path(),
@@ -17409,7 +17589,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     )
     .unwrap();
     let provider = Arc::new(ComponentProvider::new());
-    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"))
+    let storage = elastos_storage::providers::LocalFSProvider::new(child_data_dir.join("storage"))
         .await
         .unwrap();
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
@@ -17446,7 +17626,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .route("/api/capsules", post(crate::api::routes::launch_capsule))
         .layer(Extension(runtime.clone()))
         .layer(Extension(audit))
-        .layer(Extension(Some(dir.path().to_path_buf())));
+        .layer(Extension(Some(child_data_dir)));
     let (_url, task) = if http {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -17508,6 +17688,99 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
                 .unwrap_err();
         assert_eq!(error.to_string(), "document_launch_uri_unauthorized");
     }
+    // A valid signature carries the owner's selection; admission checks its current eligibility.
+    let private_uri = format!("{root}/.Trash/note.md");
+    let private_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        private_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(private_path.parent().unwrap()).unwrap();
+    std::fs::write(private_path, b"trashed").unwrap();
+    for selected in [
+        &foreign_uri,
+        &private_uri,
+        "https://example.com/arbitrary.md",
+        "elastos://published",
+    ] {
+        let grant = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            selected,
+            "documents",
+            &context,
+        )
+        .unwrap();
+        let response = server
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path":folder,"launch_grant":grant}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("document_launch_uri_unauthorized"),
+            "{body:?}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    // An owner-eligible URI still requires the receiving capsule's Bus v2 contract.
+    let mut legacy_manifest = manifest.clone();
+    legacy_manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V1_CONTRACT.into());
+    legacy_manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v1_wit_sha256());
+    sign_capsule(
+        &key,
+        &mut legacy_manifest,
+        &hash_content(&std::fs::read(folder.join(&manifest.entrypoint)).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let grant =
+        issue_home_projection_launch_token_with_context(dir.path(), &uri, "documents", &context)
+            .unwrap();
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path":folder,"launch_grant":grant}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains("document launch requires the Documents Bus v2 capsule"),
+        "{body:?}"
+    );
+    assert!(runtime.list_capsules().await.is_empty());
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
     let approved =
         crate::documents::authorize_launch_uri(dir.path(), &owner.principal_id, &uri).unwrap();
     let other_folder = dir.path().join("capsules/other-app");
@@ -17594,10 +17867,29 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
     .unwrap();
     std::fs::create_dir_all(downloads_path.parent().unwrap()).unwrap();
     std::fs::write(&downloads_path, b"Library legacy note").unwrap();
+    let imports: Vec<_> = ["config.json", "notes.markdown"]
+        .into_iter()
+        .map(|name| {
+            crate::documents::documents_import_chat_attachment_local(
+                dir.path(),
+                &owner.principal_id,
+                crate::documents::DocumentsImportChatAttachmentRequest {
+                    attachment_id: name.into(),
+                    file_name: name.into(),
+                    mime: None,
+                    body: "from chat".into(),
+                },
+            )
+            .unwrap()
+        })
+        .collect();
     for selected in [
         Some(uri.as_str()),
         Some(downloads_uri.as_str()),
+        Some(imports[0].document_uri.as_str()),
+        Some(imports[1].document_uri.as_str()),
         Some(""),
+        Some(" \t "),
         None,
     ] {
         let id = if http {
@@ -17709,7 +18001,7 @@ async fn document_launch_gateway_to_resident_case(http: bool) {
         .unwrap();
         let report = ended.cause.unwrap();
         let expected = selected
-            .filter(|uri| !uri.is_empty())
+            .filter(|uri| !uri.trim().is_empty())
             .map_or_else(String::new, |uri| format!("M{uri}|"));
         assert!(
             report.ends_with(&format!("Denied({expected:?})")),
