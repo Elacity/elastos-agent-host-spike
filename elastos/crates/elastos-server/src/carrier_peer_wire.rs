@@ -30,7 +30,9 @@ pub(super) async fn exchange<B: peer_route::CarrierPeerRoute>(
     send.write_all(&bytes)
         .await
         .context(CarrierTransportFailure)?;
-    B::finish(&mut send).context(CarrierTransportFailure)?;
+    B::finish(&mut send)
+        .await
+        .context(CarrierTransportFailure)?;
     read_provider_reply(recv, reply_bound).await
 }
 
